@@ -25,7 +25,7 @@
             <PathIcon
                 Width="18"
                 Height="18"
-                Data="{StaticResource JustDropLogoPathData}"
+                Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
                 Foreground="{ThemeResource JustDropBrandAccentBrush}"
                 VerticalAlignment="Center" />
 

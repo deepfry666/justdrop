@@ -39,7 +39,7 @@
                         <PathIcon
                             Width="18"
                             Height="18"
-                            Data="{StaticResource JustDropLogoPathData}"
+                            Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
                             Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                     </Border>
 
@@ -113,7 +113,7 @@
                                         <PathIcon
                                             Width="18"
                                             Height="18"
-                                            Data="{StaticResource DeviceGlyphIPhonePathData}"
+                                            Data="M7,2 L17,2 C18.1,2 19,2.9 19,4 L19,20 C19,21.1 18.1,22 17,22 L7,22 C5.9,22 5,21.1 5,20 L5,4 C5,2.9 5.9,2 7,2 Z M7,4 L7,19 L17,19 L17,4 L7,4 Z M10.5,20 L13.5,20 L13.5,21 L10.5,21 Z"
                                             Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                                     </Border>
 

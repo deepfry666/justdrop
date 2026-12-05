@@ -73,13 +73,11 @@
     <!-- Tabular Numerals Text Style for live rates, ETAs, countdowns, and hardware IDs -->
     <Style x:Key="JustDropTabularTextStyle" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
-        <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
     </Style>
 
     <Style x:Key="JustDropTabularCaptionStyle" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
         <Setter Property="FontSize" Value="12" />
-        <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
         <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
     </Style>
 
