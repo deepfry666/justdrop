@@ -35,7 +35,7 @@ use windows::Win32::Networking::WinSock::{
 };
 use windows::Win32::Security::{
     GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenPrivileges,
-    SE_LOCK_MEMORY_NAME, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    LUID_AND_ATTRIBUTES, SE_LOCK_MEMORY_NAME, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{
@@ -267,28 +267,37 @@ fn probe_ip_helper() -> (
     let mut map = HashMap::new();
     let mut conflicts = Vec::new();
 
-    let mut buf_len = 16 * 1024u32;
-    let mut buf = vec![0u8; buf_len as usize];
+    const MAX_IP_HELPER_ATTEMPTS: usize = 4;
 
-    let status = loop {
-        // SAFETY: `buf` is valid writable memory of `buf_len` bytes.
+    let mut buf_len = 16 * 1024u32;
+    let mut buf = vec![0u64; (buf_len as usize).div_ceil(std::mem::size_of::<u64>())];
+
+    let mut status = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..MAX_IP_HELPER_ATTEMPTS {
+        let mut capacity_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+        // SAFETY: `buf` is 8-byte aligned writable memory of `capacity_bytes` bytes.
         let code = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
                 GAA_FLAG_INCLUDE_PREFIX,
                 None,
                 Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
-                &mut buf_len,
+                &mut capacity_bytes,
             )
         };
-        if WIN32_ERROR(code) == ERROR_BUFFER_OVERFLOW {
-            buf.resize(buf_len as usize, 0);
+        status = WIN32_ERROR(code);
+        buf_len = capacity_bytes;
+        if status == ERROR_BUFFER_OVERFLOW && buf_len > 0 {
+            let words = (buf_len as usize).div_ceil(std::mem::size_of::<u64>());
+            buf.resize(words, 0);
             continue;
         }
-        break WIN32_ERROR(code);
-    };
+        break;
+    }
 
-    if status != ERROR_SUCCESS {
+    if status != ERROR_SUCCESS
+        || (buf_len as usize) < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>()
+    {
         return (map, conflicts);
     }
 
@@ -337,18 +346,19 @@ fn probe_ip_helper() -> (
             // SAFETY: Linked list entries reside inside `buf`.
             let entry = unsafe { &*unicast };
             let sa = entry.Address.lpSockaddr;
-            if !sa.is_null() {
+            let sa_len = entry.Address.iSockaddrLength.max(0) as usize;
+            if !sa.is_null() && sa_len >= std::mem::size_of::<u16>() {
                 // SAFETY: Reading `sa_family` from valid `SOCKADDR`.
-                let family = unsafe { (*sa).sa_family };
-                if family == AF_INET {
-                    // SAFETY: Family verified as `AF_INET`.
-                    let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                let family = unsafe { std::ptr::read_unaligned(sa).sa_family };
+                if family == AF_INET && sa_len >= std::mem::size_of::<SOCKADDR_IN>() {
+                    // SAFETY: Family and length verified for `SOCKADDR_IN`.
+                    let sin = unsafe { std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN>()) };
                     let bytes = unsafe { sin.sin_addr.S_un.S_un_b };
                     let ip = Ipv4Addr::new(bytes.s_b1, bytes.s_b2, bytes.s_b3, bytes.s_b4);
                     ipv4_addresses.push(ip.to_string());
-                } else if family == AF_INET6 {
-                    // SAFETY: Family verified as `AF_INET6`.
-                    let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                } else if family == AF_INET6 && sa_len >= std::mem::size_of::<SOCKADDR_IN6>() {
+                    // SAFETY: Family and length verified for `SOCKADDR_IN6`.
+                    let sin6 = unsafe { std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN6>()) };
                     let octets = unsafe { sin6.sin6_addr.u.Byte };
                     let ip = Ipv6Addr::from(octets);
                     ipv6_addresses.push(ip.to_string());
@@ -756,19 +766,22 @@ fn has_token_privilege(token: HANDLE, privilege_name: PCWSTR) -> bool {
     let mut required = 0u32;
     // SAFETY: First call queries required buffer size.
     let _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut required) };
-    if required == 0 {
+    if (required as usize) < std::mem::size_of::<u32>() {
         return false;
     }
 
-    let mut buf = vec![0u8; required as usize];
-    // SAFETY: `buf` is allocated with `required` bytes for `TOKEN_PRIVILEGES`.
+    let words = (required as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    let mut returned = 0u32;
+    // SAFETY: `buf` is 8-byte aligned (>= align_of::<TOKEN_PRIVILEGES>()) with `buf_bytes` capacity.
     if unsafe {
         GetTokenInformation(
             token,
             TokenPrivileges,
             Some(buf.as_mut_ptr().cast()),
-            required,
-            &mut required,
+            buf_bytes,
+            &mut returned,
         )
     }
     .is_err()
@@ -776,11 +789,29 @@ fn has_token_privilege(token: HANDLE, privilege_name: PCWSTR) -> bool {
         return false;
     }
 
-    // SAFETY: `buf` holds a valid `TOKEN_PRIVILEGES` header followed by `PrivilegeCount` entries.
-    let tp = unsafe { &*(buf.as_ptr().cast::<TOKEN_PRIVILEGES>()) };
-    let count = tp.PrivilegeCount as usize;
-    let first = tp.Privileges.as_ptr();
-    // SAFETY: `GetTokenInformation` guarantees `count` `LUID_AND_ATTRIBUTES` entries fit in `buf`.
+    let returned_bytes = (returned as usize).min(buf.len() * std::mem::size_of::<u64>());
+    let header_offset = std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges);
+    if returned_bytes < header_offset {
+        return false;
+    }
+
+    // SAFETY: `buf` is 8-byte aligned and `returned_bytes >= offset_of!(TOKEN_PRIVILEGES, Privileges)`
+    // (which includes the leading `PrivilegeCount: u32`).
+    let privilege_count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
+    let max_entries = (returned_bytes - header_offset) / std::mem::size_of::<LUID_AND_ATTRIBUTES>();
+    let count = privilege_count.min(max_entries);
+    if count == 0 {
+        return false;
+    }
+
+    // SAFETY: `header_offset + count * size_of::<LUID_AND_ATTRIBUTES>() <= returned_bytes`
+    // and `buf` is 8-byte aligned while `LUID_AND_ATTRIBUTES` is 4-byte aligned.
+    let first = unsafe {
+        buf.as_ptr()
+            .cast::<u8>()
+            .add(header_offset)
+            .cast::<LUID_AND_ATTRIBUTES>()
+    };
     let slice = unsafe { std::slice::from_raw_parts(first, count) };
     slice.iter().any(|entry| {
         entry.Luid.LowPart == target_luid.LowPart && entry.Luid.HighPart == target_luid.HighPart
