@@ -1,0 +1,34 @@
+[package]
+name = "justdrop-radio-usb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR BSD-3-Clause"
+description = "JustDrop out-of-process WinUSB radio daemon for Tier 1 Realtek USB Wi-Fi adapters (RTL8812BU / RTL8912AU)"
+repository = "https://github.com/deepfry666/justdrop"
+keywords = ["airdrop", "awdl", "wifi", "winusb", "realtek"]
+categories = ["hardware-support", "network-programming", "os::windows-apis"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+justdrop-radio-proto = { path = "../justdrop-radio-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Usb",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+] }
+
+[dev-dependencies]
+tempfile = "3"
