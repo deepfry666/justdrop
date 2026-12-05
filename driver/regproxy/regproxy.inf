@@ -1,0 +1,117 @@
+; ============================================================================
+; JustDrop UMDF 2 PCIe Register & DMA Proxy Driver (MIT License)
+;
+; Copyright (c) 2026 deepfry666 (JustDrop Contributors)
+; Modeled on raph559/winawdl (MIT License)
+;
+; Provides isolated, administrator-only PCIe MMIO BAR + common-buffer DMA
+; access for user-mode AWDL/AirDrop radio daemons, with mandatory EvtFileClose
+; hardware DMA kill-switch and zero Secure Boot disablement required.
+; ============================================================================
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = regproxy.cat
+DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = JustDropModels,NTamd64
+
+[JustDropModels.NTamd64]
+; --- Primary Target: Realtek Wi-Fi 6E / Wi-Fi 7 (rtw89) ---
+%RTL8852CE.DeviceDesc% = JustDropRegProxy_Install, PCI\VEN_10EC&DEV_C852
+%RTL8922AE.DeviceDesc% = JustDropRegProxy_Install, PCI\VEN_10EC&DEV_8922
+
+; --- Intel Wi-Fi 6 / 6E (AX200 - AX211) ---
+%AX200.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_2723
+%AX201.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_02F0
+%AX201.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_06F0
+%AX201.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_A0F0
+%AX201.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_43F0
+%AX210.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_2725
+%AX211.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_51F0
+%AX211.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_51F1
+%AX211.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_54F0
+%AX211.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_7AF0
+%AX211.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_7E40
+
+; --- MediaTek Wi-Fi 6E / Wi-Fi 7 (MT7902 / MT7922 / MT7925) ---
+%MT7902.DeviceDesc%    = JustDropRegProxy_Install, PCI\VEN_14C3&DEV_7902
+%MT7922.DeviceDesc%    = JustDropRegProxy_Install, PCI\VEN_14C3&DEV_0616
+%MT7922.DeviceDesc%    = JustDropRegProxy_Install, PCI\VEN_14C3&DEV_7922
+%MT7925.DeviceDesc%    = JustDropRegProxy_Install, PCI\VEN_14C3&DEV_7925
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+justdrop_regproxy.dll = 1
+
+[DestinationDirs]
+UMDriverCopy = 12,UMDF
+
+[UMDriverCopy]
+justdrop_regproxy.dll
+
+; ============================================================================
+; Device Install Sections
+; ============================================================================
+[JustDropRegProxy_Install.NT]
+CopyFiles = UMDriverCopy
+
+[JustDropRegProxy_Install.NT.HW]
+AddReg = JustDropRegProxy_HW_AddReg
+
+[JustDropRegProxy_HW_AddReg]
+; Defense-in-depth SDDL: NT AUTHORITY\SYSTEM and BUILTIN\Administrators ONLY
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+; Enable MSI / MSI-X interrupts when supported by the PCIe wireless card
+HKR,"Interrupt Management",0x00000010
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",0x00000010
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+; Enforce dedicated UMDF host process isolation
+HKR,WUDF,UmdfHostProcessSharing,0x00010001,0
+
+[JustDropRegProxy_Install.NT.Services]
+AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRdDisplayName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[JustDropRegProxy_Install.NT.Wdf]
+UmdfService              = JustDropRegProxy,JustDropRegProxy_UmdfInstall
+UmdfServiceOrder         = JustDropRegProxy
+UmdfDirectHardwareAccess = AllowDirectHardwareAccess
+UmdfRegisterAccessMode   = RegisterAccessUsingUserModeMapping
+UmdfHostProcessSharing   = ProcessSharingDisabled
+
+[JustDropRegProxy_UmdfInstall]
+UmdfLibraryVersion = 2.15.0
+ServiceBinary      = %12%\UMDF\justdrop_regproxy.dll
+
+; ============================================================================
+; Localizable Strings
+; ============================================================================
+[Strings]
+ProviderName         = "JustDrop Project"
+ManufacturerName     = "JustDrop Contributors (MIT)"
+DiskName             = "JustDrop UMDF 2 RegProxy Installation Media"
+WudfRdDisplayName    = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+
+RTL8852CE.DeviceDesc = "JustDrop PCIe RegProxy (Realtek RTL8852CE)"
+RTL8922AE.DeviceDesc = "JustDrop PCIe RegProxy (Realtek RTL8922AE)"
+AX200.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6 AX200)"
+AX201.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6 AX201)"
+AX210.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6E AX210)"
+AX211.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6E AX211)"
+MT7902.DeviceDesc    = "JustDrop PCIe RegProxy (MediaTek MT7902)"
+MT7922.DeviceDesc    = "JustDrop PCIe RegProxy (MediaTek MT7922)"
+MT7925.DeviceDesc    = "JustDrop PCIe RegProxy (MediaTek MT7925)"
