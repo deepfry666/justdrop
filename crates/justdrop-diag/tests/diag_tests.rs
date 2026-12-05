@@ -1,11 +1,11 @@
 use justdrop_diag::{
-    classify_adapter, is_known_usb_wifi_or_modeswitch, redact_report, run_diagnostics,
-    run_diagnostics_with_options, BleCapabilities, BusType, ConflictKind, DiagnosticReport,
-    EvalOptions, GuidanceCode, HardwareId, HostMetadata, Locale, MatchKind, MilestoneStage,
-    MockProbe, NativeProbe, NextAction, OsInfo, OverallVerdict, RadioMode, RawAdapter,
-    RawSystemSnapshot, RedactedDiagnosticReport, RedactionSession, SecurityEnvironment,
-    SupportTier, TelemetrySnapshot, UnsupportedReason, VirtualAdapterConflict,
-    MAX_RECENT_ERROR_LINES,
+    classify_adapter, classify_virtual_adapter_conflict, is_benign_vpn_virtual_adapter,
+    is_known_usb_wifi_or_modeswitch, redact_report, run_diagnostics, run_diagnostics_with_options,
+    BleCapabilities, BusType, ConflictKind, DiagnosticReport, EvalOptions, GuidanceCode,
+    HardwareId, HostMetadata, Locale, MatchKind, MilestoneStage, MockProbe, NativeProbe,
+    NextAction, OsInfo, OverallVerdict, RadioMode, RawAdapter, RawSystemSnapshot,
+    RedactedDiagnosticReport, RedactionSession, SecurityEnvironment, SupportTier,
+    TelemetrySnapshot, UnsupportedReason, VirtualAdapterConflict, MAX_RECENT_ERROR_LINES,
 };
 use tempfile::tempdir;
 
@@ -731,4 +731,211 @@ fn redaction_session_normalizes_ipv6_and_mac_variants_consistently() {
     assert!(scrubbed.contains("PCI\\VEN_8086&DEV_2725"));
     assert!(scrubbed.contains("user=[USER-1]"));
     assert!(scrubbed.contains("C:\\Users\\[USER-1]\\a.txt"));
+}
+
+// =============================================================================
+// 5. Real-World Desktop Regression: RTL8852CE + VPN Wintun Non-Conflict Tests
+// =============================================================================
+
+#[test]
+fn real_world_desktop_rtl8852ce_with_vpn_wintun_adapters_has_zero_false_conflicts() {
+    // Verify common VPN Wintun adapters are NEVER flagged as conflicting AWDL adapters.
+    let benign_vpn_cases = [
+        ("Tailscale", "Tailscale Tunnel"),
+        ("Tailscale Tunnel", "Wintun Userspace Tunnel"),
+        ("Meta", "Meta Tunnel"),
+        ("Meta Tunnel", "Wintun Userspace Tunnel"),
+        ("wg0", "WireGuard Tunnel"),
+        ("Clash", "Wintun Userspace Tunnel"),
+        ("Mihomo", "Wintun Userspace Tunnel"),
+        ("sing-box", "Sing-Box Wintun Adapter"),
+        ("ZeroTier One [8056c2e21c000001]", "ZeroTier Virtual Port"),
+        ("Corporate VPN", "Wintun Userspace Tunnel"),
+    ];
+
+    for (name, desc) in benign_vpn_cases {
+        assert_eq!(
+            classify_virtual_adapter_conflict(name, desc, true),
+            None,
+            "benign VPN adapter ('{name}' / '{desc}') must NEVER be flagged as AWDL conflict"
+        );
+    }
+
+    for (name, desc) in [
+        ("Tailscale Tunnel", "Wintun Userspace Tunnel"),
+        ("Meta Tunnel", "Wintun Userspace Tunnel"),
+        ("wg0", "WireGuard Tunnel"),
+        ("Clash", "Wintun Userspace Tunnel"),
+        ("Mihomo", "Wintun Userspace Tunnel"),
+        ("Sing-Box", "Wintun Userspace Tunnel"),
+        ("ZeroTier One", "ZeroTier Virtual Port"),
+    ] {
+        assert!(
+            is_benign_vpn_virtual_adapter(name, desc),
+            "expected benign VPN classification for '{name}' / '{desc}'"
+        );
+    }
+
+    // Verify genuine residual AWDL / AirDrop virtual adapters ARE still flagged.
+    let awdl = classify_virtual_adapter_conflict("awdl0", "Wintun Userspace Tunnel", true)
+        .expect("awdl0 must be flagged");
+    assert_eq!(awdl.kind, ConflictKind::ResidualAwdl);
+
+    let winawdl = classify_virtual_adapter_conflict("WinAWDL Virtual", "WinAWDL Tunnel", true)
+        .expect("WinAWDL must be flagged");
+    assert_eq!(winawdl.kind, ConflictKind::ResidualAwdl);
+
+    let justdrop_wt = classify_virtual_adapter_conflict("JustDrop", "JustDrop Wintun Tunnel", true)
+        .expect("JustDrop Wintun must be flagged");
+    assert_eq!(justdrop_wt.kind, ConflictKind::WintunTunnel);
+
+    let nekodrop = classify_virtual_adapter_conflict("NekoDrop", "NekoDrop Virtual Adapter", false)
+        .expect("NekoDrop must be flagged");
+    assert_eq!(nekodrop.kind, ConflictKind::OtherVirtualRadio);
+
+    let wirdrop = classify_virtual_adapter_conflict("WirDrop", "WirDrop Wintun Tunnel", true)
+        .expect("WirDrop must be flagged");
+    assert_eq!(wirdrop.kind, ConflictKind::WintunTunnel);
+
+    // Model a real Windows 11 desktop with:
+    // - Realtek 8852CE WiFi 6E PCI-E NIC (PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01)
+    // - Realtek Gaming 2.5GbE (PCI\VEN_10EC&DEV_8125)
+    // - Realtek Bluetooth Adapter (USB\VID_0BDA&PID_0852)
+    // - Tailscale Tunnel (Wintun) & Meta Tunnel (Wintun)
+    let raw_vpn_candidates = [
+        ("Tailscale Tunnel", "Wintun Userspace Tunnel", true),
+        ("Meta Tunnel", "Wintun Userspace Tunnel", true),
+    ];
+    let detected_conflicts: Vec<VirtualAdapterConflict> = raw_vpn_candidates
+        .iter()
+        .filter_map(|(n, d, up)| classify_virtual_adapter_conflict(n, d, *up))
+        .collect();
+    assert!(detected_conflicts.is_empty());
+
+    let snapshot = RawSystemSnapshot {
+        collected_at_utc: "2026-12-06T00:00:00Z".into(),
+        os: OsInfo {
+            platform: "windows".into(),
+            product_name: "Windows 11 Pro".into(),
+            major: 10,
+            minor: 0,
+            build: 26100,
+            display_version: Some("24H2".into()),
+            arch: "x86_64".into(),
+        },
+        adapters: vec![
+            RawAdapter {
+                friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
+                description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
+                manufacturer: Some("Realtek Semiconductor Corp.".into()),
+                hardware_ids: vec![
+                    "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into(),
+                    "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC".into(),
+                    "PCI\\VEN_10EC&DEV_C852".into(),
+                ],
+                driver_version: Some("6001.16.156.1000".into()),
+                driver_provider: Some("Realtek Semiconductor Corp.".into()),
+                bus_hint: BusType::Pci,
+                is_present: true,
+                is_enabled: true,
+                is_wireless: true,
+                mac_address: Some("A4:B1:C2:D3:E4:F5".into()),
+                ipv4_addresses: vec!["192.168.10.22".into()],
+                ipv6_addresses: vec!["fe80::a4b1:c2ff:fed3:e4f5".into()],
+                connected_ssid: Some("Studio5G".into()),
+            },
+            RawAdapter {
+                friendly_name: "Realtek Gaming 2.5GbE Family Controller".into(),
+                description: Some("Realtek Gaming 2.5GbE Family Controller".into()),
+                manufacturer: Some("Realtek".into()),
+                hardware_ids: vec!["PCI\\VEN_10EC&DEV_8125&SUBSYS_812510EC&REV_05".into()],
+                driver_version: Some("1125.18.420.2024".into()),
+                driver_provider: Some("Realtek".into()),
+                bus_hint: BusType::Pci,
+                is_present: true,
+                is_enabled: true,
+                is_wireless: false,
+                mac_address: Some("10:20:30:40:50:61".into()),
+                ipv4_addresses: vec!["192.168.10.10".into()],
+                ipv6_addresses: vec![],
+                connected_ssid: None,
+            },
+            RawAdapter {
+                friendly_name: "Realtek Bluetooth Adapter".into(),
+                description: Some("Realtek Bluetooth Adapter".into()),
+                manufacturer: Some("Realtek Semiconductor Corp.".into()),
+                hardware_ids: vec!["USB\\VID_0BDA&PID_0852&REV_0000".into()],
+                driver_version: Some("1.10.1069.3001".into()),
+                driver_provider: Some("Realtek Semiconductor Corp.".into()),
+                bus_hint: BusType::Usb,
+                is_present: true,
+                is_enabled: true,
+                is_wireless: false,
+                mac_address: None,
+                ipv4_addresses: vec![],
+                ipv6_addresses: vec![],
+                connected_ssid: None,
+            },
+        ],
+        ble: BleCapabilities {
+            adapter_present: true,
+            adapter_name: Some("Realtek Bluetooth Adapter".into()),
+            is_low_energy_supported: true,
+            is_peripheral_role_supported: true,
+            is_advertisement_offload_supported: true,
+            is_radio_on: true,
+            bluetooth_service_running: Some(true),
+            probe_error: None,
+        },
+        // Even if a caller injects raw VPN Wintun entries, evaluate() must filter them out.
+        conflicting_virtual_adapters: vec![
+            VirtualAdapterConflict {
+                name: "Tailscale Tunnel".into(),
+                description: "Wintun Userspace Tunnel".into(),
+                kind: ConflictKind::WintunTunnel,
+                is_active: true,
+            },
+            VirtualAdapterConflict {
+                name: "Meta Tunnel".into(),
+                description: "Wintun Userspace Tunnel".into(),
+                kind: ConflictKind::WintunTunnel,
+                is_active: true,
+            },
+        ],
+        security: SecurityEnvironment {
+            se_lock_memory_privilege: true,
+            is_elevated: false,
+        },
+        host: HostMetadata::default(),
+        telemetry: TelemetrySnapshot::default(),
+    };
+
+    let report = DiagnosticReport::evaluate(&snapshot);
+    assert_eq!(report.verdict, OverallVerdict::Ready);
+    assert_eq!(report.best_tier, Some(SupportTier::Tier2));
+    assert_eq!(report.recommended_mode, RadioMode::BuiltInOnDemand);
+    assert!(
+        report.conflicting_virtual_adapters.is_empty(),
+        "Tailscale/Meta Wintun adapters must produce zero virtual-adapter conflicts, got: {:?}",
+        report.conflicting_virtual_adapters
+    );
+    assert!(!report
+        .next_actions
+        .contains(&NextAction::CleanConflictingVirtualAdapters));
+    assert!(!report
+        .guidance(Locale::EnUs)
+        .iter()
+        .any(|g| g.code == GuidanceCode::ConflictingVirtualAdapter));
+
+    // Only the wireless RTL8852CE adapter should appear in evaluated wireless adapters
+    // (Realtek 2.5GbE and Realtek Bluetooth must not appear or misclassify).
+    assert_eq!(report.adapters.len(), 1);
+    let nic = &report.adapters[0];
+    assert_eq!(nic.tier, SupportTier::Tier2);
+    assert_eq!(nic.chipset, "Realtek RTL8852CE");
+    assert_eq!(
+        nic.hardware_id_display,
+        "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01"
+    );
+    assert_eq!(nic.match_kind, MatchKind::ExactId);
 }

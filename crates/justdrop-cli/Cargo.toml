@@ -20,6 +20,8 @@ justdrop-radio-proto = { path = "../justdrop-radio-proto" }
 justdrop-diag = { path = "../justdrop-diag" }
 justdrop-core = { path = "../justdrop-core" }
 justdrop-radio-usb = { path = "../justdrop-radio-usb" }
+justdrop-radio-pcie = { path = "../justdrop-radio-pcie" }
+justdrop-identity = { path = "../justdrop-identity" }
 justdrop-service = { path = "../justdrop-service" }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = [

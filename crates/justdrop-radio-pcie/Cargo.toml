@@ -1,15 +1,13 @@
 [package]
 name = "justdrop-radio-pcie"
-version = "0.1.0-alpha.1"
+version.workspace = true
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR BSD-3-Clause"
 description = "JustDrop out-of-process PCIe radio daemon for Tier 2 Realtek Wi-Fi adapters (RTL8852CE / RTL8922AE) via UMDF 2 regproxy"
-repository = "https://github.com/deepfry666/justdrop"
+repository.workspace = true
 keywords = ["airdrop", "awdl", "wifi", "pcie", "realtek"]
 categories = ["hardware-support", "network-programming", "os::windows-apis"]
-
-[workspace]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }

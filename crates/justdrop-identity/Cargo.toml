@@ -1,11 +1,9 @@
-[workspace]
-
 [package]
 name = "justdrop-identity"
-version = "0.1.0-alpha.1"
+version.workspace = true
 edition = "2024"
-license = "MIT"
-repository = "https://github.com/deepfry666/justdrop"
+license.workspace = true
+repository.workspace = true
 description = "JustDrop MIT Apple ID & Contacts Only identity store: DPAPI-protected session storage, contact canonicalization, AirDrop/BLE short-hash matching, and cryptographic access policy"
 publish = false
 

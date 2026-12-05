@@ -42,6 +42,10 @@ pub enum ServiceErrorCode {
     WindowsServiceError,
     /// Underlying filesystem or OS I/O error.
     IoError,
+    /// Apple ID / Contacts Only identity store error.
+    IdentityError,
+    /// Auto-updater verification or install-guard error.
+    UpdateError,
 }
 
 /// Structured bilingual 3-part RPC error ("what happened + why + how to fix")
@@ -152,6 +156,14 @@ pub enum ServiceError {
     #[error("radio protocol error: {0}")]
     Radio(#[from] justdrop_radio_proto::RadioError),
 
+    /// Error propagated from `justdrop-identity`.
+    #[error("identity store error: {0}")]
+    Identity(#[from] justdrop_identity::IdentityError),
+
+    /// Error propagated from the M4 auto-updater.
+    #[error("auto-update error: {0}")]
+    Update(#[from] crate::updater::UpdateError),
+
     /// Control plane IPC error.
     #[error("IPC error: {reason}")]
     Ipc {
@@ -208,6 +220,8 @@ impl ServiceError {
             Self::Diag(_) => ServiceErrorCode::DiagnosticsError,
             Self::Core(_) => ServiceErrorCode::CoreError,
             Self::Radio(_) => ServiceErrorCode::RadioError,
+            Self::Identity(_) => ServiceErrorCode::IdentityError,
+            Self::Update(_) => ServiceErrorCode::UpdateError,
             Self::Ipc { .. } => ServiceErrorCode::IpcError,
             Self::Watchdog { .. } => ServiceErrorCode::WatchdogError,
             Self::WindowsService { .. } => ServiceErrorCode::WindowsServiceError,

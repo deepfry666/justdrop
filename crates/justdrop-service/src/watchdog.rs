@@ -17,6 +17,9 @@ pub const CRASH_MARKER_SCHEMA_VERSION: u32 = 1;
 /// Default RAL radio identifier passed to `justdrop-radio-usb --radio-id <id>`.
 pub const DEFAULT_USB_RADIO_ID: &str = "usb0";
 
+/// Default RAL radio identifier passed to `justdrop-radio-pcie --radio-id <id>`.
+pub const DEFAULT_PCIE_RADIO_ID: &str = "pcie0";
+
 /// Which radio backend mode performed the hardware takeover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,11 +278,14 @@ impl RadioProcessController for MockRadioProcessController {
     }
 }
 
-/// Real OS process controller that spawns `justdrop-radio-usb` and (on Windows) attaches it
-/// to a [`WindowsJobObject`] with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Real OS process controller that spawns `justdrop-radio-usb` or `justdrop-radio-pcie` and
+/// (on Windows) attaches the child process to a [`WindowsJobObject`] with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 pub struct OsRadioProcessController {
     usb_binary: Option<PathBuf>,
+    pcie_binary: Option<PathBuf>,
     radio_id: String,
+    pcie_radio_id: String,
     child: Mutex<Option<Child>>,
     virtual_adapter_open: Mutex<bool>,
     #[cfg(windows)]
@@ -287,12 +293,23 @@ pub struct OsRadioProcessController {
 }
 
 impl OsRadioProcessController {
-    /// Creates a real OS process controller using [`DEFAULT_USB_RADIO_ID`] (`"usb0"`).
+    /// Creates a real OS process controller using [`DEFAULT_USB_RADIO_ID`] (`"usb0"`) and
+    /// [`DEFAULT_PCIE_RADIO_ID`] (`"pcie0"`).
     pub fn new(usb_binary: Option<PathBuf>) -> Result<Self> {
         Self::with_radio_id(usb_binary, DEFAULT_USB_RADIO_ID)
     }
 
-    /// Creates a real OS process controller with an explicit RAL `radio_id`
+    /// Creates a real OS process controller configured with both USB and PCIe radio binaries.
+    pub fn with_binaries(
+        usb_binary: Option<PathBuf>,
+        pcie_binary: Option<PathBuf>,
+    ) -> Result<Self> {
+        let mut ctrl = Self::with_radio_id(usb_binary, DEFAULT_USB_RADIO_ID)?;
+        ctrl.pcie_binary = pcie_binary;
+        Ok(ctrl)
+    }
+
+    /// Creates a real OS process controller with an explicit USB RAL `radio_id`
     /// validated via [`justdrop_radio_proto::validate_radio_id`].
     pub fn with_radio_id(usb_binary: Option<PathBuf>, radio_id: impl Into<String>) -> Result<Self> {
         let radio_id = radio_id.into();
@@ -303,7 +320,9 @@ impl OsRadioProcessController {
 
         Ok(Self {
             usb_binary,
+            pcie_binary: None,
             radio_id,
+            pcie_radio_id: DEFAULT_PCIE_RADIO_ID.to_string(),
             child: Mutex::new(None),
             virtual_adapter_open: Mutex::new(false),
             #[cfg(windows)]
@@ -311,9 +330,33 @@ impl OsRadioProcessController {
         })
     }
 
-    /// Returns the validated RAL radio identifier passed via `--radio-id`.
+    /// Configures the `justdrop-radio-pcie` executable path used when starting a Tier 2 PCIe radio.
+    pub fn with_pcie_binary(mut self, pcie_binary: Option<PathBuf>) -> Self {
+        self.pcie_binary = pcie_binary;
+        self
+    }
+
+    /// Configures a custom validated PCIe RAL `radio_id` (defaults to `"pcie0"`).
+    pub fn with_pcie_radio_id(mut self, pcie_radio_id: impl Into<String>) -> Result<Self> {
+        let pcie_radio_id = pcie_radio_id.into();
+        justdrop_radio_proto::validate_radio_id(&pcie_radio_id)?;
+        self.pcie_radio_id = pcie_radio_id;
+        Ok(self)
+    }
+
+    /// Returns the validated USB RAL radio identifier passed via `--radio-id`.
     pub fn radio_id(&self) -> &str {
         &self.radio_id
+    }
+
+    /// Returns the validated PCIe RAL radio identifier passed via `--radio-id`.
+    pub fn pcie_radio_id(&self) -> &str {
+        &self.pcie_radio_id
+    }
+
+    /// Returns the configured `justdrop-radio-pcie` binary path, if any.
+    pub fn pcie_binary(&self) -> Option<&Path> {
+        self.pcie_binary.as_deref()
     }
 
     /// Builds the CLI argument vector passed when spawning `justdrop-radio-usb`.
@@ -321,16 +364,29 @@ impl OsRadioProcessController {
         justdrop_radio_proto::validate_radio_id(&self.radio_id)?;
         Ok(vec!["--radio-id".to_string(), self.radio_id.clone()])
     }
+
+    /// Builds the CLI argument vector passed when spawning `justdrop-radio-pcie`.
+    pub fn build_pcie_radio_args(&self) -> Result<Vec<String>> {
+        justdrop_radio_proto::validate_radio_id(&self.pcie_radio_id)?;
+        Ok(vec!["--radio-id".to_string(), self.pcie_radio_id.clone()])
+    }
+
+    /// Builds the CLI argument vector for the requested [`RadioTakeoverKind`].
+    pub fn build_radio_args(&self, kind: RadioTakeoverKind) -> Result<Vec<String>> {
+        match kind {
+            RadioTakeoverKind::Usb => self.build_usb_radio_args(),
+            RadioTakeoverKind::Pcie => self.build_pcie_radio_args(),
+        }
+    }
 }
 
 impl RadioProcessController for OsRadioProcessController {
     fn spawn_radio(&self, kind: RadioTakeoverKind, _hardware_id: &str) -> Result<Option<u32>> {
-        if kind != RadioTakeoverKind::Usb {
-            return Err(ServiceError::Watchdog {
-                reason: "PCIe radio process spawning is scheduled for M3".into(),
-            });
-        }
-        let Some(binary) = &self.usb_binary else {
+        let binary_opt = match kind {
+            RadioTakeoverKind::Usb => &self.usb_binary,
+            RadioTakeoverKind::Pcie => &self.pcie_binary,
+        };
+        let Some(binary) = binary_opt else {
             // No external radio binary configured (e.g. headless/mock runtime mode).
             if let Ok(mut v) = self.virtual_adapter_open.lock() {
                 *v = true;
@@ -338,7 +394,7 @@ impl RadioProcessController for OsRadioProcessController {
             return Ok(None);
         };
 
-        let args = self.build_usb_radio_args()?;
+        let args = self.build_radio_args(kind)?;
         let mut cmd = Command::new(binary);
         cmd.args(&args);
 
@@ -427,6 +483,179 @@ pub enum RestoreTrigger {
     Shutdown,
 }
 
+/// Outcome of the optional OEM Wi-Fi PnP driver rollback hook (`restore-oem-wifi.ps1` / `pnputil`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OemDriverRestoreResult {
+    /// Whether OEM PnP driver rollback was attempted.
+    pub attempted: bool,
+    /// Whether the OEM Wi-Fi driver rollback step succeeded.
+    pub restored: bool,
+    /// Mechanism used (`"restore-oem-wifi.ps1"`, `"pnputil"`, `"mock"`, `"non_windows_noop"`).
+    pub method: String,
+    /// Human-readable diagnostic note.
+    pub detail: String,
+}
+
+/// Platform-abstracted OEM Wi-Fi PnP driver rollback hook invoked by [`WifiRestorer`] when
+/// recovering a built-in PCIe Wi-Fi adapter (or on explicit manual recovery).
+pub trait OemWifiDriverRestorer: Send + Sync {
+    /// Attempts to restore the original Windows OEM Wi-Fi PnP driver for `hardware_id` (if known).
+    fn restore_oem_driver(&self, hardware_id: Option<&str>) -> Result<OemDriverRestoreResult>;
+}
+
+/// Deterministic in-memory [`OemWifiDriverRestorer`] for hardware-free CI tests and `--dry-run`.
+#[derive(Debug, Default)]
+pub struct MockOemWifiDriverRestorer {
+    state: Mutex<MockOemRestoreState>,
+}
+
+#[derive(Debug, Default)]
+struct MockOemRestoreState {
+    call_count: usize,
+    last_hardware_id: Option<String>,
+}
+
+impl MockOemWifiDriverRestorer {
+    /// Creates a new [`MockOemWifiDriverRestorer`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of times [`OemWifiDriverRestorer::restore_oem_driver`] was invoked.
+    pub fn call_count(&self) -> usize {
+        self.state.lock().map(|g| g.call_count).unwrap_or(0)
+    }
+
+    /// Returns the most recent `hardware_id` passed to `restore_oem_driver`.
+    pub fn last_hardware_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.last_hardware_id.clone())
+    }
+}
+
+impl OemWifiDriverRestorer for MockOemWifiDriverRestorer {
+    fn restore_oem_driver(&self, hardware_id: Option<&str>) -> Result<OemDriverRestoreResult> {
+        let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
+            reason: "mock OEM driver restorer mutex poisoned".into(),
+        })?;
+        g.call_count += 1;
+        g.last_hardware_id = hardware_id.map(ToOwned::to_owned);
+        Ok(OemDriverRestoreResult {
+            attempted: true,
+            restored: true,
+            method: "mock".to_string(),
+            detail: match hardware_id {
+                Some(hwid) => format!("simulated OEM Wi-Fi PnP rollback for {hwid}"),
+                None => "simulated OEM Wi-Fi PnP rollback (all PCIe adapters)".to_string(),
+            },
+        })
+    }
+}
+
+/// Real Windows OEM Wi-Fi PnP driver restorer that runs `restore-oem-wifi.ps1` (if available)
+/// or falls back to `pnputil.exe /scan-devices`. On non-Windows hosts it operates as a safe no-op.
+#[derive(Debug, Clone, Default)]
+pub struct OsOemWifiDriverRestorer {
+    script_path: Option<PathBuf>,
+}
+
+impl OsOemWifiDriverRestorer {
+    /// Creates a new [`OsOemWifiDriverRestorer`] with an optional explicit path to
+    /// `restore-oem-wifi.ps1`.
+    pub fn new(script_path: Option<PathBuf>) -> Self {
+        Self { script_path }
+    }
+
+    /// Returns the configured `restore-oem-wifi.ps1` path, if any.
+    pub fn script_path(&self) -> Option<&Path> {
+        self.script_path.as_deref()
+    }
+
+    /// Builds the direct argv invocation for `restore-oem-wifi.ps1` (never passes untrusted shell
+    /// strings through `cmd.exe`).
+    pub fn build_powershell_args(script_path: &Path) -> Vec<String> {
+        vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            script_path.to_string_lossy().into_owned(),
+        ]
+    }
+}
+
+impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
+    fn restore_oem_driver(&self, hardware_id: Option<&str>) -> Result<OemDriverRestoreResult> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let _ = hardware_id;
+            if let Some(script) = &self.script_path
+                && script.is_file()
+            {
+                let args = Self::build_powershell_args(script);
+                let output = Command::new("powershell.exe")
+                    .args(&args)
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .output()
+                    .map_err(|e| {
+                        ServiceError::io(
+                            format!("execute OEM restore script {}", script.display()),
+                            e,
+                        )
+                    })?;
+                let ok = output.status.success();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Ok(OemDriverRestoreResult {
+                    attempted: true,
+                    restored: ok,
+                    method: "restore-oem-wifi.ps1".to_string(),
+                    detail: if ok {
+                        format!("executed {}", script.display())
+                    } else {
+                        format!("script exited with {}: {stderr}", output.status)
+                    },
+                });
+            }
+
+            let output = Command::new("pnputil.exe")
+                .args(["/scan-devices"])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output()
+                .map_err(|e| ServiceError::io("execute pnputil.exe /scan-devices", e))?;
+            let ok = output.status.success();
+            Ok(OemDriverRestoreResult {
+                attempted: true,
+                restored: ok,
+                method: "pnputil".to_string(),
+                detail: if ok {
+                    "pnputil /scan-devices completed".to_string()
+                } else {
+                    format!("pnputil /scan-devices exited with {}", output.status)
+                },
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (&self.script_path, hardware_id);
+            Ok(OemDriverRestoreResult {
+                attempted: false,
+                restored: false,
+                method: "non_windows_noop".to_string(),
+                detail:
+                    "OEM Wi-Fi PnP driver rollback is Windows-only; skipped on non-Windows host"
+                        .to_string(),
+            })
+        }
+    }
+}
+
 /// Structured bilingual report returned by [`WifiRestorer::restore_wifi`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
@@ -445,6 +674,9 @@ pub struct RestoreReport {
     pub virtual_adapter_torn_down: bool,
     /// `true` if a crash marker file was removed from disk.
     pub crash_marker_cleared: bool,
+    /// Optional OEM Wi-Fi PnP driver rollback outcome (when configured for PCIe recovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oem_driver_rollback: Option<OemDriverRestoreResult>,
     /// English summary note for UI/CLI logs.
     pub summary_en: String,
     /// Simplified Chinese summary note for UI/CLI logs.
@@ -452,11 +684,12 @@ pub struct RestoreReport {
 }
 
 /// Coordinates deterministic cleanup of child radio processes, `awdl0` firewall rules,
-/// virtual adapters, and persistent crash markers.
+/// virtual adapters, optional OEM PnP Wi-Fi driver rollback, and persistent crash markers.
 pub struct WifiRestorer {
     marker_store: CrashMarkerStore,
     firewall: Arc<dyn FirewallManager>,
     process_controller: Arc<dyn RadioProcessController>,
+    oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>>,
 }
 
 impl WifiRestorer {
@@ -470,7 +703,14 @@ impl WifiRestorer {
             marker_store,
             firewall,
             process_controller,
+            oem_restorer: None,
         }
+    }
+
+    /// Attaches an optional [`OemWifiDriverRestorer`] hook for built-in PCIe Wi-Fi PnP rollback.
+    pub fn with_oem_restorer(mut self, oem_restorer: Arc<dyn OemWifiDriverRestorer>) -> Self {
+        self.oem_restorer = Some(oem_restorer);
+        self
     }
 
     /// Returns a reference to the underlying [`CrashMarkerStore`].
@@ -495,18 +735,19 @@ impl WifiRestorer {
 
     /// Executes full Wi-Fi and radio recovery:
     /// 1. Inspects any persisted [`CrashMarker`] (tolerating corrupt markers by still cleaning up)
-    /// 2. Terminates and reaps any child radio process
+    /// 2. Terminates and reaps any child radio process (triggering UMDF DMA kill-switch first)
     /// 3. Removes all JustDrop `awdl0` firewall rules
     /// 4. Tears down the `awdl0` virtual adapter handle if present
-    /// 5. Clears the persistent [`CrashMarker`]
+    /// 5. Optionally runs OEM Wi-Fi PnP driver rollback when configured for PCIe or manual restore
+    /// 6. Clears the persistent [`CrashMarker`]
     pub fn restore_wifi(&self, trigger: RestoreTrigger) -> Result<RestoreReport> {
         let marker_exists = self.marker_store.exists();
-        let previous_mode = match self.marker_store.read() {
-            Ok(Some(m)) => Some(m.mode),
-            Ok(None) => None,
+        let (previous_mode, previous_hwid) = match self.marker_store.read() {
+            Ok(Some(m)) => (Some(m.mode), Some(m.hardware_id)),
+            Ok(None) => (None, None),
             Err(err) => {
                 tracing::warn!("corrupt crash marker detected during restore_wifi: {err}");
-                None
+                (None, None)
             }
         };
 
@@ -515,18 +756,36 @@ impl WifiRestorer {
         let virtual_adapter_torn_down = self
             .process_controller
             .teardown_virtual_adapter(REQUIRED_FIREWALL_INTERFACE)?;
+
+        let should_run_oem = previous_mode == Some(RadioTakeoverKind::Pcie)
+            || trigger == RestoreTrigger::ManualRequest;
+        let oem_driver_rollback = if should_run_oem && let Some(oem) = &self.oem_restorer {
+            Some(oem.restore_oem_driver(previous_hwid.as_deref())?)
+        } else {
+            None
+        };
+
         let crash_marker_cleared = self.marker_store.clear()?;
+
+        let oem_note_en = oem_driver_rollback
+            .as_ref()
+            .map(|r| format!(", oem_driver_rollback={} ({})", r.restored, r.method))
+            .unwrap_or_default();
+        let oem_note_zh = oem_driver_rollback
+            .as_ref()
+            .map(|r| format!("，原厂驱动回滚={}（{}）", r.restored, r.method))
+            .unwrap_or_default();
 
         let summary_en = format!(
             "Wi-Fi recovery completed ({trigger:?}): radio_stopped={radio_process_terminated}, \
              firewall_rules_removed={}, awdl0_torn_down={virtual_adapter_torn_down}, \
-             crash_marker_cleared={crash_marker_cleared}. Built-in Windows Wi-Fi is safe.",
+             crash_marker_cleared={crash_marker_cleared}{oem_note_en}. Built-in Windows Wi-Fi is safe.",
             removed_firewall_rules.len()
         );
         let summary_zh = format!(
             "Wi-Fi 恢复已完成（触发原因：{trigger:?}）：停止无线电子进程={radio_process_terminated}，\
              清理 awdl0 防火墙规则={} 条，回收虚拟网卡={virtual_adapter_torn_down}，\
-             清除异常退出标记={crash_marker_cleared}。系统原厂 Wi-Fi 已确认就绪。",
+             清除异常退出标记={crash_marker_cleared}{oem_note_zh}。系统原厂 Wi-Fi 已确认就绪。",
             removed_firewall_rules.len()
         );
 
@@ -538,6 +797,7 @@ impl WifiRestorer {
             removed_firewall_rules,
             virtual_adapter_torn_down,
             crash_marker_cleared,
+            oem_driver_rollback,
             summary_en,
             summary_zh,
         })

@@ -29,6 +29,18 @@ pub enum CliError {
     #[error("USB radio error: {0}")]
     RadioUsb(#[from] justdrop_radio_usb::UsbRadioError),
 
+    /// PCIe radio backend (`justdrop-radio-pcie`) error.
+    #[error("PCIe radio error: {0}")]
+    RadioPcie(#[from] justdrop_radio_pcie::PcieRadioError),
+
+    /// Apple ID identity store (`justdrop-identity`) error.
+    #[error("identity store error: {0}")]
+    Identity(#[from] justdrop_identity::IdentityError),
+
+    /// Auto-updater (`justdrop-service::updater`) error.
+    #[error("update error: {0}")]
+    Update(#[from] justdrop_service::UpdateError),
+
     /// Service control plane or watchdog (`justdrop-service`) error.
     #[error("service error: {0}")]
     Service(#[from] justdrop_service::ServiceError),

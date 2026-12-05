@@ -5,16 +5,22 @@ use justdrop_diag::{
     BleCapabilities, BusType, HostMetadata, MockProbe, OsInfo, RawAdapter, RawSystemSnapshot,
     SecurityEnvironment, TelemetrySnapshot,
 };
+use justdrop_identity::{
+    AccessDecision, ContactBook, ContactHash, IdentityStatus, InMemorySecretStore,
+    PeerIdentityClaim, RejectReason, TrustedContact, VerifiedOwnDevice, VerifiedSessionInput,
+    cert_sha256_fingerprint, unix_now,
+};
 use justdrop_service::{
     ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcRequest, CrashMarker,
-    CrashMarkerStore, DiagnosticsRpcResult, DuplexRpcTransport, ExportedDiagnosticsResult,
-    FallbackVisibility, FirewallDirection, FirewallManager, FirewallProtocol, FirewallRuleSpec,
-    MockFirewallManager, MockRadioProcessController, OsRadioProcessController, PeerInfo,
+    CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult, DuplexRpcTransport,
+    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
+    FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockOemWifiDriverRestorer,
+    MockRadioProcessController, OsOemWifiDriverRestorer, OsRadioProcessController, PeerInfo,
     PreflightPolicy, RadioLifecycleState, RadioProcessController, RadioStateMachine,
     RadioTakeoverKind, RestoreReport, RestoreTrigger, RpcMethod, ServiceConfig, ServiceErrorCode,
     ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus, ServiceVisibilityMode,
-    VisibilityConfig, VisibilityController, VisibilityStatusResult, WindowsServiceConfig,
-    validate_control_pipe_sddl,
+    SignOutIdentityResult, VisibilityConfig, VisibilityController, VisibilityStatusResult,
+    WifiRestorer, WindowsServiceConfig, validate_control_pipe_sddl,
 };
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -538,8 +544,28 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
 
 #[tokio::test]
 async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
-    // Verify all 13 documented allowlisted methods parse cleanly.
-    assert_eq!(ALLOWED_RPC_METHODS.len(), 13);
+    // Verify all 15 documented allowlisted methods (13 core + 2 identity) parse cleanly.
+    assert_eq!(ALLOWED_RPC_METHODS.len(), 15);
+    for legacy_method in [
+        "GetStatus",
+        "RunDiagnostics",
+        "ExportRedactedDiagnostics",
+        "SetVisibility",
+        "EnableAirDrop",
+        "DisableAirDrop",
+        "ListPeers",
+        "AcceptTransfer",
+        "DeclineTransfer",
+        "CancelTransfer",
+        "SendFiles",
+        "RestoreWifi",
+        "Shutdown",
+    ] {
+        assert!(
+            ALLOWED_RPC_METHODS.contains(&legacy_method),
+            "existing RPC method '{legacy_method}' must remain preserved"
+        );
+    }
     for method in ALLOWED_RPC_METHODS {
         assert!(RpcMethod::parse_allowlisted(method).is_ok());
     }
@@ -939,4 +965,241 @@ fn os_radio_process_controller_uses_radio_id_flag() {
             "invalid radio_id '{invalid_id}' must be rejected"
         );
     }
+
+    // PCIe radio support (`justdrop-radio-pcie --radio-id pcie0`).
+    assert_eq!(default_ctrl.pcie_radio_id(), DEFAULT_PCIE_RADIO_ID);
+    assert_eq!(
+        default_ctrl.build_pcie_radio_args().unwrap(),
+        vec!["--radio-id", "pcie0"]
+    );
+    assert_eq!(
+        default_ctrl
+            .build_radio_args(RadioTakeoverKind::Pcie)
+            .unwrap(),
+        vec!["--radio-id", "pcie0"]
+    );
+    let custom_pcie = OsRadioProcessController::with_binaries(None, None)
+        .unwrap()
+        .with_pcie_radio_id("pcie-1")
+        .unwrap();
+    assert_eq!(
+        custom_pcie.build_pcie_radio_args().unwrap(),
+        vec!["--radio-id", "pcie-1"]
+    );
+    assert!(
+        OsRadioProcessController::new(None)
+            .unwrap()
+            .with_pcie_radio_id("../pcie0")
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn identity_rpc_and_contacts_only_cryptographic_peer_evaluation() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+
+    let store = Arc::new(InMemorySecretStore::new());
+    let rt = ServiceRuntime::with_motw_and_identity(
+        cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+        store,
+    )
+    .unwrap();
+
+    // 1. Initially SignedOut via GetIdentityStatus RPC.
+    let status_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::GetIdentityStatus,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(status_resp.ok);
+    let st: IdentityStatus = serde_json::from_value(status_resp.result.unwrap()).unwrap();
+    assert_eq!(st, IdentityStatus::SignedOut);
+
+    // 2. Switch to ContactsOnly while signed out -> rejects peers with IdentitySignedOut.
+    let vis_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::SetVisibility,
+            serde_json::json!({ "mode": "contacts_only" }),
+        ))
+        .await;
+    assert!(vis_resp.ok);
+    let spoofed = PeerIdentityClaim::unauthenticated("Alice's iPhone 16 Pro");
+    assert_eq!(
+        rt.evaluate_incoming_peer(&spoofed).unwrap(),
+        AccessDecision::Reject(RejectReason::IdentitySignedOut)
+    );
+
+    // 3. Sign in with valid short-lived session (ASN.1 DER SEQUENCE bytes).
+    let cert_der = vec![0x30, 0x06, 0x02, 0x04, 0x11, 0x22, 0x33, 0x44];
+    let key_der = vec![0x30, 0x06, 0x04, 0x04, 0xaa, 0xbb, 0xcc, 0xdd];
+    let own_device_cert = vec![0x30, 0x06, 0x02, 0x04, 0x55, 0x66, 0x77, 0x88];
+    let own_fp = cert_sha256_fingerprint(&own_device_cert);
+    let friend_email_hash = ContactHash::from_email("bob@icloud.com").unwrap();
+
+    let mut book = ContactBook::new();
+    book.upsert_contact(TrustedContact::new("contact-bob", vec![friend_email_hash]));
+    let now = unix_now();
+    book.upsert_own_device(VerifiedOwnDevice::new("9876543210", own_fp, now))
+        .unwrap();
+
+    let signed_in = rt
+        .sign_in_identity(VerifiedSessionInput {
+            account_dsid: "9876543210".to_string(),
+            account_hint: "alice.smith@icloud.com".to_string(),
+            session_token: zeroize::Zeroizing::new(b"opaque-short-lived-token".to_vec()),
+            identity_cert: cert_der,
+            identity_key: zeroize::Zeroizing::new(key_der),
+            self_identifiers: vec![ContactHash::from_email("alice.smith@icloud.com").unwrap()],
+            issued_at_unix: now.saturating_sub(60),
+            expires_at_unix: now.saturating_add(30 * 24 * 60 * 60),
+            contact_book: book,
+            auto_accept_own_devices: true,
+        })
+        .unwrap();
+    assert!(matches!(signed_in, IdentityStatus::Active { .. }));
+
+    // 4. GetIdentityStatus RPC returns Active with redacted hint (no raw email).
+    let active_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            3,
+            RpcMethod::GetIdentityStatus,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(active_resp.ok);
+    let active_status: IdentityStatus =
+        serde_json::from_value(active_resp.result.unwrap()).unwrap();
+    match active_status {
+        IdentityStatus::Active {
+            account_hint_redacted,
+            own_device_count,
+            contact_count,
+            ..
+        } => {
+            assert_eq!(account_hint_redacted, "al***@icloud.com");
+            assert_eq!(own_device_count, 1);
+            assert_eq!(contact_count, 1);
+        }
+        other => panic!("expected Active identity status, got {other:?}"),
+    }
+
+    // 5. ContactsOnly cryptographic evaluation:
+    //    - Spoofed display name without cert -> Reject(UnverifiedPeerIdentity)
+    assert_eq!(
+        rt.evaluate_incoming_peer(&spoofed).unwrap(),
+        AccessDecision::Reject(RejectReason::UnverifiedPeerIdentity)
+    );
+    //    - Verified own device -> AutoAcceptOwnDevice
+    let own_claim = PeerIdentityClaim::verified(own_fp, vec![])
+        .with_verified_dsid("9876543210")
+        .with_device_name("Alice's iPhone 16 Pro");
+    assert!(
+        rt.evaluate_incoming_peer(&own_claim)
+            .unwrap()
+            .is_auto_accept()
+    );
+    //    - Verified trusted contact -> RequireUserPrompt with matched_contact_id
+    let friend_fp = cert_sha256_fingerprint(&[0x30, 0x04, 0x02, 0x02, 0x99, 0x88]);
+    let friend_claim = PeerIdentityClaim::verified(friend_fp, vec![friend_email_hash]);
+    assert_eq!(
+        rt.evaluate_incoming_peer(&friend_claim).unwrap(),
+        AccessDecision::RequireUserPrompt {
+            matched_contact_id: Some("contact-bob".to_string()),
+            is_verified_own_device: false,
+        }
+    );
+
+    // 6. SignOutIdentity RPC wipes session and restores SignedOut.
+    let out_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            4,
+            RpcMethod::SignOutIdentity,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(out_resp.ok);
+    let out: SignOutIdentityResult = serde_json::from_value(out_resp.result.unwrap()).unwrap();
+    assert!(out.signed_out);
+    assert_eq!(out.status, IdentityStatus::SignedOut);
+    assert_eq!(rt.identity_status().unwrap(), IdentityStatus::SignedOut);
+}
+
+#[test]
+fn wifi_restorer_invokes_oem_pnp_driver_rollback_for_pcie_recovery_and_standalone_bin() {
+    let tmp = TempDir::new().unwrap();
+    let marker_path = tmp.path().join("radio_takeover.marker.json");
+    let store = CrashMarkerStore::new(&marker_path);
+    store
+        .write(&CrashMarker::new(
+            RadioTakeoverKind::Pcie,
+            "Realtek 8852CE WiFi 6E PCI-E NIC",
+            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01",
+            Some(8852),
+        ))
+        .unwrap();
+
+    let fw = Arc::new(MockFirewallManager::new());
+    let proc_ctrl = Arc::new(MockRadioProcessController::new());
+    proc_ctrl.set_running_pid(Some(8852));
+    proc_ctrl.set_virtual_adapter_active(true);
+
+    let oem = Arc::new(MockOemWifiDriverRestorer::new());
+    let restorer = WifiRestorer::new(store, fw, proc_ctrl)
+        .with_oem_restorer(Arc::clone(&oem) as Arc<dyn justdrop_service::OemWifiDriverRestorer>);
+
+    let report = restorer
+        .restore_wifi(RestoreTrigger::StartupCrashRecovery)
+        .unwrap();
+    assert_eq!(oem.call_count(), 1);
+    assert_eq!(
+        oem.last_hardware_id().as_deref(),
+        Some(r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01")
+    );
+    let rollback = report
+        .oem_driver_rollback
+        .expect("PCIe crash recovery must populate oem_driver_rollback");
+    assert!(rollback.attempted);
+    assert!(rollback.restored);
+    assert_eq!(rollback.method, "mock");
+
+    // Verify PowerShell direct argv builder.
+    let ps_args = OsOemWifiDriverRestorer::build_powershell_args(std::path::Path::new(
+        r"C:\Program Files\JustDrop\scripts\restore-oem-wifi.ps1",
+    ));
+    assert!(ps_args.contains(&"-File".to_string()));
+    assert!(ps_args.contains(&"-NoProfile".to_string()));
+
+    // Verify standalone `justdrop-restore-wifi` binary works cleanly with --dry-run --json.
+    let bin = env!("CARGO_BIN_EXE_justdrop-restore-wifi");
+    let out = std::process::Command::new(bin)
+        .args(["--dry-run", "--json"])
+        .output()
+        .expect("run justdrop-restore-wifi --dry-run --json");
+    assert!(
+        out.status.success(),
+        "justdrop-restore-wifi failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON from justdrop-restore-wifi");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["report"]["triggered_by"], "manual_request");
+    assert_eq!(json["report"]["oem_driver_rollback"]["restored"], true);
+
+    // Also verify --dry-run --quiet produces empty stdout and exit 0.
+    let quiet = std::process::Command::new(bin)
+        .args(["--dry-run", "--quiet"])
+        .output()
+        .expect("run justdrop-restore-wifi --dry-run --quiet");
+    assert!(quiet.status.success());
+    assert!(quiet.stdout.is_empty());
 }

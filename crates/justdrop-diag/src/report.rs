@@ -272,7 +272,21 @@ impl DiagnosticReport {
             next_actions.push(NextAction::TurnOnBluetooth);
         }
 
-        if !snapshot.conflicting_virtual_adapters.is_empty() {
+        let conflicting_virtual_adapters: Vec<VirtualAdapterConflict> = snapshot
+            .conflicting_virtual_adapters
+            .iter()
+            .filter(|c| {
+                crate::probe::classify_virtual_adapter_conflict(
+                    &c.name,
+                    &c.description,
+                    c.is_active,
+                )
+                .is_some()
+            })
+            .cloned()
+            .collect();
+
+        if !conflicting_virtual_adapters.is_empty() {
             next_actions.push(NextAction::CleanConflictingVirtualAdapters);
         }
 
@@ -300,7 +314,7 @@ impl DiagnosticReport {
             os: snapshot.os.clone(),
             adapters,
             ble: snapshot.ble.clone(),
-            conflicting_virtual_adapters: snapshot.conflicting_virtual_adapters.clone(),
+            conflicting_virtual_adapters,
             security: snapshot.security.clone(),
             host: snapshot.host.clone(),
             telemetry: snapshot.telemetry.clone(),

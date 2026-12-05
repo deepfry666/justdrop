@@ -3,8 +3,9 @@
 use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId};
 use crate::error::DiagError;
 use crate::probe::{
-    current_utc_timestamp, BleCapabilities, ConflictKind, HostMetadata, OsInfo, RawAdapter,
-    RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
+    classify_virtual_adapter_conflict, current_utc_timestamp, BleCapabilities, HostMetadata,
+    OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot,
+    VirtualAdapterConflict,
 };
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -310,23 +311,10 @@ fn probe_ip_helper() -> (
         let is_up = adapter.OperStatus == IfOperStatusUp;
         let is_wireless = adapter.IfType == IF_TYPE_IEEE80211;
 
-        // Detect conflicting virtual adapters (residual awdl0 / Wintun)
-        let name_lower = friendly.to_ascii_lowercase();
-        let desc_lower = description.to_ascii_lowercase();
-        if name_lower.contains("awdl") || desc_lower.contains("awdl") {
-            conflicts.push(VirtualAdapterConflict {
-                name: friendly.clone(),
-                description: description.clone(),
-                kind: ConflictKind::ResidualAwdl,
-                is_active: is_up,
-            });
-        } else if name_lower.contains("wintun") || desc_lower.contains("wintun") {
-            conflicts.push(VirtualAdapterConflict {
-                name: friendly.clone(),
-                description: description.clone(),
-                kind: ConflictKind::WintunTunnel,
-                is_active: is_up,
-            });
+        // Detect only genuinely conflicting AWDL / AirDrop virtual adapters
+        // (ignoring common VPN Wintun adapters like Tailscale Tunnel, Meta Tunnel, WireGuard, etc.).
+        if let Some(conflict) = classify_virtual_adapter_conflict(&friendly, &description, is_up) {
+            conflicts.push(conflict);
         }
 
         let mac_address = if adapter.PhysicalAddressLength == 6 {
@@ -495,8 +483,12 @@ fn looks_wireless_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.contains("virtual")
         || lower.contains("wan miniport")
-        || lower.contains("bluetooth device")
+        || lower.contains("bluetooth")
         || lower.contains("loopback")
+        || lower.contains("wintun")
+        || lower.contains("tailscale")
+        || lower.contains("wireguard")
+        || lower.contains("zerotier")
     {
         return false;
     }

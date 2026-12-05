@@ -1,11 +1,9 @@
-[workspace]
-
 [package]
 name = "justdrop-shell-ext"
-version = "0.1.0-alpha.1"
+version.workspace = true
 edition = "2024"
-license = "MIT"
-repository = "https://github.com/deepfry666/justdrop"
+license.workspace = true
+repository.workspace = true
 description = "Windows 11 File Explorer top-level context menu COM extension (IExplorerCommand) and Sparse MSIX manifest for JustDrop"
 publish = false
 
