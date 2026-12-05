@@ -18,31 +18,50 @@ pub const CONTROL_RPC_VERSION: u32 = 1;
 /// Maximum serialized JSON frame size accepted on the control plane (4 MiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// Complete list of explicitly allowlisted Control Plane v1 RPC methods.
-pub const ALLOWED_RPC_METHODS: &[&str] = &[
-    "GetStatus",
-    "RunDiagnostics",
-    "ExportRedactedDiagnostics",
-    "SetVisibility",
-    "EnableAirDrop",
-    "DisableAirDrop",
-    "ListPeers",
-    "ListPendingTransfers",
-    "WaitEvents",
-    "AcceptTransfer",
-    "DeclineTransfer",
-    "CancelTransfer",
-    "SendFiles",
-    "SetReceiveDirectory",
-    "RestoreWifi",
-    "Shutdown",
-    "GetIdentityStatus",
-    "SignOutIdentity",
-];
+macro_rules! define_rpc_methods {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident
+        ),+ $(,)?
+    ) => {
+        /// Complete list of explicitly allowlisted Control Plane v1 RPC methods.
+        pub const ALLOWED_RPC_METHODS: &[&str] = &[$(stringify!($variant)),+];
 
-/// Strictly allowlisted Control Plane v1 RPC method identifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RpcMethod {
+        /// Strictly allowlisted Control Plane v1 RPC method identifiers.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum RpcMethod {
+            $(
+                $(#[$meta])*
+                $variant,
+            )+
+        }
+
+        impl RpcMethod {
+            /// Returns the exact wire method name.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)+
+                }
+            }
+
+            /// Validates `name` against the strict Control Plane v1 allowlist.
+            ///
+            /// Any unknown, case-mismatched, or disallowed method is rejected with
+            /// [`ServiceError::MethodNotAllowed`].
+            pub fn parse_allowlisted(name: &str) -> Result<Self> {
+                match name {
+                    $(stringify!($variant) => Ok(Self::$variant),)+
+                    other => Err(ServiceError::MethodNotAllowed {
+                        method: other.to_string(),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+define_rpc_methods! {
     /// Query current service lifecycle state, visibility, and runtime telemetry.
     GetStatus,
     /// Run unprivileged hardware/BLE/OS compatibility diagnostics.
@@ -79,62 +98,6 @@ pub enum RpcMethod {
     GetIdentityStatus,
     /// Sign out of Apple ID, securely wiping DPAPI blobs and zeroizing in-memory keys.
     SignOutIdentity,
-}
-
-impl RpcMethod {
-    /// Returns the exact wire method name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetStatus => "GetStatus",
-            Self::RunDiagnostics => "RunDiagnostics",
-            Self::ExportRedactedDiagnostics => "ExportRedactedDiagnostics",
-            Self::SetVisibility => "SetVisibility",
-            Self::EnableAirDrop => "EnableAirDrop",
-            Self::DisableAirDrop => "DisableAirDrop",
-            Self::ListPeers => "ListPeers",
-            Self::ListPendingTransfers => "ListPendingTransfers",
-            Self::WaitEvents => "WaitEvents",
-            Self::AcceptTransfer => "AcceptTransfer",
-            Self::DeclineTransfer => "DeclineTransfer",
-            Self::CancelTransfer => "CancelTransfer",
-            Self::SendFiles => "SendFiles",
-            Self::SetReceiveDirectory => "SetReceiveDirectory",
-            Self::RestoreWifi => "RestoreWifi",
-            Self::Shutdown => "Shutdown",
-            Self::GetIdentityStatus => "GetIdentityStatus",
-            Self::SignOutIdentity => "SignOutIdentity",
-        }
-    }
-
-    /// Validates `name` against the strict Control Plane v1 allowlist.
-    ///
-    /// Any unknown, case-mismatched, or disallowed method is rejected with
-    /// [`ServiceError::MethodNotAllowed`].
-    pub fn parse_allowlisted(name: &str) -> Result<Self> {
-        match name {
-            "GetStatus" => Ok(Self::GetStatus),
-            "RunDiagnostics" => Ok(Self::RunDiagnostics),
-            "ExportRedactedDiagnostics" => Ok(Self::ExportRedactedDiagnostics),
-            "SetVisibility" => Ok(Self::SetVisibility),
-            "EnableAirDrop" => Ok(Self::EnableAirDrop),
-            "DisableAirDrop" => Ok(Self::DisableAirDrop),
-            "ListPeers" => Ok(Self::ListPeers),
-            "ListPendingTransfers" => Ok(Self::ListPendingTransfers),
-            "WaitEvents" => Ok(Self::WaitEvents),
-            "AcceptTransfer" => Ok(Self::AcceptTransfer),
-            "DeclineTransfer" => Ok(Self::DeclineTransfer),
-            "CancelTransfer" => Ok(Self::CancelTransfer),
-            "SendFiles" => Ok(Self::SendFiles),
-            "SetReceiveDirectory" => Ok(Self::SetReceiveDirectory),
-            "RestoreWifi" => Ok(Self::RestoreWifi),
-            "Shutdown" => Ok(Self::Shutdown),
-            "GetIdentityStatus" => Ok(Self::GetIdentityStatus),
-            "SignOutIdentity" => Ok(Self::SignOutIdentity),
-            other => Err(ServiceError::MethodNotAllowed {
-                method: other.to_string(),
-            }),
-        }
-    }
 }
 
 /// Versioned JSON-RPC v1 request sent over `\\.\pipe\JustDrop.Control.v1`.

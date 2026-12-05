@@ -202,20 +202,16 @@ RegProxyFindDmaSlotLocked(
     _Out_opt_ UINT32*              outIndex
 )
 {
-    if (handle == 0u) {
+    size_t idx = 0u;
+    if (!regproxy::decode_dma_slot(handle, idx)) {
         return nullptr;
     }
-    const UINT32 slotOneBased = handle & 0xFFFFu;
-    if (slotOneBased == 0u || slotOneBased > REGPROXY_MAX_DMA_BUFFERS) {
-        return nullptr;
-    }
-    const UINT32 idx = slotOneBased - 1u;
     REGPROXY_DMA_SLOT& slot = ctx->DmaSlots[idx];
     if (!slot.InUse || slot.Handle != handle) {
         return nullptr;
     }
     if (outIndex != nullptr) {
-        *outIndex = idx;
+        *outIndex = static_cast<UINT32>(idx);
     }
     return &slot;
 }
@@ -281,11 +277,8 @@ RegProxyDmaAlloc(
     /* Always zero-initialize newly allocated DMA buffers to avoid info leaks. */
     RtlZeroMemory(va, req->size);
 
-    ++ctx->NextGeneration;
-    if (ctx->NextGeneration == 0u || ctx->NextGeneration > 0xFFFFu) {
-        ctx->NextGeneration = 1u;
-    }
-    const UINT32 handle = (ctx->NextGeneration << 16) | (freeIdx + 1u);
+    ctx->NextGeneration = regproxy::next_dma_generation(ctx->NextGeneration);
+    const UINT32 handle = regproxy::encode_dma_handle(ctx->NextGeneration, freeIdx);
 
     REGPROXY_DMA_SLOT& slot = ctx->DmaSlots[freeIdx];
     slot.CommonBuffer   = commonBuffer;

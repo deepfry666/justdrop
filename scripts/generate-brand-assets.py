@@ -576,6 +576,11 @@ def save_resized_png(master_png: Path, dst: Path, width: int, height: int) -> No
         resized.save(dst, format="PNG", optimize=True)
 
 
+def copy_asset(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
 def save_bmp24(master_png: Path, dst: Path, width: int, height: int) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(master_png).convert("RGB") as img:
@@ -610,32 +615,35 @@ def main() -> int:
         shutil.copy2(tmp / "justdrop-banner.png", brand_dir / "justdrop-banner.png")
         shutil.copy2(tmp / "brand-showcase.png", brand_dir / "brand-showcase.png")
 
-        # Multi-resolution Windows App ICO (16..256px)
+        # Multi-resolution Windows App ICO (16..256px) — encode once and copy to consumers
         ico_sizes = [16, 24, 32, 48, 64, 128, 256]
         tray_sizes = [16, 20, 24, 32, 48, 64]
 
-        save_ico(app_master, brand_dir / "justdrop.ico", ico_sizes)
+        brand_ico = brand_dir / "justdrop.ico"
+        save_ico(app_master, brand_ico, ico_sizes)
 
         # WinUI 3 App assets
         app_assets = REPO_ROOT / "ui" / "JustDrop.App" / "Assets"
-        save_ico(app_master, app_assets / "justdrop.ico", ico_sizes)
+        copy_asset(brand_ico, app_assets / "justdrop.ico")
         save_ico(tray_stopped, app_assets / "tray-stopped.ico", tray_sizes)
         save_ico(tray_ready, app_assets / "tray-ready.ico", tray_sizes)
         save_ico(tray_active, app_assets / "tray-active.ico", tray_sizes)
-        save_resized_png(app_master, app_assets / "StoreLogo.png", 50, 50)
-        save_resized_png(app_master, app_assets / "Square44x44Logo.png", 44, 44)
-        save_resized_png(app_master, app_assets / "Square150x150Logo.png", 150, 150)
         save_resized_png(wide_tile, app_assets / "Wide310x150Logo.png", 310, 150)
 
-        # ShellExt Sparse MSIX assets
+        # Shared square MSIX logos — render once for WinUI and copy to ShellExt
         shell_assets = REPO_ROOT / "ui" / "JustDrop.ShellExt" / "Assets"
-        save_resized_png(app_master, shell_assets / "StoreLogo.png", 50, 50)
-        save_resized_png(app_master, shell_assets / "Square44x44Logo.png", 44, 44)
-        save_resized_png(app_master, shell_assets / "Square150x150Logo.png", 150, 150)
+        for filename, dim in (
+            ("StoreLogo.png", 50),
+            ("Square44x44Logo.png", 44),
+            ("Square150x150Logo.png", 150),
+        ):
+            app_png = app_assets / filename
+            save_resized_png(app_master, app_png, dim, dim)
+            copy_asset(app_png, shell_assets / filename)
 
         # Inno Setup installer assets
         inst_assets = REPO_ROOT / "installer" / "assets"
-        save_ico(app_master, inst_assets / "justdrop.ico", ico_sizes)
+        copy_asset(brand_ico, inst_assets / "justdrop.ico")
         save_bmp24(wiz_sidebar, inst_assets / "wizard-sidebar.bmp", 164, 314)
         save_bmp24(wiz_small, inst_assets / "wizard-small.bmp", 55, 58)
 

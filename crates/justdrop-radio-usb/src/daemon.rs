@@ -7,11 +7,14 @@
 
 use crate::driver::UsbRadioDriver;
 use crate::error::UsbRadioError;
+#[cfg(windows)]
+pub use justdrop_radio_proto::windows_pipe;
 use justdrop_radio_proto::{
-    BlockAckConfig, ChannelBandwidth, ControlServer, DuplexRingEndpoint, FrameMeta, IpcRadioServer,
-    RadioBackend, RadioCapabilities, RadioError, RadioFrame, RadioStats, Result as ProtoResult,
+    BlockAckConfig, ChannelBandwidth, ControlServer, DuplexRingEndpoint, FrameMeta, RadioBackend,
+    RadioCapabilities, RadioDaemon, RadioError, RadioFrame, RadioStats, Result as ProtoResult,
     validate_unicast_mac,
 };
+pub use justdrop_radio_proto::{DaemonSummary, DaemonTick};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -254,68 +257,38 @@ impl<D: UsbRadioDriver> RadioBackend for UsbRadioAdapter<D> {
     }
 }
 
-/// Summary counters returned by a single [`UsbRadioDaemon::pump_once`] iteration.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DaemonTick {
-    /// Whether a RAL control RPC request was handled on this tick.
-    pub control_handled: bool,
-    /// Number of TX frames forwarded from the host SPSC ring to the USB adapter.
-    pub tx_forwarded: usize,
-    /// Number of RX frames forwarded from the USB adapter to the host SPSC ring.
-    pub rx_forwarded: usize,
-}
-
-/// Cumulative counters returned when [`UsbRadioDaemon::run`] terminates cleanly.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DaemonSummary {
-    /// Total control RPC requests processed.
-    pub control_requests: u64,
-    /// Total TX frames forwarded to USB.
-    pub tx_forwarded: u64,
-    /// Total RX frames forwarded to the host.
-    pub rx_forwarded: u64,
-    /// Total transient TX/RX pump errors observed.
-    pub pump_errors: u64,
-}
-
-/// Out-of-process RAL daemon connecting a [`UsbRadioDriver`] to [`IpcRadioServer`].
+/// Out-of-process RAL daemon connecting a [`UsbRadioDriver`] to [`justdrop_radio_proto::RadioDaemon`].
 pub struct UsbRadioDaemon<S: ControlServer, D: UsbRadioDriver> {
-    server: IpcRadioServer<S, UsbRadioAdapter<D>>,
-    shutdown: Arc<AtomicBool>,
-    summary: DaemonSummary,
+    inner: RadioDaemon<S, UsbRadioAdapter<D>>,
 }
 
 impl<S: ControlServer, D: UsbRadioDriver> UsbRadioDaemon<S, D> {
     /// Creates a new [`UsbRadioDaemon`] from a [`ControlServer`], duplex 4+4 MiB SPSC rings,
     /// and an initialized [`UsbRadioDriver`].
     pub fn new(control: S, rings: DuplexRingEndpoint, driver: D) -> Self {
-        let adapter = UsbRadioAdapter::new(driver);
-        let server = IpcRadioServer::new(control, rings, adapter);
         Self {
-            server,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            summary: DaemonSummary::default(),
+            inner: RadioDaemon::new(control, rings, UsbRadioAdapter::new(driver), "usb"),
         }
     }
 
     /// Returns a cloneable shutdown flag that cleanly stops [`Self::run`].
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.shutdown)
+        self.inner.shutdown_handle()
     }
 
     /// Requests clean daemon shutdown on the next loop iteration.
     pub fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.inner.request_shutdown();
     }
 
     /// Borrows the underlying [`UsbRadioAdapter`].
     pub fn adapter(&self) -> &UsbRadioAdapter<D> {
-        self.server.backend()
+        self.inner.backend()
     }
 
     /// Returns cumulative daemon activity counters.
     pub fn summary(&self) -> DaemonSummary {
-        self.summary
+        self.inner.summary()
     }
 
     /// Processes at most one control RPC request and pumps up to `max_batch` TX/RX frames.
@@ -324,227 +297,13 @@ impl<S: ControlServer, D: UsbRadioDriver> UsbRadioDaemon<S, D> {
         control_timeout: Duration,
         max_batch: usize,
     ) -> ProtoResult<DaemonTick> {
-        let control_handled = match self.server.poll_control(control_timeout) {
-            Ok(handled) => {
-                if handled {
-                    self.summary.control_requests += 1;
-                }
-                handled
-            }
-            Err(RadioError::Disconnected) => {
-                let _ = self.server.backend().stop();
-                self.shutdown.store(true, Ordering::Release);
-                return Err(RadioError::Disconnected);
-            }
-            Err(err) => {
-                self.summary.pump_errors += 1;
-                return Err(err);
-            }
-        };
-
-        let mut tx_forwarded = 0usize;
-        let mut rx_forwarded = 0usize;
-        if self.server.backend().is_running() {
-            match self.server.pump_data(max_batch) {
-                Ok((tx, rx)) => {
-                    tx_forwarded = tx;
-                    rx_forwarded = rx;
-                    self.summary.tx_forwarded += tx as u64;
-                    self.summary.rx_forwarded += rx as u64;
-                }
-                Err(RadioError::Disconnected) => {
-                    let _ = self.server.backend().stop();
-                    self.shutdown.store(true, Ordering::Release);
-                    return Err(RadioError::Disconnected);
-                }
-                Err(err) => {
-                    self.summary.pump_errors += 1;
-                    tracing::warn!("USB data pump error: {err}");
-                }
-            }
-        }
-
-        Ok(DaemonTick {
-            control_handled,
-            tx_forwarded,
-            rx_forwarded,
-        })
+        self.inner.pump_once(control_timeout, max_batch)
     }
 
     /// Runs the control + data-plane loop until shutdown is requested or the peer disconnects.
     ///
     /// Guarantees [`RadioBackend::stop`] is called before returning.
     pub fn run(&mut self, poll_timeout: Duration, max_batch: usize) -> DaemonSummary {
-        while !self.shutdown.load(Ordering::Acquire) {
-            match self.pump_once(poll_timeout, max_batch) {
-                Ok(_) => {}
-                Err(RadioError::Disconnected) => {
-                    tracing::info!("RAL control peer disconnected; stopping USB radio cleanly");
-                    break;
-                }
-                Err(err) => {
-                    tracing::warn!("RAL daemon tick error: {err}");
-                }
-            }
-        }
-        let _ = self.server.backend().stop();
-        self.summary
-    }
-}
-
-impl<S: ControlServer, D: UsbRadioDriver> Drop for UsbRadioDaemon<S, D> {
-    fn drop(&mut self) {
-        let _ = self.server.backend().stop();
-    }
-}
-
-/// Windows Named Pipe [`ControlServer`] hosting `\\.\pipe\JustDrop.Radio.<id>.v1`.
-#[cfg(windows)]
-pub mod windows_pipe {
-    use justdrop_radio_proto::{
-        ControlEvent, ControlPacket, ControlRequest, ControlResponse, ControlServer,
-        ControlWireMessage, FramedControlStream, RadioError, Result as ProtoResult,
-        control_pipe_path,
-    };
-    use std::ffi::OsStr;
-    use std::fs::File;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
-    use std::sync::Mutex;
-    use std::time::Duration;
-    use windows::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-    };
-    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-    use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
-    };
-    use windows::core::PCWSTR;
-
-    const PIPE_BUF_SIZE: u32 = 64 * 1024;
-
-    /// Single-client Windows Named Pipe server implementing [`ControlServer`].
-    pub struct NamedPipeControlServer {
-        pipe_path: String,
-        stream: Mutex<FramedControlStream<File>>,
-    }
-
-    impl NamedPipeControlServer {
-        /// Creates the RAL control Named Pipe `\\.\pipe\JustDrop.Radio.<radio_id>.v1` and waits
-        /// for `justdrop-service` to connect.
-        pub fn bind_and_accept(radio_id: &str) -> ProtoResult<Self> {
-            let pipe_path = control_pipe_path(radio_id)?;
-            let wide: Vec<u16> = OsStr::new(&pipe_path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-
-            // SAFETY: Creating a local-only duplex Named Pipe with a NUL-terminated UTF-16 name.
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide.as_ptr()),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    1,
-                    PIPE_BUF_SIZE,
-                    PIPE_BUF_SIZE,
-                    0,
-                    None,
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
-                return Err(RadioError::Io(std::io::Error::last_os_error()));
-            }
-
-            // SAFETY: Waiting for the service client to connect to our newly created Named Pipe.
-            let connect_res = unsafe { ConnectNamedPipe(handle, None) };
-            if let Err(err) = connect_res
-                && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
-            {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return Err(RadioError::Io(std::io::Error::other(format!(
-                    "ConnectNamedPipe('{pipe_path}') failed: {err}"
-                ))));
-            }
-
-            // SAFETY: `handle` is an owned, valid Win32 Named Pipe handle; `File` takes ownership
-            // and closes it cleanly on drop.
-            let file = unsafe { File::from_raw_handle(handle.0 as RawHandle) };
-            Ok(Self {
-                pipe_path,
-                stream: Mutex::new(FramedControlStream::new(file)),
-            })
-        }
-
-        /// Returns the bound Windows Named Pipe path.
-        pub fn pipe_path(&self) -> &str {
-            &self.pipe_path
-        }
-
-        fn peek_and_recv(
-            stream: &mut FramedControlStream<File>,
-        ) -> ProtoResult<Option<(u64, ControlRequest)>> {
-            let mut avail = 0u32;
-            let handle = HANDLE(stream.get_ref().as_raw_handle());
-            // SAFETY: `stream` holds the owned `File` handle under the mutex guard.
-            unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) }
-                .map_err(|_| RadioError::Disconnected)?;
-            if avail == 0 {
-                return Ok(None);
-            }
-            let pkt = stream.recv_packet()?;
-            match pkt.message {
-                ControlWireMessage::Request { id, request } => Ok(Some((id, request))),
-                other => Err(RadioError::InvalidHeader(format!(
-                    "expected control Request on server pipe, got {other:?}"
-                ))),
-            }
-        }
-    }
-
-    impl ControlServer for NamedPipeControlServer {
-        fn recv_request(&self) -> ProtoResult<(u64, ControlRequest)> {
-            let mut stream = self.stream.lock().map_err(|_| RadioError::Disconnected)?;
-            let pkt = stream.recv_packet()?;
-            match pkt.message {
-                ControlWireMessage::Request { id, request } => Ok((id, request)),
-                other => Err(RadioError::InvalidHeader(format!(
-                    "expected control Request on server pipe, got {other:?}"
-                ))),
-            }
-        }
-
-        fn recv_request_timeout(
-            &self,
-            timeout: Duration,
-        ) -> ProtoResult<Option<(u64, ControlRequest)>> {
-            let deadline = std::time::Instant::now() + timeout;
-            loop {
-                {
-                    let mut stream = self.stream.lock().map_err(|_| RadioError::Disconnected)?;
-                    if let Some(req) = Self::peek_and_recv(&mut stream)? {
-                        return Ok(Some(req));
-                    }
-                }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return Ok(None);
-                }
-                std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
-            }
-        }
-
-        fn send_response(&self, id: u64, response: ControlResponse) -> ProtoResult<()> {
-            let mut stream = self.stream.lock().map_err(|_| RadioError::Disconnected)?;
-            stream.send_packet(&ControlPacket::response(id, response))
-        }
-
-        fn send_event(&self, event: ControlEvent) -> ProtoResult<()> {
-            let mut stream = self.stream.lock().map_err(|_| RadioError::Disconnected)?;
-            stream.send_packet(&ControlPacket::event(event))
-        }
+        self.inner.run(poll_timeout, max_batch)
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::device::UsbChipset;
 use crate::driver::{
-    ChipInfo, UsbRadioDriver, all_dual_band_channels, rtw_tx_desc_checksum, strip_fcs_if_present,
+    ChipInfo, UsbRadioDriver, all_dual_band_channels, strip_fcs_if_present,
     validate_channel_bandwidth,
 };
 use crate::error::{Result, UsbRadioError};
@@ -161,95 +161,44 @@ impl Rtw89TxDesc {
 
     /// Serializes this descriptor into its 48-byte little-endian wire layout with computed XOR checksum.
     pub fn encode(&self) -> [u8; RTW89_TX_DESC_SIZE] {
-        let mut words = [0u32; 12];
-
-        // TXWD Body (Words 0..6, 24 bytes)
-        // Word 0: txpktsize[15:0], wp_offset[23:16], qsel[29:24], wdinfo_en[31]
-        words[0] = (self.txpktsize as u32)
-            | ((self.wp_offset as u32) << 16)
-            | (((self.qsel as u32) & 0x3F) << 24)
-            | ((self.wdinfo_en as u32) << 31);
-
-        // Word 1: ch_dma[3:0]
-        words[1] = (self.ch_dma as u32) & 0x0F;
-
-        // Word 2: agg_en[0], disdatafb[23]
-        words[2] = (self.agg_en as u32) | ((self.disdatafb as u32) << 23);
-
-        // Word 3: data_rate[8:0], data_bw[17:16], gi_ltf[20:18], use_rate[30]
-        words[3] = ((self.data_rate as u32) & 0x01FF)
-            | (((self.data_bw as u32) & 0x03) << 16)
-            | (((self.gi_ltf as u32) & 0x07) << 18)
-            | ((self.use_rate as u32) << 30);
-
-        // Word 4: sw_seq[11:0], no_ack[12]
-        words[4] = ((self.sw_seq as u32) & 0x0FFF) | ((self.no_ack as u32) << 12);
-
-        // TXWD Info extension (Words 6..12, 24 bytes): mirror rate & agg fields for AX hardware.
-        words[6] = ((self.data_rate as u32) & 0x01FF) | ((self.use_rate as u32) << 30);
-        words[7] = (((self.data_bw as u32) & 0x03) << 16) | (((self.gi_ltf as u32) & 0x07) << 18);
-        words[8] = (self.agg_en as u32) | ((self.no_ack as u32) << 12);
-
-        let mut buf = [0u8; RTW89_TX_DESC_SIZE];
-        for (i, w) in words.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        justdrop_radio_proto::rtw89_desc::Rtw89TxDescRaw {
+            txpktsize: self.txpktsize,
+            wp_offset: self.wp_offset,
+            qsel: self.qsel,
+            wdinfo_en: self.wdinfo_en,
+            ch_dma: self.ch_dma,
+            agg_en: self.agg_en,
+            disdatafb: self.disdatafb,
+            use_rate: self.use_rate,
+            data_rate: self.data_rate,
+            data_bw: self.data_bw,
+            gi_ltf: self.gi_ltf,
+            no_ack: self.no_ack,
+            sw_seq: self.sw_seq,
+            checksum: self.checksum,
         }
-
-        // Word 5 low 16 bits holds the 16-bit XOR checksum over the 24-byte TXWD body.
-        let csum = rtw_tx_desc_checksum(&buf[..24]);
-        buf[20..22].copy_from_slice(&csum.to_le_bytes());
-        buf
+        .encode()
     }
 
     /// Decodes a 48-byte little-endian `rtw89` TXWD descriptor and verifies its checksum.
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() < RTW89_TX_DESC_SIZE {
-            return Err(UsbRadioError::Descriptor(format!(
-                "truncated rtw89 TX descriptor: {} < {RTW89_TX_DESC_SIZE}",
-                raw.len()
-            )));
-        }
-
-        let mut words = [0u32; 12];
-        for (i, slot) in words.iter_mut().enumerate() {
-            let off = i * 4;
-            *slot = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        }
-
-        let checksum = (words[5] & 0xFFFF) as u16;
-        let mut body_copy = [0u8; 24];
-        body_copy.copy_from_slice(&raw[..24]);
-        body_copy[20] = 0;
-        body_copy[21] = 0;
-        let expected_csum = rtw_tx_desc_checksum(&body_copy);
-        if checksum != expected_csum {
-            return Err(UsbRadioError::Descriptor(format!(
-                "rtw89 TX descriptor checksum mismatch: expected 0x{expected_csum:04x}, got 0x{checksum:04x}"
-            )));
-        }
-
-        let wp_offset = ((words[0] >> 16) & 0xFF) as u8;
-        if (wp_offset as usize) < RTW89_TX_DESC_SIZE {
-            return Err(UsbRadioError::Descriptor(format!(
-                "invalid rtw89 TX descriptor offset: {wp_offset}"
-            )));
-        }
-
+        let d = justdrop_radio_proto::rtw89_desc::Rtw89TxDescRaw::decode(raw)
+            .map_err(UsbRadioError::Descriptor)?;
         Ok(Self {
-            txpktsize: (words[0] & 0xFFFF) as u16,
-            wp_offset,
-            qsel: ((words[0] >> 24) & 0x3F) as u8,
-            wdinfo_en: ((words[0] >> 31) & 1) != 0,
-            ch_dma: (words[1] & 0x0F) as u8,
-            agg_en: (words[2] & 1) != 0,
-            disdatafb: ((words[2] >> 23) & 1) != 0,
-            use_rate: ((words[3] >> 30) & 1) != 0,
-            data_rate: (words[3] & 0x01FF) as u16,
-            data_bw: ((words[3] >> 16) & 0x03) as u8,
-            gi_ltf: ((words[3] >> 18) & 0x07) as u8,
-            no_ack: ((words[4] >> 12) & 1) != 0,
-            sw_seq: (words[4] & 0x0FFF) as u16,
-            checksum,
+            txpktsize: d.txpktsize,
+            wp_offset: d.wp_offset,
+            qsel: d.qsel,
+            wdinfo_en: d.wdinfo_en,
+            ch_dma: d.ch_dma,
+            agg_en: d.agg_en,
+            disdatafb: d.disdatafb,
+            use_rate: d.use_rate,
+            data_rate: d.data_rate,
+            data_bw: d.data_bw,
+            gi_ltf: d.gi_ltf,
+            no_ack: d.no_ack,
+            sw_seq: d.sw_seq,
+            checksum: d.checksum,
         })
     }
 }
@@ -288,66 +237,42 @@ pub struct Rtw89RxDesc {
 impl Rtw89RxDesc {
     /// Serializes this descriptor into its 32-byte little-endian wire layout.
     pub fn encode(&self) -> [u8; RTW89_RX_DESC_SIZE] {
-        let mut words = [0u32; 8];
-
-        // Word 0: rxd_len[13:0], shift[15:14], drv_info_size[18:16], rpkttype[27:24], long_rxd[31]
-        words[0] = ((self.rxd_len as u32) & 0x3FFF)
-            | (((self.shift as u32) & 0x03) << 14)
-            | (((self.drv_info_size as u32) & 0x07) << 16)
-            | (((self.rpkttype as u32) & 0x0F) << 24)
-            | ((self.long_rxd as u32) << 31);
-
-        // Word 1: crc32_err[15], icv_err[16], bw[27:26], gi_ltf[30:28]
-        words[1] = ((self.crc32_err as u32) << 15)
-            | ((self.icv_err as u32) << 16)
-            | (((self.bw as u32) & 0x03) << 26)
-            | (((self.gi_ltf as u32) & 0x07) << 28);
-
-        // Word 2: data_rate[8:0]
-        words[2] = (self.data_rate as u32) & 0x01FF;
-
-        // Word 3: freerun_cnt[31:0]
-        words[3] = self.freerun_cnt;
-
-        // Word 4: rssi_dbm[7:0], channel[23:8]
-        words[4] = (self.rssi_dbm as u8 as u32) | ((self.channel as u32) << 8);
-
-        let mut buf = [0u8; RTW89_RX_DESC_SIZE];
-        for (i, w) in words.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        justdrop_radio_proto::rtw89_desc::Rtw89RxDescRaw {
+            rxd_len: self.rxd_len,
+            shift: self.shift,
+            drv_info_size: self.drv_info_size,
+            rpkttype: self.rpkttype,
+            long_rxd: self.long_rxd,
+            crc32_err: self.crc32_err,
+            icv_err: self.icv_err,
+            bw: self.bw,
+            gi_ltf: self.gi_ltf,
+            data_rate: self.data_rate,
+            freerun_cnt: self.freerun_cnt,
+            rssi_dbm: self.rssi_dbm,
+            channel: self.channel,
         }
-        buf
+        .encode()
     }
 
     /// Decodes a 32-byte little-endian `rtw89` long RX descriptor.
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() < RTW89_RX_DESC_SIZE {
-            return Err(UsbRadioError::Descriptor(format!(
-                "truncated rtw89 RX descriptor: {} < {RTW89_RX_DESC_SIZE}",
-                raw.len()
-            )));
-        }
-
-        let mut words = [0u32; 8];
-        for (i, slot) in words.iter_mut().enumerate() {
-            let off = i * 4;
-            *slot = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        }
-
+        let d = justdrop_radio_proto::rtw89_desc::Rtw89RxDescRaw::decode(raw)
+            .map_err(UsbRadioError::Descriptor)?;
         Ok(Self {
-            rxd_len: (words[0] & 0x3FFF) as u16,
-            shift: ((words[0] >> 14) & 0x03) as u8,
-            drv_info_size: ((words[0] >> 16) & 0x07) as u8,
-            rpkttype: ((words[0] >> 24) & 0x0F) as u8,
-            long_rxd: ((words[0] >> 31) & 1) != 0,
-            crc32_err: ((words[1] >> 15) & 1) != 0,
-            icv_err: ((words[1] >> 16) & 1) != 0,
-            bw: ((words[1] >> 26) & 0x03) as u8,
-            gi_ltf: ((words[1] >> 28) & 0x07) as u8,
-            data_rate: (words[2] & 0x01FF) as u16,
-            freerun_cnt: words[3],
-            rssi_dbm: (words[4] & 0xFF) as u8 as i8,
-            channel: ((words[4] >> 8) & 0xFFFF) as u16,
+            rxd_len: d.rxd_len,
+            shift: d.shift,
+            drv_info_size: d.drv_info_size,
+            rpkttype: d.rpkttype,
+            long_rxd: d.long_rxd,
+            crc32_err: d.crc32_err,
+            icv_err: d.icv_err,
+            bw: d.bw,
+            gi_ltf: d.gi_ltf,
+            data_rate: d.data_rate,
+            freerun_cnt: d.freerun_cnt,
+            rssi_dbm: d.rssi_dbm,
+            channel: d.channel,
         })
     }
 }

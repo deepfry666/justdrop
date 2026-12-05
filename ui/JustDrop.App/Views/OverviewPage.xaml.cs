@@ -1,16 +1,12 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
-using System.Collections.Generic;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.Storage.Pickers;
-using WinRT.Interop;
 
 namespace JustDrop.App.Views;
 
@@ -72,41 +68,21 @@ public sealed partial class OverviewPage : Page
         }
     }
 
-    private void OnDropZoneDragOver(object sender, DragEventArgs e)
-    {
-        e.AcceptedOperation = e.DataView.Contains(StandardDataFormats.StorageItems)
-            ? DataPackageOperation.Copy
-            : DataPackageOperation.None;
-    }
+    private void OnDropZoneDragOver(object sender, DragEventArgs e) =>
+        FilePickerHelper.HandleFileDragOver(e);
 
     private async void OnDropZoneDrop(object sender, DragEventArgs e)
     {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
-            return;
-
-        var items = await e.DataView.GetStorageItemsAsync();
-        var paths = new List<string>(items.Count);
-        foreach (var item in items)
-        {
-            if (!string.IsNullOrWhiteSpace(item.Path))
-                paths.Add(item.Path);
-        }
-        ViewModel.SendDroppedFiles(paths);
+        var paths = await FilePickerHelper.ExtractDroppedPathsAsync(e);
+        if (paths is not null)
+            ViewModel.SendDroppedFiles(paths);
     }
 
     private async void OnBrowseFilesClicked(object sender, RoutedEventArgs e)
     {
-        var picker = new FileOpenPicker();
-        picker.FileTypeFilter.Add("*");
         var hwnd = Win32Interop.GetWindowFromWindowId(XamlRoot.ContentIslandEnvironment.AppWindowId);
-        InitializeWithWindow.Initialize(picker, hwnd);
-
-        var files = await picker.PickMultipleFilesAsync();
-        if (files is null || files.Count == 0) return;
-
-        var paths = new List<string>(files.Count);
-        foreach (var f in files)
-            paths.Add(f.Path);
-        ViewModel.SendDroppedFiles(paths);
+        var paths = await FilePickerHelper.PickMultipleFilesAsync(hwnd);
+        if (paths is not null)
+            ViewModel.SendDroppedFiles(paths);
     }
 }

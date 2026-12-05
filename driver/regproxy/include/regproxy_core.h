@@ -501,6 +501,30 @@ inline size_t build_dma_kill_switch_ops(
  * single-client exclusivity, generation-tagged handle allocation, stale-handle
  * rejection, and crash/FileClose kill-switch ordering (stop HW DMA BEFORE free).
  * ------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------
+ * DMA handle generation & slot arithmetic shared by WDF driver & tests
+ * ------------------------------------------------------------------------- */
+constexpr uint32_t next_dma_generation(uint32_t current) noexcept {
+    const uint32_t next = current + 1u;
+    return (next == 0u || next > 0xFFFFu) ? 1u : next;
+}
+
+constexpr uint32_t encode_dma_handle(uint32_t generation, size_t slot_index) noexcept {
+    return (generation << 16) | static_cast<uint32_t>(slot_index + 1u);
+}
+
+inline bool decode_dma_slot(uint32_t handle, size_t& out_index) noexcept {
+    if (handle == 0u) {
+        return false;
+    }
+    const uint32_t slot_one_based = handle & 0xFFFFu;
+    if (slot_one_based == 0u || slot_one_based > REGPROXY_MAX_DMA_BUFFERS) {
+        return false;
+    }
+    out_index = static_cast<size_t>(slot_one_based - 1u);
+    return true;
+}
+
 struct DmaSlotMeta {
     uint32_t handle      = 0u;
     uint32_t size        = 0u;
@@ -539,11 +563,8 @@ public:
         }
         for (size_t i = 0; i < REGPROXY_MAX_DMA_BUFFERS; ++i) {
             if (!slots_[i].in_use) {
-                ++generation_;
-                if (generation_ == 0u || generation_ > 0xFFFFu) {
-                    generation_ = 1u;
-                }
-                const uint32_t handle = (generation_ << 16) | static_cast<uint32_t>(i + 1u);
+                generation_ = next_dma_generation(generation_);
+                const uint32_t handle = encode_dma_handle(generation_, i);
                 slots_[i].handle      = handle;
                 slots_[i].size        = size;
                 slots_[i].alignment   = eff_align;
@@ -560,14 +581,10 @@ public:
     }
 
     const DmaSlotMeta* find_slot(uint32_t handle, size_t* out_index = nullptr) const noexcept {
-        if (handle == 0u) {
+        size_t idx = 0u;
+        if (!decode_dma_slot(handle, idx)) {
             return nullptr;
         }
-        const uint32_t slot_one_based = handle & 0xFFFFu;
-        if (slot_one_based == 0u || slot_one_based > REGPROXY_MAX_DMA_BUFFERS) {
-            return nullptr;
-        }
-        const size_t idx = static_cast<size_t>(slot_one_based - 1u);
         if (!slots_[idx].in_use || slots_[idx].handle != handle) {
             return nullptr;
         }

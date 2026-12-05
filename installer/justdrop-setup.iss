@@ -357,7 +357,7 @@ end;
 
 procedure RegisterAndStartJustDropService();
 var
-  SvcBin, SvcArgs: String;
+  SvcBin, SvcArgs, ScVerb, FailAction: String;
   QueryCode, ResultCode: Integer;
 begin
   // Issue #13: Invoke sc.exe directly with separate `option=` and value arguments so
@@ -367,21 +367,20 @@ begin
 
   if Exec('sc.exe', 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, QueryCode) and (QueryCode = 0) then
   begin
-    if not Exec('sc.exe', 'config ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    begin
-      Log('ERROR: sc.exe config failed (exit=' + IntToStr(ResultCode) + ')');
-      SuppressibleMsgBox('Failed to configure {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
-      Exit;
-    end;
+    ScVerb := 'config';
+    FailAction := 'configure';
   end
   else
   begin
-    if not Exec('sc.exe', 'create ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    begin
-      Log('ERROR: sc.exe create failed (exit=' + IntToStr(ResultCode) + ')');
-      SuppressibleMsgBox('Failed to register {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
-      Exit;
-    end;
+    ScVerb := 'create';
+    FailAction := 'register';
+  end;
+
+  if not Exec('sc.exe', ScVerb + ' ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Log('ERROR: sc.exe ' + ScVerb + ' failed (exit=' + IntToStr(ResultCode) + ')');
+    SuppressibleMsgBox('Failed to ' + FailAction + ' {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
+    Exit;
   end;
 
   Exec('sc.exe', 'description {#MyServiceName} "Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts."', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

@@ -20,10 +20,13 @@
 pub mod backend;
 pub mod control;
 pub mod crc;
+pub mod daemon;
 pub mod error;
 pub mod frame;
 pub mod mock;
 pub mod ring;
+#[doc(hidden)]
+pub mod rtw89_desc;
 
 pub use backend::{dispatch_control_request, IpcRadioClient, IpcRadioServer, RadioBackend};
 pub use control::{
@@ -37,6 +40,9 @@ pub use control::{
     CONTROL_FRAME_MAGIC, MAX_CONTROL_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
 pub use crc::{crc32, Crc32Hasher};
+#[cfg(windows)]
+pub use daemon::windows_pipe;
+pub use daemon::{DaemonSummary, DaemonTick, RadioDaemon};
 pub use error::{RadioError, Result};
 pub use frame::{
     FrameFlags, FrameMeta, RadioFrame, FRAME_HEADER_SIZE, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN,

@@ -124,26 +124,7 @@ jobs:
 
       - name: Stage Rust binaries & ShellExt DLL
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $stageBin = "dist\stage\bin"
-          New-Item -ItemType Directory -Force -Path $stageBin | Out-Null
-
-          $copyMap = @{
-            "target\release\justdrop.exe"              = "$stageBin\justdrop.exe"
-            "target\release\justdrop-service.exe"      = "$stageBin\justdrop-service.exe"
-            "target\release\justdrop-restore-wifi.exe" = "$stageBin\justdrop-restore-wifi.exe"
-            "target\release\justdrop-radio-usb.exe"    = "$stageBin\justdrop-radio-usb.exe"
-            "target\release\justdrop-radio-pcie.exe"   = "$stageBin\justdrop-radio-pcie.exe"
-            "target\release\justdrop_shell_ext.dll"    = "$stageBin\JustDrop.ShellExt.dll"
-          }
-          foreach ($src in $copyMap.Keys) {
-            if (-not (Test-Path -LiteralPath $src)) {
-              throw "Missing release build artifact: $src"
-            }
-            Copy-Item -LiteralPath $src -Destination $copyMap[$src] -Force
-            Write-Host "Staged $src -> $($copyMap[$src])"
-          }
+        run: .\scripts\stage-windows-artifacts.ps1 -SourceDir "target\release" -DestinationDir "dist\stage\bin"
 
       - name: Fetch & SHA-256 verify WireGuard signed wintun.dll (0.14.1 amd64)
         shell: pwsh

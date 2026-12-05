@@ -281,6 +281,27 @@ struct RuntimeInner {
     next_event_seq: u64,
 }
 
+impl RuntimeInner {
+    /// Stops all live AirDrop/mDNS/AWDL dataplane components in deterministic order and clears
+    /// pending offers. Callers must hold the inner mutex and decide cleanup flags beforehand.
+    fn stop_dataplane(&mut self) {
+        if let Some(engine) = self.airdrop_engine.take() {
+            engine.shutdown();
+        }
+        if let Some(task) = self.airdrop_event_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.mdns_browse_task.take() {
+            task.abort();
+        }
+        self.mdns_registration = None;
+        if let Some(node) = self.awdl_node.take() {
+            node.stop();
+        }
+        self.pending_offers.clear();
+    }
+}
+
 /// Main service runtime orchestrating diagnostics, radio state machine, visibility fallback,
 /// AirDrop engine, firewall rules, watchdog recovery, and Control Plane v1 RPC handling.
 pub struct ServiceRuntime {
@@ -655,20 +676,7 @@ impl ServiceRuntime {
                 || guard.airdrop_engine.is_some()
                 || guard.awdl_node.is_some()
                 || self.restorer.marker_store().exists();
-            if let Some(engine) = guard.airdrop_engine.take() {
-                engine.shutdown();
-            }
-            if let Some(task) = guard.airdrop_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = guard.mdns_browse_task.take() {
-                task.abort();
-            }
-            guard.mdns_registration = None;
-            if let Some(node) = guard.awdl_node.take() {
-                node.stop();
-            }
-            guard.pending_offers.clear();
+            guard.stop_dataplane();
             running
         };
 
@@ -1383,20 +1391,7 @@ impl ServiceRuntime {
             RadioLifecycleState::RunningUsb => {
                 {
                     let mut guard = self.lock_inner()?;
-                    if let Some(engine) = guard.airdrop_engine.take() {
-                        engine.shutdown();
-                    }
-                    if let Some(task) = guard.airdrop_event_task.take() {
-                        task.abort();
-                    }
-                    if let Some(task) = guard.mdns_browse_task.take() {
-                        task.abort();
-                    }
-                    guard.mdns_registration = None;
-                    if let Some(node) = guard.awdl_node.take() {
-                        node.stop();
-                    }
-                    guard.pending_offers.clear();
+                    guard.stop_dataplane();
                 }
                 let _ = self.restorer.restore_wifi(RestoreTrigger::Shutdown)?;
                 let mut guard = self.lock_inner()?;
@@ -1603,6 +1598,13 @@ impl ServiceRuntime {
         let target_str = target_addr.to_string();
 
         tokio::spawn(async move {
+            let finish = |event: ServiceEvent| {
+                if let Ok(mut guard) = runtime.lock_inner() {
+                    guard.active_outbound_cancels.remove(&transfer_id);
+                }
+                runtime.emit_event(event);
+            };
+
             let stage_cancel = Arc::clone(&cancel_flag);
             let staged_res = tokio::task::spawn_blocking(move || {
                 crate::acl::ensure_private_staging_dir(&staging_base)?;
@@ -1617,10 +1619,7 @@ impl ServiceRuntime {
             let staged = match staged_res {
                 Ok(s) => s,
                 Err(err) => {
-                    if let Ok(mut guard) = runtime.lock_inner() {
-                        guard.active_outbound_cancels.remove(&transfer_id);
-                    }
-                    runtime.emit_event(ServiceEvent::TransferFailed {
+                    finish(ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: err.to_string(),
                     });
@@ -1634,10 +1633,7 @@ impl ServiceRuntime {
             let total_staged_bytes = staged.total_bytes;
 
             if cancel_flag.load(Ordering::Acquire) {
-                if let Ok(mut guard) = runtime.lock_inner() {
-                    guard.active_outbound_cancels.remove(&transfer_id);
-                }
-                runtime.emit_event(ServiceEvent::TransferFailed {
+                finish(ServiceEvent::TransferFailed {
                     transfer_id,
                     reason: "transfer cancelled by user".to_string(),
                 });
@@ -1655,10 +1651,7 @@ impl ServiceRuntime {
             ) {
                 Ok(s) => s,
                 Err(e) => {
-                    if let Ok(mut guard) = runtime.lock_inner() {
-                        guard.active_outbound_cancels.remove(&transfer_id);
-                    }
-                    runtime.emit_event(ServiceEvent::TransferFailed {
+                    finish(ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: format!("failed to initialize AirDrop sender: {e}"),
                     });
@@ -1697,47 +1690,37 @@ impl ServiceRuntime {
                 _ = cancel_poll => None,
             };
             prog_task.abort();
-            if let Ok(mut guard) = runtime.lock_inner() {
-                guard.active_outbound_cancels.remove(&transfer_id);
-            }
 
-            let Some(res) = res_opt else {
-                runtime.emit_event(ServiceEvent::TransferFailed {
+            let terminal_event = match res_opt {
+                None => ServiceEvent::TransferFailed {
                     transfer_id,
                     reason: "transfer cancelled by user".to_string(),
-                });
-                return;
-            };
-
-            match res {
-                Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered) => {
-                    runtime.emit_event(ServiceEvent::TransferCompleted {
-                        transfer_id,
-                        committed_paths: original_display_paths,
-                        total_bytes: total_staged_bytes,
-                    });
-                }
-                Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined) => {
-                    runtime.emit_event(ServiceEvent::TransferFailed {
-                        transfer_id,
-                        reason: "receiver declined the AirDrop offer".to_string(),
-                    });
-                }
-                Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Failed(
+                },
+                Some(Ok(
+                    justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered,
+                )) => ServiceEvent::TransferCompleted {
+                    transfer_id,
+                    committed_paths: original_display_paths,
+                    total_bytes: total_staged_bytes,
+                },
+                Some(Ok(
+                    justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined,
+                )) => ServiceEvent::TransferFailed {
+                    transfer_id,
+                    reason: "receiver declined the AirDrop offer".to_string(),
+                },
+                Some(Ok(
+                    justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Failed(reason),
+                )) => ServiceEvent::TransferFailed {
+                    transfer_id,
                     reason,
-                )) => {
-                    runtime.emit_event(ServiceEvent::TransferFailed {
-                        transfer_id,
-                        reason,
-                    });
-                }
-                Err(err) => {
-                    runtime.emit_event(ServiceEvent::TransferFailed {
-                        transfer_id,
-                        reason: format!("AirDrop send failed: {err}"),
-                    });
-                }
-            }
+                },
+                Some(Err(err)) => ServiceEvent::TransferFailed {
+                    transfer_id,
+                    reason: format!("AirDrop send failed: {err}"),
+                },
+            };
+            finish(terminal_event);
         });
 
         Ok(SendFilesResult {
@@ -1750,20 +1733,7 @@ impl ServiceRuntime {
     fn restore_wifi_internal(&self, trigger: RestoreTrigger) -> Result<RestoreReport> {
         {
             let mut guard = self.lock_inner()?;
-            if let Some(engine) = guard.airdrop_engine.take() {
-                engine.shutdown();
-            }
-            if let Some(task) = guard.airdrop_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = guard.mdns_browse_task.take() {
-                task.abort();
-            }
-            guard.mdns_registration = None;
-            if let Some(node) = guard.awdl_node.take() {
-                node.stop();
-            }
-            guard.pending_offers.clear();
+            guard.stop_dataplane();
 
             if guard.state_machine.state() == RadioLifecycleState::Unsupported {
                 let tr = guard.state_machine.transition(
