@@ -1,0 +1,809 @@
+//! Comprehensive unit and async integration tests for `justdrop-service`.
+
+use justdrop_core::RecordingMotwWriter;
+use justdrop_diag::{
+    BleCapabilities, BusType, HostMetadata, MockProbe, OsInfo, RawAdapter, RawSystemSnapshot,
+    SecurityEnvironment, TelemetrySnapshot,
+};
+use justdrop_service::{
+    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcRequest,
+    CrashMarker, CrashMarkerStore, DiagnosticsRpcResult, DuplexRpcTransport,
+    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
+    FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockRadioProcessController, PeerInfo,
+    PreflightPolicy, RadioLifecycleState, RadioProcessController, RadioStateMachine,
+    RadioTakeoverKind, RestoreReport,
+    RestoreTrigger, RpcMethod, ServiceConfig, ServiceErrorCode, ServiceEvent, ServiceRuntime,
+    ServiceStartType, ServiceStatus, ServiceVisibilityMode, VisibilityConfig, VisibilityController,
+    VisibilityStatusResult, WindowsServiceConfig, validate_control_pipe_sddl,
+};
+use std::net::Ipv6Addr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use tempfile::TempDir;
+
+fn win11_os() -> OsInfo {
+    OsInfo {
+        platform: "windows".into(),
+        product_name: "Windows 11 Pro".into(),
+        major: 10,
+        minor: 0,
+        build: 22631,
+        display_version: Some("23H2".into()),
+        arch: "x86_64".into(),
+    }
+}
+
+fn ready_ble() -> BleCapabilities {
+    BleCapabilities {
+        adapter_present: true,
+        adapter_name: Some("Intel Wireless Bluetooth".into()),
+        is_low_energy_supported: true,
+        is_peripheral_role_supported: true,
+        is_advertisement_offload_supported: true,
+        is_radio_on: true,
+        bluetooth_service_running: Some(true),
+        probe_error: None,
+    }
+}
+
+fn tier1_usb_snapshot() -> RawSystemSnapshot {
+    RawSystemSnapshot {
+        collected_at_utc: "2026-12-05T12:00:00Z".into(),
+        os: win11_os(),
+        adapters: vec![RawAdapter {
+            friendly_name: "TP-Link Archer T3U".into(),
+            description: Some("Realtek 8812BU Wireless LAN 802.11ac USB NIC".into()),
+            manufacturer: Some("Realtek".into()),
+            hardware_ids: vec![r"USB\VID_2357&PID_012D&REV_0210".into()],
+            driver_version: Some("1030.44.1014.2024".into()),
+            driver_provider: Some("Realtek".into()),
+            bus_hint: BusType::Usb,
+            is_present: true,
+            is_enabled: true,
+            is_wireless: true,
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ipv4_addresses: vec!["192.168.42.99".into()],
+            ipv6_addresses: vec!["fe80::1234:5678:9abc:def0".into()],
+            connected_ssid: Some("SecretOfficeWifi".into()),
+        }],
+        ble: ready_ble(),
+        conflicting_virtual_adapters: Vec::new(),
+        security: SecurityEnvironment {
+            is_elevated: false,
+            se_lock_memory_privilege: false,
+        },
+        host: HostMetadata {
+            hostname: Some("ALICE-WORKSTATION".into()),
+            username: Some("alice_secret".into()),
+            known_peers: vec!["Alice's iPhone 16 Pro".into()],
+            recent_files: vec!["TopSecretTaxReturn2026.pdf".into()],
+            recent_ssids: vec!["SecretOfficeWifi".into()],
+        },
+        telemetry: TelemetrySnapshot {
+            awdl_channel: Some(44),
+            throughput_mbps: Some(38.5),
+            recent_error_lines: vec![
+                r"WARN user C:\Users\alice_secret\Downloads\TopSecretTaxReturn2026.pdf failed"
+                    .into(),
+            ],
+        },
+    }
+}
+
+fn tier2_pcie_snapshot() -> RawSystemSnapshot {
+    let mut snap = tier1_usb_snapshot();
+    snap.adapters = vec![RawAdapter {
+        friendly_name: "Intel(R) Wi-Fi 6E AX210 160MHz".into(),
+        description: Some("Intel Wi-Fi 6E AX210".into()),
+        manufacturer: Some("Intel".into()),
+        hardware_ids: vec![r"PCI\VEN_8086&DEV_2725&SUBSYS_00248086".into()],
+        driver_version: Some("23.60.1.2".into()),
+        driver_provider: Some("Intel".into()),
+        bus_hint: BusType::Pci,
+        is_present: true,
+        is_enabled: true,
+        is_wireless: true,
+        mac_address: Some("11:22:33:44:55:66".into()),
+        ipv4_addresses: Vec::new(),
+        ipv6_addresses: Vec::new(),
+        connected_ssid: None,
+    }];
+    snap
+}
+
+fn tier4_unsupported_snapshot() -> RawSystemSnapshot {
+    let mut snap = tier1_usb_snapshot();
+    snap.adapters = vec![RawAdapter {
+        friendly_name: "Qualcomm FastConnect 7800 Wi-Fi 7".into(),
+        description: Some("Qualcomm Wi-Fi 7".into()),
+        manufacturer: Some("Qualcomm".into()),
+        hardware_ids: vec![r"PCI\VEN_17CB&DEV_1107".into()],
+        driver_version: Some("3.0.0.1".into()),
+        driver_provider: Some("Qualcomm".into()),
+        bus_hint: BusType::Pci,
+        is_present: true,
+        is_enabled: true,
+        is_wireless: true,
+        mac_address: None,
+        ipv4_addresses: Vec::new(),
+        ipv6_addresses: Vec::new(),
+        connected_ssid: None,
+    }];
+    snap
+}
+
+fn make_runtime(
+    tmp: &TempDir,
+    snapshot: RawSystemSnapshot,
+    configure: impl FnOnce(&mut ServiceConfig),
+) -> (
+    Arc<ServiceRuntime>,
+    Arc<MockFirewallManager>,
+    Arc<MockRadioProcessController>,
+) {
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    configure(&mut cfg);
+    let probe = Arc::new(MockProbe::new(snapshot));
+    let fw = Arc::new(MockFirewallManager::new());
+    let proc_ctrl = Arc::new(MockRadioProcessController::new());
+    let motw = Arc::new(RecordingMotwWriter::new());
+    let rt = ServiceRuntime::with_motw(
+        cfg,
+        probe,
+        Arc::clone(&fw) as Arc<dyn FirewallManager>,
+        Arc::clone(&proc_ctrl) as Arc<dyn justdrop_service::RadioProcessController>,
+        motw,
+    )
+    .expect("ServiceRuntime::with_motw should succeed");
+    (rt, fw, proc_ctrl)
+}
+
+#[test]
+fn state_machine_enforces_valid_and_invalid_transitions() {
+    let mut sm = RadioStateMachine::new();
+    assert_eq!(sm.state(), RadioLifecycleState::Idle);
+
+    // Illegal: cannot jump directly from Idle to RunningUsb or RunningPcie without Probing.
+    let err = sm
+        .transition(RadioLifecycleState::RunningUsb, "skip probe")
+        .unwrap_err();
+    assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
+
+    let err = sm
+        .transition(RadioLifecycleState::RunningPcie, "skip probe")
+        .unwrap_err();
+    assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
+
+    // Valid USB cycle: Idle -> Probing -> RunningUsb -> Idle
+    sm.transition(RadioLifecycleState::Probing, "probe")
+        .unwrap();
+    sm.transition(RadioLifecycleState::RunningUsb, "usb ok")
+        .unwrap();
+    // Illegal: RunningUsb -> RunningPcie
+    assert!(
+        sm.transition(RadioLifecycleState::RunningPcie, "switch")
+            .is_err()
+    );
+    sm.transition(RadioLifecycleState::Idle, "stop usb")
+        .unwrap();
+
+    // Valid PCIe cycle: Idle -> Probing -> RunningPcie -> Restoring -> Idle
+    sm.transition(RadioLifecycleState::Probing, "probe")
+        .unwrap();
+    sm.transition(RadioLifecycleState::RunningPcie, "pcie ok")
+        .unwrap();
+    // Illegal: RunningPcie MUST go through Restoring, NEVER straight to Idle.
+    let err = sm
+        .transition(RadioLifecycleState::Idle, "skip restore")
+        .unwrap_err();
+    assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
+    sm.transition(RadioLifecycleState::Restoring, "restore")
+        .unwrap();
+    sm.transition(RadioLifecycleState::Idle, "restored")
+        .unwrap();
+
+    // Unsupported cycle: Idle -> Probing -> Unsupported -> Idle
+    sm.transition(RadioLifecycleState::Probing, "probe")
+        .unwrap();
+    sm.transition(RadioLifecycleState::Unsupported, "tier4 only")
+        .unwrap();
+    assert!(
+        sm.transition(RadioLifecycleState::RunningUsb, "force")
+            .is_err()
+    );
+    sm.transition(RadioLifecycleState::Idle, "user ack")
+        .unwrap();
+}
+
+#[test]
+fn sddl_policy_accepts_strict_default_and_rejects_permissive_sids() {
+    let validated = validate_control_pipe_sddl(CONTROL_PIPE_SDDL)
+        .expect("default CONTROL_PIPE_SDDL must pass strict validation");
+    assert_eq!(validated.aces.len(), 3);
+    assert!(validated.dacl_flags.contains('P'));
+
+    let forbidden_cases = [
+        // Everyone (WD)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;WD)",
+        // Everyone numeric SID
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;S-1-1-0)",
+        // Anonymous Logon (AN)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;AN)",
+        // Network (NU)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;NU)",
+        // Guests (BG)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;BG)",
+        // Authenticated Users (AU - includes network logons)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)",
+        // Built-in Users (BU - broader than Interactive User)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;BU)",
+        // Missing Protected flag 'P'
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
+        // Over-privileged Interactive User (GA allows DACL modification)
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
+        // Missing required trustee (BA omitted)
+        "D:P(A;;GA;;;SY)(A;;GRGW;;;IU)",
+        // Empty / malformed
+        "",
+        "D:P(A;;GA;;;SY",
+    ];
+
+    for bad in forbidden_cases {
+        let err = validate_control_pipe_sddl(bad)
+            .expect_err(&format!("unsafe SDDL '{bad}' MUST be rejected"));
+        assert_eq!(err.code(), ServiceErrorCode::SddlPolicyViolation);
+    }
+
+    // ServiceRuntime::new itself fails fast on an unsafe SDDL.
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.sddl = "D:P(A;;GA;;;WD)".into();
+    let res = ServiceRuntime::new(
+        cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+    );
+    assert!(matches!(res, Err(e) if e.code() == ServiceErrorCode::SddlPolicyViolation));
+}
+
+#[test]
+fn firewall_scope_strictly_enforces_awdl0_and_fe80_link_local() {
+    let fw = MockFirewallManager::new();
+    let defaults = FirewallRuleSpec::justdrop_default_rules();
+    assert_eq!(defaults.len(), 2);
+    for r in &defaults {
+        r.validate().expect("default rule must validate");
+        let args = r.build_netsh_add_args().unwrap();
+        assert!(args.iter().any(|a| a == "remoteip=fe80::/64"));
+    }
+    let applied = fw.ensure_rules(&defaults).unwrap();
+    assert_eq!(applied.len(), 2);
+    assert_eq!(fw.list_active_rules().unwrap().len(), 2);
+
+    // Reject non-awdl0 interface (Wi-Fi / Ethernet / wildcard)
+    let mut bad_iface = defaults[0].clone();
+    bad_iface.interface_alias = "Wi-Fi".into();
+    assert_eq!(
+        bad_iface.validate().unwrap_err().code(),
+        ServiceErrorCode::FirewallScopeViolation
+    );
+    assert!(fw.ensure_rules(&[bad_iface]).is_err());
+
+    // Reject non-link-local / overly broad remote subnets
+    for bad_remote in [
+        "::/0",
+        "0.0.0.0/0",
+        "fe80::/10",
+        "fe80:1::/64",
+        "192.168.1.0/24",
+        "2001:db8::/32",
+        "any",
+        "*",
+    ] {
+        let mut bad = defaults[0].clone();
+        bad.remote_address = bad_remote.into();
+        assert_eq!(
+            bad.validate().unwrap_err().code(),
+            ServiceErrorCode::FirewallScopeViolation,
+            "remote_address '{bad_remote}' must be rejected"
+        );
+    }
+
+    // Reject disallowed local_address outside fe80::/64
+    let mut bad_local = defaults[0].clone();
+    bad_local.local_address = Some("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+    assert!(bad_local.validate().is_err());
+
+    // Accept valid fe80::/64 local_address
+    let mut good_local = defaults[0].clone();
+    good_local.local_address = Some("fe80::abcd:1234".parse::<Ipv6Addr>().unwrap());
+    assert!(good_local.validate().is_ok());
+
+    // Reject wrong port/protocol combinations & outbound direction
+    let mut wrong_port = defaults[0].clone();
+    wrong_port.local_port = 445;
+    assert!(wrong_port.validate().is_err());
+
+    let mut wrong_proto = defaults[0].clone();
+    wrong_proto.protocol = FirewallProtocol::Udp; // UDP 8771 disallowed
+    assert!(wrong_proto.validate().is_err());
+
+    let mut wrong_dir = defaults[0].clone();
+    wrong_dir.direction = FirewallDirection::Outbound;
+    assert!(wrong_dir.validate().is_err());
+
+    // Reject command-injection characters in rule name
+    let mut bad_name = defaults[0].clone();
+    bad_name.name = "JustDrop; calc.exe".into();
+    assert!(bad_name.validate().is_err());
+}
+
+#[test]
+fn visibility_controller_caps_duration_and_auto_falls_back() {
+    let mut vc = VisibilityController::new(VisibilityConfig {
+        everyone_timeout: Duration::from_secs(600),
+        fallback_mode: FallbackVisibility::Off,
+    });
+    assert_eq!(vc.mode(), ServiceVisibilityMode::Off);
+
+    let t0 = Instant::now();
+    let w0 = SystemTime::now();
+    // Client attempts to request 24 hours; service caps strictly at 600s.
+    let tr = vc.set_mode(
+        ServiceVisibilityMode::Everyone,
+        Some(Duration::from_secs(86_400)),
+        t0,
+        w0,
+    );
+    assert_eq!(tr.mode, ServiceVisibilityMode::Everyone);
+    assert!(tr.expires_at_unix_ms.is_some());
+    assert_eq!(vc.remaining(t0), Some(Duration::from_secs(600)));
+
+    // Before expiry: remains Everyone.
+    assert!(vc.poll_expiry(t0 + Duration::from_secs(599)).is_none());
+    assert_eq!(vc.mode(), ServiceVisibilityMode::Everyone);
+
+    // At expiry: falls back automatically to Off.
+    let expired = vc
+        .poll_expiry(t0 + Duration::from_secs(600))
+        .expect("Everyone must auto-fallback at 600s");
+    assert_eq!(expired.mode, ServiceVisibilityMode::Off);
+    assert_eq!(expired.reason, "everyone_timeout_expired");
+    assert_eq!(vc.mode(), ServiceVisibilityMode::Off);
+    assert!(vc.next_deadline().is_none());
+}
+
+#[tokio::test]
+async fn preflight_rejects_tier4_adapter_and_transitions_to_unsupported() {
+    let tmp = TempDir::new().unwrap();
+    let (rt, fw, proc_ctrl) = make_runtime(&tmp, tier4_unsupported_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(!resp.ok, "EnableAirDrop must fail on Tier 4 adapter");
+    let err = resp.error.expect("structured error must be present");
+    assert_eq!(err.code, ServiceErrorCode::PreflightRejected);
+    assert!(!err.what_happened_zh.is_empty());
+    assert!(!err.how_to_fix_en.is_empty());
+
+    // State machine transitioned to Unsupported; zero side effects occurred.
+    let status = rt.status().unwrap();
+    assert_eq!(status.state, RadioLifecycleState::Unsupported);
+    assert!(status.unsupported_reason.is_some());
+    assert!(!status.crash_marker_present);
+    assert!(fw.list_active_rules().unwrap().is_empty());
+    assert_eq!(proc_ctrl.spawn_count(), 0);
+
+    // DisableAirDrop acknowledges Unsupported -> Idle.
+    let ack = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::DisableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(ack.ok);
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+}
+
+#[tokio::test]
+async fn short_duration_everyone_auto_fallback_emits_service_event() {
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.everyone_timeout = Duration::from_millis(80);
+        cfg.fallback_visibility = FallbackVisibility::Off;
+        cfg.bind_airdrop_engine = false;
+    });
+
+    let mut events = rt.subscribe_events();
+    let watchdog = rt.spawn_visibility_watchdog();
+
+    // Request Everyone with excessive client duration (9999s) -> capped to 80ms.
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::SetVisibility,
+            serde_json::json!({ "mode": "everyone", "duration_secs": 9999 }),
+        ))
+        .await;
+    assert!(resp.ok);
+    assert_eq!(rt.status().unwrap().visibility, ServiceVisibilityMode::Everyone);
+
+    // Expect manual VisibilityChanged(Everyone), then automatic VisibilityChanged(Off).
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("manual visibility event")
+        .unwrap();
+    assert!(matches!(
+        ev1,
+        ServiceEvent::VisibilityChanged {
+            mode: ServiceVisibilityMode::Everyone,
+            ..
+        }
+    ));
+
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("auto-fallback visibility event should fire promptly")
+        .unwrap();
+    assert!(matches!(
+        ev2,
+        ServiceEvent::VisibilityChanged {
+            mode: ServiceVisibilityMode::Off,
+            expires_at_unix_ms: None,
+            ref reason,
+        } if reason == "everyone_timeout_expired"
+    ));
+    assert_eq!(rt.status().unwrap().visibility, ServiceVisibilityMode::Off);
+
+    watchdog.abort();
+}
+
+#[test]
+fn dirty_crash_marker_triggers_automatic_startup_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ServiceConfig::with_data_dir(tmp.path());
+
+    // Simulate a previous crash: crash marker on disk, active firewall rules, orphaned radio PID, awdl0 open.
+    let store = CrashMarkerStore::new(&cfg.crash_marker_path);
+    store
+        .write(&CrashMarker::new(
+            RadioTakeoverKind::Pcie,
+            "Intel AX210",
+            r"PCI\VEN_8086&DEV_2725",
+            Some(9999),
+        ))
+        .unwrap();
+    assert!(store.exists());
+
+    let fw = Arc::new(MockFirewallManager::new());
+    fw.ensure_rules(&FirewallRuleSpec::justdrop_default_rules())
+        .unwrap();
+    assert_eq!(fw.list_active_rules().unwrap().len(), 2);
+
+    let proc_ctrl = Arc::new(MockRadioProcessController::new());
+    proc_ctrl.set_running_pid(Some(9999));
+    proc_ctrl.set_virtual_adapter_active(true);
+
+    // Starting ServiceRuntime must automatically detect the stale marker and recover Wi-Fi!
+    let rt = ServiceRuntime::new(
+        cfg,
+        Arc::new(MockProbe::new(tier2_pcie_snapshot())),
+        Arc::clone(&fw) as Arc<dyn FirewallManager>,
+        Arc::clone(&proc_ctrl) as Arc<dyn justdrop_service::RadioProcessController>,
+    )
+    .expect("startup recovery should succeed cleanly");
+
+    let status = rt.status().unwrap();
+    assert_eq!(status.state, RadioLifecycleState::Idle);
+    assert!(!status.crash_marker_present, "crash marker must be cleared");
+    assert!(fw.list_active_rules().unwrap().is_empty());
+    assert!(!proc_ctrl.is_radio_alive());
+    assert_eq!(proc_ctrl.terminate_count(), 1);
+    assert_eq!(proc_ctrl.teardown_count(), 1);
+
+    let rec = status
+        .startup_recovery
+        .expect("startup_recovery report must be populated");
+    assert_eq!(rec.triggered_by, RestoreTrigger::StartupCrashRecovery);
+    assert!(rec.stale_marker_found);
+    assert_eq!(rec.previous_mode, Some(RadioTakeoverKind::Pcie));
+    assert!(rec.radio_process_terminated);
+    assert_eq!(rec.removed_firewall_rules.len(), 2);
+    assert!(rec.virtual_adapter_torn_down);
+    assert!(rec.crash_marker_cleared);
+    assert!(!rec.summary_en.is_empty());
+    assert!(!rec.summary_zh.is_empty());
+}
+
+#[tokio::test]
+async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
+    // Verify all 13 documented allowlisted methods parse cleanly.
+    assert_eq!(ALLOWED_RPC_METHODS.len(), 13);
+    for method in ALLOWED_RPC_METHODS {
+        assert!(RpcMethod::parse_allowlisted(method).is_ok());
+    }
+    assert_eq!(
+        RpcMethod::parse_allowlisted("ExecShell").unwrap_err().code(),
+        ServiceErrorCode::MethodNotAllowed
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let (rt, fw, proc_ctrl) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = true;
+    });
+    let mut events = rt.subscribe_events();
+
+    let (mut client, server_stream) = DuplexRpcTransport::pair(64 * 1024);
+    let server_rt = Arc::clone(&rt);
+    let server_task = tokio::spawn(async move {
+        let _ = server_rt.serve_stream(server_stream).await;
+    });
+
+    // 1. Unknown/disallowed method is rejected with MethodNotAllowed.
+    let bad_resp = client
+        .send_raw(ControlRpcRequest::raw(
+            99,
+            "RunArbitraryCommand",
+            serde_json::json!({"cmd": "whoami"}),
+        ))
+        .await
+        .unwrap();
+    assert!(!bad_resp.ok);
+    assert_eq!(bad_resp.id, 99);
+    assert_eq!(
+        bad_resp.error.as_ref().unwrap().code,
+        ServiceErrorCode::MethodNotAllowed
+    );
+
+    // 2. Wrong protocol version is rejected.
+    let bad_ver = client
+        .send_raw(ControlRpcRequest {
+            version: 2,
+            id: 100,
+            method: "GetStatus".into(),
+            params: serde_json::Value::Null,
+        })
+        .await
+        .unwrap();
+    assert!(!bad_ver.ok);
+    assert_eq!(
+        bad_ver.error.as_ref().unwrap().code,
+        ServiceErrorCode::InvalidProtocolVersion
+    );
+
+    // 3. RunDiagnostics
+    let diag_resp = client
+        .call(
+            RpcMethod::RunDiagnostics,
+            serde_json::json!({"m1_usb_only": true, "locale": "zh-CN"}),
+        )
+        .await
+        .unwrap();
+    assert!(diag_resp.ok);
+    let diag: DiagnosticsRpcResult =
+        serde_json::from_value(diag_resp.result.unwrap()).unwrap();
+    assert_eq!(diag.report.verdict, justdrop_diag::OverallVerdict::Ready);
+    assert!(!diag.verdict_badge.is_empty());
+
+    // 4. ExportRedactedDiagnostics (verify zero raw secret leak!)
+    let bundle_dir = tmp.path().join("diag-bundle");
+    let exp_resp = client
+        .call(
+            RpcMethod::ExportRedactedDiagnostics,
+            serde_json::json!({"locale": "en-US", "output_dir": bundle_dir}),
+        )
+        .await
+        .unwrap();
+    assert!(exp_resp.ok);
+    let exported: ExportedDiagnosticsResult =
+        serde_json::from_value(exp_resp.result.unwrap()).unwrap();
+    assert!(exported.written_json_path.as_ref().unwrap().exists());
+    assert!(exported.written_markdown_path.as_ref().unwrap().exists());
+    for raw_secret in [
+        "AA:BB:CC:DD:EE:FF",
+        "192.168.42.99",
+        "ALICE-WORKSTATION",
+        "alice_secret",
+        "SecretOfficeWifi",
+        "TopSecretTaxReturn2026.pdf",
+        "Alice's iPhone 16 Pro",
+    ] {
+        assert!(
+            !exported.json.contains(raw_secret),
+            "redacted JSON leaked '{raw_secret}'"
+        );
+        assert!(
+            !exported.markdown.contains(raw_secret),
+            "redacted Markdown leaked '{raw_secret}'"
+        );
+    }
+
+    // 5. EnableAirDrop -> RunningUsb, crash marker written, awdl0 firewall rules applied, AirDropEngine bound.
+    let enable_resp = client
+        .call(RpcMethod::EnableAirDrop, serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(enable_resp.ok, "EnableAirDrop failed: {:?}", enable_resp.error);
+    let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
+    assert_eq!(status.state, RadioLifecycleState::RunningUsb);
+    assert!(status.crash_marker_present);
+    assert!(status.airdrop_local_addr.is_some());
+    assert_eq!(fw.list_active_rules().unwrap().len(), 2);
+    assert!(proc_ctrl.is_radio_alive());
+
+    // 6. SetVisibility(Everyone)
+    let vis_resp = client
+        .call(
+            RpcMethod::SetVisibility,
+            serde_json::json!({"mode": "everyone"}),
+        )
+        .await
+        .unwrap();
+    assert!(vis_resp.ok);
+    let vis: VisibilityStatusResult = serde_json::from_value(vis_resp.result.unwrap()).unwrap();
+    assert_eq!(vis.mode, ServiceVisibilityMode::Everyone);
+    assert!(vis.expires_at_unix_ms.is_some());
+    assert_eq!(vis.max_everyone_timeout_secs, 600);
+
+    // 7. Upsert a peer and query ListPeers
+    rt.upsert_peer(PeerInfo {
+        peer_id: "iphone-16".into(),
+        computer_name: "Test iPhone".into(),
+        model_name: Some("iPhone17,1".into()),
+        address: "[fe80::1%12]:8771".into(),
+    })
+    .unwrap();
+    let peers_resp = client
+        .call(RpcMethod::ListPeers, serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(peers_resp.ok);
+    let peers: Vec<PeerInfo> = serde_json::from_value(peers_resp.result.unwrap()).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].peer_id, "iphone-16");
+
+    // 8. RestoreWifi -> cleans up radio, firewall rules, virtual adapter, crash marker, and returns Idle.
+    let restore_resp = client
+        .call(RpcMethod::RestoreWifi, serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(restore_resp.ok);
+    let report: RestoreReport = serde_json::from_value(restore_resp.result.unwrap()).unwrap();
+    assert_eq!(report.triggered_by, RestoreTrigger::ManualRequest);
+    assert!(report.radio_process_terminated);
+    assert_eq!(report.removed_firewall_rules.len(), 2);
+    assert!(report.virtual_adapter_torn_down);
+    assert!(report.crash_marker_cleared);
+
+    let post_status_resp = client
+        .call(RpcMethod::GetStatus, serde_json::Value::Null)
+        .await
+        .unwrap();
+    let post_status: ServiceStatus =
+        serde_json::from_value(post_status_resp.result.unwrap()).unwrap();
+    assert_eq!(post_status.state, RadioLifecycleState::Idle);
+    assert!(!post_status.crash_marker_present);
+    assert!(post_status.airdrop_local_addr.is_none());
+
+    // 9. Shutdown
+    let shutdown_resp = client
+        .call(RpcMethod::Shutdown, serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(shutdown_resp.ok);
+
+    // Verify we observed StateChanged and WifiRestored events on the broadcast channel.
+    let mut saw_running_usb = false;
+    let mut saw_wifi_restored = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            ServiceEvent::StateChanged {
+                to: RadioLifecycleState::RunningUsb,
+                ..
+            } => saw_running_usb = true,
+            ServiceEvent::WifiRestored { .. } => saw_wifi_restored = true,
+            _ => {}
+        }
+    }
+    assert!(saw_running_usb);
+    assert!(saw_wifi_restored);
+
+    drop(client);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn pcie_takeover_requires_authorization_and_always_exits_via_restoring() {
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier2_pcie_snapshot(), |cfg| {
+        cfg.preflight_policy = PreflightPolicy::default(); // allow_pcie_takeover = false
+        cfg.bind_airdrop_engine = false;
+    });
+
+    // Without authorization, Tier 2 PCIe is rejected in M1 USB-only mode.
+    let denied = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(!denied.ok);
+    assert_eq!(
+        denied.error.unwrap().code,
+        ServiceErrorCode::PreflightRejected
+    );
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Unsupported);
+
+    // Acknowledge Unsupported -> Idle.
+    assert!(
+        rt.handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::DisableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await
+        .ok
+    );
+
+    let mut events = rt.subscribe_events();
+    // With explicit authorization, enters RunningPcie.
+    let ok_pcie = rt
+        .handle_rpc(ControlRpcRequest::new(
+            3,
+            RpcMethod::EnableAirDrop,
+            serde_json::json!({ "allow_pcie_takeover": true }),
+        ))
+        .await;
+    assert!(ok_pcie.ok);
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+
+    // Disabling RunningPcie MUST transition RunningPcie -> Restoring -> Idle.
+    let stopped = rt
+        .handle_rpc(ControlRpcRequest::new(
+            4,
+            RpcMethod::DisableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(stopped.ok);
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+
+    let mut transitions = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let ServiceEvent::StateChanged { from, to, .. } = ev {
+            transitions.push((from, to));
+        }
+    }
+    assert!(
+        transitions.contains(&(
+            RadioLifecycleState::RunningPcie,
+            RadioLifecycleState::Restoring
+        )),
+        "PCIe disable must transition through Restoring, got {transitions:?}"
+    );
+    assert!(
+        transitions.contains(&(RadioLifecycleState::Restoring, RadioLifecycleState::Idle)),
+        "Restoring must complete to Idle, got {transitions:?}"
+    );
+}
+
+#[test]
+fn windows_service_config_defaults_to_delayed_auto_start() {
+    let cfg = WindowsServiceConfig::default();
+    assert_eq!(cfg.service_name, "JustDropService");
+    assert_eq!(cfg.start_type, ServiceStartType::AutoStartDelayed);
+    assert!(cfg.delayed_auto_start);
+    assert_eq!(cfg.control_pipe_path, CONTROL_PIPE_PATH);
+    assert_eq!(cfg.control_pipe_sddl, CONTROL_PIPE_SDDL);
+    assert!(validate_control_pipe_sddl(&cfg.control_pipe_sddl).is_ok());
+}
