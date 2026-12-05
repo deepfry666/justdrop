@@ -1,0 +1,361 @@
+//! Strict Windows SDDL ACL policy validation and `SECURITY_ATTRIBUTES` construction
+//! for the `\\.\pipe\JustDrop.Control.v1` Named Pipe.
+//!
+//! Security redline (`docs/ARCHITECTURE.md` §5):
+//! - Access is restricted strictly to **SYSTEM (`SY`)**, **Built-in Administrators (`BA`)**,
+//!   and the local **Interactive User (`IU`)**.
+//! - Protected DACL (`D:P`) is mandatory so permissive parent ACEs can never be inherited.
+//! - Zero access for Anonymous (`AN`), Everyone (`WD`), Guests (`BG`/`LG`), Network (`NU`),
+//!   Authenticated Users (`AU`), Built-in Users (`BU`), or AppContainers (`AC`).
+
+use crate::error::{Result, ServiceError};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Default strict SDDL applied to `\\.\pipe\JustDrop.Control.v1`.
+///
+/// - `D:P` — Protected DACL (no inherited ACEs)
+/// - `(A;;GA;;;SY)` — Allow `GENERIC_ALL` to Local SYSTEM
+/// - `(A;;GA;;;BA)` — Allow `GENERIC_ALL` to Built-in Administrators
+/// - `(A;;GRGW;;;IU)` — Allow `GENERIC_READ | GENERIC_WRITE` to Interactive User only
+pub const CONTROL_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
+/// Explicitly forbidden SIDs / trustee abbreviations that must NEVER appear in an Allow ACE
+/// on the JustDrop Control Pipe.
+pub const FORBIDDEN_ALLOW_TRUSTEES: &[&str] = &[
+    "WD",           // Everyone / World (S-1-1-0)
+    "S-1-1-0",      // Everyone
+    "AN",           // Anonymous Logon (S-1-5-7)
+    "S-1-5-7",      // Anonymous Logon
+    "BG",           // Built-in Guests (S-1-5-32-546)
+    "S-1-5-32-546", // Built-in Guests
+    "LG",           // Local Guest
+    "NU",           // Network (S-1-5-2)
+    "S-1-5-2",      // Network
+    "AU",           // Authenticated Users (includes network/service/batch logons)
+    "S-1-5-11",     // Authenticated Users
+    "BU",           // Built-in Users (broader than Interactive User)
+    "S-1-5-32-545", // Built-in Users
+    "DU",           // Domain Users
+    "AC",           // All Application Packages
+    "S-1-15-2-1",   // All Application Packages
+    "LW",           // Low Mandatory Level
+];
+
+/// Canonical trustee identities permitted in Allow ACEs on the Control Pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AllowedTrustee {
+    /// Local SYSTEM (`SY` / `S-1-5-18`).
+    System,
+    /// Built-in Administrators (`BA` / `S-1-5-32-544`).
+    Administrators,
+    /// Local Interactive User (`IU` / `S-1-5-4`).
+    InteractiveUser,
+}
+
+impl AllowedTrustee {
+    fn parse(sid: &str) -> Option<Self> {
+        match sid.to_ascii_uppercase().as_str() {
+            "SY" | "S-1-5-18" => Some(Self::System),
+            "BA" | "S-1-5-32-544" => Some(Self::Administrators),
+            "IU" | "S-1-5-4" => Some(Self::InteractiveUser),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed SDDL Access Control Entry (ACE).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedAce {
+    /// ACE type (e.g. `"A"` for Access Allowed, `"D"` for Access Denied).
+    pub ace_type: String,
+    /// ACE inheritance/audit flags.
+    pub ace_flags: String,
+    /// Rights specification (e.g. `"GA"`, `"GRGW"`).
+    pub rights: String,
+    /// Optional object GUID.
+    pub object_guid: String,
+    /// Optional inherited object GUID.
+    pub inherit_object_guid: String,
+    /// Account SID or well-known SDDL abbreviation (e.g. `"SY"`, `"BA"`, `"IU"`).
+    pub account_sid: String,
+}
+
+/// Result of validating a Control Pipe SDDL string against JustDrop's strict ACL policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatedSddl {
+    /// Original normalized SDDL string.
+    pub sddl: String,
+    /// DACL flags extracted after `D:` (guaranteed to contain `P`).
+    pub dacl_flags: String,
+    /// Parsed ACEs in order.
+    pub aces: Vec<ParsedAce>,
+    /// Canonical set of trustees granted Allow access.
+    pub allowed_trustees: BTreeSet<AllowedTrustee>,
+}
+
+/// Parses and validates an SDDL string against JustDrop's strict local-only Control Pipe policy.
+///
+/// Rejects:
+/// - Missing `D:` DACL section or missing `P` (Protected) flag
+/// - Malformed or empty ACE lists, or unexpected sections (`S:`/`O:`/`G:` tampering)
+/// - Any Allow ACE referencing `WD` (Everyone), `AN` (Anonymous), `BG`/`LG` (Guest),
+///   `NU` (Network), `AU` (Authenticated Users), `BU` (Built-in Users), `AC`, or any
+///   trustee outside `{SY, BA, IU}`
+/// - Granting administrative/DACL-modification rights (`GA`, `WD`, `WO`, `SD`) to `IU`
+/// - Missing required trustees (`SY`, `BA`, `IU`)
+pub fn validate_control_pipe_sddl(sddl: &str) -> Result<ValidatedSddl> {
+    let trimmed = sddl.trim();
+    if trimmed.is_empty() {
+        return Err(sddl_violation("SDDL string must not be empty"));
+    }
+
+    let Some(rest) = trimmed.strip_prefix("D:") else {
+        return Err(sddl_violation(
+            "SDDL must begin with a DACL section ('D:') and contain no untrusted prefix",
+        ));
+    };
+
+    let Some(first_paren) = rest.find('(') else {
+        return Err(sddl_violation("SDDL DACL must contain explicit ACE entries"));
+    };
+
+    let dacl_flags = &rest[..first_paren];
+    if !dacl_flags.contains('P') {
+        return Err(sddl_violation(
+            "SDDL DACL must include the 'P' (Protected) flag to block inherited permissive ACEs",
+        ));
+    }
+    if !dacl_flags
+        .chars()
+        .all(|c| matches!(c, 'P' | 'A' | 'R' | 'I'))
+    {
+        return Err(sddl_violation(format!(
+            "unexpected DACL flags '{dacl_flags}'"
+        )));
+    }
+
+    let aces_str = &rest[first_paren..];
+    let aces = parse_ace_list(aces_str)?;
+    if aces.is_empty() {
+        return Err(sddl_violation("SDDL DACL contains zero ACE entries"));
+    }
+
+    let mut allowed_trustees = BTreeSet::new();
+
+    for ace in &aces {
+        let ace_type_upper = ace.ace_type.to_ascii_uppercase();
+        let sid_upper = ace.account_sid.to_ascii_uppercase();
+
+        if sid_upper.is_empty() {
+            return Err(sddl_violation("ACE has an empty account SID"));
+        }
+
+        let is_allow = matches!(ace_type_upper.as_str(), "A" | "OA" | "XA");
+        let is_deny = matches!(ace_type_upper.as_str(), "D" | "OD" | "XD");
+
+        if !is_allow && !is_deny {
+            return Err(sddl_violation(format!(
+                "unsupported ACE type '{}' in Control Pipe SDDL",
+                ace.ace_type
+            )));
+        }
+
+        if is_allow {
+            if FORBIDDEN_ALLOW_TRUSTEES
+                .iter()
+                .any(|&f| f.eq_ignore_ascii_case(&sid_upper))
+            {
+                return Err(sddl_violation(format!(
+                    "forbidden trustee '{sid_upper}' granted Allow access in SDDL"
+                )));
+            }
+
+            let Some(trustee) = AllowedTrustee::parse(&sid_upper) else {
+                return Err(sddl_violation(format!(
+                    "trustee '{sid_upper}' is not in the strict allowlist (SY, BA, IU)"
+                )));
+            };
+
+            validate_rights_for_trustee(trustee, &ace.rights)?;
+            allowed_trustees.insert(trustee);
+        }
+    }
+
+    for required in [
+        AllowedTrustee::System,
+        AllowedTrustee::Administrators,
+        AllowedTrustee::InteractiveUser,
+    ] {
+        if !allowed_trustees.contains(&required) {
+            return Err(sddl_violation(format!(
+                "Control Pipe SDDL is missing required trustee {required:?}"
+            )));
+        }
+    }
+
+    Ok(ValidatedSddl {
+        sddl: trimmed.to_string(),
+        dacl_flags: dacl_flags.to_string(),
+        aces,
+        allowed_trustees,
+    })
+}
+
+fn parse_ace_list(mut s: &str) -> Result<Vec<ParsedAce>> {
+    let mut aces = Vec::new();
+    while !s.is_empty() {
+        if !s.starts_with('(') {
+            return Err(sddl_violation(format!(
+                "unexpected trailing token in SDDL DACL: '{s}'"
+            )));
+        }
+        let Some(end_idx) = s.find(')') else {
+            return Err(sddl_violation("unclosed '(' in SDDL ACE"));
+        };
+        let inner = &s[1..end_idx];
+        if inner.contains('(') {
+            return Err(sddl_violation("nested '(' is invalid inside an SDDL ACE"));
+        }
+        let parts: Vec<&str> = inner.split(';').collect();
+        if parts.len() != 6 {
+            return Err(sddl_violation(format!(
+                "malformed ACE '({inner})': expected 6 ';'-separated fields, got {}",
+                parts.len()
+            )));
+        }
+        aces.push(ParsedAce {
+            ace_type: parts[0].trim().to_string(),
+            ace_flags: parts[1].trim().to_string(),
+            rights: parts[2].trim().to_string(),
+            object_guid: parts[3].trim().to_string(),
+            inherit_object_guid: parts[4].trim().to_string(),
+            account_sid: parts[5].trim().to_string(),
+        });
+        s = &s[end_idx + 1..];
+    }
+    Ok(aces)
+}
+
+fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<()> {
+    let r = rights.trim().to_ascii_uppercase();
+    if r.is_empty() {
+        return Err(sddl_violation(format!(
+            "empty rights field for trustee {trustee:?}"
+        )));
+    }
+
+    // Disallow raw hex masks for Interactive User so overly permissive masks cannot sneak past.
+    if trustee == AllowedTrustee::InteractiveUser {
+        if r.starts_with("0X") {
+            return Err(sddl_violation(
+                "Interactive User (IU) must use explicit symbolic rights (GR/GW), not raw hex masks",
+            ));
+        }
+        if !r.len().is_multiple_of(2) {
+            return Err(sddl_violation(format!(
+                "malformed symbolic rights '{r}' for Interactive User (IU)"
+            )));
+        }
+        for chunk in r.as_bytes().as_chunks::<2>().0 {
+            let code = std::str::from_utf8(chunk).unwrap_or("");
+            if !matches!(code, "GR" | "GW" | "FR" | "FW") {
+                return Err(sddl_violation(format!(
+                    "Interactive User (IU) must not be granted privileged right '{code}' (only GR/GW/FR/FW allowed)"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn sddl_violation(reason: impl Into<String>) -> ServiceError {
+    ServiceError::SddlPolicyViolation {
+        reason: reason.into(),
+    }
+}
+
+/// Windows RAII wrapper holding a Win32 `PSECURITY_DESCRIPTOR` parsed via
+/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` and freed via `LocalFree`.
+#[cfg(windows)]
+pub struct WindowsSecurityAttributes {
+    security_descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR,
+}
+
+#[cfg(windows)]
+impl WindowsSecurityAttributes {
+    /// Validates `sddl` against JustDrop's strict ACL policy and converts it into a
+    /// Win32 security descriptor via `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    pub fn from_sddl(sddl: &str) -> Result<Self> {
+        validate_control_pipe_sddl(sddl)?;
+
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        use windows::core::PCWSTR;
+
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and `sd` is an out-pointer
+        // owned by `WindowsSecurityAttributes` and freed via `LocalFree` in `Drop`.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| ServiceError::SddlPolicyViolation {
+                reason: format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"),
+            })?;
+        }
+
+        if sd.0.is_null() {
+            return Err(ServiceError::SddlPolicyViolation {
+                reason: "ConvertStringSecurityDescriptorToSecurityDescriptorW returned null descriptor"
+                    .into(),
+            });
+        }
+
+        Ok(Self {
+            security_descriptor: sd,
+        })
+    }
+
+    /// Builds a [`windows::Win32::Security::SECURITY_ATTRIBUTES`] referencing the owned
+    /// security descriptor (`bInheritHandle = FALSE`).
+    pub fn as_security_attributes(&self) -> windows::Win32::Security::SECURITY_ATTRIBUTES {
+        use windows::Win32::Security::SECURITY_ATTRIBUTES;
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.security_descriptor.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsSecurityAttributes {
+    fn drop(&mut self) {
+        if !self.security_descriptor.0.is_null() {
+            use windows::Win32::Foundation::{HLOCAL, LocalFree};
+            // SAFETY: `security_descriptor.0` was allocated by
+            // `ConvertStringSecurityDescriptorToSecurityDescriptorW` and must be freed once
+            // with `LocalFree`.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.security_descriptor.0)));
+            }
+            self.security_descriptor.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+// SAFETY: The Win32 self-relative security descriptor buffer is immutable after creation and
+// freed exclusively in `Drop`.
+#[cfg(windows)]
+unsafe impl Send for WindowsSecurityAttributes {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsSecurityAttributes {}

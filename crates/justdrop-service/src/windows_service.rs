@@ -1,0 +1,321 @@
+//! Windows Service Control Manager (SCM) host integration and `DelayedAutoStart`
+//! configuration metadata (`docs/ARCHITECTURE.md` §3.1).
+
+use crate::acl::CONTROL_PIPE_SDDL;
+use crate::error::Result;
+use crate::ipc::CONTROL_PIPE_PATH;
+use serde::{Deserialize, Serialize};
+
+/// Canonical Windows SCM service name.
+pub const WINDOWS_SERVICE_NAME: &str = "JustDropService";
+
+/// Human-readable service display name shown in `services.msc`.
+pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "JustDrop AirDrop Service";
+
+/// Windows service start mode configured by the installer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStartType {
+    /// Automatic (Delayed Start) — minimizes Windows boot overhead (`SERVICE_AUTO_START`
+    /// + `SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart = TRUE }`).
+    AutoStartDelayed,
+    /// On-demand manual start (when user selects "Start only with JustDrop app").
+    DemandStart,
+}
+
+/// Declarative Windows Service registration metadata consumed by the installer and SCM host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsServiceConfig {
+    /// SCM service key name (`JustDropService`).
+    pub service_name: String,
+    /// Display name in Windows Services console.
+    pub display_name: String,
+    /// Service description.
+    pub description: String,
+    /// Service start policy (`AutoStartDelayed` by default).
+    pub start_type: ServiceStartType,
+    /// Whether `SERVICE_DELAYED_AUTO_START_INFO` is enabled.
+    pub delayed_auto_start: bool,
+    /// Service account (`LocalSystem` for hardware/firewall/Wintun operations).
+    pub account: String,
+    /// Control plane Named Pipe path hosted by this service.
+    pub control_pipe_path: String,
+    /// Strict SDDL DACL applied to the Control Pipe.
+    pub control_pipe_sddl: String,
+}
+
+impl Default for WindowsServiceConfig {
+    fn default() -> Self {
+        Self {
+            service_name: WINDOWS_SERVICE_NAME.to_string(),
+            display_name: WINDOWS_SERVICE_DISPLAY_NAME.to_string(),
+            description:
+                "Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts."
+                    .to_string(),
+            start_type: ServiceStartType::AutoStartDelayed,
+            delayed_auto_start: true,
+            account: "LocalSystem".to_string(),
+            control_pipe_path: CONTROL_PIPE_PATH.to_string(),
+            control_pipe_sddl: CONTROL_PIPE_SDDL.to_string(),
+        }
+    }
+}
+
+/// Non-Windows stub explaining that SCM mode requires Windows and suggesting `--console`.
+#[cfg(not(windows))]
+pub fn run_as_windows_service(_config: crate::runtime::ServiceConfig) -> Result<()> {
+    Err(crate::error::ServiceError::WindowsService {
+        reason: "Windows Service Control Manager (SCM) is only available on Windows; pass --console to run in foreground mode."
+            .into(),
+    })
+}
+
+/// Real Windows Service Control Manager (SCM) integration (`StartServiceCtrlDispatcherW`,
+/// `RegisterServiceCtrlHandlerExW`, `SetServiceStatus`, `ChangeServiceConfig2W`).
+#[cfg(windows)]
+pub mod scm {
+    use super::{WINDOWS_SERVICE_NAME, WindowsServiceConfig};
+    use crate::error::{Result, ServiceError};
+    use crate::firewall::WindowsFirewallManager;
+    use crate::ipc::windows_pipe::{WindowsNamedPipeServer, WindowsPipeConfig};
+    use crate::runtime::{ServiceConfig, ServiceRuntime};
+    use crate::watchdog::OsRadioProcessController;
+    use justdrop_diag::NativeProbe;
+    use std::ffi::c_void;
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::Notify;
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::System::Services::{
+        ChangeServiceConfig2W, RegisterServiceCtrlHandlerExW, SC_HANDLE,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_DELAYED_AUTO_START_INFO, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
+        SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+        StartServiceCtrlDispatcherW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    static SERVICE_CONFIG_SLOT: OnceLock<ServiceConfig> = OnceLock::new();
+    static SCM_STOP_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+    static STATUS_HANDLE_SLOT: OnceLock<usize> = OnceLock::new();
+
+    /// Configures `SERVICE_DELAYED_AUTO_START_INFO` on an open SCM service handle so
+    /// `JustDropService` uses Windows Delayed Auto-Start (`docs/ARCHITECTURE.md` §3.1).
+    pub fn configure_delayed_auto_start(service: SC_HANDLE, enabled: bool) -> Result<()> {
+        let info = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: enabled.into(),
+        };
+        // SAFETY: `service` is a valid SCM service handle opened with `SERVICE_CHANGE_CONFIG`,
+        // and `info` is a valid `SERVICE_DELAYED_AUTO_START_INFO` struct.
+        unsafe {
+            ChangeServiceConfig2W(
+                service,
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some((&info as *const SERVICE_DELAYED_AUTO_START_INFO).cast::<c_void>()),
+            )
+            .map_err(|e| ServiceError::WindowsService {
+                reason: format!("ChangeServiceConfig2W(DelayedAutoStart) failed: {e}"),
+            })
+        }
+    }
+
+    /// Connects the process main thread to Windows SCM via `StartServiceCtrlDispatcherW`.
+    pub fn run_as_windows_service(config: ServiceConfig) -> Result<()> {
+        let _ = SERVICE_CONFIG_SLOT.set(config);
+        let _ = SCM_STOP_NOTIFY.set(Arc::new(Notify::new()));
+
+        let mut wide_name: Vec<u16> = WINDOWS_SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR(wide_name.as_mut_ptr()),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR::null(),
+                lpServiceProc: None,
+            },
+        ];
+
+        // SAFETY: `table` is properly NUL-terminated and `wide_name` remains alive until
+        // `StartServiceCtrlDispatcherW` returns.
+        unsafe {
+            StartServiceCtrlDispatcherW(table.as_ptr()).map_err(|e| {
+                ServiceError::WindowsService {
+                    reason: format!(
+                        "StartServiceCtrlDispatcherW failed (use --console when running interactively): {e}"
+                    ),
+                }
+            })
+        }
+    }
+
+    fn report_status(
+        handle: SERVICE_STATUS_HANDLE,
+        state: SERVICE_STATUS_CURRENT_STATE,
+        win32_exit_code: u32,
+        wait_hint_ms: u32,
+    ) {
+        let controls_accepted = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        };
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls_accepted,
+            dwWin32ExitCode: win32_exit_code,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
+                0
+            } else {
+                1
+            },
+            dwWaitHint: wait_hint_ms,
+        };
+        // SAFETY: `handle` is the valid `SERVICE_STATUS_HANDLE` returned by
+        // `RegisterServiceCtrlHandlerExW`.
+        unsafe {
+            let _ = SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn control_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                if let Some(&raw) = STATUS_HANDLE_SLOT.get() {
+                    report_status(
+                        SERVICE_STATUS_HANDLE(raw as *mut c_void),
+                        SERVICE_STOP_PENDING,
+                        0,
+                        5000,
+                    );
+                }
+                if let Some(notify) = SCM_STOP_NOTIFY.get() {
+                    notify.notify_waiters();
+                }
+                NO_ERROR.0
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+            _ => NO_ERROR.0,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+        let wide_name: Vec<u16> = WINDOWS_SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 string and `control_handler`
+        // obeys the `LPHANDLER_FUNCTION_EX` ABI.
+        let status_handle = match unsafe {
+            RegisterServiceCtrlHandlerExW(
+                PCWSTR(wide_name.as_ptr()),
+                Some(control_handler),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let _ = STATUS_HANDLE_SLOT.set(status_handle.0 as usize);
+        report_status(status_handle, SERVICE_START_PENDING, 0, 5000);
+
+        let svc_cfg = SERVICE_CONFIG_SLOT.get().cloned().unwrap_or_else(|| {
+            let default_meta = WindowsServiceConfig::default();
+            let mut c = ServiceConfig::with_data_dir(r"C:\ProgramData\JustDrop");
+            c.pipe_path = default_meta.control_pipe_path;
+            c.sddl = default_meta.control_pipe_sddl;
+            c
+        });
+
+        let exit_code = match run_service_body(svc_cfg, status_handle) {
+            Ok(()) => 0,
+            Err(err) => {
+                tracing::error!("JustDropService terminated with error: {err}");
+                1
+            }
+        };
+
+        report_status(status_handle, SERVICE_STOPPED, exit_code, 0);
+    }
+
+    fn run_service_body(
+        config: ServiceConfig,
+        status_handle: SERVICE_STATUS_HANDLE,
+    ) -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| ServiceError::io("build Tokio runtime for SCM service", e))?;
+
+        rt.block_on(async move {
+            let probe = Arc::new(NativeProbe);
+            let firewall = Arc::new(WindowsFirewallManager::new());
+            let proc_ctrl = Arc::new(OsRadioProcessController::new(None)?);
+            let pipe_cfg = WindowsPipeConfig {
+                pipe_path: config.pipe_path.clone(),
+                sddl: config.sddl.clone(),
+                ..WindowsPipeConfig::default()
+            };
+
+            let service = ServiceRuntime::new(config, probe, firewall, proc_ctrl)?;
+            let watchdog_handle = service.spawn_visibility_watchdog();
+            let mut pipe_server = WindowsNamedPipeServer::new(pipe_cfg)?;
+
+            report_status(status_handle, SERVICE_RUNNING, 0, 0);
+
+            let scm_stop = SCM_STOP_NOTIFY
+                .get()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Notify::new()));
+            let rpc_shutdown = service.shutdown_notifier();
+
+            let handler = {
+                let svc = Arc::clone(&service);
+                Arc::new(move |req| {
+                    let svc = Arc::clone(&svc);
+                    async move { svc.handle_rpc(req).await }
+                })
+            };
+
+            loop {
+                tokio::select! {
+                    _ = scm_stop.notified() => {
+                        let _ = service.request_shutdown().await;
+                        break;
+                    }
+                    _ = rpc_shutdown.notified() => {
+                        break;
+                    }
+                    res = pipe_server.accept_and_serve_one(Arc::clone(&handler)) => {
+                        if let Err(err) = res {
+                            tracing::warn!("Control Pipe client session ended with error: {err}");
+                        }
+                    }
+                }
+            }
+
+            report_status(status_handle, SERVICE_STOP_PENDING, 0, 5000);
+            watchdog_handle.abort();
+            Ok(())
+        })
+    }
+}
+
+/// Starts the Windows SCM host on Windows.
+#[cfg(windows)]
+pub fn run_as_windows_service(config: crate::runtime::ServiceConfig) -> Result<()> {
+    scm::run_as_windows_service(config)
+}

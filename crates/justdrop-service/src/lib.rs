@@ -1,0 +1,78 @@
+//! # `justdrop-service` — JustDrop Windows Service Control Plane & Watchdog
+//!
+//! MIT-licensed service host implementing:
+//! - **Control Plane RPC v1 & SDDL ACL** ([`ipc`], [`acl`]):
+//!   `\\.\pipe\JustDrop.Control.v1` protected by strict SDDL (`SYSTEM`, `Administrators`,
+//!   and `Interactive User` only, `PIPE_REJECT_REMOTE_CLIENTS`) and an explicit 13-method
+//!   RPC allowlist, paired with a portable async duplex transport for hardware-free CI.
+//! - **Explicit Radio State Machine & 10-Min Auto-Fallback** ([`state_machine`]):
+//!   Exact states from `docs/ARCHITECTURE.md` §4 (`Idle`, `Probing`, `RunningUsb`,
+//!   `RunningPcie`, `Restoring`, `Unsupported`), mandatory `justdrop-diag` preflight gate,
+//!   and service-enforced 10-minute "Everyone" visibility auto-fallback.
+//! - **Firewall Scope & Wi-Fi Recovery Watchdog** ([`firewall`], [`watchdog`]):
+//!   Inbound TCP 8771 / UDP 5353 rules strictly scoped to `awdl0` + `fe80::/64`, persistent
+//!   [`CrashMarker`] startup auto-recovery, Windows Job Object (`KILL_ON_JOB_CLOSE`), and
+//!   [`WifiRestorer`] (`restore_wifi`).
+//! - **Service Runtime & Windows SCM Host** ([`runtime`], [`windows_service`]):
+//!   Unified [`ServiceRuntime`] integrating `justdrop-diag` and `justdrop-core`, plus
+//!   `DelayedAutoStart` Windows Service integration and cross-platform `--console` mode.
+
+#![deny(missing_docs)]
+
+pub mod acl;
+pub mod error;
+pub mod firewall;
+pub mod ipc;
+pub mod runtime;
+pub mod state_machine;
+pub mod watchdog;
+pub mod windows_service;
+
+#[cfg(windows)]
+pub use acl::WindowsSecurityAttributes;
+pub use acl::{
+    AllowedTrustee, CONTROL_PIPE_SDDL, FORBIDDEN_ALLOW_TRUSTEES, ParsedAce, ValidatedSddl,
+    validate_control_pipe_sddl,
+};
+pub use error::{Result, RpcError, ServiceError, ServiceErrorCode};
+#[cfg(windows)]
+pub use firewall::WindowsFirewallManager;
+pub use firewall::{
+    AIRDROP_HTTPS_PORT, FIREWALL_RULE_GROUP, FirewallDirection, FirewallManager, FirewallProtocol,
+    FirewallRuleSpec, MDNS_PORT, MockFirewallManager, REQUIRED_FIREWALL_INTERFACE,
+    REQUIRED_REMOTE_SUBNET, RULE_NAME_AIRDROP_HTTPS, RULE_NAME_AIRDROP_MDNS, is_in_fe80_slash_64,
+    validate_fe80_slash_64,
+};
+#[cfg(windows)]
+pub use ipc::windows_pipe::{
+    OwnedPipeHandle, WindowsNamedPipeClient, WindowsNamedPipeServer, WindowsPipeConfig,
+};
+pub use ipc::{
+    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_RPC_VERSION, ControlRpcClient,
+    ControlRpcRequest, ControlRpcResponse, DuplexRpcTransport, EnableAirDropParams,
+    ExportRedactedDiagnosticsParams, MAX_RPC_FRAME_BYTES, PeerInfo, RpcMethod,
+    RunDiagnosticsParams, SendFilesParams, ServiceEvent, SetVisibilityParams, TransferIdParams,
+    read_rpc_frame, serve_rpc_stream, write_rpc_frame,
+};
+pub use runtime::{
+    DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult, ServiceConfig,
+    ServiceRuntime, ServiceStatus, TransferActionResult, VisibilityStatusResult,
+    resolve_confined_export_dir,
+};
+pub use state_machine::{
+    ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
+    PreflightPolicy, RadioLifecycleState, RadioStateMachine, ServiceVisibilityMode,
+    StateTransition, VisibilityConfig, VisibilityController, VisibilityTransition,
+    evaluate_preflight,
+};
+#[cfg(windows)]
+pub use watchdog::WindowsJobObject;
+pub use watchdog::{
+    CRASH_MARKER_SCHEMA_VERSION, CrashMarker, CrashMarkerStore, DEFAULT_USB_RADIO_ID,
+    MockRadioProcessController, OsRadioProcessController, RadioProcessController,
+    RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
+};
+pub use windows_service::{
+    ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,
+    run_as_windows_service,
+};
