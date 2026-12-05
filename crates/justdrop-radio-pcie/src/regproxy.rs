@@ -1,0 +1,656 @@
+//! Portable UMDF 2 `regproxy` transport trait and in-memory [`MockRegProxyTransport`] for CI.
+
+use crate::abi::{
+    REGPROXY_ABI_VERSION, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, REGPROXY_MAX_DMA_BUFFERS,
+    REGPROXY_MAX_DMA_SIZE, RegProxyDeviceInfo,
+};
+use crate::device::{PcieChipset, PcieDeviceInfo};
+use crate::error::{PcieRadioError, Result};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Default simulated PCIe BAR size (64 KiB, matching Realtek `rtw89` BAR2).
+pub const DEFAULT_MOCK_BAR_LENGTH: usize = 64 * 1024;
+
+/// Metadata returned when allocating a contiguous PCIe DMA common buffer via `regproxy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaAllocation {
+    /// Opaque DMA buffer handle returned by `IOCTL_REGPROXY_ALLOC_DMA`.
+    pub handle: u32,
+    /// Allocated byte size.
+    pub size: u32,
+    /// 64-bit device-visible PCIe bus / physical address.
+    pub device_addr: u64,
+    /// Flags passed to allocation.
+    pub flags: u32,
+}
+
+/// Interrupt status returned by [`RegProxyTransport::wait_irq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrqStatus {
+    /// `REGPROXY_IRQ_SIGNALED` (`0`) or `REGPROXY_IRQ_TIMEOUT` (`1`).
+    pub status: u32,
+    /// Snapshot of hardware interrupt status bits.
+    pub isr_value: u32,
+    /// Monotonic microsecond timestamp when the interrupt occurred.
+    pub timestamp_us: u64,
+}
+
+/// Portable abstraction over the UMDF 2 `driver/regproxy` IOCTL interface.
+///
+/// Implemented by [`crate::win_regproxy::WinRegProxyTransport`] on Windows and
+/// [`MockRegProxyTransport`] for hardware-free testing and `--mock` mode.
+pub trait RegProxyTransport: Send + Sync {
+    /// Queries static device identity, BAR mapping length, and DMA limits.
+    fn device_info(&self) -> Result<RegProxyDeviceInfo>;
+
+    /// Reads an 8-bit register from the device's primary mapped PCIe BAR.
+    fn read8(&self, offset: u32) -> Result<u8>;
+
+    /// Reads a 16-bit little-endian register from the device's primary mapped PCIe BAR.
+    fn read16(&self, offset: u32) -> Result<u16>;
+
+    /// Reads a 32-bit little-endian register from the device's primary mapped PCIe BAR.
+    fn read32(&self, offset: u32) -> Result<u32>;
+
+    /// Writes an 8-bit register to the device's primary mapped PCIe BAR.
+    fn write8(&self, offset: u32, value: u8) -> Result<()>;
+
+    /// Writes a 16-bit little-endian register to the device's primary mapped PCIe BAR.
+    fn write16(&self, offset: u32, value: u16) -> Result<()>;
+
+    /// Writes a 32-bit little-endian register to the device's primary mapped PCIe BAR.
+    fn write32(&self, offset: u32, value: u32) -> Result<()>;
+
+    /// Allocates a contiguous DMA common buffer of `size` bytes with `alignment` bytes.
+    fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation>;
+
+    /// Releases a previously allocated DMA common buffer by `handle`.
+    fn free_dma(&self, handle: u32) -> Result<()>;
+
+    /// Copies bytes from a DMA common buffer into `buf` starting at `offset`.
+    fn read_dma(&self, handle: u32, offset: u32, buf: &mut [u8]) -> Result<usize>;
+
+    /// Copies `data` into a DMA common buffer starting at `offset`.
+    fn write_dma(&self, handle: u32, offset: u32, data: &[u8]) -> Result<usize>;
+
+    /// Triggers the hardware DMA kill-switch and releases all active DMA buffers.
+    fn reset_dma(&self) -> Result<()>;
+
+    /// Waits up to `timeout_ms` for an interrupt matching `mask`.
+    fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus>;
+
+    /// Returns the Windows device interface path (or mock identifier) for diagnostics.
+    fn device_path(&self) -> &str;
+}
+
+impl<T: RegProxyTransport + ?Sized> RegProxyTransport for Arc<T> {
+    fn device_info(&self) -> Result<RegProxyDeviceInfo> {
+        (**self).device_info()
+    }
+
+    fn read8(&self, offset: u32) -> Result<u8> {
+        (**self).read8(offset)
+    }
+
+    fn read16(&self, offset: u32) -> Result<u16> {
+        (**self).read16(offset)
+    }
+
+    fn read32(&self, offset: u32) -> Result<u32> {
+        (**self).read32(offset)
+    }
+
+    fn write8(&self, offset: u32, value: u8) -> Result<()> {
+        (**self).write8(offset, value)
+    }
+
+    fn write16(&self, offset: u32, value: u16) -> Result<()> {
+        (**self).write16(offset, value)
+    }
+
+    fn write32(&self, offset: u32, value: u32) -> Result<()> {
+        (**self).write32(offset, value)
+    }
+
+    fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {
+        (**self).alloc_dma(size, alignment, flags)
+    }
+
+    fn free_dma(&self, handle: u32) -> Result<()> {
+        (**self).free_dma(handle)
+    }
+
+    fn read_dma(&self, handle: u32, offset: u32, buf: &mut [u8]) -> Result<usize> {
+        (**self).read_dma(handle, offset, buf)
+    }
+
+    fn write_dma(&self, handle: u32, offset: u32, data: &[u8]) -> Result<usize> {
+        (**self).write_dma(handle, offset, data)
+    }
+
+    fn reset_dma(&self) -> Result<()> {
+        (**self).reset_dma()
+    }
+
+    fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
+        (**self).wait_irq(timeout_ms, mask)
+    }
+
+    fn device_path(&self) -> &str {
+        (**self).device_path()
+    }
+}
+
+impl RegProxyTransport for Box<dyn RegProxyTransport> {
+    fn device_info(&self) -> Result<RegProxyDeviceInfo> {
+        (**self).device_info()
+    }
+
+    fn read8(&self, offset: u32) -> Result<u8> {
+        (**self).read8(offset)
+    }
+
+    fn read16(&self, offset: u32) -> Result<u16> {
+        (**self).read16(offset)
+    }
+
+    fn read32(&self, offset: u32) -> Result<u32> {
+        (**self).read32(offset)
+    }
+
+    fn write8(&self, offset: u32, value: u8) -> Result<()> {
+        (**self).write8(offset, value)
+    }
+
+    fn write16(&self, offset: u32, value: u16) -> Result<()> {
+        (**self).write16(offset, value)
+    }
+
+    fn write32(&self, offset: u32, value: u32) -> Result<()> {
+        (**self).write32(offset, value)
+    }
+
+    fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {
+        (**self).alloc_dma(size, alignment, flags)
+    }
+
+    fn free_dma(&self, handle: u32) -> Result<()> {
+        (**self).free_dma(handle)
+    }
+
+    fn read_dma(&self, handle: u32, offset: u32, buf: &mut [u8]) -> Result<usize> {
+        (**self).read_dma(handle, offset, buf)
+    }
+
+    fn write_dma(&self, handle: u32, offset: u32, data: &[u8]) -> Result<usize> {
+        (**self).write_dma(handle, offset, data)
+    }
+
+    fn reset_dma(&self) -> Result<()> {
+        (**self).reset_dma()
+    }
+
+    fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
+        (**self).wait_irq(timeout_ms, mask)
+    }
+
+    fn device_path(&self) -> &str {
+        (**self).device_path()
+    }
+}
+
+/// Enumerator discovering PCIe devices bound to `driver/regproxy`.
+pub trait RegProxyEnumerator: Send + Sync {
+    /// Lists all present supported PCIe Wi-Fi adapters exposing `GUID_DEVINTERFACE_JUSTDROP_REGPROXY`.
+    fn enumerate(&self) -> Result<Vec<PcieDeviceInfo>>;
+
+    /// Opens a `regproxy` device interface path and validates its ABI version.
+    fn open_path(&self, device_path: &str) -> Result<Box<dyn RegProxyTransport>>;
+}
+
+/// Validates register access alignment and BAR bounds before sending an IOCTL or mock access.
+pub fn validate_bar_access(bar_index: u32, bar_length: u64, offset: u32, width: u32) -> Result<()> {
+    if !matches!(width, 1 | 2 | 4) {
+        return Err(PcieRadioError::InvalidRegisterAccess {
+            bar_index,
+            offset,
+            width,
+            reason: "width must be 1, 2, or 4 bytes".to_string(),
+        });
+    }
+    if !offset.is_multiple_of(width) {
+        return Err(PcieRadioError::InvalidRegisterAccess {
+            bar_index,
+            offset,
+            width,
+            reason: format!("offset 0x{offset:X} is not aligned to {width} bytes"),
+        });
+    }
+    let end = (offset as u64).checked_add(width as u64).ok_or_else(|| {
+        PcieRadioError::InvalidRegisterAccess {
+            bar_index,
+            offset,
+            width,
+            reason: "offset overflow".to_string(),
+        }
+    })?;
+    if end > bar_length {
+        return Err(PcieRadioError::InvalidRegisterAccess {
+            bar_index,
+            offset,
+            width,
+            reason: format!("access [0x{offset:X}..0x{end:X}) exceeds BAR length 0x{bar_length:X}"),
+        });
+    }
+    Ok(())
+}
+
+/// Recorded BAR register write event captured by [`MockRegProxyTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterWriteEvent {
+    /// BAR byte offset.
+    pub offset: u32,
+    /// Write width in bytes (`1`, `2`, or `4`).
+    pub width: u32,
+    /// Value written.
+    pub value: u32,
+}
+
+#[derive(Debug)]
+struct MockDmaBuffer {
+    device_addr: u64,
+    data: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct MockState {
+    bar: Vec<u8>,
+    dma_buffers: BTreeMap<u32, MockDmaBuffer>,
+    next_handle: u32,
+    next_dma_addr: u64,
+    write_log: Vec<RegisterWriteEvent>,
+    pending_isr: u32,
+    irq_timestamp_us: u64,
+    disconnected: bool,
+}
+
+/// In-memory simulated UMDF `regproxy` transport for hardware-free unit/integration tests
+/// and `--mock` daemon mode.
+///
+/// Faithfully simulates:
+/// - Aligned PCIe BAR register space (`read8/16/32`, `write8/16/32`) with strict bounds checks
+/// - Contiguous DMA common-buffer pool (`alloc_dma`, `free_dma`, `read_dma`, `write_dma`, `reset_dma`)
+/// - Simulated 64-bit PCIe bus addresses so tests can follow real TXBD/RXBD descriptor rings
+/// - Interrupt wait signaling (`signal_irq` / `wait_irq`)
+#[derive(Debug)]
+pub struct MockRegProxyTransport {
+    info: RegProxyDeviceInfo,
+    device_path: String,
+    state: Mutex<MockState>,
+    reset_dma_calls: AtomicU64,
+}
+
+impl MockRegProxyTransport {
+    /// Creates a new [`MockRegProxyTransport`] simulating the given [`PcieChipset`].
+    pub fn new_for_chipset(chipset: PcieChipset) -> Self {
+        let (vendor_id, device_id) = chipset.default_pci_id();
+        let info = RegProxyDeviceInfo {
+            abi_version: REGPROXY_ABI_VERSION,
+            vendor_id,
+            device_id,
+            subsystem_vendor_id: vendor_id,
+            subsystem_device_id: device_id,
+            revision_id: 0x01,
+            bar_index: 2,
+            reserved: 0,
+            bar_length: DEFAULT_MOCK_BAR_LENGTH as u64,
+            flags: 0x0000_0001,
+            max_dma_buffers: REGPROXY_MAX_DMA_BUFFERS as u32,
+        };
+        let device_path = format!(
+            r"\\?\pci#ven_{vendor_id:04x}&dev_{device_id:04x}&subsys_{device_id:04x}{vendor_id:04x}&rev_01#mock#{{8b6e4a10-3c7d-4e5f-9a2b-1c0d8e7f6a52}}"
+        );
+        Self::with_device_info(info, device_path)
+    }
+
+    /// Creates a [`MockRegProxyTransport`] with custom [`RegProxyDeviceInfo`] and device path.
+    pub fn with_device_info(info: RegProxyDeviceInfo, device_path: String) -> Self {
+        let bar_len = (info.bar_length as usize).max(4096);
+        Self {
+            info,
+            device_path,
+            state: Mutex::new(MockState {
+                bar: vec![0u8; bar_len],
+                dma_buffers: BTreeMap::new(),
+                next_handle: 1,
+                next_dma_addr: 0x0000_0001_0000_0000,
+                write_log: Vec::new(),
+                pending_isr: 0,
+                irq_timestamp_us: 1_000,
+                disconnected: false,
+            }),
+            reset_dma_calls: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns a [`PcieDeviceInfo`] snapshot for this mock device, if it matches the catalog.
+    pub fn pcie_device_info(&self) -> Option<PcieDeviceInfo> {
+        PcieDeviceInfo::from_regproxy_info(&self.info, self.device_path.clone())
+    }
+
+    /// Returns the number of times [`RegProxyTransport::reset_dma`] has been invoked.
+    pub fn reset_dma_calls(&self) -> u64 {
+        self.reset_dma_calls.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of currently allocated DMA buffers.
+    pub fn active_dma_count(&self) -> usize {
+        self.state.lock().map(|s| s.dma_buffers.len()).unwrap_or(0)
+    }
+
+    /// Returns a copy of all recorded BAR register writes.
+    pub fn register_writes(&self) -> Vec<RegisterWriteEvent> {
+        self.state
+            .lock()
+            .map(|s| s.write_log.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reads a 32-bit BAR register directly for test assertions.
+    pub fn peek_reg32(&self, offset: u32) -> u32 {
+        let guard = self.state.lock().expect("mock lock");
+        let off = offset as usize;
+        if off + 4 > guard.bar.len() {
+            return 0;
+        }
+        u32::from_le_bytes([
+            guard.bar[off],
+            guard.bar[off + 1],
+            guard.bar[off + 2],
+            guard.bar[off + 3],
+        ])
+    }
+
+    /// Writes a 32-bit BAR register directly (simulating hardware state transitions).
+    pub fn poke_reg32(&self, offset: u32, value: u32) {
+        let mut guard = self.state.lock().expect("mock lock");
+        let off = offset as usize;
+        if off + 4 <= guard.bar.len() {
+            guard.bar[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    /// Signals simulated hardware interrupt bits for the next [`Self::wait_irq`] call.
+    pub fn signal_irq(&self, isr_bits: u32, timestamp_us: u64) {
+        let mut guard = self.state.lock().expect("mock lock");
+        guard.pending_isr |= isr_bits;
+        guard.irq_timestamp_us = timestamp_us;
+    }
+
+    /// Simulates PCIe surprise removal / disconnect.
+    pub fn set_disconnected(&self, disconnected: bool) {
+        let mut guard = self.state.lock().expect("mock lock");
+        guard.disconnected = disconnected;
+    }
+
+    /// Copies the contents of a DMA buffer by `handle` for test inspection.
+    pub fn snapshot_dma(&self, handle: u32) -> Option<Vec<u8>> {
+        let guard = self.state.lock().expect("mock lock");
+        guard.dma_buffers.get(&handle).map(|b| b.data.clone())
+    }
+
+    /// Resolves a 64-bit simulated PCIe DMA address back to `(handle, offset_within_buffer)`.
+    pub fn resolve_dma_addr(&self, device_addr: u64) -> Option<(u32, u32)> {
+        let guard = self.state.lock().expect("mock lock");
+        for (&handle, buf) in &guard.dma_buffers {
+            let end = buf.device_addr.saturating_add(buf.data.len() as u64);
+            if device_addr >= buf.device_addr && device_addr < end {
+                return Some((handle, (device_addr - buf.device_addr) as u32));
+            }
+        }
+        None
+    }
+
+    /// Reads `len` bytes from simulated physical DMA memory starting at `device_addr`.
+    pub fn read_dma_phys(&self, device_addr: u64, len: usize) -> Option<Vec<u8>> {
+        let guard = self.state.lock().expect("mock lock");
+        for buf in guard.dma_buffers.values() {
+            let end = buf.device_addr.saturating_add(buf.data.len() as u64);
+            if device_addr >= buf.device_addr && device_addr.saturating_add(len as u64) <= end {
+                let off = (device_addr - buf.device_addr) as usize;
+                return Some(buf.data[off..off + len].to_vec());
+            }
+        }
+        None
+    }
+
+    /// Writes `bytes` into simulated physical DMA memory starting at `device_addr`.
+    pub fn write_dma_phys(&self, device_addr: u64, bytes: &[u8]) -> bool {
+        let mut guard = self.state.lock().expect("mock lock");
+        for buf in guard.dma_buffers.values_mut() {
+            let end = buf.device_addr.saturating_add(buf.data.len() as u64);
+            if device_addr >= buf.device_addr
+                && device_addr.saturating_add(bytes.len() as u64) <= end
+            {
+                let off = (device_addr - buf.device_addr) as usize;
+                buf.data[off..off + bytes.len()].copy_from_slice(bytes);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn lock_connected(&self) -> Result<std::sync::MutexGuard<'_, MockState>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PcieRadioError::Transport("mock regproxy lock poisoned".to_string()))?;
+        if guard.disconnected {
+            return Err(PcieRadioError::Disconnected(
+                "mock PCIe device removed".to_string(),
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+impl RegProxyTransport for MockRegProxyTransport {
+    fn device_info(&self) -> Result<RegProxyDeviceInfo> {
+        let _guard = self.lock_connected()?;
+        Ok(self.info)
+    }
+
+    fn read8(&self, offset: u32) -> Result<u8> {
+        validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 1)?;
+        let guard = self.lock_connected()?;
+        Ok(guard.bar[offset as usize])
+    }
+
+    fn read16(&self, offset: u32) -> Result<u16> {
+        validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 2)?;
+        let guard = self.lock_connected()?;
+        let off = offset as usize;
+        Ok(u16::from_le_bytes([guard.bar[off], guard.bar[off + 1]]))
+    }
+
+    fn read32(&self, offset: u32) -> Result<u32> {
+        validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 4)?;
+        let guard = self.lock_connected()?;
+        let off = offset as usize;
+        Ok(u32::from_le_bytes([
+            guard.bar[off],
+            guard.bar[off + 1],
+            guard.bar[off + 2],
+            guard.bar[off + 3],
+        ]))
+    }
+
+    fn write8(&self, offset: u32, value: u8) -> Result<()> {
+        validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 1)?;
+        let mut guard = self.lock_connected()?;
+        guard.bar[offset as usize] = value;
+        guard.write_log.push(RegisterWriteEvent {
+            offset,
+            width: 1,
+            value: value as u32,
+        });
+        Ok(())
+    }
+
+    fn write16(&self, offset: u32, value: u16) -> Result<()> {
+        validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 2)?;
+        let mut guard = self.lock_connected()?;
+        let off = offset as usize;
+        guard.bar[off..off + 2].copy_from_slice(&value.to_le_bytes());
+        guard.write_log.push(RegisterWriteEvent {
+            offset,
+            width: 2,
+            value: value as u32,
+        });
+        Ok(())
+    }
+
+    fn write32(&self, offset: u32, value: u32) -> Result<()> {
+        validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 4)?;
+        let mut guard = self.lock_connected()?;
+        let off = offset as usize;
+        guard.bar[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        guard.write_log.push(RegisterWriteEvent {
+            offset,
+            width: 4,
+            value,
+        });
+        Ok(())
+    }
+
+    fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {
+        let size_usize = size as usize;
+        if size == 0 || size_usize > REGPROXY_MAX_DMA_SIZE {
+            return Err(PcieRadioError::Dma(format!(
+                "invalid DMA allocation size {size} (must be 1..={REGPROXY_MAX_DMA_SIZE})"
+            )));
+        }
+        let align = alignment.max(1);
+        if !align.is_power_of_two() || align > 64 * 1024 {
+            return Err(PcieRadioError::Dma(format!(
+                "invalid DMA alignment {alignment} (must be power of two <= 65536)"
+            )));
+        }
+
+        let mut guard = self.lock_connected()?;
+        if guard.dma_buffers.len() >= self.info.max_dma_buffers as usize {
+            return Err(PcieRadioError::Dma(format!(
+                "DMA buffer pool exhausted (max {})",
+                self.info.max_dma_buffers
+            )));
+        }
+
+        let align_u64 = align as u64;
+        let aligned_addr = (guard.next_dma_addr + align_u64 - 1) & !(align_u64 - 1);
+        let next_addr = aligned_addr
+            .saturating_add(size as u64)
+            .saturating_add(4096);
+        guard.next_dma_addr = (next_addr + 4095) & !4095;
+
+        let handle = guard.next_handle;
+        guard.next_handle = guard.next_handle.wrapping_add(1).max(1);
+
+        guard.dma_buffers.insert(
+            handle,
+            MockDmaBuffer {
+                device_addr: aligned_addr,
+                data: vec![0u8; size_usize],
+            },
+        );
+
+        Ok(DmaAllocation {
+            handle,
+            size,
+            device_addr: aligned_addr,
+            flags,
+        })
+    }
+
+    fn free_dma(&self, handle: u32) -> Result<()> {
+        let mut guard = self.lock_connected()?;
+        if guard.dma_buffers.remove(&handle).is_none() {
+            return Err(PcieRadioError::Dma(format!(
+                "unknown DMA buffer handle {handle}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_dma(&self, handle: u32, offset: u32, buf: &mut [u8]) -> Result<usize> {
+        let guard = self.lock_connected()?;
+        let entry = guard
+            .dma_buffers
+            .get(&handle)
+            .ok_or_else(|| PcieRadioError::Dma(format!("unknown DMA buffer handle {handle}")))?;
+        let off = offset as usize;
+        let end = off
+            .checked_add(buf.len())
+            .ok_or_else(|| PcieRadioError::Dma("DMA read offset overflow".to_string()))?;
+        if end > entry.data.len() {
+            return Err(PcieRadioError::Dma(format!(
+                "DMA read [{off}..{end}) exceeds buffer length {}",
+                entry.data.len()
+            )));
+        }
+        buf.copy_from_slice(&entry.data[off..end]);
+        Ok(buf.len())
+    }
+
+    fn write_dma(&self, handle: u32, offset: u32, data: &[u8]) -> Result<usize> {
+        let mut guard = self.lock_connected()?;
+        let entry = guard
+            .dma_buffers
+            .get_mut(&handle)
+            .ok_or_else(|| PcieRadioError::Dma(format!("unknown DMA buffer handle {handle}")))?;
+        let off = offset as usize;
+        let end = off
+            .checked_add(data.len())
+            .ok_or_else(|| PcieRadioError::Dma("DMA write offset overflow".to_string()))?;
+        if end > entry.data.len() {
+            return Err(PcieRadioError::Dma(format!(
+                "DMA write [{off}..{end}) exceeds buffer length {}",
+                entry.data.len()
+            )));
+        }
+        entry.data[off..end].copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn reset_dma(&self) -> Result<()> {
+        self.reset_dma_calls.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.lock_connected()?;
+        guard.dma_buffers.clear();
+        guard.pending_isr = 0;
+        Ok(())
+    }
+
+    fn wait_irq(&self, _timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
+        let mut guard = self.lock_connected()?;
+        let matched = guard.pending_isr & mask;
+        if matched != 0 {
+            guard.pending_isr &= !matched;
+            Ok(IrqStatus {
+                status: REGPROXY_IRQ_SIGNALED,
+                isr_value: matched,
+                timestamp_us: guard.irq_timestamp_us,
+            })
+        } else {
+            Ok(IrqStatus {
+                status: REGPROXY_IRQ_TIMEOUT,
+                isr_value: 0,
+                timestamp_us: guard.irq_timestamp_us,
+            })
+        }
+    }
+
+    fn device_path(&self) -> &str {
+        &self.device_path
+    }
+}
