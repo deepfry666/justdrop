@@ -28,10 +28,10 @@ pub mod ring;
 pub use backend::{dispatch_control_request, IpcRadioClient, IpcRadioServer, RadioBackend};
 pub use control::{
     control_pipe_path, decode_control_packet, encode_control_packet, read_framed_packet,
-    shm_rx_event_name, shm_rx_name, shm_tx_event_name, shm_tx_name, validate_radio_id,
-    validate_unicast_mac, write_framed_packet, BackendKind, Band, BlockAckConfig,
-    BlockAckDirection, ChannelBandwidth, ControlClient, ControlEvent, ControlPacket,
-    ControlRequest, ControlResponse, ControlServer, ControlWireMessage, ErrorCode,
+    shm_event_name_for, shm_rx_event_name, shm_rx_name, shm_tx_event_name, shm_tx_name,
+    validate_radio_id, validate_unicast_mac, write_framed_packet, BackendKind, Band,
+    BlockAckConfig, BlockAckDirection, ChannelBandwidth, ControlClient, ControlEvent,
+    ControlPacket, ControlRequest, ControlResponse, ControlServer, ControlWireMessage, ErrorCode,
     FramedControlStream, InMemoryControlChannel, InMemoryControlClient, InMemoryControlServer,
     RadioCapabilities, RadioState, RadioStats, RingDirection, CONTROL_FRAME_HEADER_SIZE,
     CONTROL_FRAME_MAGIC, MAX_CONTROL_MESSAGE_BYTES, PROTOCOL_VERSION,
@@ -47,6 +47,6 @@ pub use mock::{
 };
 pub use ring::{
     create_default_duplex_rings, create_duplex_rings, DuplexRingEndpoint, RingConsumer,
-    RingProducer, RingStats, ShmRegion, DEFAULT_RING_CAPACITY, MIN_RING_CAPACITY, RING_HEADER_SIZE,
-    RING_SHM_MAGIC, RING_SHM_VERSION,
+    RingProducer, RingStats, ShmRegion, DEFAULT_RING_CAPACITY, MAX_RING_CAPACITY,
+    MIN_RING_CAPACITY, RING_HEADER_SIZE, RING_SHM_MAGIC, RING_SHM_VERSION,
 };

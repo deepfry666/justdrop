@@ -1,12 +1,13 @@
 use justdrop_radio_proto::{
     control_pipe_path, create_default_duplex_rings, decode_control_packet, encode_control_packet,
-    read_framed_packet, shm_rx_event_name, shm_rx_name, shm_tx_event_name, shm_tx_name,
-    validate_radio_id, write_framed_packet, BackendKind, Band, BlockAckConfig, BlockAckDirection,
-    ChannelBandwidth, ControlClient, ControlEvent, ControlPacket, ControlRequest, ControlResponse,
-    ControlServer, ErrorCode, FrameFlags, FrameMeta, FramedControlStream, InMemoryControlChannel,
-    IpcRadioClient, IpcRadioServer, MockAirConfig, MockAirMedium, RadioBackend, RadioCapabilities,
-    RadioError, RadioState, RadioStats, RingDirection, CONTROL_FRAME_HEADER_SIZE,
-    DEFAULT_RING_CAPACITY, MAX_CONTROL_MESSAGE_BYTES, PROTOCOL_VERSION,
+    read_framed_packet, shm_event_name_for, shm_rx_event_name, shm_rx_name, shm_tx_event_name,
+    shm_tx_name, validate_radio_id, write_framed_packet, BackendKind, Band, BlockAckConfig,
+    BlockAckDirection, ChannelBandwidth, ControlClient, ControlEvent, ControlPacket,
+    ControlRequest, ControlResponse, ControlServer, ErrorCode, FrameFlags, FrameMeta,
+    FramedControlStream, InMemoryControlChannel, IpcRadioClient, IpcRadioServer, MockAirConfig,
+    MockAirMedium, RadioBackend, RadioCapabilities, RadioError, RadioState, RadioStats,
+    RingDirection, CONTROL_FRAME_HEADER_SIZE, DEFAULT_RING_CAPACITY, MAX_CONTROL_MESSAGE_BYTES,
+    PROTOCOL_VERSION,
 };
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,21 +21,26 @@ fn pipe_and_shm_path_helpers_and_validation() {
         control_pipe_path("usb-0").unwrap(),
         r"\\.\pipe\JustDrop.Radio.usb-0.v1"
     );
-    assert_eq!(
-        shm_tx_name("usb-0").unwrap(),
-        r"Local\JustDrop.Radio.usb-0.Tx.v1"
-    );
-    assert_eq!(
-        shm_rx_name("usb-0").unwrap(),
-        r"Local\JustDrop.Radio.usb-0.Rx.v1"
-    );
+    let tx_shm = shm_tx_name("usb-0").unwrap();
+    let rx_shm = shm_rx_name("usb-0").unwrap();
+    assert_eq!(tx_shm, r"Local\JustDrop.Radio.usb-0.Tx.v1");
+    assert_eq!(rx_shm, r"Local\JustDrop.Radio.usb-0.Rx.v1");
     assert_eq!(
         shm_tx_event_name("usb-0").unwrap(),
-        r"Local\JustDrop.Radio.usb-0.TxReady.v1"
+        r"Local\JustDrop.Radio.usb-0.Tx.v1.Event"
     );
     assert_eq!(
         shm_rx_event_name("usb-0").unwrap(),
-        r"Local\JustDrop.Radio.usb-0.RxReady.v1"
+        r"Local\JustDrop.Radio.usb-0.Rx.v1.Event"
+    );
+    // Verify agreement between control path helpers and ShmRegion default event naming.
+    assert_eq!(
+        shm_tx_event_name("usb-0").unwrap(),
+        shm_event_name_for(&tx_shm)
+    );
+    assert_eq!(
+        shm_rx_event_name("usb-0").unwrap(),
+        shm_event_name_for(&rx_shm)
     );
 
     // Reject path traversal, separators, empty, oversized, and non-ASCII IDs.

@@ -83,20 +83,21 @@ pub fn shm_rx_name(radio_id: &str) -> Result<String> {
     ))
 }
 
-/// Formats the canonical Windows Event name signaling new TX ring frames.
-pub fn shm_tx_event_name(radio_id: &str) -> Result<String> {
-    validate_radio_id(radio_id)?;
-    Ok(format!(
-        r"Local\JustDrop.Radio.{radio_id}.TxReady.v{PROTOCOL_VERSION}"
-    ))
+/// Derives the default paired Win32 Event object name for a shared-memory ring name (`"<shm>.Event"`).
+pub fn shm_event_name_for(shm_name: &str) -> String {
+    format!("{shm_name}.Event")
 }
 
-/// Formats the canonical Windows Event name signaling new RX ring frames.
+/// Formats the canonical Windows Event name signaling new TX ring frames
+/// (guaranteed to match [`shm_event_name_for`] applied to [`shm_tx_name`]).
+pub fn shm_tx_event_name(radio_id: &str) -> Result<String> {
+    Ok(shm_event_name_for(&shm_tx_name(radio_id)?))
+}
+
+/// Formats the canonical Windows Event name signaling new RX ring frames
+/// (guaranteed to match [`shm_event_name_for`] applied to [`shm_rx_name`]).
 pub fn shm_rx_event_name(radio_id: &str) -> Result<String> {
-    validate_radio_id(radio_id)?;
-    Ok(format!(
-        r"Local\JustDrop.Radio.{radio_id}.RxReady.v{PROTOCOL_VERSION}"
-    ))
+    Ok(shm_event_name_for(&shm_rx_name(radio_id)?))
 }
 
 /// Underlying transport/hardware class of a radio backend.

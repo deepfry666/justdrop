@@ -4,6 +4,7 @@
 //! data plane between `justdrop-service` and isolated radio backend processes (`justdrop-radio-usb`,
 //! future PCIe plugins), while running identically on heap memory on macOS/Linux for hardware-free CI.
 
+use crate::control::shm_event_name_for;
 use crate::error::{RadioError, Result};
 use crate::frame::{FrameMeta, RadioFrame, FRAME_HEADER_SIZE, MAX_FRAME_PAYLOAD_LEN};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -17,6 +18,9 @@ pub const DEFAULT_RING_CAPACITY: usize = 4 * 1024 * 1024;
 
 /// Minimum allowed ring buffer data capacity (must be a power of two).
 pub const MIN_RING_CAPACITY: usize = 1024;
+
+/// Maximum allowed ring buffer data capacity (64 MiB safety ceiling against corrupt SHM headers).
+pub const MAX_RING_CAPACITY: usize = 64 * 1024 * 1024;
 
 /// Magic signature in the shared-memory ring control block (`"JDRB"` in ASCII).
 pub const RING_SHM_MAGIC: u32 = 0x4A44_5242;
@@ -379,9 +383,9 @@ impl ShmInner {
 }
 
 fn validate_capacity(capacity: usize) -> Result<()> {
-    if capacity < MIN_RING_CAPACITY || !capacity.is_power_of_two() {
+    if !(MIN_RING_CAPACITY..=MAX_RING_CAPACITY).contains(&capacity) || !capacity.is_power_of_two() {
         return Err(RadioError::InvalidRingLayout(format!(
-            "ring capacity must be a power of two >= {MIN_RING_CAPACITY}, got {capacity}"
+            "ring capacity must be a power of two in {MIN_RING_CAPACITY}..={MAX_RING_CAPACITY}, got {capacity}"
         )));
     }
     Ok(())
@@ -416,6 +420,13 @@ unsafe fn validate_existing_header(base: *const u8) -> Result<usize> {
         return Err(RadioError::InvalidRingLayout(format!(
             "unsupported ring layout version: expected {RING_SHM_VERSION}, got {}",
             hdr.meta.version
+        )));
+    }
+    if hdr.meta.capacity < MIN_RING_CAPACITY as u64 || hdr.meta.capacity > MAX_RING_CAPACITY as u64
+    {
+        return Err(RadioError::InvalidRingLayout(format!(
+            "ring capacity {} out of allowed bounds {MIN_RING_CAPACITY}..={MAX_RING_CAPACITY}",
+            hdr.meta.capacity
         )));
     }
     let capacity = hdr.meta.capacity as usize;
@@ -480,12 +491,19 @@ impl ShmRegion {
         })
     }
 
-    /// Creates a named shared-memory ring region.
-    ///
-    /// On Windows, creates a Win32 `CreateFileMappingW` + `CreateEventW("<name>.Event")`.
-    /// On non-Windows platforms, registers an aligned heap region in the in-process registry.
+    /// Creates a named shared-memory ring region using the default paired event name
+    /// (`"<name>.Event"`, matching [`crate::control::shm_event_name_for`]).
     #[cfg(not(windows))]
     pub fn create_named(name: &str, capacity: usize) -> Result<Self> {
+        Self::create_named_with_event(name, &shm_event_name_for(name), capacity)
+    }
+
+    /// Creates a named shared-memory ring region with an explicit event name.
+    ///
+    /// On non-Windows platforms, registers an aligned heap region in the in-process registry
+    /// and rejects duplicate live registrations to prevent silently overwriting an active ring.
+    #[cfg(not(windows))]
+    pub fn create_named_with_event(name: &str, _event_name: &str, capacity: usize) -> Result<Self> {
         if name.is_empty() {
             return Err(RadioError::InvalidRadioId(
                 "shared memory name cannot be empty".to_string(),
@@ -495,6 +513,19 @@ impl ShmRegion {
         let total = RING_HEADER_SIZE
             .checked_add(capacity)
             .ok_or_else(|| RadioError::InvalidRingLayout("ring size overflow".to_string()))?;
+
+        let mut reg = named_shm_registry()
+            .lock()
+            .map_err(|_| RadioError::InvalidRingLayout("registry lock poisoned".to_string()))?;
+        if let Some(existing) = reg.get(name) {
+            if existing.strong_count() > 0 {
+                return Err(RadioError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("SHM region '{name}' already exists"),
+                )));
+            }
+        }
+
         let layout = Layout::from_size_align(total, 64)
             .map_err(|e| RadioError::InvalidRingLayout(e.to_string()))?;
 
@@ -515,9 +546,6 @@ impl ShmRegion {
             registered_name: Some(name.to_string()),
         });
 
-        let mut reg = named_shm_registry()
-            .lock()
-            .map_err(|_| RadioError::InvalidRingLayout("registry lock poisoned".to_string()))?;
         reg.insert(name.to_string(), Arc::downgrade(&inner));
 
         Ok(Self { inner })
@@ -526,6 +554,12 @@ impl ShmRegion {
     /// Opens an existing named shared-memory ring region created by another endpoint.
     #[cfg(not(windows))]
     pub fn open_named(name: &str) -> Result<Self> {
+        Self::open_named_with_event(name, &shm_event_name_for(name))
+    }
+
+    /// Opens an existing named shared-memory ring region with an explicit event name.
+    #[cfg(not(windows))]
+    pub fn open_named_with_event(name: &str, _event_name: &str) -> Result<Self> {
         let reg = named_shm_registry()
             .lock()
             .map_err(|_| RadioError::InvalidRingLayout("registry lock poisoned".to_string()))?;
@@ -542,19 +576,31 @@ impl ShmRegion {
         Ok(Self { inner })
     }
 
-    /// Creates a named shared-memory ring region backed by Win32 FileMapping + Event.
+    /// Creates a named shared-memory ring region backed by Win32 FileMapping + Event,
+    /// using the default paired event name (`"<name>.Event"`, matching [`crate::control::shm_event_name_for`]).
     #[cfg(windows)]
     pub fn create_named(name: &str, capacity: usize) -> Result<Self> {
+        Self::create_named_with_event(name, &shm_event_name_for(name), capacity)
+    }
+
+    /// Creates a named shared-memory ring region backed by Win32 FileMapping + explicit named Event.
+    ///
+    /// Fails with `AlreadyExists` if a FileMapping with `name` already exists so an active ring
+    /// header cannot be silently overwritten.
+    #[cfg(windows)]
+    pub fn create_named_with_event(name: &str, event_name: &str, capacity: usize) -> Result<Self> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE,
+        };
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
         };
 
-        if name.is_empty() {
+        if name.is_empty() || event_name.is_empty() {
             return Err(RadioError::InvalidRadioId(
-                "shared memory name cannot be empty".to_string(),
+                "shared memory and event names cannot be empty".to_string(),
             ));
         }
         validate_capacity(capacity)?;
@@ -584,6 +630,18 @@ impl ShmRegion {
             return Err(RadioError::Io(std::io::Error::last_os_error()));
         }
 
+        // Reject creating over an already-live mapping so an active ring header is never wiped.
+        // SAFETY: Reading thread-local Win32 error immediately after CreateFileMappingW.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return Err(RadioError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Win32 FileMapping '{name}' already exists"),
+            )));
+        }
+
         // SAFETY: Mapping the entire `total`-byte region for read/write access.
         let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total) };
         let Some(ptr) = NonNull::new(view.Value as *mut u8) else {
@@ -600,8 +658,7 @@ impl ShmRegion {
         }
 
         let backing = ShmBacking::WindowsFileMapping { mapping, view, ptr };
-        let event_name = format!("{name}.Event");
-        let sig = signal::RingSignal::create_named(&event_name)?;
+        let sig = signal::RingSignal::create_named(event_name)?;
 
         Ok(Self {
             inner: Arc::new(ShmInner {
@@ -613,9 +670,15 @@ impl ShmRegion {
         })
     }
 
-    /// Opens an existing named Win32 FileMapping + Event created by the peer process.
+    /// Opens an existing named Win32 FileMapping + default paired Event (`"<name>.Event"`).
     #[cfg(windows)]
     pub fn open_named(name: &str) -> Result<Self> {
+        Self::open_named_with_event(name, &shm_event_name_for(name))
+    }
+
+    /// Opens an existing named Win32 FileMapping + explicit named Event created by the peer process.
+    #[cfg(windows)]
+    pub fn open_named_with_event(name: &str, event_name: &str) -> Result<Self> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -623,9 +686,9 @@ impl ShmRegion {
             MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
         };
 
-        if name.is_empty() {
+        if name.is_empty() || event_name.is_empty() {
             return Err(RadioError::InvalidRadioId(
-                "shared memory name cannot be empty".to_string(),
+                "shared memory and event names cannot be empty".to_string(),
             ));
         }
         let wide: Vec<u16> = OsStr::new(name)
@@ -665,7 +728,17 @@ impl ShmRegion {
             }
         };
 
-        let total = RING_HEADER_SIZE + capacity;
+        let total = match RING_HEADER_SIZE.checked_add(capacity) {
+            Some(t) => t,
+            None => {
+                unsafe {
+                    let _ = CloseHandle(mapping);
+                }
+                return Err(RadioError::InvalidRingLayout(
+                    "ring size overflow".to_string(),
+                ));
+            }
+        };
         // SAFETY: Mapping the full validated header + circular data region.
         let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total) };
         let Some(ptr) = NonNull::new(view.Value as *mut u8) else {
@@ -677,8 +750,7 @@ impl ShmRegion {
         };
 
         let backing = ShmBacking::WindowsFileMapping { mapping, view, ptr };
-        let event_name = format!("{name}.Event");
-        let sig = signal::RingSignal::open_named(&event_name)?;
+        let sig = signal::RingSignal::open_named(event_name)?;
 
         Ok(Self {
             inner: Arc::new(ShmInner {
@@ -765,8 +837,14 @@ impl RingProducer {
         let header = self.inner.header();
         let write_pos = header.producer.write_pos.load(Ordering::Relaxed);
         let read_pos = header.consumer.read_pos.load(Ordering::Acquire);
-        let used = write_pos.wrapping_sub(read_pos) as usize;
-        let free = capacity.saturating_sub(used);
+        let used_u64 = write_pos.wrapping_sub(read_pos);
+        if used_u64 > capacity as u64 {
+            return Err(RadioError::InvalidRingLayout(format!(
+                "corrupted peer read_pos: used bytes ({used_u64}) exceeds capacity ({capacity})"
+            )));
+        }
+        let used = used_u64 as usize;
+        let free = capacity - used;
 
         if free < record_len {
             header.producer.drop_count.fetch_add(1, Ordering::Relaxed);
@@ -867,14 +945,29 @@ impl RingConsumer {
         F: FnOnce(FrameMeta, &[u8], &[u8]) -> R,
     {
         let header = self.inner.header();
+        let capacity = self.inner.capacity;
         let read_pos = header.consumer.read_pos.load(Ordering::Relaxed);
         let write_pos = header.producer.write_pos.load(Ordering::Acquire);
-        let available = write_pos.wrapping_sub(read_pos) as usize;
+        let available_u64 = write_pos.wrapping_sub(read_pos);
 
-        if available == 0 {
+        if available_u64 == 0 {
             return Ok(None);
         }
 
+        // Guard against a corrupted or malicious cross-process producer advancing `write_pos`
+        // past `read_pos + capacity`, which would otherwise permit out-of-bounds slice reads.
+        if available_u64 > capacity as u64 {
+            header
+                .consumer
+                .corrupt_count
+                .fetch_add(1, Ordering::Relaxed);
+            header.consumer.read_pos.store(write_pos, Ordering::Release);
+            return Err(RadioError::InvalidHeader(format!(
+                "corrupted ring indices: available bytes ({available_u64}) exceeds capacity ({capacity})"
+            )));
+        }
+
+        let available = available_u64 as usize;
         if available < FRAME_HEADER_SIZE {
             header
                 .consumer
@@ -886,13 +979,12 @@ impl RingConsumer {
             )));
         }
 
-        let capacity = self.inner.capacity;
         let mask = self.inner.mask;
         let data_base = self.inner.data_ptr();
 
         let mut raw_header = [0u8; FRAME_HEADER_SIZE];
-        // SAFETY: `available >= FRAME_HEADER_SIZE` bytes were published with Release before
-        // `write_pos`, synchronized via our Acquire load above.
+        // SAFETY: `available >= FRAME_HEADER_SIZE` and `available <= capacity`, published with
+        // Release before `write_pos`, synchronized via our Acquire load above.
         unsafe {
             read_circular(data_base, capacity, mask, read_pos, &mut raw_header);
         }
@@ -911,14 +1003,18 @@ impl RingConsumer {
 
         let payload_len = meta.payload_len as usize;
         let record_len = align_up_8(FRAME_HEADER_SIZE + payload_len);
-        if record_len > available || payload_len > MAX_FRAME_PAYLOAD_LEN {
+        if record_len > available
+            || record_len > capacity
+            || payload_len > MAX_FRAME_PAYLOAD_LEN
+            || payload_len > capacity.saturating_sub(FRAME_HEADER_SIZE)
+        {
             header
                 .consumer
                 .corrupt_count
                 .fetch_add(1, Ordering::Relaxed);
             header.consumer.read_pos.store(write_pos, Ordering::Release);
             return Err(RadioError::InvalidHeader(format!(
-                "corrupted ring record length {record_len} exceeds available {available}"
+                "corrupted ring record length {record_len} (payload {payload_len}) exceeds available {available} / capacity {capacity}"
             )));
         }
 
@@ -926,6 +1022,7 @@ impl RingConsumer {
         let payload_offset = (payload_start & mask) as usize;
         let first_len = payload_len.min(capacity - payload_offset);
         let second_len = payload_len - first_len;
+        debug_assert!(second_len <= payload_offset && second_len <= capacity);
 
         // SAFETY: Both slices lie strictly within `[read_pos .. read_pos + record_len)`,
         // which the producer cannot overwrite until we publish the updated `read_pos` with Release.
@@ -1091,5 +1188,129 @@ unsafe fn read_circular(base: *const u8, capacity: usize, mask: u64, pos: u64, d
     let second = dst.len() - first;
     if second > 0 {
         ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), second);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::ChannelBandwidth;
+
+    #[test]
+    fn corrupted_write_pos_past_capacity_is_rejected_without_oob() {
+        let (mut prod, mut cons) = ShmRegion::create_in_memory(1024).unwrap().split();
+
+        // Simulate a buggy/malicious peer process advancing write_pos beyond read_pos + capacity.
+        cons.inner
+            .header()
+            .producer
+            .write_pos
+            .store(1024 + 512, Ordering::Release);
+
+        let err = cons.try_pop().unwrap_err();
+        assert!(matches!(err, RadioError::InvalidHeader(_)));
+        assert_eq!(cons.stats().corrupt_count, 1);
+        assert_eq!(cons.stats().used_bytes, 0);
+
+        // Ring recovers cleanly after resync and delivers subsequent valid frames.
+        let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+        prod.try_push(&meta, b"recovered-after-bad-write-pos")
+            .unwrap();
+        let rx = cons.try_pop().unwrap().unwrap();
+        assert_eq!(rx.payload, b"recovered-after-bad-write-pos");
+    }
+
+    #[test]
+    fn forged_payload_len_exceeding_ring_capacity_cannot_trigger_oob_slice() {
+        let (mut prod, mut cons) = ShmRegion::create_in_memory(1024).unwrap().split();
+
+        // Forge a header inside the 1024-byte ring claiming payload_len = 4096 (<= MAX_FRAME_PAYLOAD_LEN,
+        // but > ring capacity 1024!) and also advance write_pos by 512 bytes (or 8192 bytes).
+        let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+        let prefix = meta.encode_prefix(4096);
+        let mut forged_header = [0u8; FRAME_HEADER_SIZE];
+        forged_header[0..28].copy_from_slice(&prefix);
+
+        // Case 1: write_pos = 512 (within capacity), forged payload_len = 4096 (> available and > capacity).
+        unsafe {
+            write_circular(cons.inner.data_ptr(), 1024, 1023, 0, &forged_header);
+        }
+        cons.inner
+            .header()
+            .producer
+            .write_pos
+            .store(512, Ordering::Release);
+
+        assert!(matches!(cons.try_pop(), Err(RadioError::InvalidHeader(_))));
+        assert_eq!(cons.stats().corrupt_count, 1);
+
+        // Case 2: Both write_pos AND forged payload_len exceed capacity (the exact OOB attack vector).
+        let base_pos = cons
+            .inner
+            .header()
+            .consumer
+            .read_pos
+            .load(Ordering::Acquire);
+        unsafe {
+            write_circular(cons.inner.data_ptr(), 1024, 1023, base_pos, &forged_header);
+        }
+        cons.inner
+            .header()
+            .producer
+            .write_pos
+            .store(base_pos + 4096 + 32, Ordering::Release);
+
+        assert!(matches!(cons.try_pop(), Err(RadioError::InvalidHeader(_))));
+        assert_eq!(cons.stats().corrupt_count, 2);
+
+        // Still recovers cleanly for valid frames afterward.
+        prod.try_push(&meta, b"post-forgery-ok").unwrap();
+        let rx = cons.try_pop().unwrap().unwrap();
+        assert_eq!(rx.payload, b"post-forgery-ok");
+    }
+
+    #[test]
+    fn corrupted_crc_payload_is_rejected_and_next_frame_succeeds() {
+        let (mut prod, mut cons) = ShmRegion::create_in_memory(1024).unwrap().split();
+        let meta = FrameMeta::new(44, ChannelBandwidth::Mhz80);
+        prod.try_push(&meta, b"first-frame-corrupted").unwrap();
+        prod.try_push(&meta, b"second-frame-intact").unwrap();
+
+        // Flip a byte inside the first frame's payload.
+        unsafe {
+            let byte_ptr = cons.inner.data_ptr().add(FRAME_HEADER_SIZE);
+            *byte_ptr ^= 0xFF;
+        }
+
+        assert!(matches!(
+            cons.try_pop(),
+            Err(RadioError::CrcMismatch { .. })
+        ));
+        assert_eq!(cons.stats().corrupt_count, 1);
+
+        let rx = cons.try_pop().unwrap().unwrap();
+        assert_eq!(rx.payload, b"second-frame-intact");
+    }
+
+    #[test]
+    fn rejects_corrupted_read_pos_in_producer_and_excessive_capacity() {
+        assert!(matches!(
+            ShmRegion::create_in_memory(MAX_RING_CAPACITY * 2),
+            Err(RadioError::InvalidRingLayout(_))
+        ));
+
+        let (mut prod, cons) = ShmRegion::create_in_memory(1024).unwrap().split();
+        // Simulate a corrupted peer setting read_pos behind write_pos by > capacity.
+        cons.inner
+            .header()
+            .consumer
+            .read_pos
+            .store(u64::MAX - 2048, Ordering::Release);
+
+        let meta = FrameMeta::new(6, ChannelBandwidth::Mhz20);
+        assert!(matches!(
+            prod.try_push(&meta, b"test"),
+            Err(RadioError::InvalidRingLayout(_))
+        ));
     }
 }

@@ -169,6 +169,13 @@ fn rejects_oversized_frame_for_ring_and_protocol() {
 fn named_shm_region_create_and_open_roundtrip() {
     let name = format!("justdrop-test-ring-{}", std::process::id());
     let creator = ShmRegion::create_named(&name, 4096).unwrap();
+
+    // Creating a duplicate live mapping with the same name must fail instead of wiping the header.
+    assert!(matches!(
+        ShmRegion::create_named(&name, 4096),
+        Err(RadioError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+
     let opener = ShmRegion::open_named(&name).unwrap();
 
     let mut prod = creator.into_producer();
