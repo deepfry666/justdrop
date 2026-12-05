@@ -501,6 +501,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                     break;
 
                 case TransferIncomingEvent incoming:
+                    if (ActiveTransfer is not null && ActiveTransfer.TransferId == incoming.TransferId)
+                        break;
                     var transfer = new ActiveTransferState
                     {
                         TransferId = incoming.TransferId,
@@ -773,30 +775,42 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             {
                 if (!cursorInitialized)
                 {
-                    // Issue #5: On initial connect or reconnect, hydrate active pending offers via
-                    // ListPendingTransfers, then snapshot `latest_seq` & `instance_id` via a
-                    // zero-timeout WaitEvents(0, 0) WITHOUT replaying stale historical events
-                    // (prevents duplicate history items & unwanted Explorer launches on App startup).
-                    var pendingRes = await _eventRpc.ListPendingTransfersAsync(ct).ConfigureAwait(false);
-                    if (pendingRes.Success && pendingRes.Value is not null)
-                    {
-                        foreach (var offer in pendingRes.Value)
-                        {
-                            ApplyServiceEvent(new TransferIncomingEvent
-                            {
-                                TransferId = offer.TransferId,
-                                SenderName = offer.SenderName,
-                                SenderModel = offer.SenderModel ?? "Apple Device",
-                                Files = offer.FileNames,
-                            });
-                        }
-                    }
-
+                    // Issue #5: Snapshot `instance_id` & `latest_seq` FIRST, THEN hydrate active
+                    // pending offers via ListPendingTransfers so no incoming offer can slip between
+                    // the two calls. Preserve `lastSeq` across brief disconnects when the service
+                    // instance_id has NOT changed so in-flight TransferProgress/Completed/Failed
+                    // events emitted during the disconnect are NEVER dropped!
                     var initEv = await _eventRpc.WaitEventsAsync(0, 0, ct).ConfigureAwait(false);
                     if (initEv.Success && initEv.Value is not null)
                     {
-                        lastSeq = initEv.Value.LatestSeq;
-                        serviceInstanceId = initEv.Value.InstanceId;
+                        var sameInstance =
+                            !string.IsNullOrEmpty(serviceInstanceId)
+                            && !string.IsNullOrEmpty(initEv.Value.InstanceId)
+                            && string.Equals(serviceInstanceId, initEv.Value.InstanceId, StringComparison.Ordinal)
+                            && initEv.Value.LatestSeq >= lastSeq;
+
+                        if (!sameInstance)
+                        {
+                            // First launch OR service restarted: jump to current head without replaying stale history.
+                            serviceInstanceId = initEv.Value.InstanceId;
+                            lastSeq = initEv.Value.LatestSeq;
+                        }
+
+                        var pendingRes = await _eventRpc.ListPendingTransfersAsync(ct).ConfigureAwait(false);
+                        if (pendingRes.Success && pendingRes.Value is not null)
+                        {
+                            foreach (var offer in pendingRes.Value)
+                            {
+                                ApplyServiceEvent(new TransferIncomingEvent
+                                {
+                                    TransferId = offer.TransferId,
+                                    SenderName = offer.SenderName,
+                                    SenderModel = offer.SenderModel ?? "Apple Device",
+                                    Files = offer.FileNames,
+                                });
+                            }
+                        }
+
                         cursorInitialized = true;
                         backoffMs = 500;
                         continue;

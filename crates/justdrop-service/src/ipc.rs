@@ -659,10 +659,12 @@ pub mod windows_pipe {
         TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FlushFileBuffers, GetFinalPathNameByHandleW, OPEN_EXISTING, ReadFile,
-        SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
+        CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileAttributeTagInfo, FlushFileBuffers, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, OPEN_EXISTING, ReOpenFile, ReadFile, SECURITY_IMPERSONATION,
+        SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
     };
     use windows::Win32::System::Pipes::{GetNamedPipeClientSessionId, ImpersonateNamedPipeClient};
     use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
@@ -905,11 +907,12 @@ pub mod windows_pipe {
             }
             let _revert = RevertGuard;
 
+            let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
             let handle = unsafe {
                 CreateFileW(
                     PCWSTR(wide.as_ptr()),
                     FILE_GENERIC_READ.0,
-                    FILE_SHARE_READ | FILE_SHARE_DELETE,
+                    share_mode,
                     None,
                     OPEN_EXISTING,
                     FILE_FLAG_OPEN_REPARSE_POINT,
@@ -924,7 +927,50 @@ pub mod windows_pipe {
             })?;
 
             // Wrap in `std::fs::File` immediately so handle is always closed on error paths.
-            let file = unsafe { std::fs::File::from_raw_handle(handle.0 as RawHandle) };
+            let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as RawHandle) };
+            let mut active_handle = handle;
+
+            // Inspect reparse tag: reject name-surrogate reparse points (symlinks/junctions,
+            // bit 0x2000_0000), while allowing non-surrogate cloud placeholders (e.g. OneDrive
+            // Files On-Demand) by re-opening the SAME verified handle without OPEN_REPARSE_POINT.
+            let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    active_handle,
+                    FileAttributeTagInfo,
+                    (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                    std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            }
+            .is_ok()
+                && (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                const IO_REPARSE_TAG_IS_NAME_SURROGATE: u32 = 0x2000_0000;
+                if (tag_info.ReparseTag & IO_REPARSE_TAG_IS_NAME_SURROGATE) != 0 {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason: format!(
+                            "path '{}' is a symlink/junction reparse point and is rejected",
+                            path.display()
+                        ),
+                    });
+                }
+                // Non-surrogate reparse point (e.g. OneDrive cloud placeholder / Dedup): re-open
+                // the SAME verified handle without FILE_FLAG_OPEN_REPARSE_POINT to allow hydration.
+                let reopened = unsafe {
+                    ReOpenFile(
+                        active_handle,
+                        FILE_GENERIC_READ.0,
+                        share_mode,
+                        FILE_FLAGS_AND_ATTRIBUTES(0),
+                    )
+                }
+                .map_err(|e| {
+                    ServiceError::io("re-open cloud placeholder file for hydration", e.into())
+                })?;
+                file = unsafe { std::fs::File::from_raw_handle(reopened.0 as RawHandle) };
+                active_handle = reopened;
+            }
+
             let meta = file
                 .metadata()
                 .map_err(|e| ServiceError::io("stat opened send file", e))?;
@@ -937,10 +983,16 @@ pub mod windows_pipe {
                 });
             }
 
-            // Resolve the real kernel canonical path of THIS open handle and re-verify it does
-            // not resolve into a restricted OS/system directory (defeats intermediate junction swaps).
+            // Resolve the real kernel canonical path of THIS open handle (dynamically resizing for
+            // long Windows paths > 1024 chars) and verify it does not resolve into a restricted OS dir.
             let mut buf = vec![0u16; 1024];
-            let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, VOLUME_NAME_DOS) };
+            let mut len =
+                unsafe { GetFinalPathNameByHandleW(active_handle, &mut buf, VOLUME_NAME_DOS) };
+            if len as usize >= buf.len() && len <= 32_768 {
+                buf.resize(len as usize + 1, 0);
+                len =
+                    unsafe { GetFinalPathNameByHandleW(active_handle, &mut buf, VOLUME_NAME_DOS) };
+            }
             if len == 0 || (len as usize) >= buf.len() {
                 return Err(ServiceError::SddlPolicyViolation {
                     reason: format!(

@@ -308,6 +308,11 @@ fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<
 /// `Users` Read & Execute only, protected DACL blocking inherited `CREATOR OWNER` write ACEs).
 pub const PROGRAMDATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
+/// Strictly private SDDL for `%ProgramData%\JustDrop\.outbound_staging` (`SYSTEM` + `Administrators`
+/// ONLY — zero Built-in Users read access so staged copies of a user's files cannot be read by
+/// other local users during an outbound transfer, Issue #1).
+pub const PRIVATE_STAGING_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
 /// Verifies that a privileged service data directory is not a symlink/reparse point and
 /// (on Windows under `%ProgramData%`) is owned by SYSTEM or Administrators with no
 /// unprivileged write ACEs (Issue #10).
@@ -336,15 +341,37 @@ pub fn ensure_hardened_service_dir(path: &std::path::Path) -> Result<()> {
 
     #[cfg(windows)]
     {
-        apply_hardened_programdata_dacl(path)?;
+        apply_hardened_dacl(path, PROGRAMDATA_DIR_SDDL, true)?;
         verify_windows_dir_owner_and_dacl(path)?;
     }
 
     Ok(())
 }
 
+/// Ensures a strictly private service staging directory (`.outbound_staging`) exists, is NOT a
+/// symlink/reparse point, and on Windows has a protected `SYSTEM` + `Administrators`-only DACL
+/// (`PRIVATE_STAGING_DIR_SDDL`, zero `Users` read access, Issue #1).
+pub fn ensure_private_staging_dir(path: &std::path::Path) -> Result<()> {
+    if !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|e| ServiceError::io("create private staging directory", e))?;
+    }
+    justdrop_core::verify_no_reparse_or_symlink(path, path)?;
+
+    #[cfg(windows)]
+    {
+        apply_hardened_dacl(path, PRIVATE_STAGING_DIR_SDDL, false)?;
+    }
+
+    Ok(())
+}
+
 #[cfg(windows)]
-fn apply_hardened_programdata_dacl(path: &std::path::Path) -> Result<()> {
+fn apply_hardened_dacl(
+    path: &std::path::Path,
+    sddl: &str,
+    only_under_programdata: bool,
+) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -358,9 +385,11 @@ fn apply_hardened_programdata_dacl(path: &std::path::Path) -> Result<()> {
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
-    let path_upper = path.to_string_lossy().to_ascii_uppercase();
-    if !path_upper.contains(r"\PROGRAMDATA\") {
-        return Ok(());
+    if only_under_programdata {
+        let path_upper = path.to_string_lossy().to_ascii_uppercase();
+        if !path_upper.contains(r"\PROGRAMDATA\") {
+            return Ok(());
+        }
     }
 
     let wide_path: Vec<u16> = OsStr::new(path)
@@ -370,58 +399,57 @@ fn apply_hardened_programdata_dacl(path: &std::path::Path) -> Result<()> {
 
     // Step 1: Verify existing owner is SYSTEM or Administrators BEFORE modifying DACL.
     // Never bless a directory planted by an unprivileged user!
-    let mut owner_sid = PSID::default();
-    let mut existing_sd = PSECURITY_DESCRIPTOR::default();
-    let err = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide_path.as_ptr()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner_sid),
-            None,
-            None,
-            None,
-            &mut existing_sd,
-        )
-    };
-    if err.is_err() {
-        return Err(sddl_violation(format!(
-            "GetNamedSecurityInfoW owner check failed for '{}': {err:?}",
-            path.display()
-        )));
-    }
-    let owner_str = {
-        let mut pwstr = PWSTR::null();
-        let s = if unsafe { ConvertSidToStringSidW(owner_sid, &mut pwstr) }.is_ok()
-            && !pwstr.is_null()
-        {
-            let out = unsafe { pwstr.to_string().ok() };
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
-            }
-            out.unwrap_or_default()
-        } else {
-            String::new()
+    if only_under_programdata {
+        let mut owner_sid = PSID::default();
+        let mut existing_sd = PSECURITY_DESCRIPTOR::default();
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(wide_path.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                &mut existing_sd,
+            )
         };
-        if !existing_sd.0.is_null() {
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(existing_sd.0)));
-            }
+        if err.is_err() {
+            return Err(sddl_violation(format!(
+                "GetNamedSecurityInfoW owner check failed for '{}': {err:?}",
+                path.display()
+            )));
         }
-        s
-    };
-    if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
-        return Err(sddl_violation(format!(
-            "refusing to harden ProgramData directory '{}' owned by untrusted SID '{owner_str}'",
-            path.display()
-        )));
+        let owner_str = {
+            let mut pwstr = PWSTR::null();
+            let s = if unsafe { ConvertSidToStringSidW(owner_sid, &mut pwstr) }.is_ok()
+                && !pwstr.is_null()
+            {
+                let out = unsafe { pwstr.to_string().ok() };
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+                }
+                out.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !existing_sd.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(existing_sd.0)));
+                }
+            }
+            s
+        };
+        if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
+            return Err(sddl_violation(format!(
+                "refusing to harden ProgramData directory '{}' owned by untrusted SID '{owner_str}'",
+                path.display()
+            )));
+        }
     }
 
-    // Step 2: Apply protected DACL from PROGRAMDATA_DIR_SDDL, stripping inherited ProgramData write ACEs.
-    let wide_sddl: Vec<u16> = PROGRAMDATA_DIR_SDDL
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    // Step 2: Apply protected DACL from `sddl`, stripping inherited ACEs.
+    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut new_sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -430,7 +458,7 @@ fn apply_hardened_programdata_dacl(path: &std::path::Path) -> Result<()> {
             &mut new_sd,
             None,
         )
-        .map_err(|e| sddl_violation(format!("parse PROGRAMDATA_DIR_SDDL failed: {e}")))?;
+        .map_err(|e| sddl_violation(format!("parse directory SDDL failed: {e}")))?;
     }
 
     let mut dacl_present = BOOL(0);
@@ -461,9 +489,7 @@ fn apply_hardened_programdata_dacl(path: &std::path::Path) -> Result<()> {
         unsafe {
             let _ = LocalFree(Some(HLOCAL(new_sd.0)));
         }
-        return Err(sddl_violation(
-            "PROGRAMDATA_DIR_SDDL did not yield a valid DACL",
-        ));
+        return Err(sddl_violation("directory SDDL did not yield a valid DACL"));
     };
 
     unsafe {

@@ -299,10 +299,40 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+function VerifyNoUntrustedPreexistingProgramDataDir(): String;
+var
+  DataDir: String;
+  ResultCode: Integer;
+begin
+  // Issue #10: BEFORE [Dirs] or icacls runs, check if C:\ProgramData\JustDrop already exists.
+  // Refuse installation if a pre-existing directory is owned by an unprivileged user or contains
+  // any symlink/junction reparse point — NEVER unconditionally take ownership with /setowner!
+  Result := '';
+  DataDir := ExpandConstant('{commonappdata}\JustDrop');
+  if not DirExists(DataDir) then
+    Exit;
+
+  if not Exec('powershell.exe',
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$p = ''' + DataDir + '''; ' +
+    '$item = Get-Item -LiteralPath $p -Force; ' +
+    'if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 2 }; ' +
+    '$acl = Get-Acl -LiteralPath $p; ' +
+    '$sid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value; ' +
+    'if ($sid -ne ''S-1-5-18'' -and $sid -ne ''S-1-5-32-544'') { exit 3 }; ' +
+    '$rp = Get-ChildItem -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue | ' +
+    '  Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 } | Select-Object -First 1; ' +
+    'if ($rp) { exit 4 }; exit 0"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Result := 'Refusing to install: pre-existing "' + DataDir + '" is owned by an untrusted account or contains a symlink/reparse point (code ' + IntToStr(ResultCode) + '). Please remove it manually as Administrator and re-run Setup.';
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopJustDropServiceAndWait();
-  Result := '';
+  Result := VerifyNoUntrustedPreexistingProgramDataDir();
 end;
 
 procedure HardenProgramDataDirectory();
@@ -310,19 +340,18 @@ var
   DataDir: String;
   ResultCode: Integer;
 begin
-  // Issue #10: Strip inherited C:\ProgramData write/CREATOR OWNER ACEs and enforce
-  // SYSTEM + Administrators Full Control, Built-in Users Read & Execute only.
-  // Run /setowner and /inheritance:r + /grant:r as two separate icacls invocations.
+  // Issue #10: Strip inherited C:\ProgramData write/CREATOR OWNER ACEs and reset child ACLs
+  // to inherit SYSTEM + Administrators Full Control and Built-in Users Read & Execute only.
+  // Never calls /setowner unconditionally (untrusted pre-existing dirs were rejected in PrepareToInstall).
   DataDir := ExpandConstant('{commonappdata}\JustDrop');
-  if not Exec('icacls.exe', '"' + DataDir + '" /setowner *S-1-5-32-544 /T /C', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-  begin
-    Log('ERROR: icacls /setowner failed on ' + DataDir + ' (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to set owner on ' + DataDir + ' (exit code ' + IntToStr(ResultCode) + '). JustDropService may refuse to start.', mbError, MB_OK, IDOK);
-  end;
-  if not Exec('icacls.exe', '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  if not Exec('icacls.exe', '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
     Log('ERROR: icacls /inheritance:r /grant:r failed on ' + DataDir + ' (exit=' + IntToStr(ResultCode) + ')');
     SuppressibleMsgBox('Failed to harden ACL on ' + DataDir + ' (exit code ' + IntToStr(ResultCode) + '). JustDropService may refuse to start.', mbError, MB_OK, IDOK);
+  end;
+  if not Exec('icacls.exe', '"' + DataDir + '\*" /reset /T /C', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Log('WARNING: icacls /reset on children of ' + DataDir + ' returned exit=' + IntToStr(ResultCode));
   end;
 end;
 

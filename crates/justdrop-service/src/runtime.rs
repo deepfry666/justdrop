@@ -272,6 +272,7 @@ struct RuntimeInner {
     mdns_registration: Option<justdrop_core::upstream::owly_airdrop::driver::mdns::Registration>,
     awdl_node: Option<justdrop_core::AwdlNodeHandle>,
     pending_offers: HashMap<u64, IncomingOffer>,
+    active_outbound_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     peers: Vec<PeerInfo>,
     last_diagnostic_report: Option<DiagnosticReport>,
     startup_recovery: Option<RestoreReport>,
@@ -412,6 +413,17 @@ impl ServiceRuntime {
             tracing::warn!("failed to load persisted Apple ID identity session at startup: {err}");
         }
 
+        // Issue #1: Purge any leftover private `.outbound_staging` files from a prior crash
+        // before accepting new transfers.
+        if let Some(data_root) = config.crash_marker_path.parent()
+            && !data_root.as_os_str().is_empty()
+        {
+            let stale_staging = data_root.join(".outbound_staging");
+            if stale_staging.exists() {
+                let _ = std::fs::remove_dir_all(&stale_staging);
+            }
+        }
+
         let initial_receive_dir = config.receive_dir.clone();
         let instance_id = format!(
             "{}-{}",
@@ -439,6 +451,7 @@ impl ServiceRuntime {
                 mdns_registration: None,
                 awdl_node: None,
                 pending_offers: HashMap::new(),
+                active_outbound_cancels: HashMap::new(),
                 peers: Vec::new(),
                 last_diagnostic_report: None,
                 startup_recovery,
@@ -1425,6 +1438,15 @@ impl ServiceRuntime {
                 reason: format!("invalid transfer params: {e}"),
             })?;
         let mut guard = self.lock_inner()?;
+        if matches!(decision, TransferDecision::Cancel)
+            && let Some(cancel_flag) = guard.active_outbound_cancels.remove(&parsed.transfer_id)
+        {
+            cancel_flag.store(true, Ordering::Release);
+            return Ok(TransferActionResult {
+                transfer_id: parsed.transfer_id,
+                action: "cancelled".to_string(),
+            });
+        }
         let Some(offer) = guard.pending_offers.remove(&parsed.transfer_id) else {
             return Err(ServiceError::TransferNotFound {
                 id: parsed.transfer_id,
@@ -1529,25 +1551,48 @@ impl ServiceRuntime {
             });
         }
 
-        // Issue #1 (TOCTOU-proof): Open EVERY requested file right now while impersonating the
-        // caller's own token (`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`), and
-        // copy bytes from those ALREADY-OPEN handles into a private service-owned staging folder
-        // before spawning `Sender::send`. LocalSystem NEVER re-opens caller-controlled paths!
+        // Issue #1 (TOCTOU-proof) + Issue #8 (non-blocking RPC):
+        // Open EVERY requested file synchronously right now while impersonating the caller's own
+        // token (`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`), then move the
+        // ALREADY-OPEN `File` handles into the spawned background task (`spawn_blocking`) for
+        // private SY/BA-only staging and AirDrop upload. The RPC returns `Queued` immediately!
+        let limits = ReceiveLimits::default();
+        let mut opened_files: Vec<(std::fs::File, String)> = Vec::with_capacity(parsed.paths.len());
+        for src_path in &parsed.paths {
+            let file = caller.open_file_for_read(src_path)?;
+            let raw_name = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| ServiceError::InvalidParams {
+                    reason: format!(
+                        "send file '{}' has invalid UTF-8 filename",
+                        src_path.display()
+                    ),
+                })?;
+            validate_component(raw_name, &limits).map_err(|e| ServiceError::InvalidParams {
+                reason: format!("unsafe send filename '{raw_name}': {e}"),
+            })?;
+            opened_files.push((file, raw_name.to_string()));
+        }
+
         let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
-        let staging_root = self
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut guard = self.lock_inner()?;
+            guard
+                .active_outbound_cancels
+                .insert(transfer_id, Arc::clone(&cancel_flag));
+        }
+
+        let staging_base = self
             .config
             .crash_marker_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| {
-                p.join(".outbound_staging")
-                    .join(format!("tx-{transfer_id}"))
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("justdrop-send-{transfer_id}")));
-        let staged = stage_caller_files_for_send(&parsed.paths, caller, &staging_root)?;
+            .map(|p| p.join(".outbound_staging"))
+            .unwrap_or_else(|| std::env::temp_dir().join("justdrop-outbound-staging"));
+        let staging_root = staging_base.join(format!("tx-{}-{transfer_id}", self.instance_id));
 
-        // Issue #8: Dispatch outbound AirDrop upload asynchronously so the Control Pipe never
-        // blocks status polling or CancelTransfer; stream progress & completion via `ServiceEvent` (#5).
         let runtime = Arc::clone(self);
         let device_name = self.config.device_name.clone();
         let original_display_paths: Vec<String> = parsed
@@ -1558,10 +1603,46 @@ impl ServiceRuntime {
         let target_str = target_addr.to_string();
 
         tokio::spawn(async move {
+            let stage_cancel = Arc::clone(&cancel_flag);
+            let staged_res = tokio::task::spawn_blocking(move || {
+                crate::acl::ensure_private_staging_dir(&staging_base)?;
+                stage_opened_files_for_send(opened_files, &staging_root, &stage_cancel)
+            })
+            .await
+            .map_err(|e| ServiceError::Watchdog {
+                reason: format!("outbound staging task panicked: {e}"),
+            })
+            .and_then(|r| r);
+
+            let staged = match staged_res {
+                Ok(s) => s,
+                Err(err) => {
+                    if let Ok(mut guard) = runtime.lock_inner() {
+                        guard.active_outbound_cancels.remove(&transfer_id);
+                    }
+                    runtime.emit_event(ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: err.to_string(),
+                    });
+                    return;
+                }
+            };
+
             // Keep `_staging_guard` alive until `Sender::send` completes; removes staged copies on drop.
             let _staging_guard = staged.cleanup_guard;
             let staged_paths = staged.staged_paths;
             let total_staged_bytes = staged.total_bytes;
+
+            if cancel_flag.load(Ordering::Acquire) {
+                if let Ok(mut guard) = runtime.lock_inner() {
+                    guard.active_outbound_cancels.remove(&transfer_id);
+                }
+                runtime.emit_event(ServiceEvent::TransferFailed {
+                    transfer_id,
+                    reason: "transfer cancelled by user".to_string(),
+                });
+                return;
+            }
 
             justdrop_core::ensure_crypto_provider();
             let mut sender_cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
@@ -1574,6 +1655,9 @@ impl ServiceRuntime {
             ) {
                 Ok(s) => s,
                 Err(e) => {
+                    if let Ok(mut guard) = runtime.lock_inner() {
+                        guard.active_outbound_cancels.remove(&transfer_id);
+                    }
                     runtime.emit_event(ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: format!("failed to initialize AirDrop sender: {e}"),
@@ -1602,10 +1686,28 @@ impl ServiceRuntime {
             let payload =
                 justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(staged_paths);
             let receiver_flags = justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
-            let res = sender
-                .send(target_addr, &payload, receiver_flags, Some(tx))
-                .await;
-            let _ = prog_task.await;
+            let send_fut = sender.send(target_addr, &payload, receiver_flags, Some(tx));
+            let cancel_poll = async {
+                while !cancel_flag.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let res_opt = tokio::select! {
+                res = send_fut => Some(res),
+                _ = cancel_poll => None,
+            };
+            prog_task.abort();
+            if let Ok(mut guard) = runtime.lock_inner() {
+                guard.active_outbound_cancels.remove(&transfer_id);
+            }
+
+            let Some(res) = res_opt else {
+                runtime.emit_event(ServiceEvent::TransferFailed {
+                    transfer_id,
+                    reason: "transfer cancelled by user".to_string(),
+                });
+                return;
+            };
 
             match res {
                 Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered) => {
@@ -2154,42 +2256,32 @@ struct StagedOutboundFiles {
     cleanup_guard: OutboundStagingGuard,
 }
 
-/// Maximum total bytes staged for a single outbound `SendFiles` transfer (2 GiB safety quota).
-const MAX_OUTBOUND_STAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum total bytes staged for a single outbound `SendFiles` transfer (16 GiB safety quota,
+/// matching `ReceiveLimits` defaults for multi-gigabyte video/archive transfers).
+const MAX_OUTBOUND_STAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Opens every source file immediately via `caller.open_file_for_read` (impersonated caller
-/// token + `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW` check) and copies
-/// contents from those already-open handles into a private service-owned staging folder so
-/// `LocalSystem` never re-opens user-controlled paths during the async AirDrop TLS upload (Issue #1).
-fn stage_caller_files_for_send(
-    paths: &[PathBuf],
-    caller: &CallerIdentity,
+/// Copies bytes from already-opened caller `File` handles (opened synchronously under the caller's
+/// impersonated token in `rpc_send_files`) into a private `SYSTEM`/`Administrators`-only staging
+/// directory on a blocking worker thread, checking `cancel_flag` every chunk (Issues #1 & #8).
+fn stage_opened_files_for_send(
+    opened_files: Vec<(std::fs::File, String)>,
     staging_dir: &Path,
+    cancel_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<StagedOutboundFiles> {
-    use std::io::Read;
+    use std::io::{Read, Write};
 
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(staging_dir);
+    }
     std::fs::create_dir_all(staging_dir)
         .map_err(|e| ServiceError::io("create outbound send staging directory", e))?;
     let cleanup_guard = OutboundStagingGuard(staging_dir.to_path_buf());
-    let limits = ReceiveLimits::default();
-    let mut staged_paths = Vec::with_capacity(paths.len());
+    let mut staged_paths = Vec::with_capacity(opened_files.len());
     let mut total_bytes = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
 
-    for (idx, src_path) in paths.iter().enumerate() {
-        let mut src_file = caller.open_file_for_read(src_path)?;
-        let raw_name = src_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| ServiceError::InvalidParams {
-                reason: format!(
-                    "send file '{}' has invalid UTF-8 filename",
-                    src_path.display()
-                ),
-            })?;
-        validate_component(raw_name, &limits).map_err(|e| ServiceError::InvalidParams {
-            reason: format!("unsafe send filename '{raw_name}': {e}"),
-        })?;
-        let mut dest = staging_dir.join(raw_name);
+    for (idx, (mut src_file, raw_name)) in opened_files.into_iter().enumerate() {
+        let mut dest = staging_dir.join(&raw_name);
         if dest.exists() {
             dest = staging_dir.join(format!("{idx}_{raw_name}"));
         }
@@ -2199,15 +2291,28 @@ fn stage_caller_files_for_send(
             .open(&dest)
             .map_err(|e| ServiceError::io("create staged outbound file", e))?;
 
-        let remaining = MAX_OUTBOUND_STAGE_BYTES.saturating_sub(total_bytes);
-        let copied = std::io::copy(&mut (&mut src_file).take(remaining + 1), &mut out_file)
-            .map_err(|e| ServiceError::io("copy caller file to outbound staging", e))?;
-        if copied > remaining {
-            return Err(ServiceError::InvalidParams {
-                reason: "outbound SendFiles batch exceeds 2 GiB safety limit".into(),
-            });
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(ServiceError::Watchdog {
+                    reason: "transfer cancelled by user during staging".into(),
+                });
+            }
+            let n = src_file
+                .read(&mut buf)
+                .map_err(|e| ServiceError::io("read caller file for staging", e))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_OUTBOUND_STAGE_BYTES {
+                return Err(ServiceError::InvalidParams {
+                    reason: "outbound SendFiles batch exceeds 16 GiB safety limit".into(),
+                });
+            }
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|e| ServiceError::io("write staged outbound file", e))?;
         }
-        total_bytes = total_bytes.saturating_add(copied);
         staged_paths.push(dest);
     }
 
