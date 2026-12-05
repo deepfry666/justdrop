@@ -38,9 +38,10 @@ pub use error::{Result, RpcError, ServiceError, ServiceErrorCode};
 #[cfg(windows)]
 pub use firewall::WindowsFirewallManager;
 pub use firewall::{
-    AIRDROP_HTTPS_PORT, FirewallDirection, FirewallManager, FirewallProtocol, FirewallRuleSpec,
-    MDNS_PORT, MockFirewallManager, REQUIRED_FIREWALL_INTERFACE, REQUIRED_REMOTE_SUBNET,
-    RULE_NAME_AIRDROP_HTTPS, RULE_NAME_AIRDROP_MDNS, is_in_fe80_slash_64, validate_fe80_slash_64,
+    AIRDROP_HTTPS_PORT, FIREWALL_RULE_GROUP, FirewallDirection, FirewallManager, FirewallProtocol,
+    FirewallRuleSpec, MDNS_PORT, MockFirewallManager, REQUIRED_FIREWALL_INTERFACE,
+    REQUIRED_REMOTE_SUBNET, RULE_NAME_AIRDROP_HTTPS, RULE_NAME_AIRDROP_MDNS, is_in_fe80_slash_64,
+    validate_fe80_slash_64,
 };
 #[cfg(windows)]
 pub use ipc::windows_pipe::{
@@ -56,6 +57,7 @@ pub use ipc::{
 pub use runtime::{
     DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult, ServiceConfig,
     ServiceRuntime, ServiceStatus, TransferActionResult, VisibilityStatusResult,
+    resolve_confined_export_dir,
 };
 pub use state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -66,9 +68,9 @@ pub use state_machine::{
 #[cfg(windows)]
 pub use watchdog::WindowsJobObject;
 pub use watchdog::{
-    CRASH_MARKER_SCHEMA_VERSION, CrashMarker, CrashMarkerStore, MockRadioProcessController,
-    OsRadioProcessController, RadioProcessController, RadioTakeoverKind, RestoreReport,
-    RestoreTrigger, WifiRestorer,
+    CRASH_MARKER_SCHEMA_VERSION, CrashMarker, CrashMarkerStore, DEFAULT_USB_RADIO_ID,
+    MockRadioProcessController, OsRadioProcessController, RadioProcessController,
+    RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
 };
 pub use windows_service::{
     ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,

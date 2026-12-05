@@ -24,6 +24,9 @@ pub const AIRDROP_HTTPS_PORT: u16 = 8771;
 /// AirDrop mDNS inbound UDP port.
 pub const MDNS_PORT: u16 = 5353;
 
+/// Default Windows Firewall rule group for all JustDrop rules.
+pub const FIREWALL_RULE_GROUP: &str = "JustDrop AWDL";
+
 /// Default rule name for AirDrop HTTPS inbound traffic on `awdl0`.
 pub const RULE_NAME_AIRDROP_HTTPS: &str = "JustDrop AirDrop HTTPS (awdl0)";
 
@@ -115,18 +118,7 @@ impl FirewallRuleSpec {
     /// - `direction` is [`FirewallDirection::Inbound`]
     /// - `name` is non-empty and free of control/injection characters
     pub fn validate(&self) -> Result<()> {
-        let name = self.name.trim();
-        if name.is_empty() || name.len() > 128 {
-            return Err(fw_violation("firewall rule name must be 1..=128 characters"));
-        }
-        if name.chars().any(|c| {
-            c.is_control()
-                || matches!(c, ';' | '|' | '&' | '"' | '\'' | '`' | '$' | '<' | '>' | '\\')
-        }) {
-            return Err(fw_violation(format!(
-                "firewall rule name '{name}' contains forbidden characters"
-            )));
-        }
+        validate_rule_name(&self.name)?;
 
         if self.direction != FirewallDirection::Inbound {
             return Err(fw_violation(
@@ -165,44 +157,73 @@ impl FirewallRuleSpec {
         Ok(())
     }
 
-    /// Builds sanitized argument vector for `netsh advfirewall firewall add rule`.
-    pub fn build_netsh_add_args(&self) -> Result<Vec<String>> {
+    /// Builds a strictly validated `powershell.exe` argument vector invoking
+    /// `New-NetFirewallRule` bound directly to `-InterfaceAlias 'awdl0'` and
+    /// `-RemoteAddress 'fe80::/64'` (never exposing Wi-Fi or Ethernet interfaces).
+    pub fn build_windows_add_rule_args(&self) -> Result<Vec<String>> {
         self.validate()?;
-        let local_ip = self
-            .local_address
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| REQUIRED_REMOTE_SUBNET.to_string());
+        let local_addr_clause = match self.local_address {
+            Some(ip) => format!(" -LocalAddress '{ip}'"),
+            None => String::new(),
+        };
+        let command = format!(
+            "New-NetFirewallRule -DisplayName '{name}' -Group '{group}' \
+             -Direction Inbound -Action Allow -InterfaceAlias '{iface}' \
+             -Protocol {proto} -LocalPort {port} -RemoteAddress '{remote}'{local_addr_clause} \
+             -Profile Any -Enabled True | Out-Null",
+            name = self.name.trim(),
+            group = FIREWALL_RULE_GROUP,
+            iface = self.interface_alias,
+            proto = self.protocol.as_str(),
+            port = self.local_port,
+            remote = self.remote_address,
+        );
         Ok(vec![
-            "advfirewall".into(),
-            "firewall".into(),
-            "add".into(),
-            "rule".into(),
-            format!("name={}", self.name),
-            "dir=in".into(),
-            "action=allow".into(),
-            format!("protocol={}", self.protocol.as_str()),
-            format!("localport={}", self.local_port),
-            format!("localip={local_ip}"),
-            format!("remoteip={}", self.remote_address),
-            "profile=any".into(),
-            "enable=yes".into(),
-            format!(
-                "description=JustDrop AWDL rule strictly scoped to {} ({})",
-                self.interface_alias, self.remote_address
-            ),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-Command".into(),
+            command,
         ])
     }
 
-    /// Builds sanitized argument vector for `netsh advfirewall firewall delete rule`.
-    pub fn build_netsh_delete_args(rule_name: &str) -> Vec<String> {
-        vec![
-            "advfirewall".into(),
-            "firewall".into(),
-            "delete".into(),
-            "rule".into(),
-            format!("name={rule_name}"),
-        ]
+    /// Builds a strictly validated `powershell.exe` argument vector removing a
+    /// JustDrop-managed firewall rule by exact display name.
+    pub fn build_windows_remove_rule_args(rule_name: &str) -> Result<Vec<String>> {
+        validate_rule_name(rule_name)?;
+        let command = format!(
+            "Remove-NetFirewallRule -DisplayName '{}' -ErrorAction SilentlyContinue",
+            rule_name.trim()
+        );
+        Ok(vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-Command".into(),
+            command,
+        ])
     }
+}
+
+fn validate_rule_name(raw: &str) -> Result<()> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(fw_violation("firewall rule name must be 1..=128 characters"));
+    }
+    if name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '"' | '\'' | '`' | '$' | '<' | '>' | '\\' | '{' | '}'
+            )
+    }) {
+        return Err(fw_violation(format!(
+            "firewall rule name '{name}' contains forbidden characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates that `subnet` represents exact IPv6 link-local CIDR `fe80::/64`.
@@ -331,8 +352,9 @@ impl FirewallManager for MockFirewallManager {
     }
 }
 
-/// Real Windows Firewall manager invoking `netsh.exe` directly (zero `cmd.exe` shell,
-/// `CREATE_NO_WINDOW`) after strict [`FirewallRuleSpec::validate`] checks.
+/// Real Windows Firewall manager applying `New-NetFirewallRule` / `Remove-NetFirewallRule`
+/// strictly bound to `-InterfaceAlias 'awdl0'` and `-RemoteAddress 'fe80::/64'`
+/// (`CREATE_NO_WINDOW`, validated-only arguments).
 #[cfg(windows)]
 #[derive(Debug, Default)]
 pub struct WindowsFirewallManager {
@@ -346,16 +368,16 @@ impl WindowsFirewallManager {
         Self::default()
     }
 
-    fn run_netsh(args: &[String]) -> Result<std::process::Output> {
+    fn run_powershell(args: &[String]) -> Result<std::process::Output> {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
         use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-        Command::new("netsh")
+        Command::new("powershell.exe")
             .args(args)
             .creation_flags(CREATE_NO_WINDOW.0)
             .output()
-            .map_err(|e| ServiceError::io("execute netsh advfirewall", e))
+            .map_err(|e| ServiceError::io("execute Windows NetFirewallRule command", e))
     }
 }
 
@@ -364,22 +386,23 @@ impl FirewallManager for WindowsFirewallManager {
     fn ensure_rules(&self, rules: &[FirewallRuleSpec]) -> Result<Vec<String>> {
         let mut arg_sets = Vec::with_capacity(rules.len());
         for rule in rules {
-            arg_sets.push((rule, rule.build_netsh_add_args()?));
+            arg_sets.push((rule, rule.build_windows_add_rule_args()?));
         }
 
         let mut applied = Vec::with_capacity(rules.len());
         for (rule, add_args) in arg_sets {
-            // Remove any stale rule with the same name first to keep operation idempotent.
-            let del_args = FirewallRuleSpec::build_netsh_delete_args(&rule.name);
-            let _ = Self::run_netsh(&del_args);
+            // Remove any stale rule with the same display name first to keep operation idempotent.
+            if let Ok(del_args) = FirewallRuleSpec::build_windows_remove_rule_args(&rule.name) {
+                let _ = Self::run_powershell(&del_args);
+            }
 
-            let out = Self::run_netsh(&add_args)?;
+            let out = Self::run_powershell(&add_args)?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 return Err(ServiceError::Watchdog {
                     reason: format!(
-                        "netsh add rule '{}' failed (code {:?}): {} {}",
+                        "New-NetFirewallRule '{}' failed (code {:?}): {} {}",
                         rule.name,
                         out.status.code(),
                         stdout.trim(),
@@ -414,8 +437,8 @@ impl FirewallManager for WindowsFirewallManager {
 
         let mut removed = Vec::new();
         for name in names {
-            let args = FirewallRuleSpec::build_netsh_delete_args(&name);
-            let out = Self::run_netsh(&args)?;
+            let args = FirewallRuleSpec::build_windows_remove_rule_args(&name)?;
+            let out = Self::run_powershell(&args)?;
             if out.status.success() {
                 removed.push(name);
             }

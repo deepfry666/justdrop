@@ -14,6 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Current schema version for the persisted [`CrashMarker`] JSON file.
 pub const CRASH_MARKER_SCHEMA_VERSION: u32 = 1;
 
+/// Default RAL radio identifier passed to `justdrop-radio-usb --radio-id <id>`.
+pub const DEFAULT_USB_RADIO_ID: &str = "usb0";
+
 /// Which radio backend mode performed the hardware takeover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -277,6 +280,7 @@ impl RadioProcessController for MockRadioProcessController {
 /// to a [`WindowsJobObject`] with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 pub struct OsRadioProcessController {
     usb_binary: Option<PathBuf>,
+    radio_id: String,
     child: Mutex<Option<Child>>,
     virtual_adapter_open: Mutex<bool>,
     #[cfg(windows)]
@@ -284,23 +288,47 @@ pub struct OsRadioProcessController {
 }
 
 impl OsRadioProcessController {
-    /// Creates a real OS process controller with an optional path to `justdrop-radio-usb`.
+    /// Creates a real OS process controller using [`DEFAULT_USB_RADIO_ID`] (`"usb0"`).
     pub fn new(usb_binary: Option<PathBuf>) -> Result<Self> {
+        Self::with_radio_id(usb_binary, DEFAULT_USB_RADIO_ID)
+    }
+
+    /// Creates a real OS process controller with an explicit RAL `radio_id`
+    /// validated via [`justdrop_radio_proto::validate_radio_id`].
+    pub fn with_radio_id(
+        usb_binary: Option<PathBuf>,
+        radio_id: impl Into<String>,
+    ) -> Result<Self> {
+        let radio_id = radio_id.into();
+        justdrop_radio_proto::validate_radio_id(&radio_id)?;
+
         #[cfg(windows)]
         let job_object = Some(WindowsJobObject::new_kill_on_close()?);
 
         Ok(Self {
             usb_binary,
+            radio_id,
             child: Mutex::new(None),
             virtual_adapter_open: Mutex::new(false),
             #[cfg(windows)]
             job_object,
         })
     }
+
+    /// Returns the validated RAL radio identifier passed via `--radio-id`.
+    pub fn radio_id(&self) -> &str {
+        &self.radio_id
+    }
+
+    /// Builds the CLI argument vector passed when spawning `justdrop-radio-usb`.
+    pub fn build_usb_radio_args(&self) -> Result<Vec<String>> {
+        justdrop_radio_proto::validate_radio_id(&self.radio_id)?;
+        Ok(vec!["--radio-id".to_string(), self.radio_id.clone()])
+    }
 }
 
 impl RadioProcessController for OsRadioProcessController {
-    fn spawn_radio(&self, kind: RadioTakeoverKind, hardware_id: &str) -> Result<Option<u32>> {
+    fn spawn_radio(&self, kind: RadioTakeoverKind, _hardware_id: &str) -> Result<Option<u32>> {
         if kind != RadioTakeoverKind::Usb {
             return Err(ServiceError::Watchdog {
                 reason: "PCIe radio process spawning is scheduled for M3".into(),
@@ -314,8 +342,9 @@ impl RadioProcessController for OsRadioProcessController {
             return Ok(None);
         };
 
+        let args = self.build_usb_radio_args()?;
         let mut cmd = Command::new(binary);
-        cmd.arg("--hardware-id").arg(hardware_id);
+        cmd.args(&args);
 
         #[cfg(windows)]
         {

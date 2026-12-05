@@ -9,11 +9,11 @@ use justdrop_service::{
     ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcRequest,
     CrashMarker, CrashMarkerStore, DiagnosticsRpcResult, DuplexRpcTransport,
     ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
-    FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockRadioProcessController, PeerInfo,
-    PreflightPolicy, RadioLifecycleState, RadioProcessController, RadioStateMachine,
-    RadioTakeoverKind, RestoreReport,
-    RestoreTrigger, RpcMethod, ServiceConfig, ServiceErrorCode, ServiceEvent, ServiceRuntime,
-    ServiceStartType, ServiceStatus, ServiceVisibilityMode, VisibilityConfig, VisibilityController,
+    FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockRadioProcessController,
+    OsRadioProcessController, PeerInfo, PreflightPolicy, RadioLifecycleState,
+    RadioProcessController, RadioStateMachine, RadioTakeoverKind, RestoreReport, RestoreTrigger,
+    RpcMethod, ServiceConfig, ServiceErrorCode, ServiceEvent, ServiceRuntime, ServiceStartType,
+    ServiceStatus, ServiceVisibilityMode, VisibilityConfig, VisibilityController,
     VisibilityStatusResult, WindowsServiceConfig, validate_control_pipe_sddl,
 };
 use std::net::Ipv6Addr;
@@ -274,8 +274,17 @@ fn firewall_scope_strictly_enforces_awdl0_and_fe80_link_local() {
     assert_eq!(defaults.len(), 2);
     for r in &defaults {
         r.validate().expect("default rule must validate");
-        let args = r.build_netsh_add_args().unwrap();
-        assert!(args.iter().any(|a| a == "remoteip=fe80::/64"));
+        let args = r.build_windows_add_rule_args().unwrap();
+        let cmd = args.last().expect("PowerShell -Command payload");
+        assert!(
+            cmd.contains("-InterfaceAlias 'awdl0'"),
+            "Windows Firewall rule MUST bind -InterfaceAlias 'awdl0', got: {cmd}"
+        );
+        assert!(cmd.contains("-Direction Inbound"));
+        assert!(cmd.contains("-Action Allow"));
+        assert!(cmd.contains("-RemoteAddress 'fe80::/64'"));
+        assert!(cmd.contains(&format!("-Protocol {}", r.protocol.as_str())));
+        assert!(cmd.contains(&format!("-LocalPort {}", r.local_port)));
     }
     let applied = fw.ensure_rules(&defaults).unwrap();
     assert_eq!(applied.len(), 2);
@@ -594,19 +603,23 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
     assert_eq!(diag.report.verdict, justdrop_diag::OverallVerdict::Ready);
     assert!(!diag.verdict_badge.is_empty());
 
-    // 4. ExportRedactedDiagnostics (verify zero raw secret leak!)
-    let bundle_dir = tmp.path().join("diag-bundle");
+    // 4. ExportRedactedDiagnostics (confined under service diagnostics_export_dir; verify zero raw secret leak!)
     let exp_resp = client
         .call(
             RpcMethod::ExportRedactedDiagnostics,
-            serde_json::json!({"locale": "en-US", "output_dir": bundle_dir}),
+            serde_json::json!({"locale": "en-US", "output_dir": "diag-bundle"}),
         )
         .await
         .unwrap();
-    assert!(exp_resp.ok);
+    assert!(exp_resp.ok, "ExportRedactedDiagnostics failed: {:?}", exp_resp.error);
     let exported: ExportedDiagnosticsResult =
         serde_json::from_value(exp_resp.result.unwrap()).unwrap();
-    assert!(exported.written_json_path.as_ref().unwrap().exists());
+    let written_json = exported.written_json_path.as_ref().unwrap();
+    assert!(written_json.exists());
+    assert!(
+        written_json.starts_with(std::fs::canonicalize(&rt.config().diagnostics_export_dir).unwrap()),
+        "exported file must reside strictly inside diagnostics_export_dir"
+    );
     assert!(exported.written_markdown_path.as_ref().unwrap().exists());
     for raw_secret in [
         "AA:BB:CC:DD:EE:FF",
@@ -806,4 +819,104 @@ fn windows_service_config_defaults_to_delayed_auto_start() {
     assert_eq!(cfg.control_pipe_path, CONTROL_PIPE_PATH);
     assert_eq!(cfg.control_pipe_sddl, CONTROL_PIPE_SDDL);
     assert!(validate_control_pipe_sddl(&cfg.control_pipe_sddl).is_ok());
+}
+
+#[tokio::test]
+async fn export_redacted_diagnostics_rejects_escape_and_symlink_lpe() {
+    let tmp = TempDir::new().unwrap();
+    let outside_dir = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+
+    // 1. Absolute path outside diagnostics_export_dir MUST be rejected.
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::ExportRedactedDiagnostics,
+            serde_json::json!({ "output_dir": outside_dir.path() }),
+        ))
+        .await;
+    assert!(!resp.ok, "external absolute output_dir MUST be rejected");
+    assert_eq!(resp.error.unwrap().code, ServiceErrorCode::InvalidParams);
+
+    // 2. Relative traversal ('../escape') MUST be rejected.
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::ExportRedactedDiagnostics,
+            serde_json::json!({ "output_dir": "../escape" }),
+        ))
+        .await;
+    assert!(!resp.ok, "parent traversal output_dir MUST be rejected");
+    assert_eq!(resp.error.unwrap().code, ServiceErrorCode::InvalidParams);
+
+    // 3. Windows reserved device name & ADS colon MUST be rejected.
+    for bad in ["CON", "bundle:stream"] {
+        let resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                3,
+                RpcMethod::ExportRedactedDiagnostics,
+                serde_json::json!({ "output_dir": bad }),
+            ))
+            .await;
+        assert!(!resp.ok, "unsafe output_dir '{bad}' MUST be rejected");
+        assert_eq!(resp.error.unwrap().code, ServiceErrorCode::InvalidParams);
+    }
+
+    // 4. Symlink inside diagnostics_export_dir pointing to outside_dir MUST be rejected.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&rt.config().diagnostics_export_dir).unwrap();
+        let symlink_path = rt.config().diagnostics_export_dir.join("evil-link");
+        std::os::unix::fs::symlink(outside_dir.path(), &symlink_path).unwrap();
+
+        let resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                4,
+                RpcMethod::ExportRedactedDiagnostics,
+                serde_json::json!({ "output_dir": "evil-link" }),
+            ))
+            .await;
+        assert!(!resp.ok, "symlink escape inside export root MUST be rejected");
+        assert_eq!(resp.error.unwrap().code, ServiceErrorCode::CoreError);
+        // Verify nothing was written to outside_dir.
+        assert_eq!(std::fs::read_dir(outside_dir.path()).unwrap().count(), 0);
+    }
+
+    // 5. Valid absolute path strictly inside diagnostics_export_dir succeeds.
+    let valid_inside = rt.config().diagnostics_export_dir.join("session-1");
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            5,
+            RpcMethod::ExportRedactedDiagnostics,
+            serde_json::json!({ "output_dir": valid_inside }),
+        ))
+        .await;
+    assert!(resp.ok, "confined absolute path should succeed: {:?}", resp.error);
+    let exported: ExportedDiagnosticsResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert!(exported.written_json_path.unwrap().exists());
+}
+
+#[test]
+fn os_radio_process_controller_uses_radio_id_flag() {
+    let default_ctrl = OsRadioProcessController::new(None).unwrap();
+    assert_eq!(default_ctrl.radio_id(), "usb0");
+    assert_eq!(
+        default_ctrl.build_usb_radio_args().unwrap(),
+        vec!["--radio-id", "usb0"]
+    );
+
+    let custom_ctrl = OsRadioProcessController::with_radio_id(None, "usb-1").unwrap();
+    assert_eq!(
+        custom_ctrl.build_usb_radio_args().unwrap(),
+        vec!["--radio-id", "usb-1"]
+    );
+
+    for invalid_id in ["", "../usb0", "usb 0", "bad\\id"] {
+        assert!(
+            OsRadioProcessController::with_radio_id(None, invalid_id).is_err(),
+            "invalid radio_id '{invalid_id}' must be rejected"
+        );
+    }
 }

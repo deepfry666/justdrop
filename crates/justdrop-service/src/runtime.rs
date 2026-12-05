@@ -20,8 +20,8 @@ use crate::watchdog::{
     RestoreTrigger, WifiRestorer,
 };
 use justdrop_core::{
-    AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MotwWriter, SendOutcome,
-    default_motw_writer,
+    AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MotwWriter, ReceiveLimits,
+    SendOutcome, default_motw_writer, validate_component, verify_no_reparse_or_symlink,
 };
 use justdrop_diag::{
     DiagnosticReport, EvalOptions, Locale, RedactedDiagnosticReport, SystemProbe, redact_report,
@@ -29,7 +29,7 @@ use justdrop_diag::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddrV6};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -43,6 +43,9 @@ pub struct ServiceConfig {
     pub device_name: String,
     /// Destination directory for safely staged and MotW-stamped incoming files.
     pub receive_dir: PathBuf,
+    /// Service-owned root directory to which `ExportRedactedDiagnostics` disk writes
+    /// are strictly confined (blocks LPE / arbitrary file writes as `LocalSystem`).
+    pub diagnostics_export_dir: PathBuf,
     /// Path for the persistent crash-recovery marker file.
     pub crash_marker_path: PathBuf,
     /// Control plane Named Pipe path (defaults to `\\.\pipe\JustDrop.Control.v1`).
@@ -70,6 +73,7 @@ impl ServiceConfig {
         Self {
             device_name: "JustDrop PC".to_string(),
             receive_dir: dir.join("downloads"),
+            diagnostics_export_dir: dir.join("diagnostics"),
             crash_marker_path: dir.join("radio_takeover.marker.json"),
             pipe_path: CONTROL_PIPE_PATH.to_string(),
             sddl: CONTROL_PIPE_SDDL.to_string(),
@@ -566,7 +570,9 @@ impl ServiceRuntime {
         let markdown = redacted.to_markdown(locale);
 
         let (written_json_path, written_markdown_path) = if let Some(dir) = parsed.output_dir {
-            let paths = redacted.write_bundle_dir(&dir, locale)?;
+            let safe_dir =
+                resolve_confined_export_dir(&self.config.diagnostics_export_dir, &dir)?;
+            let paths = redacted.write_bundle_dir(&safe_dir, locale)?;
             (Some(paths.json_path), Some(paths.markdown_path))
         } else {
             (None, None)
@@ -1179,4 +1185,111 @@ fn parse_locale(input: Option<&str>, fallback: Locale) -> Locale {
         Some("en-us" | "en_us" | "en") => Locale::EnUs,
         _ => fallback,
     }
+}
+
+/// Strictly confines a caller-supplied `ExportRedactedDiagnostics` `output_dir` inside the
+/// service-owned `export_root` to prevent Local Privilege Escalation (LPE) / arbitrary file
+/// writes when `justdrop-service` runs as `LocalSystem`.
+///
+/// Rejects:
+/// - Parent directory traversal (`..`) or Windows reserved/ADS path components
+/// - Absolute paths outside `export_root`
+/// - Symlinks and Windows NTFS reparse points along `export_root` or any target component
+pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Result<PathBuf> {
+    if requested.as_os_str().is_empty() {
+        return Err(ServiceError::InvalidParams {
+            reason: "diagnostics output_dir must not be empty".into(),
+        });
+    }
+
+    // Reject parent traversal up front regardless of relative vs absolute path.
+    if requested
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ServiceError::InvalidParams {
+            reason: format!(
+                "diagnostics output_dir '{}' must not contain '..' traversal segments",
+                requested.display()
+            ),
+        });
+    }
+
+    if !export_root.exists() {
+        std::fs::create_dir_all(export_root)
+            .map_err(|e| ServiceError::io("create diagnostics_export_dir", e))?;
+    }
+    verify_no_reparse_or_symlink(export_root, export_root)?;
+    let canonical_root = std::fs::canonicalize(export_root)
+        .map_err(|e| ServiceError::io("canonicalize diagnostics_export_dir", e))?;
+
+    let rel: PathBuf = if requested.is_absolute() {
+        let stripped = requested
+            .strip_prefix(&canonical_root)
+            .or_else(|_| requested.strip_prefix(export_root))
+            .map_err(|_| ServiceError::InvalidParams {
+                reason: format!(
+                    "diagnostics output_dir '{}' escapes service-controlled diagnostics root '{}'; \
+                     omit output_dir to save JSON/Markdown in user context",
+                    requested.display(),
+                    export_root.display()
+                ),
+            })?;
+        stripped.to_path_buf()
+    } else {
+        requested.to_path_buf()
+    };
+
+    let mut clean_rel = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| ServiceError::InvalidParams {
+                    reason: "diagnostics output_dir contains non-UTF-8 path component".into(),
+                })?;
+                validate_component(s, &ReceiveLimits::default()).map_err(|e| {
+                    ServiceError::InvalidParams {
+                        reason: format!("unsafe diagnostics output_dir component '{s}': {e}"),
+                    }
+                })?;
+                clean_rel.push(s);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(ServiceError::InvalidParams {
+                    reason: format!(
+                        "diagnostics output_dir '{}' contains disallowed path component",
+                        requested.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    let candidate = if clean_rel.as_os_str().is_empty() {
+        canonical_root.clone()
+    } else {
+        canonical_root.join(&clean_rel)
+    };
+
+    // Block symlinks / NTFS junctions on every existing component before creating or writing.
+    verify_no_reparse_or_symlink(&canonical_root, &candidate)?;
+    if !candidate.exists() {
+        std::fs::create_dir_all(&candidate)
+            .map_err(|e| ServiceError::io("create confined diagnostics bundle directory", e))?;
+    }
+    verify_no_reparse_or_symlink(&canonical_root, &candidate)?;
+
+    let canonical_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| ServiceError::io("canonicalize confined diagnostics output_dir", e))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(ServiceError::InvalidParams {
+            reason: format!(
+                "diagnostics output_dir '{}' resolved outside service diagnostics root",
+                requested.display()
+            ),
+        });
+    }
+
+    Ok(canonical_target)
 }
