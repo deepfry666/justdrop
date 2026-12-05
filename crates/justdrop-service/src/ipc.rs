@@ -33,6 +33,8 @@ pub const ALLOWED_RPC_METHODS: &[&str] = &[
     "SendFiles",
     "RestoreWifi",
     "Shutdown",
+    "GetIdentityStatus",
+    "SignOutIdentity",
 ];
 
 /// Strictly allowlisted Control Plane v1 RPC method identifiers.
@@ -64,6 +66,10 @@ pub enum RpcMethod {
     RestoreWifi,
     /// Gracefully shut down `justdrop-service`.
     Shutdown,
+    /// Query non-secret Apple ID / Contacts Only identity session status.
+    GetIdentityStatus,
+    /// Sign out of Apple ID, securely wiping DPAPI blobs and zeroizing in-memory keys.
+    SignOutIdentity,
 }
 
 impl RpcMethod {
@@ -83,6 +89,8 @@ impl RpcMethod {
             Self::SendFiles => "SendFiles",
             Self::RestoreWifi => "RestoreWifi",
             Self::Shutdown => "Shutdown",
+            Self::GetIdentityStatus => "GetIdentityStatus",
+            Self::SignOutIdentity => "SignOutIdentity",
         }
     }
 
@@ -105,6 +113,8 @@ impl RpcMethod {
             "SendFiles" => Ok(Self::SendFiles),
             "RestoreWifi" => Ok(Self::RestoreWifi),
             "Shutdown" => Ok(Self::Shutdown),
+            "GetIdentityStatus" => Ok(Self::GetIdentityStatus),
+            "SignOutIdentity" => Ok(Self::SignOutIdentity),
             other => Err(ServiceError::MethodNotAllowed {
                 method: other.to_string(),
             }),

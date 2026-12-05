@@ -50,6 +50,11 @@ fn abi_contract_matches_driver_regproxy_exact_values() {
     assert_eq!(IOCTL_REGPROXY_RESET_DMA, 0x8000_E01C);
     assert_eq!(IOCTL_REGPROXY_WAIT_IRQ, 0x8000_E020);
 
+    // Register bit-position parity with `driver/regproxy/include/regproxy_core.h` (`rtw8852ce_regs`).
+    assert_eq!(regs::R_AX_PCIE_INIT_CFG1, 0x1000);
+    assert_eq!(regs::B_AX_TXHCI_EN, 0x0000_0100);
+    assert_eq!(regs::B_AX_RXHCI_EN, 0x0000_0200);
+
     assert_eq!(size_of::<RegProxyDeviceInfo>(), 32);
     assert_eq!(size_of::<RegProxyRegAccess>(), 16);
     assert_eq!(size_of::<RegProxyDmaAllocReq>(), 16);

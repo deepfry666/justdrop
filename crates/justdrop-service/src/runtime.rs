@@ -26,6 +26,10 @@ use justdrop_core::{
 use justdrop_diag::{
     DiagnosticReport, EvalOptions, Locale, RedactedDiagnosticReport, SystemProbe, redact_report,
 };
+use justdrop_identity::{
+    AccessDecision, IdentityManager, IdentityStatus, InMemorySecretStore, PeerIdentityClaim,
+    SecretStore, VerifiedSessionInput, VisibilityMode as IdentityVisibilityMode, unix_now,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddrV6};
@@ -180,9 +184,44 @@ pub struct TransferActionResult {
     pub action: String,
 }
 
+/// Response payload returned by `SignOutIdentity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignOutIdentityResult {
+    /// Always `true` once encrypted identity blobs and in-memory keys have been wiped.
+    pub signed_out: bool,
+    /// Resulting identity status (`IdentityStatus::SignedOut`).
+    pub status: IdentityStatus,
+}
+
+/// Thread-safe adapter allowing [`IdentityManager`] to hold any [`Arc<dyn SecretStore>`].
+#[derive(Clone)]
+pub struct SharedSecretStore(Arc<dyn SecretStore>);
+
+impl SharedSecretStore {
+    /// Wraps an [`Arc<dyn SecretStore>`] for use with [`IdentityManager`].
+    pub fn new(inner: Arc<dyn SecretStore>) -> Self {
+        Self(inner)
+    }
+}
+
+impl SecretStore for SharedSecretStore {
+    fn store(&self, key: &str, plaintext: &[u8]) -> justdrop_identity::Result<()> {
+        self.0.store(key, plaintext)
+    }
+
+    fn load(&self, key: &str) -> justdrop_identity::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.0.load(key)
+    }
+
+    fn delete(&self, key: &str) -> justdrop_identity::Result<()> {
+        self.0.delete(key)
+    }
+}
+
 struct RuntimeInner {
     state_machine: RadioStateMachine,
     visibility: VisibilityController,
+    identity: IdentityManager<SharedSecretStore>,
     airdrop_engine: Option<AirDropEngine>,
     airdrop_event_task: Option<JoinHandle<()>>,
     pending_offers: HashMap<u64, IncomingOffer>,
@@ -233,6 +272,25 @@ impl ServiceRuntime {
         process_controller: Arc<dyn RadioProcessController>,
         motw: Arc<dyn MotwWriter>,
     ) -> Result<Arc<Self>> {
+        Self::with_motw_and_identity(
+            config,
+            probe,
+            firewall,
+            process_controller,
+            motw,
+            default_identity_store(),
+        )
+    }
+
+    /// Constructs a [`ServiceRuntime`] with custom [`MotwWriter`] and [`SecretStore`] backends.
+    pub fn with_motw_and_identity(
+        config: ServiceConfig,
+        probe: Arc<dyn SystemProbe + Send + Sync>,
+        firewall: Arc<dyn FirewallManager>,
+        process_controller: Arc<dyn RadioProcessController>,
+        motw: Arc<dyn MotwWriter>,
+        identity_store: Arc<dyn SecretStore>,
+    ) -> Result<Arc<Self>> {
         // Fail fast if SDDL violates JustDrop's strict local-only ACL policy.
         validate_control_pipe_sddl(&config.sddl)?;
 
@@ -278,6 +336,11 @@ impl ServiceRuntime {
             fallback_mode: config.fallback_visibility,
         });
 
+        let mut identity = IdentityManager::new(SharedSecretStore::new(identity_store));
+        if let Err(err) = identity.load_session() {
+            tracing::warn!("failed to load persisted Apple ID identity session at startup: {err}");
+        }
+
         Ok(Arc::new(Self {
             config,
             probe,
@@ -287,6 +350,7 @@ impl ServiceRuntime {
             inner: Mutex::new(RuntimeInner {
                 state_machine,
                 visibility,
+                identity,
                 airdrop_engine: None,
                 airdrop_event_task: None,
                 pending_offers: HashMap::new(),
@@ -413,6 +477,49 @@ impl ServiceRuntime {
         Ok(())
     }
 
+    /// Returns the number of currently pending/active AirDrop transfers (used by the M4
+    /// auto-updater's idle-only install guard).
+    pub fn active_transfer_count(&self) -> Result<usize> {
+        let guard = self.lock_inner()?;
+        Ok(guard.pending_offers.len())
+    }
+
+    /// Returns the non-secret Apple ID / Contacts Only [`IdentityStatus`].
+    pub fn identity_status(&self) -> Result<IdentityStatus> {
+        let guard = self.lock_inner()?;
+        Ok(guard.identity.status(unix_now()))
+    }
+
+    /// Signs in using already-exchanged short-lived Apple ID session material (zero plaintext
+    /// passwords), persists it via [`SecretStore`], and returns the resulting [`IdentityStatus`].
+    pub fn sign_in_identity(&self, input: VerifiedSessionInput) -> Result<IdentityStatus> {
+        let mut guard = self.lock_inner()?;
+        let status = guard.identity.sign_in_with_session(input)?;
+        Ok(status)
+    }
+
+    /// Signs out of Apple ID, securely wiping persisted encrypted session blobs and zeroizing
+    /// in-memory key material.
+    pub fn sign_out_identity(&self) -> Result<SignOutIdentityResult> {
+        let mut guard = self.lock_inner()?;
+        guard.identity.sign_out()?;
+        Ok(SignOutIdentityResult {
+            signed_out: true,
+            status: guard.identity.status(unix_now()),
+        })
+    }
+
+    /// Evaluates an incoming peer's cryptographic [`PeerIdentityClaim`] against the current
+    /// visibility mode (`Off` / `ContactsOnly` / `Everyone`) and the active Apple ID session.
+    ///
+    /// Display names alone are NEVER trusted for `ContactsOnly` or own-device auto-accept.
+    pub fn evaluate_incoming_peer(&self, claim: &PeerIdentityClaim) -> Result<AccessDecision> {
+        let mut guard = self.lock_inner()?;
+        self.poll_visibility_locked(&mut guard);
+        let id_mode = to_identity_visibility(guard.visibility.mode());
+        Ok(guard.identity.evaluate_incoming_peer(id_mode, claim))
+    }
+
     /// Executes a full cleanup and marks shutdown requested (called by RPC `Shutdown` or SCM stop).
     pub async fn request_shutdown(&self) -> Result<Option<RestoreReport>> {
         let needs_cleanup = {
@@ -494,6 +601,12 @@ impl ServiceRuntime {
                     &serde_json::json!({ "shutting_down": true, "restore_report": r }),
                 )
             }),
+            RpcMethod::GetIdentityStatus => self
+                .identity_status()
+                .map(|s| ControlRpcResponse::ok(id, &s)),
+            RpcMethod::SignOutIdentity => self
+                .sign_out_identity()
+                .map(|r| ControlRpcResponse::ok(id, &r)),
         };
 
         match result {
@@ -1099,6 +1212,30 @@ impl ServiceRuntime {
                 let _ = self.upsert_peer(peer_info);
             }
             EngineEvent::IncomingOffer(offer) => {
+                // Enforce ContactsOnly cryptographic identity policy when active so unauthenticated
+                // peers (spoofed display names) can never bypass ContactsOnly access control.
+                let decision = if let Ok(mut guard) = self.inner.lock() {
+                    self.poll_visibility_locked(&mut guard);
+                    let mode = to_identity_visibility(guard.visibility.mode());
+                    let claim = PeerIdentityClaim::unauthenticated(&offer.sender_computer_name);
+                    guard.identity.evaluate_incoming_peer(mode, &claim)
+                } else {
+                    AccessDecision::RequireUserPrompt {
+                        matched_contact_id: None,
+                        is_verified_own_device: false,
+                    }
+                };
+
+                if let AccessDecision::Reject(reason) = decision {
+                    let transfer_id = offer.id;
+                    offer.decline();
+                    let _ = self.event_tx.send(ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: format!("rejected by identity policy: {reason:?}"),
+                    });
+                    return;
+                }
+
                 let ev = ServiceEvent::TransferIncoming {
                     transfer_id: offer.id,
                     sender_name: offer.sender_computer_name.clone(),
@@ -1182,6 +1319,24 @@ enum TransferDecision {
     Accept,
     Decline,
     Cancel,
+}
+
+fn to_identity_visibility(mode: ServiceVisibilityMode) -> IdentityVisibilityMode {
+    match mode {
+        ServiceVisibilityMode::Off => IdentityVisibilityMode::Off,
+        ServiceVisibilityMode::ContactsOnly => IdentityVisibilityMode::ContactsOnly,
+        ServiceVisibilityMode::Everyone => IdentityVisibilityMode::Everyone,
+    }
+}
+
+fn default_identity_store() -> Arc<dyn SecretStore> {
+    #[cfg(windows)]
+    {
+        if let Ok(store) = justdrop_identity::DpapiSecretStore::new() {
+            return Arc::new(store);
+        }
+    }
+    Arc::new(InMemorySecretStore::new())
 }
 
 fn parse_locale(input: Option<&str>, fallback: Locale) -> Locale {

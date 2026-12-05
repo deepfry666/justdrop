@@ -25,6 +25,7 @@ pub mod firewall;
 pub mod ipc;
 pub mod runtime;
 pub mod state_machine;
+pub mod updater;
 pub mod watchdog;
 pub mod windows_service;
 
@@ -56,8 +57,8 @@ pub use ipc::{
 };
 pub use runtime::{
     DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult, ServiceConfig,
-    ServiceRuntime, ServiceStatus, TransferActionResult, VisibilityStatusResult,
-    resolve_confined_export_dir,
+    ServiceRuntime, ServiceStatus, SharedSecretStore, SignOutIdentityResult, TransferActionResult,
+    VisibilityStatusResult, resolve_confined_export_dir,
 };
 pub use state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -65,12 +66,19 @@ pub use state_machine::{
     StateTransition, VisibilityConfig, VisibilityController, VisibilityTransition,
     evaluate_preflight,
 };
+pub use updater::{
+    AutoUpdater, CURRENT_APP_VERSION, DEFAULT_MIN_WINDOWS_BUILD, PreReleaseIdent, SemVer,
+    UPDATE_MANIFEST_SCHEMA_VERSION, UpdateChannel, UpdateCheckResult, UpdateError, UpdateManifest,
+    UpdateResult, VerifiedUpdateArtifact, sha256_hex_bytes, verify_artifact_sha256,
+};
 #[cfg(windows)]
 pub use watchdog::WindowsJobObject;
 pub use watchdog::{
-    CRASH_MARKER_SCHEMA_VERSION, CrashMarker, CrashMarkerStore, DEFAULT_USB_RADIO_ID,
-    MockRadioProcessController, OsRadioProcessController, RadioProcessController,
-    RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
+    CRASH_MARKER_SCHEMA_VERSION, CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID,
+    DEFAULT_USB_RADIO_ID, MockOemWifiDriverRestorer, MockRadioProcessController,
+    OemDriverRestoreResult, OemWifiDriverRestorer, OsOemWifiDriverRestorer,
+    OsRadioProcessController, RadioProcessController, RadioTakeoverKind, RestoreReport,
+    RestoreTrigger, WifiRestorer,
 };
 pub use windows_service::{
     ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,

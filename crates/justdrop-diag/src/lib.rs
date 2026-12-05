@@ -27,8 +27,9 @@ pub use database::{
 pub use error::DiagError;
 pub use i18n::Locale;
 pub use probe::{
-    BleCapabilities, ConflictKind, HostMetadata, MockProbe, NativeProbe, OsInfo, RawAdapter,
-    RawSystemSnapshot, SecurityEnvironment, SystemProbe, TelemetrySnapshot, VirtualAdapterConflict,
+    classify_virtual_adapter_conflict, is_benign_vpn_virtual_adapter, BleCapabilities,
+    ConflictKind, HostMetadata, MockProbe, NativeProbe, OsInfo, RawAdapter, RawSystemSnapshot,
+    SecurityEnvironment, SystemProbe, TelemetrySnapshot, VirtualAdapterConflict,
     MIN_SUPPORTED_WINDOWS_BUILD, RECOMMENDED_WINDOWS_11_BUILD,
 };
 pub use redact::{

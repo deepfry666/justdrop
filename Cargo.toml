@@ -5,8 +5,11 @@ members = [
     "crates/justdrop-diag",
     "crates/justdrop-core",
     "crates/justdrop-radio-usb",
+    "crates/justdrop-radio-pcie",
+    "crates/justdrop-identity",
     "crates/justdrop-service",
     "crates/justdrop-cli",
+    "ui/JustDrop.ShellExt",
 ]
 
 [workspace.package]

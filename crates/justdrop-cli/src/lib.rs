@@ -82,7 +82,7 @@ pub enum Command {
     /// Run hardware, OS, and BLE compatibility diagnostics (unprivileged, read-only).
     Diag(commands::diag::DiagArgs),
 
-    /// Enumerate Tier 1 USB Wi-Fi adapters (`RTL8812BU` / `RTL8912AU` / pre-modeswitch) and chip capabilities.
+    /// Enumerate Tier 1 USB (`RTL8812BU` / `RTL8912AU`) and Tier 2 PCIe (`RTL8852CE` / `RTL8922AE`) Wi-Fi adapters and chip capabilities.
     RadioProbe(commands::radio_probe::RadioProbeArgs),
 
     /// Start the headless AirDrop HTTPS receiver with path sanitization, atomic staging, and MotW ZoneId=3.
@@ -99,6 +99,12 @@ pub enum Command {
 
     /// Query `justdrop-service` over `\\.\pipe\JustDrop.Control.v1` (or report cleanly if offline).
     ServiceStatus(commands::service_status::ServiceStatusArgs),
+
+    /// Inspect Apple ID / Contacts Only identity session status (non-secret summary only).
+    IdentityStatus(commands::identity_status::IdentityStatusArgs),
+
+    /// Check for JustDrop updates on `stable` or `preview` channel with strict SHA-256 validation.
+    CheckUpdate(commands::check_update::CheckUpdateArgs),
 }
 
 /// Executes a parsed [`Cli`] command and returns rendered stdout text on success.
@@ -114,6 +120,8 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
         Command::LoopbackTest(args) => commands::loopback::run(&args).await,
         Command::RestoreWifi(args) => commands::restore_wifi::run(&args),
         Command::ServiceStatus(args) => commands::service_status::run(&args),
+        Command::IdentityStatus(args) => commands::identity_status::run(&args),
+        Command::CheckUpdate(args) => commands::check_update::run(&args),
     }
 }
 

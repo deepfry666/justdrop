@@ -15,10 +15,17 @@ path = "src/lib.rs"
 name = "justdrop-service"
 path = "src/main.rs"
 
+[[bin]]
+name = "justdrop-restore-wifi"
+path = "src/bin/restore_wifi.rs"
+
 [dependencies]
 justdrop-radio-proto = { path = "../justdrop-radio-proto" }
 justdrop-diag = { path = "../justdrop-diag" }
 justdrop-core = { path = "../justdrop-core" }
+justdrop-identity = { path = "../justdrop-identity" }
+sha2 = "0.10"
+zeroize = "1"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "rt",

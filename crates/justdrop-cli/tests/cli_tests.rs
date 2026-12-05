@@ -201,6 +201,25 @@ fn radio_probe_mock_json_lists_tier1_chipsets_and_modeswitch() {
         .expect("pre-modeswitch 0BDA:1A2B missing");
     assert_eq!(cdrom["needs_modeswitch"], true);
     assert_eq!(cdrom["ready_radio"], false);
+
+    // Also verify Tier 2 PCIe Realtek adapters (RTL8852CE / RTL8922AE) are reported.
+    let pcie = json["pcie_adapters"]
+        .as_array()
+        .expect("pcie_adapters array");
+    assert_eq!(pcie.len(), 2);
+    let rtl8852ce = pcie
+        .iter()
+        .find(|a| a["chipset_name"] == "RTL8852CE")
+        .expect("RTL8852CE missing from radio-probe");
+    assert_eq!(rtl8852ce["pci_id"], "10EC:C852");
+    assert_eq!(rtl8852ce["capabilities"]["supports_he"], true);
+
+    let rtl8922ae = pcie
+        .iter()
+        .find(|a| a["chipset_name"] == "RTL8922AE")
+        .expect("RTL8922AE missing from radio-probe");
+    assert_eq!(rtl8922ae["pci_id"], "10EC:8922");
+    assert_eq!(rtl8922ae["wifi_generation"], "Wi-Fi 7");
 }
 
 #[test]
@@ -384,4 +403,99 @@ async fn send_subcommand_delivers_live_photo_pair_to_live_airdrop_receiver() {
     }
 
     receiver.shutdown();
+}
+
+#[test]
+fn identity_status_json_and_bilingual_output() {
+    let out = run_justdrop(&["identity-status", "--json"]);
+    let stdout = assert_success_stdout(&out, "justdrop identity-status --json");
+    let json: Value = serde_json::from_str(&stdout).expect("valid identity-status JSON");
+    assert!(json["store_backend"].as_str().is_some());
+    assert!(json["status"].is_string() || json["status"].is_object());
+
+    let out_en = run_justdrop(&["identity-status", "--lang", "en-US"]);
+    let stdout_en = assert_success_stdout(&out_en, "justdrop identity-status --lang en-US");
+    assert!(stdout_en.contains("Apple ID / Contacts Only Identity Status"));
+}
+
+#[test]
+fn check_update_evaluates_channels_manifest_and_sha256_verification() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let payload = b"JustDrop-Setup-0.9.0-x64.exe-synthetic-installer-payload";
+    let sha256 = justdrop_service::sha256_hex_bytes(payload);
+    let artifact_path = tmp.path().join("JustDrop-Setup-0.9.0-x64.exe");
+    fs::write(&artifact_path, payload).expect("write artifact");
+
+    let preview_manifest_path = tmp.path().join("preview-manifest.json");
+    let preview_manifest = serde_json::json!({
+        "schema_version": 1,
+        "version": "0.9.0-beta.1",
+        "channel": "preview",
+        "published_at_utc": "2026-12-06T00:00:00Z",
+        "download_url": "https://github.com/deepfry666/justdrop/releases/download/v0.9.0-beta.1/JustDrop-Setup-0.9.0-x64.exe",
+        "sha256": sha256,
+        "size_bytes": payload.len(),
+        "min_windows_build": 19041,
+        "release_notes_en": "Preview build",
+        "release_notes_zh": "预览版本",
+        "mandatory": false
+    });
+    fs::write(
+        &preview_manifest_path,
+        serde_json::to_string_pretty(&preview_manifest).unwrap(),
+    )
+    .expect("write preview manifest");
+    let manifest_str = preview_manifest_path.to_str().unwrap();
+    let artifact_str = artifact_path.to_str().unwrap();
+
+    // 1. Stable channel skips preview manifest.
+    let out_stable = run_justdrop(&[
+        "check-update",
+        "--channel",
+        "stable",
+        "--manifest-file",
+        manifest_str,
+        "--json",
+    ]);
+    let json_stable: Value =
+        serde_json::from_str(&assert_success_stdout(&out_stable, "check-update stable")).unwrap();
+    assert_eq!(json_stable["channel"], "stable");
+    assert_eq!(json_stable["update_available"], false);
+
+    // 2. Preview channel accepts preview manifest and passes SHA-256 artifact verification.
+    let out_preview = run_justdrop(&[
+        "check-update",
+        "--channel",
+        "preview",
+        "--manifest-file",
+        manifest_str,
+        "--verify-artifact",
+        artifact_str,
+        "--json",
+    ]);
+    let json_preview: Value =
+        serde_json::from_str(&assert_success_stdout(&out_preview, "check-update preview")).unwrap();
+    assert_eq!(json_preview["channel"], "preview");
+    assert_eq!(json_preview["update_available"], true);
+    assert_eq!(json_preview["latest_version"], "0.9.0-beta.1");
+    assert_eq!(json_preview["verified_artifact"]["verified_sha256"], sha256);
+
+    // 3. Tampered artifact MUST fail check-update with non-zero exit code.
+    let mut tampered = payload.to_vec();
+    tampered[0] ^= 0xFF;
+    fs::write(&artifact_path, &tampered).expect("write tampered artifact");
+    let out_bad = run_justdrop(&[
+        "check-update",
+        "--channel",
+        "preview",
+        "--manifest-file",
+        manifest_str,
+        "--verify-artifact",
+        artifact_str,
+        "--json",
+    ]);
+    assert!(
+        !out_bad.status.success(),
+        "tampered artifact must fail SHA-256 verification"
+    );
 }

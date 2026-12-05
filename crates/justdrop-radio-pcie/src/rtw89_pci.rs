@@ -139,10 +139,10 @@ pub mod regs {
     /// Block Ack CAM parameter register (`R_AX_BA_CAM_PARAM`).
     pub const R_AX_BA_CAM_PARAM: u32 = 0xCA14;
 
-    /// `R_AX_PCIE_INIT_CFG1` TX HCI DMA enable bit.
-    pub const B_AX_TXHCI_EN: u32 = 1 << 0;
-    /// `R_AX_PCIE_INIT_CFG1` RX HCI DMA enable bit.
-    pub const B_AX_RXHCI_EN: u32 = 1 << 1;
+    /// `R_AX_PCIE_INIT_CFG1` TX HCI DMA enable bit (aligned with `driver/regproxy/include/regproxy_core.h`).
+    pub const B_AX_TXHCI_EN: u32 = 1 << 8;
+    /// `R_AX_PCIE_INIT_CFG1` RX HCI DMA enable bit (aligned with `driver/regproxy/include/regproxy_core.h`).
+    pub const B_AX_RXHCI_EN: u32 = 1 << 9;
     /// `R_AX_PCIE_INIT_CFG1` stop PCIe I/O kill bit.
     pub const B_AX_STOP_PCIEIO: u32 = 1 << 20;
 

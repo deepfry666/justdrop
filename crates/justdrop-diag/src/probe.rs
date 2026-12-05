@@ -122,13 +122,86 @@ pub enum ConflictKind {
     OtherVirtualRadio,
 }
 
-/// Conflicting virtual adapter detected on the host (e.g. residual `awdl0` or Wintun interface).
+/// Conflicting virtual adapter detected on the host (e.g. residual `awdl0` or stale AirDrop tunnel).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualAdapterConflict {
     pub name: String,
     pub description: String,
     pub kind: ConflictKind,
     pub is_active: bool,
+}
+
+/// Known benign VPN / mesh tunnel tokens that commonly use Wintun on Windows and
+/// must NEVER be flagged as conflicting AWDL virtual adapters.
+const BENIGN_VPN_TUNNEL_TOKENS: &[&str] = &[
+    "tailscale",
+    "meta tunnel",
+    "wireguard",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "singbox",
+    "zerotier",
+];
+
+/// Returns `true` if the virtual adapter belongs to a common VPN / proxy tunnel
+/// (`Tailscale Tunnel`, `Meta Tunnel`, `WireGuard`, `Clash`, `Mihomo`, `Sing-Box`, `ZeroTier`).
+pub fn is_benign_vpn_virtual_adapter(friendly_name: &str, description: &str) -> bool {
+    let name_lower = friendly_name.to_ascii_lowercase();
+    let desc_lower = description.to_ascii_lowercase();
+    BENIGN_VPN_TUNNEL_TOKENS
+        .iter()
+        .any(|token| name_lower.contains(token) || desc_lower.contains(token))
+}
+
+/// Classifies whether a Windows virtual network adapter actually conflicts with JustDrop's
+/// AWDL virtual interface.
+///
+/// Only residual `awdl*` / `JustDrop` / `WinAWDL` / `NekoDrop` / `WirDrop` virtual adapters
+/// are flagged. Common VPN Wintun adapters (`Tailscale Tunnel`, `Meta Tunnel`, `WireGuard`,
+/// `Clash`, `Mihomo`, `Sing-Box`, `ZeroTier`, and generic Wintun adapters unrelated to AWDL)
+/// always return `None`.
+pub fn classify_virtual_adapter_conflict(
+    friendly_name: &str,
+    description: &str,
+    is_active: bool,
+) -> Option<VirtualAdapterConflict> {
+    if is_benign_vpn_virtual_adapter(friendly_name, description) {
+        return None;
+    }
+
+    let name_lower = friendly_name.to_ascii_lowercase();
+    let desc_lower = description.to_ascii_lowercase();
+
+    // Residual `awdl*` or `WinAWDL` virtual interfaces.
+    if name_lower.contains("awdl") || desc_lower.contains("awdl") {
+        return Some(VirtualAdapterConflict {
+            name: friendly_name.to_string(),
+            description: description.to_string(),
+            kind: ConflictKind::ResidualAwdl,
+            is_active,
+        });
+    }
+
+    // Residual virtual adapters created by JustDrop or other Windows AirDrop implementations.
+    let is_airdrop_virtual = ["justdrop", "nekodrop", "wirdrop"]
+        .iter()
+        .any(|token| name_lower.contains(token) || desc_lower.contains(token));
+    if is_airdrop_virtual {
+        let kind = if name_lower.contains("wintun") || desc_lower.contains("wintun") {
+            ConflictKind::WintunTunnel
+        } else {
+            ConflictKind::OtherVirtualRadio
+        };
+        return Some(VirtualAdapterConflict {
+            name: friendly_name.to_string(),
+            description: description.to_string(),
+            kind,
+            is_active,
+        });
+    }
+
+    None
 }
 
 /// Security / privilege environment relevant to radio operation.
