@@ -1,0 +1,42 @@
+[package]
+name = "justdrop-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "JustDrop M1 headless CLI: hardware diagnostics, USB radio probe, AirDrop send/receive, loopback self-test, Wi-Fi recovery, and service status"
+repository = "https://github.com/deepfry666/justdrop"
+publish = false
+
+[lib]
+name = "justdrop_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "justdrop"
+path = "src/main.rs"
+
+[dependencies]
+justdrop-radio-proto = { path = "../justdrop-radio-proto" }
+justdrop-diag = { path = "../justdrop-diag" }
+justdrop-core = { path = "../justdrop-core" }
+justdrop-radio-usb = { path = "../justdrop-radio-usb" }
+justdrop-service = { path = "../justdrop-service" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "rt",
+    "net",
+    "time",
+    "sync",
+    "fs",
+    "io-util",
+    "macros",
+    "signal",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+sha2 = "0.10"
+tempfile = "3"
