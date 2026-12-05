@@ -1,0 +1,41 @@
+name: Wireless Adapter Compatibility Report
+description: Submit hardware compatibility test results or request support for a Wi-Fi adapter
+labels: ["hardware", "compatibility"]
+body:
+  - type: input
+    id: adapter_name
+    attributes:
+      label: 网卡品牌与型号 / Adapter Model
+      placeholder: "例如: Intel AX201 / TP-Link Archer T3U Nano / Realtek RTL8922AE"
+    validations:
+      required: true
+  - type: dropdown
+    id: bus_type
+    attributes:
+      label: 接口类型 / Bus Type
+      options:
+        - USB
+        - PCIe / CNVi (内置网卡)
+    validations:
+      required: true
+  - type: input
+    id: hardware_id
+    attributes:
+      label: 完整硬件 ID / Hardware ID
+      placeholder: "例如: PCI\\VEN_8086&DEV_43F0&SUBSYS_00748086 或 USB\\VID_2357&PID_012E"
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: Windows 版本与内部版本号 / Windows Version & Build
+      placeholder: "例如: Windows 11 24H2 Build 26100"
+    validations:
+      required: true
+  - type: textarea
+    id: diag_output
+    attributes:
+      label: JustDrop 兼容性检测输出（脱敏）/ Diagnostics Output
+      placeholder: 粘贴 justdrop-diag 输出的硬件与 BLE 检测结果。
+    validations:
+      required: true

@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a crash, transfer failure, UI glitch, or Wi-Fi issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先确认日志已脱敏（隐藏用户名、MAC、IP 与私密文件名）。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述 / Summary
+      placeholder: 简要描述发生了什么，以及你期望的行为。
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 环境信息 / Environment
+      placeholder: "例如: Windows 11 24H2 (26100), JustDrop v0.5.0, iPhone 16 Pro (iOS 18.x)"
+    validations:
+      required: true
+  - type: input
+    id: adapter
+    attributes:
+      label: 无线网卡型号与硬件 ID / Wireless Adapter & Hardware ID
+      placeholder: "例如: USB\\VID_0BDA&PID_8912 或 PCI\\VEN_8086&DEV_43F0"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏诊断报告 / Redacted Diagnostics
+      placeholder: 粘贴脱敏后的诊断摘要或附上压缩包。

@@ -1,0 +1,56 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+.vs/
+
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# .NET / WinUI 3 / C#
+bin/
+obj/
+*.user
+*.suo
+*.cache
+AppPackages/
+BundleArtifacts/
+TestResults/
+*.appx
+*.msix
+*.msixbundle
+
+# C / C++ / CMake / WDK
+build/
+out/
+CMakeCache.txt
+CMakeFiles/
+*.obj
+*.lib
+*.dll
+*.sys
+*.cat
+*.cer
+*.pfx
+
+# Packaging & installers
+dist/
+release/
+*.exe
+*.msi
+Output/
+
+# Local secrets & logs
+*.log
+*.local
+.env
+.env.*
