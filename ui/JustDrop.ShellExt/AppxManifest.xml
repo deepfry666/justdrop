@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+    xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+    xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+    IgnorableNamespaces="uap uap10 rescap desktop4 desktop5 com">
+
+  <Identity
+      Name="JustDrop.ShellExt"
+      Publisher="CN=JustDrop"
+      Version="0.1.0.0"
+      ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>JustDrop</DisplayName>
+    <PublisherDisplayName>JustDrop</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <!-- Sparse Package flag: binds package identity to unpackaged ExternalLocation directory. -->
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily
+        Name="Windows.Desktop"
+        MinVersion="10.0.19041.0"
+        MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-cn" />
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+        Id="JustDropApp"
+        Executable="JustDrop.App.exe"
+        EntryPoint="Windows.FullTrustApplication"
+        uap10:TrustLevel="mediumIL"
+        uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+          DisplayName="JustDrop"
+          Description="Native Apple AirDrop for Windows"
+          BackgroundColor="transparent"
+          Square150x150Logo="Assets\Square150x150Logo.png"
+          Square44x44Logo="Assets\Square44x44Logo.png"
+          AppListEntry="none" />
+      <Extensions>
+        <!-- Windows 11 Top-Level File Explorer Context Menu: CLSID {C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41} -->
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb
+                  Id="JustDropSendFiles"
+                  Clsid="C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb
+                  Id="JustDropSendDirectory"
+                  Clsid="C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+
+        <!-- Packaged COM Surrogate Server hosting JustDrop.ShellExt.dll ({C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}) -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="JustDrop File Explorer Context Menu">
+              <com:Class
+                  Id="C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41"
+                  Path="JustDrop.ShellExt.dll"
+                  ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

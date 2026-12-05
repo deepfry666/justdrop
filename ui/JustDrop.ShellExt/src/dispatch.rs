@@ -1,0 +1,544 @@
+//! Selection validation, single-instance activation payload encoding, and safe dispatch to
+//! `JustDrop.App.exe`.
+//!
+//! Activation protocol contract (shared with `ui/JustDrop.App`):
+//! - Named Pipe: `\\.\pipe\JustDrop.App.Activation.v1`
+//! - Wire framing: 4-byte little-endian `u32` byte length + UTF-8 JSON [`ShellSendRequest`]
+//!   (identical to `crates/justdrop-service/src/ipc.rs`, capped at [`MAX_ACTIVATION_FRAME_BYTES`]).
+//! - Cold-start fallback: if `JustDrop.App.exe` is not currently listening on the activation pipe,
+//!   writes the raw UTF-8 JSON [`ShellSendRequest`] to a uniquely named manifest file and spawns
+//!   the sibling `JustDrop.App.exe --send-manifest "<manifest-path>"` directly via `CreateProcessW`
+//!   (never via `cmd.exe` and never passing unbounded raw file paths on the command line).
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Canonical Windows Named Pipe path for single-instance `JustDrop.App` activation.
+pub const ACTIVATION_PIPE_PATH: &str = r"\\.\pipe\JustDrop.App.Activation.v1";
+
+/// Wire protocol version for single-instance activation payloads.
+pub const ACTIVATION_PROTOCOL_VERSION: u32 = 1;
+
+/// Source tag identifying invocations originating from Windows File Explorer.
+pub const ACTIVATION_SOURCE_EXPLORER: &str = "explorer";
+
+/// Maximum number of deduplicated filesystem paths accepted per Explorer invocation.
+pub const MAX_SELECTED_PATHS: usize = 256;
+
+/// Maximum serialized activation payload size in bytes (4 MiB).
+pub const MAX_ACTIVATION_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+static MANIFEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Errors produced during selection validation, payload framing, or app activation dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchError {
+    /// Selection list contained zero items.
+    EmptySelection,
+    /// Selection item at `index` was empty or whitespace-only.
+    EmptyPath {
+        /// Zero-based index of the invalid entry.
+        index: usize,
+    },
+    /// Selection item at `index` contained an embedded NUL (`\0`) byte.
+    PathContainsNul {
+        /// Zero-based index of the invalid entry.
+        index: usize,
+    },
+    /// Selection exceeded [`MAX_SELECTED_PATHS`] unique items.
+    TooManyPaths {
+        /// Number of unique paths encountered when the limit was exceeded.
+        count: usize,
+        /// Configured upper bound ([`MAX_SELECTED_PATHS`]).
+        max: usize,
+    },
+    /// Protocol version in a decoded [`ShellSendRequest`] did not match [`ACTIVATION_PROTOCOL_VERSION`].
+    InvalidProtocolVersion {
+        /// Expected protocol version.
+        expected: u32,
+        /// Received protocol version.
+        got: u32,
+    },
+    /// Encoded or decoded pipe frame exceeded [`MAX_ACTIVATION_FRAME_BYTES`] or was truncated.
+    InvalidFrame {
+        /// Human-readable frame error description.
+        reason: String,
+    },
+    /// Unsafe character encountered while building a cold-start process command line.
+    UnsafeCommandLineArg {
+        /// Parameter name that failed validation.
+        arg: &'static str,
+    },
+    /// JSON serialization error.
+    Serialization(String),
+    /// JSON deserialization error.
+    Deserialization(String),
+    /// Filesystem or transport I/O error.
+    Io(String),
+    /// Both the single-instance Named Pipe and cold-start process spawn failed.
+    ActivationFailed {
+        /// Error returned while connecting/writing to the activation Named Pipe.
+        pipe_error: String,
+        /// Error returned while spawning `JustDrop.App.exe --send-manifest`.
+        spawn_error: String,
+    },
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptySelection => write!(f, "no filesystem paths selected"),
+            Self::EmptyPath { index } => write!(f, "selected path at index {index} is empty"),
+            Self::PathContainsNul { index } => {
+                write!(f, "selected path at index {index} contains a NUL byte")
+            }
+            Self::TooManyPaths { count, max } => {
+                write!(f, "too many selected paths ({count} exceeds maximum {max})")
+            }
+            Self::InvalidProtocolVersion { expected, got } => {
+                write!(
+                    f,
+                    "invalid activation protocol version {got} (expected {expected})"
+                )
+            }
+            Self::InvalidFrame { reason } => write!(f, "invalid activation pipe frame: {reason}"),
+            Self::UnsafeCommandLineArg { arg } => {
+                write!(f, "unsafe character in cold-start command-line {arg}")
+            }
+            Self::Serialization(msg) => write!(f, "failed to serialize activation payload: {msg}"),
+            Self::Deserialization(msg) => {
+                write!(f, "failed to deserialize activation payload: {msg}")
+            }
+            Self::Io(msg) => write!(f, "activation I/O error: {msg}"),
+            Self::ActivationFailed {
+                pipe_error,
+                spawn_error,
+            } => write!(
+                f,
+                "failed to activate JustDrop.App (pipe: {pipe_error}; fallback spawn: {spawn_error})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+const fn default_protocol_version() -> u32 {
+    ACTIVATION_PROTOCOL_VERSION
+}
+
+/// Validates and sanitizes raw filesystem paths selected in Windows File Explorer.
+///
+/// Rules enforced:
+/// - Rejects empty or whitespace-only path strings.
+/// - Rejects any path containing embedded NUL (`\0`) bytes.
+/// - Deduplicates paths cleanly while preserving original first-seen order (case-insensitive to
+///   match Windows NTFS/FAT path semantics).
+/// - Rejects empty selections.
+/// - Enforces a hard upper bound of [`MAX_SELECTED_PATHS`] (`256`) unique paths.
+pub fn validate_selected_paths<I, S>(raw_paths: I) -> Result<Vec<String>, DispatchError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut validated = Vec::new();
+
+    for (index, raw) in raw_paths.into_iter().enumerate() {
+        let s = raw.as_ref();
+        if s.contains('\0') {
+            return Err(DispatchError::PathContainsNul { index });
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(DispatchError::EmptyPath { index });
+        }
+
+        let dedup_key = trimmed.to_lowercase();
+        if seen.insert(dedup_key) {
+            if validated.len() >= MAX_SELECTED_PATHS {
+                return Err(DispatchError::TooManyPaths {
+                    count: validated.len() + 1,
+                    max: MAX_SELECTED_PATHS,
+                });
+            }
+            validated.push(trimmed.to_string());
+        }
+    }
+
+    if validated.is_empty() {
+        return Err(DispatchError::EmptySelection);
+    }
+
+    Ok(validated)
+}
+
+/// Single-instance activation request sent from `JustDrop.ShellExt` to `JustDrop.App`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellSendRequest {
+    /// Wire protocol version (`1`).
+    #[serde(default = "default_protocol_version")]
+    pub version: u32,
+    /// Validated, deduplicated local file/folder paths to send.
+    pub paths: Vec<String>,
+    /// Invocation origin (always `"explorer"` for the Shell Extension).
+    pub source: String,
+}
+
+impl ShellSendRequest {
+    /// Constructs a validated [`ShellSendRequest`] originating from Windows File Explorer.
+    pub fn from_explorer_paths<I, S>(raw_paths: I) -> Result<Self, DispatchError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let paths = validate_selected_paths(raw_paths)?;
+        Ok(Self {
+            version: ACTIVATION_PROTOCOL_VERSION,
+            paths,
+            source: ACTIVATION_SOURCE_EXPLORER.to_string(),
+        })
+    }
+
+    /// Serializes this request as compact UTF-8 JSON bytes (used for temp manifest files).
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, DispatchError> {
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| DispatchError::Serialization(e.to_string()))?;
+        if bytes.len() > MAX_ACTIVATION_FRAME_BYTES {
+            return Err(DispatchError::InvalidFrame {
+                reason: format!(
+                    "serialized payload {} bytes exceeds max {}",
+                    bytes.len(),
+                    MAX_ACTIVATION_FRAME_BYTES
+                ),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Parses and validates a [`ShellSendRequest`] from UTF-8 JSON bytes.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, DispatchError> {
+        if bytes.is_empty() || bytes.len() > MAX_ACTIVATION_FRAME_BYTES {
+            return Err(DispatchError::InvalidFrame {
+                reason: format!(
+                    "payload size {} outside allowed range 1..={}",
+                    bytes.len(),
+                    MAX_ACTIVATION_FRAME_BYTES
+                ),
+            });
+        }
+        let parsed: Self = serde_json::from_slice(bytes)
+            .map_err(|e| DispatchError::Deserialization(e.to_string()))?;
+        if parsed.version != ACTIVATION_PROTOCOL_VERSION {
+            return Err(DispatchError::InvalidProtocolVersion {
+                expected: ACTIVATION_PROTOCOL_VERSION,
+                got: parsed.version,
+            });
+        }
+        let paths = validate_selected_paths(&parsed.paths)?;
+        Ok(Self {
+            version: parsed.version,
+            paths,
+            source: parsed.source,
+        })
+    }
+
+    /// Encodes this request as a 4-byte little-endian length-prefixed Named Pipe frame.
+    pub fn encode_pipe_frame(&self) -> Result<Vec<u8>, DispatchError> {
+        let payload = self.to_json_bytes()?;
+        let len_u32 = u32::try_from(payload.len()).map_err(|_| DispatchError::InvalidFrame {
+            reason: "payload length overflowed u32".into(),
+        })?;
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&len_u32.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    }
+
+    /// Decodes and validates a 4-byte little-endian length-prefixed Named Pipe frame.
+    pub fn decode_pipe_frame(frame: &[u8]) -> Result<Self, DispatchError> {
+        if frame.len() < 4 {
+            return Err(DispatchError::InvalidFrame {
+                reason: "frame shorter than 4-byte length prefix".into(),
+            });
+        }
+        let declared_len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        if declared_len == 0 || declared_len > MAX_ACTIVATION_FRAME_BYTES {
+            return Err(DispatchError::InvalidFrame {
+                reason: format!(
+                    "declared frame length {declared_len} outside 1..={MAX_ACTIVATION_FRAME_BYTES}"
+                ),
+            });
+        }
+        let payload = &frame[4..];
+        if payload.len() != declared_len {
+            return Err(DispatchError::InvalidFrame {
+                reason: format!(
+                    "frame length mismatch: header declared {declared_len} bytes, got {}",
+                    payload.len()
+                ),
+            });
+        }
+        Self::from_json_bytes(payload)
+    }
+}
+
+/// Writes a [`ShellSendRequest`] to a newly created unique JSON manifest file inside `base_dir`.
+///
+/// Uses `create_new(true)` so pre-existing files or symlinks at the target path are never overwritten.
+pub fn write_temp_manifest(
+    request: &ShellSendRequest,
+    base_dir: &Path,
+) -> Result<PathBuf, DispatchError> {
+    fs::create_dir_all(base_dir).map_err(|e| {
+        DispatchError::Io(format!(
+            "create manifest directory {}: {e}",
+            base_dir.display()
+        ))
+    })?;
+
+    let payload = request.to_json_bytes()?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..16 {
+        let seq = MANIFEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("justdrop-send-{pid}-{nanos}-{seq}.json");
+        let path = base_dir.join(file_name);
+
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(&payload).and_then(|()| file.flush()) {
+                    let _ = fs::remove_file(&path);
+                    return Err(DispatchError::Io(format!(
+                        "write manifest {}: {err}",
+                        path.display()
+                    )));
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(DispatchError::Io(format!(
+                    "create manifest {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    Err(DispatchError::Io(
+        "failed to allocate unique activation manifest filename after retries".into(),
+    ))
+}
+
+/// Formats the direct `CreateProcessW` command line for cold-starting `JustDrop.App.exe`.
+///
+/// Rejects NUL bytes, double quotes, and CR/LF characters to prevent command-line argument injection.
+pub fn format_cold_start_command_line(
+    app_exe: &str,
+    manifest_path: &str,
+) -> Result<String, DispatchError> {
+    if app_exe.is_empty() || app_exe.contains(['\0', '"', '\r', '\n']) || app_exe.ends_with('\\') {
+        return Err(DispatchError::UnsafeCommandLineArg { arg: "app_exe" });
+    }
+    if manifest_path.is_empty()
+        || manifest_path.contains(['\0', '"', '\r', '\n'])
+        || manifest_path.ends_with('\\')
+    {
+        return Err(DispatchError::UnsafeCommandLineArg {
+            arg: "manifest_path",
+        });
+    }
+    Ok(format!("\"{app_exe}\" --send-manifest \"{manifest_path}\""))
+}
+
+/// Windows Named Pipe client and direct `CreateProcessW` cold-start dispatcher.
+#[cfg(windows)]
+pub mod windows_dispatch {
+    use super::{
+        ACTIVATION_PIPE_PATH, DispatchError, ShellSendRequest, format_cold_start_command_line,
+        write_temp_manifest,
+    };
+    use std::path::{Path, PathBuf};
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, WriteFile,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an exclusively owned valid Win32 handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn write_all_handle(handle: HANDLE, mut bytes: &[u8]) -> Result<(), DispatchError> {
+        while !bytes.is_empty() {
+            let mut written: u32 = 0;
+            // SAFETY: `handle` is open for write and `bytes` is a valid readable slice.
+            unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) }
+                .map_err(|e| DispatchError::Io(format!("WriteFile to activation pipe: {e}")))?;
+            if written == 0 {
+                return Err(DispatchError::Io(
+                    "WriteFile to activation pipe wrote 0 bytes".into(),
+                ));
+            }
+            bytes = &bytes[written as usize..];
+        }
+        Ok(())
+    }
+
+    /// Sends `request` to a running `JustDrop.App` instance over `\\.\pipe\JustDrop.App.Activation.v1`.
+    pub fn send_via_activation_pipe(request: &ShellSendRequest) -> Result<(), DispatchError> {
+        let frame = request.encode_pipe_frame()?;
+        let pipe_wide = encode_wide_nul(ACTIVATION_PIPE_PATH);
+        let sqos_flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
+        // SAFETY: `pipe_wide` is NUL-terminated UTF-16. `SECURITY_IDENTIFICATION` prevents a
+        // malicious pipe squatter from impersonating the Explorer user token.
+        let raw_handle = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                sqos_flags,
+                None,
+            )
+        }
+        .map_err(|e| DispatchError::Io(format!("CreateFileW({ACTIVATION_PIPE_PATH}): {e}")))?;
+
+        let handle = OwnedHandle(raw_handle);
+        write_all_handle(handle.0, &frame)?;
+
+        // SAFETY: `handle.0` is a valid open Named Pipe handle.
+        unsafe {
+            let _ = FlushFileBuffers(handle.0);
+        }
+
+        Ok(())
+    }
+
+    fn activation_manifest_dir() -> PathBuf {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("JustDrop").join("Activation");
+            }
+        }
+        std::env::temp_dir().join("JustDrop-Activation")
+    }
+
+    /// Spawns `JustDrop.App.exe --send-manifest "<temp-json>"` directly via `CreateProcessW`.
+    ///
+    /// Never invokes `cmd.exe`, never uses `ShellExecuteW`, and never passes raw selected file
+    /// paths on the process command line.
+    pub fn spawn_app_with_manifest(
+        app_exe: &Path,
+        request: &ShellSendRequest,
+    ) -> Result<(), DispatchError> {
+        let manifest_dir = activation_manifest_dir();
+        let manifest_path = write_temp_manifest(request, &manifest_dir)?;
+
+        let app_exe_str = app_exe.to_string_lossy();
+        let manifest_str = manifest_path.to_string_lossy();
+        let cmd_line = match format_cold_start_command_line(&app_exe_str, &manifest_str) {
+            Ok(line) => line,
+            Err(err) => {
+                let _ = std::fs::remove_file(&manifest_path);
+                return Err(err);
+            }
+        };
+
+        let app_wide = encode_wide_nul(&app_exe_str);
+        let mut cmd_wide = encode_wide_nul(&cmd_line);
+        let working_dir_wide = app_exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| encode_wide_nul(&p.to_string_lossy()));
+
+        let startup_info = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut process_info = PROCESS_INFORMATION::default();
+
+        // SAFETY: `app_wide`, `cmd_wide` (mutable as required by `CreateProcessW`), and
+        // `working_dir_wide` are NUL-terminated UTF-16 buffers valid for the duration of the call.
+        let spawn_result = unsafe {
+            CreateProcessW(
+                PCWSTR(app_wide.as_ptr()),
+                Some(PWSTR(cmd_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                working_dir_wide
+                    .as_ref()
+                    .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr())),
+                &startup_info,
+                &mut process_info,
+            )
+        };
+
+        if let Err(err) = spawn_result {
+            let _ = std::fs::remove_file(&manifest_path);
+            return Err(DispatchError::Io(format!(
+                "CreateProcessW({}): {err}",
+                app_exe.display()
+            )));
+        }
+
+        // Close immediately so Explorer does not hold handles to the spawned UI process.
+        let _proc_handle = OwnedHandle(process_info.hProcess);
+        let _thread_handle = OwnedHandle(process_info.hThread);
+        Ok(())
+    }
+
+    /// Dispatches a validated [`ShellSendRequest`] to `JustDrop.App`.
+    ///
+    /// First attempts single-instance Named Pipe activation; if no running tray instance is
+    /// listening, falls back to launching `JustDrop.App.exe --send-manifest "<temp-json>"`.
+    pub fn dispatch_shell_send(
+        app_exe: &Path,
+        request: &ShellSendRequest,
+    ) -> Result<(), DispatchError> {
+        match send_via_activation_pipe(request) {
+            Ok(()) => Ok(()),
+            Err(pipe_err) => spawn_app_with_manifest(app_exe, request).map_err(|spawn_err| {
+                DispatchError::ActivationFailed {
+                    pipe_error: pipe_err.to_string(),
+                    spawn_error: spawn_err.to_string(),
+                }
+            }),
+        }
+    }
+}
