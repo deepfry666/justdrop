@@ -1,0 +1,613 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 deepfry666 (JustDrop Contributors)
+ *
+ * Portable C++17 core validation, PCIe hardware ID parsing, DMA pool handle
+ * accounting, and hardware DMA kill-switch register sequencing shared by the
+ * UMDF 2 driver sources and the host-side unit test (`tests/abi_test.cpp`).
+ */
+
+#ifndef JUSTDROP_REGPROXY_CORE_H
+#define JUSTDROP_REGPROXY_CORE_H
+
+#include "regproxy_ioctl.h"
+
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace regproxy {
+
+/* -------------------------------------------------------------------------
+ * PCIe Vendor / Chipset Classification
+ * ------------------------------------------------------------------------- */
+constexpr uint16_t PCI_VENDOR_REALTEK  = 0x10ECu;
+constexpr uint16_t PCI_VENDOR_INTEL    = 0x8086u;
+constexpr uint16_t PCI_VENDOR_MEDIATEK = 0x14C3u;
+
+constexpr uint16_t PCI_DEVICE_RTL8852CE = 0xC852u;
+constexpr uint16_t PCI_DEVICE_RTL8922AE = 0x8922u;
+
+enum class PciChipFamily : uint8_t {
+    Unknown          = 0,
+    RealtekRtw8852ce = 1, /* First-class target: PCI\VEN_10EC&DEV_C852 */
+    RealtekRtw8922ae = 2, /* PCI\VEN_10EC&DEV_8922 */
+    IntelIwl         = 3, /* AX200 / AX201 / AX210 / AX211 */
+    MediaTekMt79     = 4, /* MT7902 / MT7922 / MT7925 */
+};
+
+struct PciIdentity {
+    uint16_t vendor_id           = 0;
+    uint16_t device_id           = 0;
+    uint16_t subsystem_vendor_id = 0;
+    uint16_t subsystem_device_id = 0;
+    uint8_t  revision_id         = 0;
+    bool     valid               = false;
+};
+
+inline PciChipFamily classify_pci_chip(uint16_t vendor_id, uint16_t device_id) noexcept {
+    if (vendor_id == PCI_VENDOR_REALTEK) {
+        if (device_id == PCI_DEVICE_RTL8852CE) {
+            return PciChipFamily::RealtekRtw8852ce;
+        }
+        if (device_id == PCI_DEVICE_RTL8922AE) {
+            return PciChipFamily::RealtekRtw8922ae;
+        }
+        return PciChipFamily::Unknown;
+    }
+    if (vendor_id == PCI_VENDOR_INTEL) {
+        switch (device_id) {
+        case 0x2723u: /* AX200 */
+        case 0x02F0u: /* AX201 */
+        case 0x06F0u: /* AX201 */
+        case 0xA0F0u: /* AX201 */
+        case 0x43F0u: /* AX201 */
+        case 0x2725u: /* AX210 */
+        case 0x51F0u: /* AX211 */
+        case 0x51F1u: /* AX211 */
+        case 0x54F0u: /* AX211 */
+        case 0x7AF0u: /* AX211 */
+        case 0x7E40u: /* AX211 */
+            return PciChipFamily::IntelIwl;
+        default:
+            return PciChipFamily::Unknown;
+        }
+    }
+    if (vendor_id == PCI_VENDOR_MEDIATEK) {
+        switch (device_id) {
+        case 0x7902u: /* MT7902 */
+        case 0x0616u: /* MT7922 */
+        case 0x7922u: /* MT7922 */
+        case 0x7925u: /* MT7925 */
+            return PciChipFamily::MediaTekMt79;
+        default:
+            return PciChipFamily::Unknown;
+        }
+    }
+    return PciChipFamily::Unknown;
+}
+
+namespace detail {
+
+inline bool parse_hex_exact(const char* p, size_t digits, uint32_t& out) noexcept {
+    uint32_t val = 0;
+    for (size_t i = 0; i < digits; ++i) {
+        unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c == '\0') {
+            return false;
+        }
+        uint32_t nibble = 0;
+        if (c >= '0' && c <= '9') {
+            nibble = static_cast<uint32_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nibble = static_cast<uint32_t>(10 + (c - 'a'));
+        } else if (c >= 'A' && c <= 'F') {
+            nibble = static_cast<uint32_t>(10 + (c - 'A'));
+        } else {
+            return false;
+        }
+        val = (val << 4) | nibble;
+    }
+    out = val;
+    return true;
+}
+
+inline bool starts_with_icase(const char* s, const char* prefix) noexcept {
+    while (*prefix != '\0') {
+        if (*s == '\0') {
+            return false;
+        }
+        unsigned char a = static_cast<unsigned char>(*s);
+        unsigned char b = static_cast<unsigned char>(*prefix);
+        if (std::toupper(a) != std::toupper(b)) {
+            return false;
+        }
+        ++s;
+        ++prefix;
+    }
+    return true;
+}
+
+inline const char* find_token_icase(const char* haystack, const char* needle) noexcept {
+    size_t needle_len = std::strlen(needle);
+    if (needle_len == 0) {
+        return haystack;
+    }
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        if (starts_with_icase(p, needle)) {
+            return p + needle_len;
+        }
+    }
+    return nullptr;
+}
+
+} /* namespace detail */
+
+/**
+ * Parses a Windows PCI Hardware ID string such as:
+ *   "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_00"
+ * into PciIdentity. Case-insensitive; SUBSYS and REV are optional.
+ */
+inline bool parse_pci_hardware_id(const char* hwid, PciIdentity& out) noexcept {
+    out = PciIdentity{};
+    if (hwid == nullptr || !detail::starts_with_icase(hwid, "PCI\\")) {
+        return false;
+    }
+
+    const char* ven_ptr = detail::find_token_icase(hwid, "VEN_");
+    const char* dev_ptr = detail::find_token_icase(hwid, "DEV_");
+    if (ven_ptr == nullptr || dev_ptr == nullptr) {
+        return false;
+    }
+
+    uint32_t ven = 0;
+    uint32_t dev = 0;
+    if (!detail::parse_hex_exact(ven_ptr, 4, ven) ||
+        !detail::parse_hex_exact(dev_ptr, 4, dev)) {
+        return false;
+    }
+
+    out.vendor_id = static_cast<uint16_t>(ven);
+    out.device_id = static_cast<uint16_t>(dev);
+
+    const char* subsys_ptr = detail::find_token_icase(hwid, "SUBSYS_");
+    if (subsys_ptr != nullptr) {
+        uint32_t subsys = 0;
+        if (detail::parse_hex_exact(subsys_ptr, 8, subsys)) {
+            /* Windows format: SUBSYS_<SubSysDeviceId:4><SubSysVendorId:4> */
+            out.subsystem_device_id = static_cast<uint16_t>((subsys >> 16) & 0xFFFFu);
+            out.subsystem_vendor_id = static_cast<uint16_t>(subsys & 0xFFFFu);
+        }
+    }
+
+    const char* rev_ptr = detail::find_token_icase(hwid, "REV_");
+    if (rev_ptr != nullptr) {
+        uint32_t rev = 0;
+        if (detail::parse_hex_exact(rev_ptr, 2, rev)) {
+            out.revision_id = static_cast<uint8_t>(rev & 0xFFu);
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Strict BAR Register & DMA Bounds Validation
+ * ------------------------------------------------------------------------- */
+enum class ValidationStatus : uint8_t {
+    Ok = 0,
+    InvalidBarIndex,
+    InvalidWidth,
+    UnalignedOffset,
+    OutOfBounds,
+    InvalidSize,
+    InvalidAlignment,
+    InvalidHandle,
+    PoolExhausted,
+    ClientAlreadyOpen,
+    NoActiveClient,
+};
+
+inline bool is_power_of_two(uint32_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+/**
+ * Validates a BAR register read/write against mapped BAR length, width (1/2/4),
+ * natural alignment, and overflow-safe bounds.
+ */
+inline ValidationStatus validate_reg_access(
+    uint32_t requested_bar_index,
+    uint32_t active_bar_index,
+    uint64_t bar_length,
+    uint32_t offset,
+    uint32_t width
+) noexcept {
+    if (requested_bar_index >= REGPROXY_MAX_BAR_COUNT ||
+        requested_bar_index != active_bar_index ||
+        bar_length == 0u) {
+        return ValidationStatus::InvalidBarIndex;
+    }
+
+    if (width != 1u && width != 2u && width != 4u) {
+        return ValidationStatus::InvalidWidth;
+    }
+
+    if ((offset & (width - 1u)) != 0u) {
+        return ValidationStatus::UnalignedOffset;
+    }
+
+    const uint64_t offset64 = static_cast<uint64_t>(offset);
+    const uint64_t width64  = static_cast<uint64_t>(width);
+    if (offset64 > bar_length || width64 > (bar_length - offset64)) {
+        return ValidationStatus::OutOfBounds;
+    }
+
+    return ValidationStatus::Ok;
+}
+
+/**
+ * Validates DMA buffer allocation size and alignment.
+ */
+inline ValidationStatus validate_dma_alloc(
+    uint32_t size,
+    uint32_t requested_alignment,
+    uint32_t& effective_alignment
+) noexcept {
+    if (size == 0u || size > REGPROXY_MAX_DMA_SIZE) {
+        return ValidationStatus::InvalidSize;
+    }
+
+    if (requested_alignment == 0u) {
+        effective_alignment = REGPROXY_DEFAULT_DMA_ALIGNMENT;
+    } else {
+        if (!is_power_of_two(requested_alignment) ||
+            requested_alignment > REGPROXY_MAX_DMA_ALIGNMENT) {
+            return ValidationStatus::InvalidAlignment;
+        }
+        effective_alignment = requested_alignment;
+    }
+
+    return ValidationStatus::Ok;
+}
+
+/**
+ * Validates a DMA read/write span [offset, offset + length) against slot size
+ * without 32-bit wrap-around.
+ */
+inline ValidationStatus validate_dma_io(
+    uint32_t slot_size,
+    uint32_t offset,
+    uint32_t length
+) noexcept {
+    if (length == 0u || length > REGPROXY_MAX_DMA_SIZE) {
+        return ValidationStatus::InvalidSize;
+    }
+    if (offset > slot_size || length > (slot_size - offset)) {
+        return ValidationStatus::OutOfBounds;
+    }
+    return ValidationStatus::Ok;
+}
+
+/* -------------------------------------------------------------------------
+ * Hardware DMA Kill-Switch Register Sequences (EvtFileClose / RESET_DMA)
+ *
+ * Executed BEFORE freeing any WDF common buffers so the NIC can never DMA
+ * into released host RAM after a user-mode radio crash or abnormal exit.
+ * ------------------------------------------------------------------------- */
+enum class KillSwitchOpKind : uint8_t {
+    Write32 = 0,          /* Direct 32-bit MMIO write: reg = value */
+    ReadModifyClear32 = 1,/* 32-bit RMW: reg = read(reg) & ~value */
+    FlushRead32 = 2,      /* Posting read to flush PCIe posted writes */
+};
+
+struct DmaKillSwitchOp {
+    uint32_t         offset = 0;
+    uint32_t         value  = 0;
+    KillSwitchOpKind kind   = KillSwitchOpKind::Write32;
+};
+
+/* Realtek RTL8852CE (AX-MAC / rtw89) PCIe DMA & interrupt registers */
+namespace rtw8852ce_regs {
+constexpr uint32_t R_AX_PCIE_INIT_CFG1 = 0x1000u;
+constexpr uint32_t B_AX_TXHCI_EN       = 0x00000100u;
+constexpr uint32_t B_AX_RXHCI_EN       = 0x00000200u;
+constexpr uint32_t R_AX_PCIE_DMA_STOP1 = 0x1010u;
+constexpr uint32_t B_AX_DMA_STOP1_ALL  = 0x000F1FFFu;
+constexpr uint32_t R_AX_PCIE_HIMR00    = 0x10B0u;
+constexpr uint32_t R_AX_PCIE_HISR00    = 0x10B4u;
+constexpr uint32_t R_AX_PCIE_DMA_STOP2 = 0x1310u;
+constexpr uint32_t B_AX_DMA_STOP2_ALL  = 0x000000FFu;
+constexpr uint32_t R_AX_PCIE_HIMR10    = 0x13B0u;
+constexpr uint32_t R_AX_PCIE_HISR10    = 0x13B4u;
+} /* namespace rtw8852ce_regs */
+
+/* Realtek RTL8922AE (BE-MAC / rtw89) PCIe DMA & interrupt registers */
+namespace rtw8922ae_regs {
+constexpr uint32_t R_BE_PCIE_INIT_CFG1 = 0x3000u;
+constexpr uint32_t B_BE_TXHCI_EN       = 0x00000100u;
+constexpr uint32_t B_BE_RXHCI_EN       = 0x00000200u;
+constexpr uint32_t R_BE_PCIE_DMA_STOP1 = 0x3010u;
+constexpr uint32_t B_BE_DMA_STOP1_ALL  = 0x000F1FFFu;
+constexpr uint32_t R_BE_PCIE_DMA_STOP2 = 0x3018u;
+constexpr uint32_t B_BE_DMA_STOP2_ALL  = 0x000000FFu;
+constexpr uint32_t R_BE_PCIE_HIMR00    = 0x30B0u;
+constexpr uint32_t R_BE_PCIE_HISR00    = 0x30B4u;
+constexpr uint32_t R_BE_PCIE_HIMR10    = 0x30B8u;
+constexpr uint32_t R_BE_PCIE_HISR10    = 0x30BCu;
+} /* namespace rtw8922ae_regs */
+
+/* Intel AX200-AX211 CSR interrupt & software reset registers */
+namespace intel_iwl_regs {
+constexpr uint32_t CSR_INT                 = 0x0008u;
+constexpr uint32_t CSR_INT_MASK            = 0x000Cu;
+constexpr uint32_t CSR_RESET               = 0x0020u;
+constexpr uint32_t CSR_RESET_SW_RESET      = 0x00000080u;
+constexpr uint32_t CSR_GP_CNTRL            = 0x0024u;
+constexpr uint32_t CSR_MSIX_FH_INT_MASK_AD = 0x2008u;
+constexpr uint32_t CSR_MSIX_HW_INT_MASK_AD = 0x2018u;
+} /* namespace intel_iwl_regs */
+
+/* MediaTek MT7902/MT7922/MT7925 WFDMA0 stop registers */
+namespace mtk_mt79_regs {
+constexpr uint32_t MT_WFDMA0_HOST_INT_ENA = 0xD4204u;
+constexpr uint32_t MT_WFDMA0_GLO_CFG      = 0xD4208u;
+constexpr uint32_t MT_WFDMA0_DMA_EN_MASK  = 0x00000005u; /* TX_DMA_EN | RX_DMA_EN */
+constexpr uint32_t MT_WFDMA0_HOST_INT_STA = 0xD4200u;
+} /* namespace mtk_mt79_regs */
+
+constexpr size_t MAX_KILL_SWITCH_OPS = 12u;
+
+/**
+ * Emits the bounds-checked hardware DMA kill-switch sequence for `family`
+ * given `bar_length`. Any register outside [0, bar_length - 4] is skipped
+ * safely so MMIO faults can never occur.
+ */
+inline size_t build_dma_kill_switch_ops(
+    PciChipFamily family,
+    uint64_t bar_length,
+    DmaKillSwitchOp* out_ops,
+    size_t max_ops
+) noexcept {
+    if (out_ops == nullptr || max_ops == 0u || bar_length < 4u) {
+        return 0u;
+    }
+
+    size_t count = 0u;
+    auto push = [&](uint32_t offset, uint32_t value, KillSwitchOpKind kind) {
+        if (count < max_ops &&
+            (offset & 3u) == 0u &&
+            static_cast<uint64_t>(offset) <= bar_length &&
+            4u <= (bar_length - static_cast<uint64_t>(offset))) {
+            out_ops[count++] = DmaKillSwitchOp{offset, value, kind};
+        }
+    };
+
+    switch (family) {
+    case PciChipFamily::RealtekRtw8852ce:
+        /* 1. Mask all PCIe host interrupts */
+        push(rtw8852ce_regs::R_AX_PCIE_HIMR00, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtw8852ce_regs::R_AX_PCIE_HIMR10, 0x00000000u, KillSwitchOpKind::Write32);
+        /* 2. Assert DMA channel stops across all TX/RX rings */
+        push(rtw8852ce_regs::R_AX_PCIE_DMA_STOP1, rtw8852ce_regs::B_AX_DMA_STOP1_ALL, KillSwitchOpKind::Write32);
+        push(rtw8852ce_regs::R_AX_PCIE_DMA_STOP2, rtw8852ce_regs::B_AX_DMA_STOP2_ALL, KillSwitchOpKind::Write32);
+        /* 3. Clear TX/RX HCI DMA enable bits while keeping PCIe link intact */
+        push(rtw8852ce_regs::R_AX_PCIE_INIT_CFG1,
+             rtw8852ce_regs::B_AX_TXHCI_EN | rtw8852ce_regs::B_AX_RXHCI_EN,
+             KillSwitchOpKind::ReadModifyClear32);
+        /* 4. Acknowledge & clear any latched interrupts */
+        push(rtw8852ce_regs::R_AX_PCIE_HISR00, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtw8852ce_regs::R_AX_PCIE_HISR10, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        /* 5. Posting read to flush PCIe write buffer before freeing DMA RAM */
+        push(rtw8852ce_regs::R_AX_PCIE_INIT_CFG1, 0u, KillSwitchOpKind::FlushRead32);
+        break;
+
+    case PciChipFamily::RealtekRtw8922ae:
+        push(rtw8922ae_regs::R_BE_PCIE_HIMR00, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_HIMR10, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_DMA_STOP1, rtw8922ae_regs::B_BE_DMA_STOP1_ALL, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_DMA_STOP2, rtw8922ae_regs::B_BE_DMA_STOP2_ALL, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_INIT_CFG1,
+             rtw8922ae_regs::B_BE_TXHCI_EN | rtw8922ae_regs::B_BE_RXHCI_EN,
+             KillSwitchOpKind::ReadModifyClear32);
+        push(rtw8922ae_regs::R_BE_PCIE_HISR00, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_HISR10, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_INIT_CFG1, 0u, KillSwitchOpKind::FlushRead32);
+        break;
+
+    case PciChipFamily::IntelIwl:
+        push(intel_iwl_regs::CSR_INT_MASK, 0x00000000u, KillSwitchOpKind::Write32);
+        push(intel_iwl_regs::CSR_MSIX_FH_INT_MASK_AD, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(intel_iwl_regs::CSR_MSIX_HW_INT_MASK_AD, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(intel_iwl_regs::CSR_RESET, intel_iwl_regs::CSR_RESET_SW_RESET, KillSwitchOpKind::Write32);
+        push(intel_iwl_regs::CSR_GP_CNTRL, 0x00000000u, KillSwitchOpKind::Write32);
+        push(intel_iwl_regs::CSR_RESET, 0u, KillSwitchOpKind::FlushRead32);
+        break;
+
+    case PciChipFamily::MediaTekMt79:
+        push(mtk_mt79_regs::MT_WFDMA0_HOST_INT_ENA, 0x00000000u, KillSwitchOpKind::Write32);
+        push(mtk_mt79_regs::MT_WFDMA0_GLO_CFG, mtk_mt79_regs::MT_WFDMA0_DMA_EN_MASK, KillSwitchOpKind::ReadModifyClear32);
+        push(mtk_mt79_regs::MT_WFDMA0_HOST_INT_STA, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(mtk_mt79_regs::MT_WFDMA0_GLO_CFG, 0u, KillSwitchOpKind::FlushRead32);
+        break;
+
+    case PciChipFamily::Unknown:
+    default:
+        break;
+    }
+
+    return count;
+}
+
+/* -------------------------------------------------------------------------
+ * Portable Handle & Kill-Switch Lifecycle State Machine
+ *
+ * Used directly by unit tests (and mirrored by WDF slot accounting) to verify
+ * single-client exclusivity, generation-tagged handle allocation, stale-handle
+ * rejection, and crash/FileClose kill-switch ordering (stop HW DMA BEFORE free).
+ * ------------------------------------------------------------------------- */
+struct DmaSlotMeta {
+    uint32_t handle      = 0u;
+    uint32_t size        = 0u;
+    uint32_t alignment   = 0u;
+    uint64_t device_addr = 0u;
+    bool     in_use      = false;
+};
+
+class DmaLifecycleModel {
+public:
+    explicit DmaLifecycleModel(PciChipFamily family, uint64_t bar_length) noexcept
+        : family_(family), bar_length_(bar_length) {}
+
+    ValidationStatus on_client_open() noexcept {
+        if (client_open_) {
+            return ValidationStatus::ClientAlreadyOpen;
+        }
+        client_open_ = true;
+        return ValidationStatus::Ok;
+    }
+
+    ValidationStatus alloc_slot(
+        uint32_t size,
+        uint32_t alignment,
+        uint64_t device_addr,
+        uint32_t& out_handle,
+        size_t& out_index
+    ) noexcept {
+        if (!client_open_) {
+            return ValidationStatus::NoActiveClient;
+        }
+        uint32_t eff_align = 0u;
+        ValidationStatus vs = validate_dma_alloc(size, alignment, eff_align);
+        if (vs != ValidationStatus::Ok) {
+            return vs;
+        }
+        for (size_t i = 0; i < REGPROXY_MAX_DMA_BUFFERS; ++i) {
+            if (!slots_[i].in_use) {
+                ++generation_;
+                if (generation_ == 0u || generation_ > 0xFFFFu) {
+                    generation_ = 1u;
+                }
+                const uint32_t handle = (generation_ << 16) | static_cast<uint32_t>(i + 1u);
+                slots_[i].handle      = handle;
+                slots_[i].size        = size;
+                slots_[i].alignment   = eff_align;
+                slots_[i].device_addr = device_addr;
+                slots_[i].in_use      = true;
+                ++active_count_;
+                dma_armed_ = true;
+                out_handle = handle;
+                out_index  = i;
+                return ValidationStatus::Ok;
+            }
+        }
+        return ValidationStatus::PoolExhausted;
+    }
+
+    const DmaSlotMeta* find_slot(uint32_t handle, size_t* out_index = nullptr) const noexcept {
+        if (handle == 0u) {
+            return nullptr;
+        }
+        const uint32_t slot_one_based = handle & 0xFFFFu;
+        if (slot_one_based == 0u || slot_one_based > REGPROXY_MAX_DMA_BUFFERS) {
+            return nullptr;
+        }
+        const size_t idx = static_cast<size_t>(slot_one_based - 1u);
+        if (!slots_[idx].in_use || slots_[idx].handle != handle) {
+            return nullptr;
+        }
+        if (out_index != nullptr) {
+            *out_index = idx;
+        }
+        return &slots_[idx];
+    }
+
+    ValidationStatus free_slot(uint32_t handle, size_t* out_index = nullptr) noexcept {
+        size_t idx = 0u;
+        if (find_slot(handle, &idx) == nullptr) {
+            return ValidationStatus::InvalidHandle;
+        }
+        slots_[idx] = DmaSlotMeta{};
+        --active_count_;
+        if (out_index != nullptr) {
+            *out_index = idx;
+        }
+        return ValidationStatus::Ok;
+    }
+
+    /**
+     * Executes the mandatory hardware DMA kill-switch:
+     *   1. Emits & executes hardware DMA stop MMIO operations FIRST.
+     *   2. Releases all active DMA buffer slots AFTER hardware DMA is stopped.
+     *   3. Optionally closes the exclusive client session (true on EvtFileClose).
+     */
+    template <typename MmioReadFn, typename MmioWriteFn, typename OnFreeSlotFn>
+    size_t execute_kill_switch(
+        bool close_client,
+        MmioReadFn&& mmio_read32,
+        MmioWriteFn&& mmio_write32,
+        OnFreeSlotFn&& on_free_slot
+    ) {
+        DmaKillSwitchOp ops[MAX_KILL_SWITCH_OPS];
+        const size_t op_count = build_dma_kill_switch_ops(family_, bar_length_, ops, MAX_KILL_SWITCH_OPS);
+
+        for (size_t i = 0; i < op_count; ++i) {
+            const auto& op = ops[i];
+            switch (op.kind) {
+            case KillSwitchOpKind::Write32:
+                mmio_write32(op.offset, op.value);
+                break;
+            case KillSwitchOpKind::ReadModifyClear32: {
+                const uint32_t cur = mmio_read32(op.offset);
+                mmio_write32(op.offset, cur & ~op.value);
+                break;
+            }
+            case KillSwitchOpKind::FlushRead32:
+                (void)mmio_read32(op.offset);
+                break;
+            }
+        }
+
+        size_t freed = 0u;
+        for (size_t i = 0; i < REGPROXY_MAX_DMA_BUFFERS; ++i) {
+            if (slots_[i].in_use) {
+                const uint32_t h = slots_[i].handle;
+                on_free_slot(i, h);
+                slots_[i] = DmaSlotMeta{};
+                ++freed;
+            }
+        }
+        active_count_ = 0u;
+        dma_armed_    = false;
+        ++kill_switch_invocations_;
+
+        if (close_client) {
+            client_open_ = false;
+        }
+        return freed;
+    }
+
+    bool     client_open() const noexcept             { return client_open_; }
+    bool     dma_armed() const noexcept               { return dma_armed_; }
+    uint32_t active_dma_count() const noexcept        { return active_count_; }
+    uint64_t kill_switch_invocations() const noexcept { return kill_switch_invocations_; }
+    PciChipFamily family() const noexcept             { return family_; }
+    uint64_t bar_length() const noexcept              { return bar_length_; }
+
+private:
+    PciChipFamily family_                  = PciChipFamily::Unknown;
+    uint64_t      bar_length_              = 0u;
+    bool          client_open_             = false;
+    bool          dma_armed_               = false;
+    uint32_t      generation_              = 0u;
+    uint32_t      active_count_            = 0u;
+    uint64_t      kill_switch_invocations_ = 0u;
+    DmaSlotMeta   slots_[REGPROXY_MAX_DMA_BUFFERS]{};
+};
+
+} /* namespace regproxy */
+
+#endif /* JUSTDROP_REGPROXY_CORE_H */
