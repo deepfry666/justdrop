@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="JustDrop.App.Views.TransferCardWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="JustDrop">
+
+    <Grid
+        x:Name="RootGrid"
+        Padding="8"
+        Background="Transparent"
+        PointerEntered="OnCardPointerEntered"
+        PointerExited="OnCardPointerExited">
+
+        <Border
+            x:Name="CardBorder"
+            CornerRadius="{StaticResource JustDropCardCornerRadius}"
+            Background="{ThemeResource JustDropCardBackgroundBrush}"
+            BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
+            BorderThickness="1"
+            Padding="14">
+
+            <StackPanel Spacing="10">
+                <!-- Stage 1: Incoming Offer -->
+                <Grid Visibility="{x:Bind ViewModel.IsIncomingOffer, Mode=OneWay}" RowSpacing="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Apple Device Contour Glyph (iPhone / iPad / Mac) -->
+                        <Border
+                            Width="44"
+                            Height="44"
+                            CornerRadius="10"
+                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                            <PathIcon
+                                x:Name="OfferDeviceGlyph"
+                                Width="22"
+                                Height="22"
+                                Data="{StaticResource DeviceGlyphIPhonePathData}"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                            <TextBlock
+                                Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="14"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                Text="{x:Bind ViewModel.FileSummaryText, Mode=OneWay}"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+
+                        <!-- Photo Thumbnail Preview (visible when incoming photo thumbnail exists) -->
+                        <Border
+                            x:Name="ThumbnailPreviewBorder"
+                            Grid.Column="2"
+                            Width="44"
+                            Height="44"
+                            CornerRadius="8"
+                            Visibility="Collapsed">
+                            <Image
+                                x:Name="OfferThumbnailImage"
+                                Stretch="UniformToFill"
+                                AutomationProperties.Name="Incoming photo preview" />
+                        </Border>
+                    </Grid>
+
+                    <Grid Grid.Row="1" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Button
+                            Grid.Column="0"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Content="{x:Bind ViewModel.DeclineLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.DeclineCommand}"
+                            AutomationProperties.Name="Decline incoming AirDrop transfer" />
+                        <Button
+                            Grid.Column="1"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropPrimaryButtonStyle}"
+                            Content="{x:Bind ViewModel.AcceptLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.AcceptCommand}"
+                            AutomationProperties.Name="Accept incoming AirDrop transfer" />
+                    </Grid>
+                </Grid>
+
+                <!-- Stage 2: Active Transfer Compact Progress Capsule (Tabular Numerals + Hover Cancel) -->
+                <Grid Visibility="{x:Bind ViewModel.IsInProgress, Mode=OneWay}" RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <PathIcon
+                            x:Name="ProgressDeviceGlyph"
+                            Width="20"
+                            Height="20"
+                            Data="{StaticResource DeviceGlyphIPhonePathData}"
+                            Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                            VerticalAlignment="Center" />
+
+                        <StackPanel Grid.Column="1" Spacing="2">
+                            <TextBlock
+                                Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="13"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.RateText, Mode=OneWay}"
+                                    Typography.NumeralAlignment="Tabular"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                    Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                    FontWeight="SemiBold" />
+                                <TextBlock
+                                    Text="·"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.EtaText, Mode=OneWay}"
+                                    Typography.NumeralAlignment="Tabular"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Hover-revealed Cancel Button -->
+                        <Button
+                            x:Name="HoverCancelButton"
+                            Grid.Column="2"
+                            Opacity="0"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Padding="10,4"
+                            FontSize="12"
+                            Content="{x:Bind ViewModel.CancelLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.CancelCommand}"
+                            AutomationProperties.Name="Cancel active AirDrop transfer" />
+                    </Grid>
+
+                    <ProgressBar
+                        Grid.Row="1"
+                        Minimum="0"
+                        Maximum="100"
+                        Value="{x:Bind ViewModel.ProgressPercent, Mode=OneWay}"
+                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                        AutomationProperties.Name="AirDrop transfer progress" />
+                </Grid>
+
+                <!-- Stage 3: Completed Toast (Open Folder + Copy Image + 4s auto-fade) -->
+                <Grid Visibility="{x:Bind ViewModel.IsCompleted, Mode=OneWay}" RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Border
+                            Width="36"
+                            Height="36"
+                            CornerRadius="18"
+                            Background="{ThemeResource JustDropStatusReadySubtleBrush}">
+                            <FontIcon Glyph="&#xE73E;" FontSize="16" Foreground="{ThemeResource JustDropStatusReadyBrush}" />
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                            <TextBlock
+                                Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="13"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                Text="{x:Bind ViewModel.CompletedSavedText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button
+                            Visibility="{x:Bind ViewModel.ShowCopyImageButton, Mode=OneWay}"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Content="{x:Bind ViewModel.CopyImageLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.CopyImageCommand}"
+                            AutomationProperties.Name="Copy received image to clipboard" />
+                        <Button
+                            Style="{StaticResource JustDropPrimaryButtonStyle}"
+                            Content="{x:Bind ViewModel.OpenFolderLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.OpenFolderCommand}"
+                            AutomationProperties.Name="Open downloads folder" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- Failed Transfer Notice -->
+                <Grid Visibility="{x:Bind ViewModel.IsFailed, Mode=OneWay}" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border
+                        Width="36"
+                        Height="36"
+                        CornerRadius="18"
+                        Background="{ThemeResource JustDropStatusErrorSubtleBrush}">
+                        <FontIcon Glyph="&#xEA39;" FontSize="16" Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                        <TextBlock
+                            Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            Text="{x:Bind ViewModel.FailureMessageText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="12"
+                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+
+  <!-- App & Tray -->
+  <data name="AppDisplayName" xml:space="preserve"><value>JustDrop</value></data>
+  <data name="TrayTooltipStopped" xml:space="preserve"><value>JustDrop · 服务已停止</value></data>
+  <data name="TrayTooltipReady" xml:space="preserve"><value>JustDrop · 就绪待命</value></data>
+  <data name="TrayTooltipReceivingFmt" xml:space="preserve"><value>JustDrop · 接收中 {0}% ({1})</value></data>
+  <data name="TrayTooltipSendingFmt" xml:space="preserve"><value>JustDrop · 发送中 {0}% ({1})</value></data>
+  <data name="TrayMenuVisibility" xml:space="preserve"><value>可见性</value></data>
+  <data name="TrayMenuVisibilityOff" xml:space="preserve"><value>关闭</value></data>
+  <data name="TrayMenuVisibilityContacts" xml:space="preserve"><value>仅限联系人</value></data>
+  <data name="TrayMenuVisibilityEveryone" xml:space="preserve"><value>所有人 (10 分钟)</value></data>
+  <data name="TrayMenuOpenDownloads" xml:space="preserve"><value>打开下载文件夹</value></data>
+  <data name="TrayMenuCompatibility" xml:space="preserve"><value>硬件兼容性检测</value></data>
+  <data name="TrayMenuRestoreWifi" xml:space="preserve"><value>恢复 Windows Wi-Fi</value></data>
+  <data name="TrayMenuSettings" xml:space="preserve"><value>设置</value></data>
+  <data name="TrayMenuOpenMainWindow" xml:space="preserve"><value>打开主窗口</value></data>
+  <data name="TrayMenuExit" xml:space="preserve"><value>退出 JustDrop</value></data>
+
+  <!-- Visibility & Radio States -->
+  <data name="VisibilityOff" xml:space="preserve"><value>关闭</value></data>
+  <data name="VisibilityContactsOnly" xml:space="preserve"><value>仅限联系人</value></data>
+  <data name="VisibilityEveryone10Min" xml:space="preserve"><value>所有人 (10分钟)</value></data>
+  <data name="VisibilityCountdownFmt" xml:space="preserve"><value>剩余 {0}</value></data>
+  <data name="RadioStateIdle" xml:space="preserve"><value>无线电空闲 · 未接管网卡</value></data>
+  <data name="RadioStateProbing" xml:space="preserve"><value>正在进行硬件预检…</value></data>
+  <data name="RadioStateRunningUsb" xml:space="preserve"><value>USB 独立无线电 · 就绪</value></data>
+  <data name="RadioStateRunningPcie" xml:space="preserve"><value>内置 PCIe 无线电 · 按需接管中</value></data>
+  <data name="RadioStateRestoring" xml:space="preserve"><value>正在安全归还 Windows Wi-Fi…</value></data>
+  <data name="RadioStateUnsupported" xml:space="preserve"><value>硬件暂不支持 · 请查看兼容性检测</value></data>
+  <data name="RadioStateOffline" xml:space="preserve"><value>后台服务未连接 · 正在重试</value></data>
+  <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>仅可接收（蓝牙广播不可用）</value></data>
+
+  <!-- Quick Flyout -->
+  <data name="FlyoutTitle" xml:space="preserve"><value>JustDrop 快捷控制</value></data>
+  <data name="FlyoutToggleAutomation" xml:space="preserve"><value>开启或关闭 JustDrop 隔空投送</value></data>
+  <data name="FlyoutDeviceNameLabel" xml:space="preserve"><value>本机可见名称</value></data>
+  <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>接收可见性</value></data>
+  <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>无线电模式</value></data>
+  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>拖入文件发送给附近 Apple 设备</value></data>
+  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>或点击选择文件 / 文件夹</value></data>
+  <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>硬件检测</value></data>
+  <data name="FlyoutLinkHistory" xml:space="preserve"><value>传输记录</value></data>
+  <data name="FlyoutLinkSettings" xml:space="preserve"><value>设置</value></data>
+
+  <!-- Ephemeral Transfer Card -->
+  <data name="TransferCardTitle" xml:space="preserve"><value>JustDrop 隔空投送</value></data>
+  <data name="TransferFromDeviceFmt" xml:space="preserve"><value>来自「{0}」</value></data>
+  <data name="TransferToDeviceFmt" xml:space="preserve"><value>发送到「{0}」</value></data>
+  <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个项目 · {2}</value></data>
+  <data name="TransferBtnAccept" xml:space="preserve"><value>接受</value></data>
+  <data name="TransferBtnDecline" xml:space="preserve"><value>拒绝</value></data>
+  <data name="TransferBtnCancel" xml:space="preserve"><value>取消</value></data>
+  <data name="TransferBtnOpenFolder" xml:space="preserve"><value>打开文件夹</value></data>
+  <data name="TransferBtnCopyImage" xml:space="preserve"><value>复制图片</value></data>
+  <data name="TransferCopiedToast" xml:space="preserve"><value>已复制到剪贴板</value></data>
+  <data name="TransferCompletedSavedFmt" xml:space="preserve"><value>已保存到 {0}</value></data>
+  <data name="TransferFailedTitle" xml:space="preserve"><value>传输未完成</value></data>
+  <data name="TransferEtaSecondsFmt" xml:space="preserve"><value>约 {0} 秒</value></data>
+  <data name="TransferEtaMinutesFmt" xml:space="preserve"><value>约 {0} 分 {1} 秒</value></data>
+  <data name="TransferReceivingStatus" xml:space="preserve"><value>正在接收</value></data>
+  <data name="TransferSendingStatus" xml:space="preserve"><value>正在发送</value></data>
+
+  <!-- Send Radar -->
+  <data name="RadarTitle" xml:space="preserve"><value>使用 JustDrop 发送</value></data>
+  <data name="RadarSubtitle" xml:space="preserve"><value>正在通过 BLE 唤醒并搜索附近 Apple 设备…</value></data>
+  <data name="RadarScanning" xml:space="preserve"><value>正在搜索附近设备…</value></data>
+  <data name="RadarNoDevicesHint" xml:space="preserve"><value>请确认对方设备已解锁且隔空投送设为“所有人（10 分钟）”</value></data>
+  <data name="RadarClickToSend" xml:space="preserve"><value>点击设备立即发送</value></data>
+  <data name="RadarSendingToFmt" xml:space="preserve"><value>正在向「{0}」发起传输…</value></data>
+  <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个文件 · {2}</value></data>
+  <data name="RadarBtnRefresh" xml:space="preserve"><value>重新扫描</value></data>
+  <data name="RadarBtnCancel" xml:space="preserve"><value>关闭</value></data>
+  <data name="RadarServiceOfflineHint" xml:space="preserve"><value>后台服务未运行，请先开启 JustDrop 后重试。</value></data>
+
+  <!-- MainWindow Navigation (4 pages ONLY) -->
+  <data name="MainWindowTitle" xml:space="preserve"><value>JustDrop</value></data>
+  <data name="NavOverview.Content" xml:space="preserve"><value>概览</value></data>
+  <data name="NavCompatibility.Content" xml:space="preserve"><value>兼容性检测</value></data>
+  <data name="NavSettings.Content" xml:space="preserve"><value>设置</value></data>
+  <data name="NavAbout.Content" xml:space="preserve"><value>关于</value></data>
+
+  <!-- Overview Page -->
+  <data name="OverviewTitle.Text" xml:space="preserve"><value>概览</value></data>
+  <data name="OverviewSubtitle.Text" xml:space="preserve"><value>安静常驻的 Windows 11 原生隔空投送控制台</value></data>
+  <data name="OverviewAirDropSwitch.Header" xml:space="preserve"><value>JustDrop 无线电开关</value></data>
+  <data name="OverviewRadioCardTitle.Text" xml:space="preserve"><value>无线电与本机状态</value></data>
+  <data name="OverviewVisibilityCardTitle.Text" xml:space="preserve"><value>接收可见性</value></data>
+  <data name="OverviewDropZoneTitle.Text" xml:space="preserve"><value>拖拽文件或文件夹到此处发送</value></data>
+  <data name="OverviewDropZoneSubtitle.Text" xml:space="preserve"><value>支持照片、Live Photo、视频与多文件批量隔空投送</value></data>
+  <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>选择文件发送</value></data>
+  <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>最近 5 条传输记录</value></data>
+  <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>暂无传输记录。收到或发送文件后会显示在这里。</value></data>
+  <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>打开保存目录</value></data>
+  <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>内置 PCIe 网卡模式将在开启期间临时借用 Wi-Fi，关闭或异常时自动秒还 Windows 原厂驱动。</value></data>
+
+  <!-- Compatibility Page -->
+  <data name="CompatTitle.Text" xml:space="preserve"><value>硬件兼容性检测</value></data>
+  <data name="CompatSubtitle.Text" xml:space="preserve"><value>无需管理员权限即可识别 PCIe/USB 无线网卡与蓝牙 LE 广播能力</value></data>
+  <data name="CompatRefreshBtn.Content" xml:space="preserve"><value>刷新检测</value></data>
+  <data name="CompatExportBtn.Content" xml:space="preserve"><value>导出脱敏诊断包</value></data>
+  <data name="CompatExportSuccessFmt" xml:space="preserve"><value>脱敏诊断包已导出至：{0}</value></data>
+  <data name="CompatVerdictTitle.Text" xml:space="preserve"><value>总体检测结论</value></data>
+  <data name="CompatAdaptersTitle.Text" xml:space="preserve"><value>无线网卡清单（Tier 1 – Tier 4）</value></data>
+  <data name="CompatBleTitle.Text" xml:space="preserve"><value>蓝牙 LE 广播能力</value></data>
+  <data name="CompatGuidanceTitle.Text" xml:space="preserve"><value>详细诊断建议</value></data>
+  <data name="CompatRecommendedUsbTitle.Text" xml:space="preserve"><value>推荐的 Tier 1 独立 USB 无线网卡规格（非商业参考）</value></data>
+  <data name="CompatVerdictReady" xml:space="preserve"><value>完全就绪</value></data>
+  <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>仅可接收（蓝牙未开或不支持 BLE 外设广播）</value></data>
+  <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>需要兼容无线网卡</value></data>
+  <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>操作系统版本不支持</value></data>
+  <data name="CompatTier1Label" xml:space="preserve"><value>Tier 1 · 推荐独立 USB 无线电（零断网）</value></data>
+  <data name="CompatTier2Label" xml:space="preserve"><value>Tier 2 · 内置支持（按需接管）</value></data>
+  <data name="CompatTier3Label" xml:space="preserve"><value>Tier 3 · 实验性支持</value></data>
+  <data name="CompatTier4Label" xml:space="preserve"><value>Tier 4 · 暂不支持</value></data>
+  <data name="CompatBleSupported" xml:space="preserve"><value>支持</value></data>
+  <data name="CompatBleUnsupported" xml:space="preserve"><value>不支持</value></data>
+  <data name="CompatBleRadioOn" xml:space="preserve"><value>蓝牙已开启</value></data>
+  <data name="CompatBleRadioOff" xml:space="preserve"><value>蓝牙未开启</value></data>
+  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>BLE 外设广播角色</value></data>
+  <data name="CompatBleOffloadLabel" xml:space="preserve"><value>硬件广播卸载</value></data>
+  <data name="CompatBleCanSend" xml:space="preserve"><value>支持主动 BLE 唤醒附近 iPhone / iPad / Mac</value></data>
+  <data name="CompatBleReceiveOnly" xml:space="preserve"><value>当前无法主动广播唤醒，仅支持接收他人投送</value></data>
+  <data name="CompatModeswitchBadge" xml:space="preserve"><value>需先切换 USB 模式</value></data>
+  <data name="CompatEnableUsbBtn" xml:space="preserve"><value>启用独立 USB 无线电（零断网）</value></data>
+  <data name="CompatEnablePcieBtn" xml:space="preserve"><value>授权并启用内置 PCIe 网卡（按需接管）</value></data>
+
+  <!-- Settings Page -->
+  <data name="SettingsTitle.Text" xml:space="preserve"><value>设置</value></data>
+  <data name="SettingsSubtitle.Text" xml:space="preserve"><value>精简、可控的常规、外观、接收策略与 Apple ID 选项</value></data>
+  <data name="SettingsGeneralHeader.Text" xml:space="preserve"><value>常规与保存</value></data>
+  <data name="SettingsAutoStart.Header" xml:space="preserve"><value>随 Windows 自动静默启动</value></data>
+  <data name="SettingsAutoStartDesc.Text" xml:space="preserve"><value>后台服务延迟启动，托盘常驻内存控制在 35 MB 以内。</value></data>
+  <data name="SettingsSaveDir.Header" xml:space="preserve"><value>默认保存目录</value></data>
+  <data name="SettingsBrowseBtn.Content" xml:space="preserve"><value>更改目录</value></data>
+  <data name="SettingsAutoOpenFolder.Header" xml:space="preserve"><value>接收完成后自动打开所在文件夹</value></data>
+  <data name="SettingsAutoCopyImage.Header" xml:space="preserve"><value>收到图片时在完成卡片提供「复制图片」快捷操作</value></data>
+  <data name="SettingsCompactCapsule.Header" xml:space="preserve"><value>传输中自动收窄为紧凑进度胶囊</value></data>
+  <data name="SettingsAppearanceHeader.Text" xml:space="preserve"><value>外观与语言</value></data>
+  <data name="SettingsTheme.Header" xml:space="preserve"><value>应用主题</value></data>
+  <data name="SettingsThemeSystem" xml:space="preserve"><value>跟随系统</value></data>
+  <data name="SettingsThemeLight" xml:space="preserve"><value>浅色</value></data>
+  <data name="SettingsThemeDark" xml:space="preserve"><value>深色</value></data>
+  <data name="SettingsAccent.Header" xml:space="preserve"><value>强调色</value></data>
+  <data name="SettingsAccentBrand" xml:space="preserve"><value>JustDrop 天蓝（#0071E3 / #0A84FF）</value></data>
+  <data name="SettingsAccentSystem" xml:space="preserve"><value>跟随 Windows 系统强调色</value></data>
+  <data name="SettingsLanguage.Header" xml:space="preserve"><value>显示语言（即时生效）</value></data>
+  <data name="SettingsLangSystem" xml:space="preserve"><value>跟随 Windows 显示语言</value></data>
+  <data name="SettingsLangZhCn" xml:space="preserve"><value>简体中文</value></data>
+  <data name="SettingsLangEnUs" xml:space="preserve"><value>English</value></data>
+  <data name="SettingsCardCorner.Header" xml:space="preserve"><value>传输浮层卡片位置</value></data>
+  <data name="SettingsCornerBottomRight" xml:space="preserve"><value>右下角（默认）</value></data>
+  <data name="SettingsCornerBottomLeft" xml:space="preserve"><value>左下角</value></data>
+  <data name="SettingsCornerTopRight" xml:space="preserve"><value>右上角</value></data>
+  <data name="SettingsCornerTopLeft" xml:space="preserve"><value>左上角</value></data>
+  <data name="SettingsReceivingHeader.Text" xml:space="preserve"><value>接收与无线电策略</value></data>
+  <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>默认接收模式</value></data>
+  <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>允许按需接管内置 Tier 2 PCIe 网卡（如 RTL8852CE / AX210）</value></data>
+  <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>开启后若未接入 USB 独立网卡，将在传输期间临时借用内置 Wi-Fi，结束后自动恢复。</value></data>
+  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · 仅限联系人（M3）</value></data>
+  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>未登录 Apple ID。登录后可启用“仅限联系人”与自有设备安全免确认。</value></data>
+  <data name="SettingsAppleIdSignedInFmt" xml:space="preserve"><value>已登录（{0}）· {1} 台自有设备 · {2} 位联系人哈希</value></data>
+  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>安全承诺：JustDrop 永不保存您的明文密码，仅使用 Windows DPAPI 加密存储短期会话与证书。</value></data>
+  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>退出 Apple ID 并清除本地凭证</value></data>
+  <data name="SettingsAutoAcceptOwnDevices.Header" xml:space="preserve"><value>来自加密验证的本人设备时免确认接收</value></data>
+
+  <!-- About Page -->
+  <data name="AboutTitle.Text" xml:space="preserve"><value>关于 JustDrop</value></data>
+  <data name="AboutSubtitle.Text" xml:space="preserve"><value>轻量、开源、注重隐私与网络稳定的 Windows 原生 Apple AirDrop 客户端</value></data>
+  <data name="AboutVersionLabel.Text" xml:space="preserve"><value>当前版本</value></data>
+  <data name="AboutVersionValue" xml:space="preserve"><value>0.1.0-alpha.1</value></data>
+  <data name="AboutCheckUpdatesBtn.Content" xml:space="preserve"><value>检查更新</value></data>
+  <data name="AboutUpdateUpToDate" xml:space="preserve"><value>当前已是最新预览版本（0.1.0-alpha.1）。</value></data>
+  <data name="AboutRestoreWifiTitle.Text" xml:space="preserve"><value>一键恢复 Windows Wi-Fi</value></data>
+  <data name="AboutRestoreWifiDesc.Text" xml:space="preserve"><value>立即停止无线电子进程、清理 awdl0 入站防火墙规则与异常退出标记，并将网卡归还 Windows 原厂 Wi-Fi 驱动。</value></data>
+  <data name="AboutRestoreWifiBtn.Content" xml:space="preserve"><value>恢复 Windows Wi-Fi</value></data>
+  <data name="AboutRestoreWifiSuccess" xml:space="preserve"><value>Windows Wi-Fi 恢复完成，所有临时虚拟接口与规则已安全清理。</value></data>
+  <data name="AboutPrivacyTitle.Text" xml:space="preserve"><value>隐私与安全声明</value></data>
+  <data name="AboutPrivacyBody.Text" xml:space="preserve"><value>所有文件均直接通过本地 AWDL 链路在设备间点对点传输，不经过任何云端中继。接收文件强制经过路径穿越消毒并写入 Mark-of-the-Web (ZoneId=3)，永不自动执行。防火墙入站规则仅限 awdl0 与 IPv6 链路本地 fe80::/64。</value></data>
+  <data name="AboutLicensesTitle.Text" xml:space="preserve"><value>开源许可证与致谢</value></data>
+  <data name="AboutLicensesBody.Text" xml:space="preserve"><value>JustDrop 核心及本 WinUI 3 应用基于 MIT 许可证开源。致谢 owly-awdl / owly-airdrop (MIT)、Wintun (WireGuard)、winawdl (MIT UMDF regproxy 架构)、WirDrop (MIT DPAPI 身份设计)、Microsoft Windows App SDK (MIT) 与 CommunityToolkit.Mvvm (MIT)。</value></data>
+  <data name="AboutRepoLink.Content" xml:space="preserve"><value>查看项目主页与文档</value></data>
+
+  <!-- Bilingual 3-part Errors (never raw Win32 hex codes) -->
+  <data name="ErrorOfflineWhat" xml:space="preserve"><value>无法连接到 JustDrop 后台系统服务。</value></data>
+  <data name="ErrorOfflineWhy" xml:space="preserve"><value>justdrop-service 服务当前未启动或正在重启，控制通道暂时不可用。</value></data>
+  <data name="ErrorOfflineFix" xml:space="preserve"><value>请稍候片刻等待自动重连，或在 Windows 服务管理器中启动「JustDrop AirDrop Service」。</value></data>
+  <data name="ErrorPipeBrokenWhat" xml:space="preserve"><value>与 JustDrop 后台服务的通信意外中断。</value></data>
+  <data name="ErrorPipeBrokenWhy" xml:space="preserve"><value>服务可能正在执行 Wi-Fi 恢复或重新加载无线电组件。</value></data>
+  <data name="ErrorPipeBrokenFix" xml:space="preserve"><value>应用正在自动重新连接，如持续异常可点击「关于 → 恢复 Windows Wi-Fi」。</value></data>
+  <data name="ErrorInvalidResponseWhat" xml:space="preserve"><value>收到无法识别的服务响应数据。</value></data>
+  <data name="ErrorInvalidResponseWhy" xml:space="preserve"><value>桌面端与后台服务的控制协议版本可能不一致。</value></data>
+  <data name="ErrorInvalidResponseFix" xml:space="preserve"><value>请重新安装相同版本的 JustDrop 客户端与系统服务。</value></data>
+  <data name="ErrorPermissionDeniedWhat" xml:space="preserve"><value>当前账户无权访问 JustDrop 控制通道。</value></data>
+  <data name="ErrorPermissionDeniedWhy" xml:space="preserve"><value>出于本地提权防护，控制管道仅允许当前交互式登录用户与管理员访问。</value></data>
+  <data name="ErrorPermissionDeniedFix" xml:space="preserve"><value>请在标准交互式桌面会话下运行 JustDrop，切勿从远程会话或受限沙盒启动。</value></data>
+  <data name="ErrorFileReadWhat" xml:space="preserve"><value>无法读取要发送的本地文件。</value></data>
+  <data name="ErrorFileReadWhy" xml:space="preserve"><value>部分所选文件已被移动、删除，或正被其他程序独占占用。</value></data>
+  <data name="ErrorFileReadFix" xml:space="preserve"><value>请确认文件仍存在于原路径且未被占用后重新发起发送。</value></data>
+  <data name="ErrorLabelWhat" xml:space="preserve"><value>发生了什么</value></data>
+  <data name="ErrorLabelWhy" xml:space="preserve"><value>原因</value></data>
+  <data name="ErrorLabelFix" xml:space="preserve"><value>建议操作</value></data>
+</root>

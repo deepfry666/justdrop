@@ -1,0 +1,120 @@
+// Copyright (c) JustDrop Contributors. Licensed under the MIT License.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+namespace JustDrop.App.Models;
+
+public enum AppleDeviceKind
+{
+    IPhone,
+    IPad,
+    Mac,
+}
+
+public enum TransferDirection
+{
+    Incoming,
+    Outgoing,
+}
+
+public enum TransferCardStage
+{
+    IncomingOffer,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+public enum TrayVisualState
+{
+    Stopped,
+    Ready,
+    ActiveTransfer,
+}
+
+/// <summary>
+/// Live transfer state displayed in the ephemeral screen-edge <c>TransferCardWindow</c>
+/// and reflected in the system tray tooltip.
+/// </summary>
+public sealed class ActiveTransferState
+{
+    public ulong TransferId { get; set; }
+    public TransferDirection Direction { get; set; }
+    public TransferCardStage Stage { get; set; }
+    public string PeerName { get; set; } = string.Empty;
+    public string PeerModel { get; set; } = string.Empty;
+    public AppleDeviceKind DeviceKind { get; set; } = AppleDeviceKind.IPhone;
+    public List<string> FileNames { get; set; } = new();
+    public List<string> CommittedPaths { get; set; } = new();
+    public string? ThumbnailPath { get; set; }
+    public ulong BytesTransferred { get; set; }
+    public ulong TotalBytes { get; set; }
+    public double BytesPerSecond { get; set; }
+    public TimeSpan? EstimatedRemaining { get; set; }
+    public DateTimeOffset StartedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset LastUpdatedUtc { get; set; } = DateTimeOffset.UtcNow;
+    public string? FailureReason { get; set; }
+
+    public double ProgressPercent =>
+        TotalBytes == 0 ? 0.0 : Math.Clamp((double)BytesTransferred / TotalBytes * 100.0, 0.0, 100.0);
+
+    public bool HasImageAttachment =>
+        CommittedPaths.Any(IsImageFilePath) || FileNames.Any(IsImageFilePath);
+
+    public string? FirstImagePath =>
+        CommittedPaths.FirstOrDefault(IsImageFilePath);
+
+    public static bool IsImageFilePath(string path)
+    {
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".heic", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static AppleDeviceKind ClassifyDeviceModel(string? modelName, string? computerName = null)
+    {
+        var text = $"{modelName} {computerName}";
+        if (text.Contains("iPad", StringComparison.OrdinalIgnoreCase))
+            return AppleDeviceKind.IPad;
+        if (text.Contains("Mac", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("iMac", StringComparison.OrdinalIgnoreCase))
+            return AppleDeviceKind.Mac;
+        return AppleDeviceKind.IPhone;
+    }
+}
+
+/// <summary>
+/// Compact entry shown in the Overview page recent 5 transfers list.
+/// </summary>
+public sealed class TransferHistoryItem
+{
+    public ulong TransferId { get; set; }
+    public TransferDirection Direction { get; set; }
+    public string PeerName { get; set; } = string.Empty;
+    public AppleDeviceKind DeviceKind { get; set; } = AppleDeviceKind.IPhone;
+    public string Summary { get; set; } = string.Empty;
+    public ulong TotalBytes { get; set; }
+    public bool Succeeded { get; set; }
+    public string? PrimaryPath { get; set; }
+    public DateTimeOffset CompletedAt { get; set; } = DateTimeOffset.Now;
+    public string CompletedAtDisplay => CompletedAt.ToString("HH:mm");
+}
+
+/// <summary>
+/// Three-part bilingual user error message ("What happened + Why + How to fix").
+/// </summary>
+public sealed class UserFriendlyError
+{
+    public ServiceErrorCode Code { get; init; }
+    public string WhatHappened { get; init; } = string.Empty;
+    public string Why { get; init; } = string.Empty;
+    public string HowToFix { get; init; } = string.Empty;
+}
