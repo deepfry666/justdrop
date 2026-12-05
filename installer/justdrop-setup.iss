@@ -1,0 +1,295 @@
+; JustDrop Windows x64 Installer Script (Inno Setup 6)
+; License: MIT License — Copyright (c) 2026 deepfry666 (JustDrop Contributors)
+;
+; Staging expectations before running `iscc installer\justdrop-setup.iss`:
+;   - {#StageDir}\bin\justdrop-service.exe
+;   - {#StageDir}\bin\justdrop-restore-wifi.exe
+;   - {#StageDir}\bin\justdrop-radio-usb.exe
+;   - {#StageDir}\bin\justdrop-radio-pcie.exe
+;   - {#StageDir}\bin\justdrop.exe
+;   - {#StageDir}\bin\JustDrop.ShellExt.dll   (renamed from justdrop_shell_ext.dll)
+;   - {#StageDir}\bin\wintun.dll              (fetched & SHA-256 verified by verify-wintun.ps1)
+;   - {#StageDir}\app\JustDrop.App.exe        (plus self-contained WinUI 3 runtime files)
+;   - {#StageDir}\licenses\THIRD_PARTY_NOTICES.md
+;   - Optional signed {#StageDir}\msix\JustDrop.ShellExt.msix
+;   - Optional WDK-built {#StageDir}\driver\regproxy\{justdrop_regproxy.dll,regproxy.cat}
+
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0-alpha.1"
+#endif
+
+#ifndef StageDir
+  #define StageDir "..\dist\stage"
+#endif
+
+#ifndef RepoRoot
+  #define RepoRoot ".."
+#endif
+
+#define MyAppName "JustDrop"
+#define MyAppPublisher "JustDrop Contributors"
+#define MyAppURL "https://github.com/deepfry666/justdrop"
+#define MyAppExeName "JustDrop.App.exe"
+#define MyServiceName "JustDropService"
+#define MyServiceDisplayName "JustDrop AirDrop Service"
+
+[Setup]
+AppId={{9F2B7C41-8E13-4D6A-A52C-3B8E9D0F1A74}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+LicenseFile={#RepoRoot}\LICENSE
+OutputDir={#RepoRoot}\dist\installer
+OutputBaseFilename=JustDrop-Setup-{#MyAppVersion}-x64
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.19041
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
+CloseApplications=yes
+CloseApplicationsFilter=JustDrop.App.exe,justdrop.exe,justdrop-radio-usb.exe,justdrop-radio-pcie.exe
+RestartApplications=no
+UninstallDisplayName={#MyAppName}
+UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupLogging=yes
+ShowLanguageDialog=auto
+
+[Languages]
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#else
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
+#endif
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+; --- Simplified Chinese ---
+chinesesimplified.TypeFull=完整安装（推荐：含右键菜单与内置 PCIe Wi-Fi 支持组件）
+chinesesimplified.TypeCompact=精简安装（核心服务、WinUI 3 桌面端与 USB 无线电）
+chinesesimplified.TypeCustom=自定义安装
+chinesesimplified.CompCore=JustDrop 核心服务、WinUI 3 桌面端、CLI 与 USB 无线电（必选）
+chinesesimplified.CompShellExt=Windows 11 资源管理器一级右键菜单（Sparse MSIX）
+chinesesimplified.CompRegProxy=内置 PCIe Wi-Fi 网卡驱动代理（UMDF 2 regproxy，支持 Realtek RTL8852CE 等）
+chinesesimplified.RegProxyNotice=提示：安装程序仅将 MIT 许可的 UMDF 2 regproxy 驱动包与恢复脚本预置到安装目录，不会立即替换您的 Windows 原厂 Wi-Fi 驱动。仅当您在 JustDrop 中主动启用内置 PCIe 网卡模式时才会按需绑定，且随时可通过开始菜单「JustDrop — 恢复 Windows Wi-Fi」一键还原。
+chinesesimplified.TaskAutoStart=开机时在系统托盘静默启动 JustDrop
+chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
+chinesesimplified.RestoreWifiShortcutName=JustDrop — 恢复 Windows Wi-Fi
+chinesesimplified.RestoreWifiLang=zh-CN
+chinesesimplified.UninstallShortcutName=卸载 JustDrop
+chinesesimplified.LaunchApp=启动 JustDrop
+chinesesimplified.StatusRegisterService=正在注册 JustDropService 系统服务（延迟自动启动）...
+chinesesimplified.StatusConfigureFirewall=正在配置仅限 awdl0 (fe80::/64) 的 Windows 防火墙规则...
+chinesesimplified.StatusRegisterShellExt=正在注册 Windows 11 资源管理器右键菜单（Sparse MSIX）...
+chinesesimplified.StatusRestoreWifi=正在恢复 Windows 原厂 Wi-Fi 并清理 awdl0 防火墙规则...
+chinesesimplified.StatusRemoveService=正在停止并移除 JustDropService 系统服务...
+chinesesimplified.StatusUnregisterShellExt=正在注销 Windows 11 右键菜单（Sparse MSIX）...
+chinesesimplified.DisclaimerNotice=JustDrop 为独立开源项目（MIT），与 Apple Inc.、Microsoft Corporation 及各无线网卡厂商无任何关联。
+
+; --- English ---
+english.TypeFull=Full installation (recommended: includes Explorer menu & built-in PCIe Wi-Fi component)
+english.TypeCompact=Compact installation (core service, WinUI 3 app & USB radio)
+english.TypeCustom=Custom installation
+english.CompCore=JustDrop Core Service, WinUI 3 App, CLI & USB Radio (Required)
+english.CompShellExt=Windows 11 File Explorer Top-Level Context Menu (Sparse MSIX)
+english.CompRegProxy=Built-in PCIe Wi-Fi Proxy Driver (UMDF 2 regproxy for Realtek RTL8852CE, etc.)
+english.RegProxyNotice=Notice: Setup only stages the MIT-licensed UMDF 2 regproxy driver package and rollback scripts into the install folder; it does NOT modify your OEM Windows Wi-Fi driver during installation. Binding happens only when you opt in to PCIe mode inside JustDrop, and you can revert anytime via "JustDrop — Restore Windows Wi-Fi" in the Start Menu.
+english.TaskAutoStart=Start JustDrop silently in the system tray at Windows sign-in
+english.TaskDesktopIcon=Create a desktop shortcut
+english.RestoreWifiShortcutName=JustDrop — Restore Windows Wi-Fi
+english.RestoreWifiLang=en-US
+english.UninstallShortcutName=Uninstall JustDrop
+english.LaunchApp=Launch JustDrop
+english.StatusRegisterService=Registering JustDropService Windows Service (DelayedAutoStart)...
+english.StatusConfigureFirewall=Configuring awdl0-only (fe80::/64) Windows Firewall rules...
+english.StatusRegisterShellExt=Registering Windows 11 File Explorer context menu (Sparse MSIX)...
+english.StatusRestoreWifi=Restoring Windows OEM Wi-Fi and removing awdl0 firewall rules...
+english.StatusRemoveService=Stopping and deleting JustDropService...
+english.StatusUnregisterShellExt=Unregistering Windows 11 File Explorer context menu (Sparse MSIX)...
+english.DisclaimerNotice=JustDrop is an independent open-source project (MIT), not affiliated with Apple Inc., Microsoft Corporation, or adapter vendors.
+
+[Types]
+Name: "full"; Description: "{cm:TypeFull}"
+Name: "compact"; Description: "{cm:TypeCompact}"
+Name: "custom"; Description: "{cm:TypeCustom}"; Flags: iscustom
+
+[Components]
+Name: "core"; Description: "{cm:CompCore}"; Types: full compact custom; Flags: fixed
+Name: "shellext"; Description: "{cm:CompShellExt}"; Types: full custom
+Name: "regproxy"; Description: "{cm:CompRegProxy}"; Types: full custom
+
+[Tasks]
+Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+; --- Core Rust binaries ---
+Source: "{#StageDir}\bin\justdrop-service.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\bin\justdrop-restore-wifi.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\bin\justdrop-radio-usb.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\bin\justdrop-radio-pcie.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\bin\justdrop.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+
+; --- WireGuard signed wintun.dll (downloaded & SHA-256 verified at build time via verify-wintun.ps1; never in git) ---
+Source: "{#StageDir}\bin\wintun.dll"; DestDir: "{app}"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+
+; --- WinUI 3 Desktop Application (self-contained x64 publish directory, containing JustDrop.App.exe at root) ---
+Source: "{#StageDir}\app\*"; DestDir: "{app}"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; --- Windows 11 File Explorer Shell Extension & Sparse MSIX registration ---
+Source: "{#StageDir}\bin\JustDrop.ShellExt.dll"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion
+Source: "{#RepoRoot}\ui\JustDrop.ShellExt\AppxManifest.xml"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion
+Source: "{#RepoRoot}\ui\JustDrop.ShellExt\win10-fallback.reg"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
+Source: "{#RepoRoot}\ui\JustDrop.ShellExt\scripts\register-sparse-package.ps1"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
+Source: "{#RepoRoot}\ui\JustDrop.ShellExt\scripts\unregister-sparse-package.ps1"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
+Source: "{#StageDir}\msix\JustDrop.ShellExt.msix"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion skipifsourcedoesntexist
+
+; --- Optional Built-in PCIe Wi-Fi UMDF 2 regproxy package (e.g. Realtek RTL8852CE) ---
+Source: "{#RepoRoot}\driver\regproxy\README.md"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
+Source: "{#RepoRoot}\driver\regproxy\regproxy.inf"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
+Source: "{#RepoRoot}\driver\regproxy\scripts\install-regproxy.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
+Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
+Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+
+; --- Licenses & Third-Party Notices ---
+Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\licenses\THIRD_PARTY_NOTICES.md"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion
+Source: "{#RepoRoot}\crates\justdrop-radio-usb\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-usb-NOTICE.md"; Components: core; Flags: ignoreversion
+Source: "{#RepoRoot}\crates\justdrop-radio-pcie\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-pcie-NOTICE.md"; Components: core; Flags: ignoreversion
+Source: "{#RepoRoot}\crates\justdrop-identity\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-identity-NOTICE.md"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\licenses\WINTUN-LICENSE.txt"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+; Mandatory standalone emergency recovery shortcut in Start Menu
+Name: "{group}\{cm:RestoreWifiShortcutName}"; Filename: "{app}\justdrop-restore-wifi.exe"; Parameters: "--lang {cm:RestoreWifiLang}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\{cm:UninstallShortcutName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Registry]
+; Optional silent tray auto-start at Windows sign-in (standard user HKCU Run key, zero UAC)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JustDrop"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
+
+[Run]
+; 1. Register / update JustDropService with DelayedAutoStart, failure recovery, and start it
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$svc = '{#MyServiceName}'; $q = [char]34; $bs = [char]92; $binVal = $q + $bs + $q + '{app}\justdrop-service.exe' + $bs + $q + $q; $dispVal = $q + '{#MyServiceDisplayName}' + $q; if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {{ Start-Process -FilePath sc.exe -NoNewWindow -Wait -ArgumentList ('stop ' + $svc); Start-Sleep -Milliseconds 500; Start-Process -FilePath sc.exe -NoNewWindow -Wait -ArgumentList ('config ' + $svc + ' binPath= ' + $binVal + ' start= delayed-auto DisplayName= ' + $dispVal + ' obj= LocalSystem') } else {{ Start-Process -FilePath sc.exe -NoNewWindow -Wait -ArgumentList ('create ' + $svc + ' binPath= ' + $binVal + ' start= delayed-auto DisplayName= ' + $dispVal + ' obj= LocalSystem') }; sc.exe description $svc 'Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts.' | Out-Null; sc.exe failure $svc reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null; sc.exe start $svc | Out-Null"""; \
+  StatusMsg: "{cm:StatusRegisterService}"; \
+  Flags: runhidden waituntilterminated
+
+; 2. Configure strict awdl0-only + fe80::/64 inbound Windows Firewall rules (TCP 8771 & UDP 5353)
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$rules = @(@{{Name='JustDrop AirDrop HTTPS (awdl0)';Proto='TCP';Port=8771}, @{{Name='JustDrop AirDrop mDNS (awdl0)';Proto='UDP';Port=5353}); foreach ($r in $rules) {{ Remove-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName $r.Name -Group 'JustDrop AWDL' -Direction Inbound -Action Allow -InterfaceAlias 'awdl0' -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress 'fe80::/64' -Profile Any -Enabled True | Out-Null }"""; \
+  StatusMsg: "{cm:StatusConfigureFirewall}"; \
+  Flags: runhidden waituntilterminated
+
+; 3. Register Windows 11 Sparse MSIX File Explorer context menu under interactive user identity
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ext = '{app}'; $msix = Join-Path $ext 'JustDrop.ShellExt.msix'; $script = Join-Path $ext 'scripts\register-sparse-package.ps1'; if (Test-Path -LiteralPath $msix) {{ & $script -ExternalLocation $ext -MsixPath $msix } else {{ & $script -ExternalLocation $ext -ManifestPath (Join-Path $ext 'AppxManifest.xml') }"""; \
+  StatusMsg: "{cm:StatusRegisterShellExt}"; \
+  Components: shellext; \
+  Flags: runhidden waituntilterminated runasoriginaluser
+
+; 4. Optionally launch JustDrop WinUI 3 client as standard user
+Filename: "{app}\{#MyAppExeName}"; \
+  Description: "{cm:LaunchApp}"; \
+  Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+; STEP 1 (FIRST!): Restore Windows OEM Wi-Fi, stop radio daemons, and remove awdl0 firewall rules
+Filename: "{app}\justdrop-restore-wifi.exe"; \
+  Parameters: "--quiet --oem-script ""{app}\driver\regproxy\scripts\restore-oem-wifi.ps1"""; \
+  RunOnceId: "JustDropRestoreWifiWithOem"; \
+  Check: RegProxyRollbackScriptExists; \
+  Flags: runhidden waituntilterminated
+
+Filename: "{app}\justdrop-restore-wifi.exe"; \
+  Parameters: "--quiet"; \
+  RunOnceId: "JustDropRestoreWifiCore"; \
+  Check: not RegProxyRollbackScriptExists; \
+  Flags: runhidden waituntilterminated
+
+; Belt-and-suspenders firewall rule cleanup (ensures zero residual rules even if service was stopped)
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop HTTPS (awdl0)' -ErrorAction SilentlyContinue; Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop mDNS (awdl0)' -ErrorAction SilentlyContinue; Get-NetFirewallRule -Group 'JustDrop AWDL' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"""; \
+  RunOnceId: "JustDropRemoveFirewallRules"; \
+  Flags: runhidden waituntilterminated
+
+; STEP 2: Stop and delete JustDropService cleanly
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""if (Get-Service -Name '{#MyServiceName}' -ErrorAction SilentlyContinue) {{ sc.exe stop '{#MyServiceName}' | Out-Null; Start-Sleep -Milliseconds 800; sc.exe delete '{#MyServiceName}' | Out-Null }"""; \
+  RunOnceId: "JustDropDeleteService"; \
+  Flags: runhidden waituntilterminated
+
+; STEP 3: Unregister Windows 11 Sparse MSIX File Explorer context menu (interactive user)
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\unregister-sparse-package.ps1"""; \
+  RunOnceId: "JustDropUnregisterShellExt"; \
+  Check: UnregisterShellExtScriptExists; \
+  Flags: runhidden waituntilterminated runasoriginaluser
+
+[UninstallDelete]
+; Remove runtime logs, crash markers, and temporary directories so uninstall leaves zero residue
+Type: filesandordirs; Name: "{commonappdata}\JustDrop"
+Type: filesandordirs; Name: "{localappdata}\JustDrop\Activation"
+Type: dirifempty; Name: "{localappdata}\JustDrop"
+Type: dirifempty; Name: "{app}\driver\regproxy\scripts"
+Type: dirifempty; Name: "{app}\driver\regproxy"
+Type: dirifempty; Name: "{app}\driver"
+Type: dirifempty; Name: "{app}\scripts"
+Type: dirifempty; Name: "{app}\licenses"
+Type: dirifempty; Name: "{app}"
+
+[Code]
+function RegProxyRollbackScriptExists(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\driver\regproxy\scripts\restore-oem-wifi.ps1'));
+end;
+
+function UnregisterShellExtScriptExists(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\scripts\unregister-sparse-package.ps1'));
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  S: String;
+begin
+  S := '';
+  if MemoDirInfo <> '' then
+    S := S + MemoDirInfo + NewLine + NewLine;
+  if MemoTypeInfo <> '' then
+    S := S + MemoTypeInfo + NewLine + NewLine;
+  if MemoComponentsInfo <> '' then
+    S := S + MemoComponentsInfo + NewLine + NewLine;
+  if MemoTasksInfo <> '' then
+    S := S + MemoTasksInfo + NewLine + NewLine;
+
+  if WizardIsComponentSelected('regproxy') then
+    S := S + CustomMessage('RegProxyNotice') + NewLine + NewLine;
+
+  S := S + CustomMessage('DisclaimerNotice');
+  Result := S;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // Ensure tray client is closed before uninstalling files and Sparse MSIX
+    Exec('taskkill.exe', '/F /IM JustDrop.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;

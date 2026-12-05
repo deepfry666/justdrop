@@ -19,7 +19,7 @@ env:
 
 jobs:
   lint-and-test-unix:
-    name: Lint & Hardware-Free Test (${{ matrix.os }})
+    name: Lint, Hardware-Free & RegProxy ABI Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -56,8 +56,19 @@ jobs:
           printf '%s\n' "$output"
           python3 -c 'import json, sys; data = json.loads(sys.stdin.read()); assert isinstance(data, dict)' <<< "$output"
 
+      - name: Run UMDF 2 regproxy portable C++17 ABI & kill-switch test
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++ -std=c++17 -Wall -Wextra -Werror \
+            driver/regproxy/tests/abi_test.cpp \
+            -Idriver/regproxy/include \
+            -o /tmp/regproxy_abi_test
+          /tmp/regproxy_abi_test
+          rm -f /tmp/regproxy_abi_test
+
   windows-build-and-test:
-    name: Windows Build & Test (windows-latest)
+    name: Windows Rust + WinUI 3 Build & Test (windows-latest)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -71,33 +82,45 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Clippy
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run Rust Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
+      - name: Run Rust workspace tests
         run: cargo test --workspace
 
-      - name: Build release binaries
+      - name: Build Rust release artifacts
         run: cargo build --workspace --release
 
-      - name: Verify release executables exist
+      - name: Verify all 6 Windows release artifacts exist
         shell: pwsh
         run: |
-          $bins = @(
+          $artifacts = @(
             "target/release/justdrop.exe",
             "target/release/justdrop-service.exe",
-            "target/release/justdrop-radio-usb.exe"
+            "target/release/justdrop-restore-wifi.exe",
+            "target/release/justdrop-radio-usb.exe",
+            "target/release/justdrop-radio-pcie.exe",
+            "target/release/justdrop_shell_ext.dll"
           )
-          foreach ($bin in $bins) {
-            if (-not (Test-Path -LiteralPath $bin)) {
-              Write-Error "Missing expected release binary: $bin"
+          foreach ($artifact in $artifacts) {
+            if (-not (Test-Path -LiteralPath $artifact)) {
+              Write-Error "Missing expected release artifact: $artifact"
               exit 1
             }
-            Write-Host "Verified release binary: $bin"
+            $size = (Get-Item -LiteralPath $artifact).Length
+            Write-Host "Verified release artifact: $artifact ($size bytes)"
           }
 
+      - name: Build WinUI 3 desktop client (Release | x64)
+        run: dotnet build ui/JustDrop.App/JustDrop.App.csproj -c Release -p:Platform=x64
+
   license-compliance:
-    name: License & Binary Hygiene Audit
+    name: License, Notice Generator & Binary Hygiene Audit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -109,166 +132,23 @@ jobs:
       - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify zero GPL/AGPL/LGPL-only crates in dependency graph
+      - name: Audit SPDX license compliance & deterministic THIRD_PARTY_NOTICES.md
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
+          python3 scripts/generate-third-party-notices.py \
+            --check-compliance \
+            --require-csproj \
+            --output /tmp/THIRD_PARTY_NOTICES.run1.md
+          python3 scripts/generate-third-party-notices.py \
+            --check-compliance \
+            --require-csproj \
+            --output /tmp/THIRD_PARTY_NOTICES.run2.md
+          cmp /tmp/THIRD_PARTY_NOTICES.run1.md /tmp/THIRD_PARTY_NOTICES.run2.md
+          echo "Deterministic THIRD_PARTY_NOTICES.md generation verified."
+          rm -f /tmp/THIRD_PARTY_NOTICES.run1.md /tmp/THIRD_PARTY_NOTICES.run2.md
 
-          COPYLEFT_RE = re.compile(r"(?:^|[-_])(?:A|L)?GPL(?:$|[-_.+v]|\d)", re.IGNORECASE)
-          TOKEN_RE = re.compile(r"\(|\)|/|[^\s()/]+")
-
-          def is_copyleft(atom: str) -> bool:
-              base = atom.split(" WITH ", 1)[0].strip()
-              return bool(COPYLEFT_RE.search(base))
-
-          class Parser:
-              def __init__(self, expr: str) -> None:
-                  self.tokens = TOKEN_RE.findall(expr)
-                  self.pos = 0
-
-              def peek(self):
-                  return self.tokens[self.pos] if self.pos < len(self.tokens) else None
-
-              def consume(self):
-                  tok = self.tokens[self.pos]
-                  self.pos += 1
-                  return tok
-
-              def parse(self):
-                  if not self.tokens:
-                      raise ValueError("empty license expression")
-                  node = self.parse_or()
-                  if self.peek() is not None:
-                      raise ValueError(f"unexpected trailing token: {self.peek()!r}")
-                  return node
-
-              def parse_or(self):
-                  node = self.parse_and()
-                  while self.peek() is not None and (self.peek().upper() == "OR" or self.peek() == "/"):
-                      self.consume()
-                      rhs = self.parse_and()
-                      node = ("OR", node, rhs)
-                  return node
-
-              def parse_and(self):
-                  node = self.parse_primary()
-                  while self.peek() is not None and self.peek().upper() == "AND":
-                      self.consume()
-                      rhs = self.parse_primary()
-                      node = ("AND", node, rhs)
-                  return node
-
-              def parse_primary(self):
-                  tok = self.peek()
-                  if tok is None:
-                      raise ValueError("unexpected end of license expression")
-                  if tok == "(":
-                      self.consume()
-                      node = self.parse_or()
-                      if self.peek() != ")":
-                          raise ValueError("missing closing ')'")
-                      self.consume()
-                      return node
-                  if tok in (")", "/") or tok.upper() in ("AND", "OR", "WITH"):
-                      raise ValueError(f"unexpected operator token: {tok!r}")
-                  ident = self.consume()
-                  if self.peek() is not None and self.peek().upper() == "WITH":
-                      self.consume()
-                      exc = self.peek()
-                      if exc is None or exc in ("(", ")", "/") or exc.upper() in ("AND", "OR", "WITH"):
-                          raise ValueError(f"invalid WITH exception after {ident!r}")
-                      ident = f"{ident} WITH {self.consume()}"
-                  return ("ATOM", ident)
-
-          def eval_permissive(node) -> bool:
-              kind = node[0]
-              if kind == "ATOM":
-                  return not is_copyleft(node[1])
-              if kind == "OR":
-                  return eval_permissive(node[1]) or eval_permissive(node[2])
-              if kind == "AND":
-                  return eval_permissive(node[1]) and eval_permissive(node[2])
-              raise ValueError(f"unknown AST node: {kind}")
-
-          def contains_copyleft(node) -> bool:
-              kind = node[0]
-              if kind == "ATOM":
-                  return is_copyleft(node[1])
-              return contains_copyleft(node[1]) or contains_copyleft(node[2])
-
-          def check_expr(expr: str):
-              ast = Parser(expr).parse()
-              return eval_permissive(ast), contains_copyleft(ast)
-
-          # Built-in self-checks for SPDX boolean semantics.
-          assert check_expr("MIT")[0] is True
-          assert check_expr("MIT OR Apache-2.0 OR LGPL-2.1-or-later") == (True, True)
-          assert check_expr("MIT/Apache-2.0")[0] is True
-          assert check_expr("(MIT OR Apache-2.0) AND Unicode-3.0")[0] is True
-          assert check_expr("GPL-2.0-only")[0] is False
-          assert check_expr("GPLv3")[0] is False
-          assert check_expr("LGPL-2.1-or-later")[0] is False
-          assert check_expr("LGPL-2.1+")[0] is False
-          assert check_expr("AGPL-3.0-only")[0] is False
-          assert check_expr("GPL-2.0-only OR LGPL-2.1-only")[0] is False
-          assert check_expr("MIT AND LGPL-2.1-or-later")[0] is False
-          assert check_expr("(MIT OR Apache-2.0) AND GPL-3.0-only")[0] is False
-
-          cmd = ["cargo", "metadata", "--format-version", "1"]
-          manifest = os.environ.get("CARGO_MANIFEST_PATH")
-          if manifest:
-              cmd.extend(["--manifest-path", manifest])
-          raw_meta = subprocess.check_output(cmd, text=True)
-          meta = json.loads(raw_meta)
-          workspace_ids = set(meta.get("workspace_members", []))
-          resolved_ids = {
-              node["id"] for node in meta.get("resolve", {}).get("nodes", [])
-          }
-          target_ids = resolved_ids | workspace_ids
-          packages = [p for p in meta["packages"] if not target_ids or p["id"] in target_ids]
-
-          violations = []
-          disjunctive_notes = []
-
-          for pkg in sorted(packages, key=lambda p: (p["name"], p["version"])):
-              label = f"{pkg['name']} {pkg['version']}"
-              lic = (pkg.get("license") or "").strip()
-              if not lic:
-                  violations.append(f"{label}: missing SPDX 'license' field (license_file={pkg.get('license_file')!r})")
-                  continue
-              try:
-                  ok, has_copyleft = check_expr(lic)
-              except ValueError as err:
-                  violations.append(f"{label}: unparseable license expression {lic!r}: {err}")
-                  continue
-
-              if pkg["id"] in workspace_ids and has_copyleft:
-                  violations.append(f"{label} (workspace crate): copyleft license token forbidden in core repo ({lic!r})")
-              elif not ok:
-                  violations.append(f"{label}: copyleft-required license {lic!r}")
-              elif has_copyleft:
-                  disjunctive_notes.append(f"{label}: {lic} (permitted via selectable permissive branch)")
-
-          print(f"Audited {len(packages)} packages in Cargo dependency graph.")
-          for note in disjunctive_notes:
-              print(f"  [note] {note}")
-
-          if violations:
-              print("\nLicense compliance check FAILED:", file=sys.stderr)
-              for v in violations:
-                  print(f"  - {v}", file=sys.stderr)
-              sys.exit(1)
-
-          print("License compliance check PASSED: zero GPL/AGPL/LGPL-only dependencies.")
-          PY
-
-      - name: Verify no .dll or .bin firmware blobs are committed to git
+      - name: Verify zero binary blobs (.dll / .bin / .exe / .sys) committed to git
         shell: bash
         run: |
           set -euo pipefail
@@ -278,13 +158,14 @@ jobs:
 
           raw = subprocess.check_output(["git", "ls-files", "-z"])
           tracked = [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
-          forbidden = [p for p in tracked if p.lower().endswith((".dll", ".bin"))]
+          forbidden_exts = (".dll", ".bin", ".exe", ".sys")
+          forbidden = [p for p in tracked if p.lower().endswith(forbidden_exts)]
 
           if forbidden:
-              print("Forbidden binary blobs committed to git (.dll / .bin):", file=sys.stderr)
+              print("Forbidden binary blobs committed to git (.dll/.bin/.exe/.sys):", file=sys.stderr)
               for path in forbidden:
                   print(f"  - {path}", file=sys.stderr)
               sys.exit(1)
 
-          print(f"Binary hygiene check PASSED: 0 .dll/.bin files across {len(tracked)} tracked files.")
+          print(f"Binary hygiene check PASSED: 0 forbidden binaries across {len(tracked)} tracked files.")
           PY
