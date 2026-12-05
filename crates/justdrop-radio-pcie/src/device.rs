@@ -1,0 +1,208 @@
+//! Tier 2 PCIe Wi-Fi adapter catalog (`RTL8852CE` / `RTL8922AE`) and device path parsing.
+
+use crate::abi::RegProxyDeviceInfo;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Realtek Semiconductor Corp. PCI Vendor ID.
+pub const REALTEK_PCI_VENDOR_ID: u16 = 0x10EC;
+
+/// Realtek RTL8852CE Wi-Fi 6E PCI Device ID (`10EC:C852`).
+pub const RTL8852CE_PCI_DEVICE_ID: u16 = 0xC852;
+
+/// Realtek RTL8922AE Wi-Fi 7 PCI Device ID (`10EC:8922`).
+pub const RTL8922AE_PCI_DEVICE_ID: u16 = 0x8922;
+
+/// Supported Tier 2 Realtek PCIe Wi-Fi chipsets driven by the BSD-3-Clause `rtw89` backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcieChipset {
+    /// Realtek RTL8852CE (Wi-Fi 6E, 802.11ax, `10EC:C852`, primary Tier 2 target).
+    Rtl8852ce,
+    /// Realtek RTL8922AE (Wi-Fi 7, 802.11be / 802.11ax compatible, `10EC:8922`).
+    Rtl8922ae,
+}
+
+impl PcieChipset {
+    /// Returns the canonical human-readable chipset identifier.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rtl8852ce => "RTL8852CE",
+            Self::Rtl8922ae => "RTL8922AE",
+        }
+    }
+
+    /// Returns the upstream BSD-3-Clause driver family name.
+    pub const fn family(self) -> &'static str {
+        "rtw89"
+    }
+
+    /// Returns the relative firmware file path expected under a firmware root directory.
+    pub const fn firmware_rel_path(self) -> &'static str {
+        match self {
+            Self::Rtl8852ce => "rtw89/rtw8852c_fw-1.bin",
+            Self::Rtl8922ae => "rtw89/rtw8922a_fw-4.bin",
+        }
+    }
+
+    /// Returns the canonical `(vendor_id, device_id)` pair for this chipset.
+    pub const fn default_pci_id(self) -> (u16, u16) {
+        match self {
+            Self::Rtl8852ce => (REALTEK_PCI_VENDOR_ID, RTL8852CE_PCI_DEVICE_ID),
+            Self::Rtl8922ae => (REALTEK_PCI_VENDOR_ID, RTL8922AE_PCI_DEVICE_ID),
+        }
+    }
+
+    /// Returns `true` if this chipset supports 6 GHz operation (Wi-Fi 6E / Wi-Fi 7).
+    pub const fn supports_6ghz(self) -> bool {
+        matches!(self, Self::Rtl8852ce | Self::Rtl8922ae)
+    }
+
+    /// Returns `true` if this chipset supports Wi-Fi 7 (802.11be EHT) hardware features.
+    pub const fn supports_eht(self) -> bool {
+        matches!(self, Self::Rtl8922ae)
+    }
+}
+
+impl fmt::Display for PcieChipset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Static catalog entry describing a supported Realtek PCIe Wi-Fi adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PcieCatalogEntry {
+    /// PCI Vendor ID.
+    pub vendor_id: u16,
+    /// PCI Device ID.
+    pub device_id: u16,
+    /// Associated chipset variant.
+    pub chipset: PcieChipset,
+    /// Hardware vendor display name.
+    pub vendor_name: &'static str,
+    /// Product description.
+    pub product_name: &'static str,
+    /// Wi-Fi generation label (e.g., `"Wi-Fi 6E"`, `"Wi-Fi 7"`).
+    pub wifi_generation: &'static str,
+}
+
+/// Supported Tier 2 Realtek PCIe Wi-Fi adapter catalog (`RTL8852CE` & `RTL8922AE`).
+pub const TIER2_PCIE_CATALOG: &[PcieCatalogEntry] = &[
+    PcieCatalogEntry {
+        vendor_id: REALTEK_PCI_VENDOR_ID,
+        device_id: RTL8852CE_PCI_DEVICE_ID,
+        chipset: PcieChipset::Rtl8852ce,
+        vendor_name: "Realtek",
+        product_name: "RTL8852CE Wi-Fi 6E 802.11ax PCIe Adapter",
+        wifi_generation: "Wi-Fi 6E",
+    },
+    PcieCatalogEntry {
+        vendor_id: REALTEK_PCI_VENDOR_ID,
+        device_id: RTL8922AE_PCI_DEVICE_ID,
+        chipset: PcieChipset::Rtl8922ae,
+        vendor_name: "Realtek",
+        product_name: "RTL8922AE Wi-Fi 7 802.11be PCIe Adapter",
+        wifi_generation: "Wi-Fi 7",
+    },
+];
+
+/// Looks up a PCI `(vendor_id, device_id)` pair in [`TIER2_PCIE_CATALOG`].
+pub fn lookup_pcie_device(vendor_id: u16, device_id: u16) -> Option<&'static PcieCatalogEntry> {
+    TIER2_PCIE_CATALOG
+        .iter()
+        .find(|entry| entry.vendor_id == vendor_id && entry.device_id == device_id)
+}
+
+/// Parses `(vendor_id, device_id)` from a Windows PCI device interface path or hardware ID
+/// (case-insensitive, e.g. `\\?\pci#ven_10ec&dev_c852&subsys_...` or `PCI\VEN_10EC&DEV_8922`).
+pub fn parse_pci_ven_dev_from_path(path: &str) -> Option<(u16, u16)> {
+    let upper = path.to_ascii_uppercase();
+    let vendor_id = extract_hex4(&upper, "VEN_")?;
+    let device_id = extract_hex4(&upper, "DEV_")?;
+    Some((vendor_id, device_id))
+}
+
+fn extract_hex4(haystack: &str, prefix: &str) -> Option<u16> {
+    let idx = haystack.find(prefix)?;
+    let rest = &haystack[idx + prefix.len()..];
+    let hex: String = rest
+        .chars()
+        .take(4)
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() != 4 {
+        return None;
+    }
+    u16::from_str_radix(&hex, 16).ok()
+}
+
+/// Discovered PCIe Wi-Fi adapter bound to `justdrop-regproxy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcieDeviceInfo {
+    /// PCI Vendor ID.
+    pub vendor_id: u16,
+    /// PCI Device ID.
+    pub device_id: u16,
+    /// PCI Subsystem Vendor ID (`0` if unavailable before open).
+    pub subsystem_vendor_id: u16,
+    /// PCI Subsystem Device ID (`0` if unavailable before open).
+    pub subsystem_device_id: u16,
+    /// PCI Revision ID.
+    pub revision_id: u8,
+    /// Primary BAR index exposed by `regproxy`.
+    pub bar_index: u8,
+    /// Mapped BAR length in bytes.
+    pub bar_length: u64,
+    /// Matched Tier 2 chipset.
+    pub chipset: PcieChipset,
+    /// Vendor name from catalog.
+    pub vendor_name: String,
+    /// Product name from catalog.
+    pub product_name: String,
+    /// Windows UMDF `regproxy` device interface path (or mock identifier).
+    pub device_path: String,
+}
+
+impl PcieDeviceInfo {
+    /// Constructs a [`PcieDeviceInfo`] from a matched `(vendor_id, device_id)` and device path.
+    pub fn from_pci_id(vendor_id: u16, device_id: u16, device_path: String) -> Option<Self> {
+        let entry = lookup_pcie_device(vendor_id, device_id)?;
+        Some(Self {
+            vendor_id,
+            device_id,
+            subsystem_vendor_id: 0,
+            subsystem_device_id: 0,
+            revision_id: 0,
+            bar_index: 2,
+            bar_length: 0x10000,
+            chipset: entry.chipset,
+            vendor_name: entry.vendor_name.to_string(),
+            product_name: entry.product_name.to_string(),
+            device_path,
+        })
+    }
+
+    /// Constructs a [`PcieDeviceInfo`] enriched with live [`RegProxyDeviceInfo`] fields.
+    pub fn from_regproxy_info(info: &RegProxyDeviceInfo, device_path: String) -> Option<Self> {
+        let entry = lookup_pcie_device(info.vendor_id, info.device_id)?;
+        Some(Self {
+            vendor_id: info.vendor_id,
+            device_id: info.device_id,
+            subsystem_vendor_id: info.subsystem_vendor_id,
+            subsystem_device_id: info.subsystem_device_id,
+            revision_id: info.revision_id,
+            bar_index: info.bar_index,
+            bar_length: info.bar_length,
+            chipset: entry.chipset,
+            vendor_name: entry.vendor_name.to_string(),
+            product_name: entry.product_name.to_string(),
+            device_path,
+        })
+    }
+
+    /// Formats the canonical `VVVV:DDDD` hexadecimal PCI ID string (e.g., `"10EC:C852"`).
+    pub fn pci_id_string(&self) -> String {
+        format!("{:04X}:{:04X}", self.vendor_id, self.device_id)
+    }
+}
