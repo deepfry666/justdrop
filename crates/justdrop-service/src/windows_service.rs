@@ -86,13 +86,12 @@ pub mod scm {
     use tokio::sync::Notify;
     use windows::Win32::Foundation::NO_ERROR;
     use windows::Win32::System::Services::{
-        ChangeServiceConfig2W, RegisterServiceCtrlHandlerExW, SC_HANDLE,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
-        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-        SERVICE_DELAYED_AUTO_START_INFO, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-        SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
-        SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-        StartServiceCtrlDispatcherW,
+        ChangeServiceConfig2W, RegisterServiceCtrlHandlerExW, SC_HANDLE, SERVICE_ACCEPT_SHUTDOWN,
+        SERVICE_ACCEPT_STOP, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
+        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -220,11 +219,7 @@ pub mod scm {
         // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 string and `control_handler`
         // obeys the `LPHANDLER_FUNCTION_EX` ABI.
         let status_handle = match unsafe {
-            RegisterServiceCtrlHandlerExW(
-                PCWSTR(wide_name.as_ptr()),
-                Some(control_handler),
-                None,
-            )
+            RegisterServiceCtrlHandlerExW(PCWSTR(wide_name.as_ptr()), Some(control_handler), None)
         } {
             Ok(h) => h,
             Err(_) => return,
@@ -251,10 +246,7 @@ pub mod scm {
         report_status(status_handle, SERVICE_STOPPED, exit_code, 0);
     }
 
-    fn run_service_body(
-        config: ServiceConfig,
-        status_handle: SERVICE_STATUS_HANDLE,
-    ) -> Result<()> {
+    fn run_service_body(config: ServiceConfig, status_handle: SERVICE_STATUS_HANDLE) -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

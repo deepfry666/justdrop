@@ -48,7 +48,9 @@ impl WindowsMotwWriter {
         let meta = std::fs::symlink_metadata(path).map_err(|e| CoreError::MotwFailed {
             reason: format!("unable to inspect target file before MotW stamp: {e}"),
         })?;
-        if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
             return Err(CoreError::SymlinkEscape);
         }
         if !meta.is_file() {
@@ -160,10 +162,7 @@ impl RecordingMotwWriter {
 
     /// Returns a snapshot of all recorded stamp operations.
     pub fn records(&self) -> Vec<MotwStampRecord> {
-        self.records
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.records.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Returns all committed paths that have been stamped.

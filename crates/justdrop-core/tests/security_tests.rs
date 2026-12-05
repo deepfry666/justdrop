@@ -45,8 +45,8 @@ fn rejects_traversal_rooted_unc_and_drive_paths() {
     ];
 
     for raw in bad_paths {
-        let err = sanitize_relative_path(raw, &limits)
-            .expect_err(&format!("must reject path: {raw:?}"));
+        let err =
+            sanitize_relative_path(raw, &limits).expect_err(&format!("must reject path: {raw:?}"));
         assert_eq!(
             err.code(),
             ErrorCode::PathTraversal,
@@ -190,12 +190,12 @@ fn rejects_cpio_symlinks_hardlinks_and_device_nodes() {
     );
 
     for (mode, nlink) in [
-        (CPIO_MODE_REGULAR | 0o644, 2), // hardlink
-        (CPIO_MODE_SYMLINK | 0o777, 1), // symlink
-        (CPIO_MODE_FIFO | 0o644, 1),    // FIFO
-        (CPIO_MODE_CHARDEV | 0o600, 1), // char device
+        (CPIO_MODE_REGULAR | 0o644, 2),  // hardlink
+        (CPIO_MODE_SYMLINK | 0o777, 1),  // symlink
+        (CPIO_MODE_FIFO | 0o644, 1),     // FIFO
+        (CPIO_MODE_CHARDEV | 0o600, 1),  // char device
         (CPIO_MODE_BLOCKDEV | 0o600, 1), // block device
-        (CPIO_MODE_SOCKET | 0o755, 1),  // socket
+        (CPIO_MODE_SOCKET | 0o755, 1),   // socket
     ] {
         let err = validate_cpio_entry_mode(mode, nlink).unwrap_err();
         assert_eq!(err.code(), ErrorCode::UnsupportedEntryType);
@@ -272,14 +272,27 @@ fn isolated_staging_no_clobber_collision_live_photo_and_motw() {
     let staging_dir = staging.staging_path().to_path_buf();
     assert!(staging_dir.starts_with(dest.path()));
 
-    staging.write_file("./IMG_0049.HEIC", b"incoming-heic").unwrap();
-    staging.write_file("./IMG_0049.MOV", b"incoming-mov").unwrap();
-    staging.write_file("./Album/IMG_1000.HEIC", b"album-heic").unwrap();
-    staging.write_file("./Album/IMG_1000.MOV", b"album-mov").unwrap();
-    staging.write_file("./Album/sub/notes.txt", b"hello").unwrap();
+    staging
+        .write_file("./IMG_0049.HEIC", b"incoming-heic")
+        .unwrap();
+    staging
+        .write_file("./IMG_0049.MOV", b"incoming-mov")
+        .unwrap();
+    staging
+        .write_file("./Album/IMG_1000.HEIC", b"album-heic")
+        .unwrap();
+    staging
+        .write_file("./Album/IMG_1000.MOV", b"album-mov")
+        .unwrap();
+    staging
+        .write_file("./Album/sub/notes.txt", b"hello")
+        .unwrap();
 
     let outcome = staging.commit().unwrap();
-    assert!(!staging_dir.exists(), "staging directory must be cleaned up");
+    assert!(
+        !staging_dir.exists(),
+        "staging directory must be cleaned up"
+    );
 
     // Existing file must remain untouched; incoming file receives ` (1)` suffix.
     assert_eq!(fs::read(&existing).unwrap(), b"original-user-photo");
@@ -360,7 +373,10 @@ fn rejects_symlinked_dest_root_and_never_clobbers_existing_symlink() {
     let outcome = staging.commit().unwrap();
 
     assert!(!outside.exists(), "must never follow trap symlink");
-    assert_eq!(outcome.committed_paths, vec![real_dir.join("target (1).txt")]);
+    assert_eq!(
+        outcome.committed_paths,
+        vec![real_dir.join("target (1).txt")]
+    );
     assert!(motw.was_stamped_zone3(&real_dir.join("target (1).txt")));
 }
 
@@ -436,8 +452,20 @@ fn mock_ble_advertiser_encodes_apple_airdrop_continuity_tlv() {
 
     let history = ble.history();
     assert_eq!(history.len(), 3);
-    assert!(matches!(history[0], BleAction::Start { company_id: 0x004C, .. }));
-    assert!(matches!(history[1], BleAction::Update { company_id: 0x004C, .. }));
+    assert!(matches!(
+        history[0],
+        BleAction::Start {
+            company_id: 0x004C,
+            ..
+        }
+    ));
+    assert!(matches!(
+        history[1],
+        BleAction::Update {
+            company_id: 0x004C,
+            ..
+        }
+    ));
     assert_eq!(history[2], BleAction::Stop);
 }
 

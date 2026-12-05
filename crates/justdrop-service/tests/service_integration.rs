@@ -6,15 +6,15 @@ use justdrop_diag::{
     SecurityEnvironment, TelemetrySnapshot,
 };
 use justdrop_service::{
-    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcRequest,
-    CrashMarker, CrashMarkerStore, DiagnosticsRpcResult, DuplexRpcTransport,
-    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
-    FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockRadioProcessController,
-    OsRadioProcessController, PeerInfo, PreflightPolicy, RadioLifecycleState,
-    RadioProcessController, RadioStateMachine, RadioTakeoverKind, RestoreReport, RestoreTrigger,
-    RpcMethod, ServiceConfig, ServiceErrorCode, ServiceEvent, ServiceRuntime, ServiceStartType,
-    ServiceStatus, ServiceVisibilityMode, VisibilityConfig, VisibilityController,
-    VisibilityStatusResult, WindowsServiceConfig, validate_control_pipe_sddl,
+    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcRequest, CrashMarker,
+    CrashMarkerStore, DiagnosticsRpcResult, DuplexRpcTransport, ExportedDiagnosticsResult,
+    FallbackVisibility, FirewallDirection, FirewallManager, FirewallProtocol, FirewallRuleSpec,
+    MockFirewallManager, MockRadioProcessController, OsRadioProcessController, PeerInfo,
+    PreflightPolicy, RadioLifecycleState, RadioProcessController, RadioStateMachine,
+    RadioTakeoverKind, RestoreReport, RestoreTrigger, RpcMethod, ServiceConfig, ServiceErrorCode,
+    ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus, ServiceVisibilityMode,
+    VisibilityConfig, VisibilityController, VisibilityStatusResult, WindowsServiceConfig,
+    validate_control_pipe_sddl,
 };
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -444,7 +444,10 @@ async fn short_duration_everyone_auto_fallback_emits_service_event() {
         ))
         .await;
     assert!(resp.ok);
-    assert_eq!(rt.status().unwrap().visibility, ServiceVisibilityMode::Everyone);
+    assert_eq!(
+        rt.status().unwrap().visibility,
+        ServiceVisibilityMode::Everyone
+    );
 
     // Expect manual VisibilityChanged(Everyone), then automatic VisibilityChanged(Off).
     let ev1 = tokio::time::timeout(Duration::from_secs(2), events.recv())
@@ -541,7 +544,9 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         assert!(RpcMethod::parse_allowlisted(method).is_ok());
     }
     assert_eq!(
-        RpcMethod::parse_allowlisted("ExecShell").unwrap_err().code(),
+        RpcMethod::parse_allowlisted("ExecShell")
+            .unwrap_err()
+            .code(),
         ServiceErrorCode::MethodNotAllowed
     );
 
@@ -598,8 +603,7 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         .await
         .unwrap();
     assert!(diag_resp.ok);
-    let diag: DiagnosticsRpcResult =
-        serde_json::from_value(diag_resp.result.unwrap()).unwrap();
+    let diag: DiagnosticsRpcResult = serde_json::from_value(diag_resp.result.unwrap()).unwrap();
     assert_eq!(diag.report.verdict, justdrop_diag::OverallVerdict::Ready);
     assert!(!diag.verdict_badge.is_empty());
 
@@ -611,13 +615,18 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         )
         .await
         .unwrap();
-    assert!(exp_resp.ok, "ExportRedactedDiagnostics failed: {:?}", exp_resp.error);
+    assert!(
+        exp_resp.ok,
+        "ExportRedactedDiagnostics failed: {:?}",
+        exp_resp.error
+    );
     let exported: ExportedDiagnosticsResult =
         serde_json::from_value(exp_resp.result.unwrap()).unwrap();
     let written_json = exported.written_json_path.as_ref().unwrap();
     assert!(written_json.exists());
     assert!(
-        written_json.starts_with(std::fs::canonicalize(&rt.config().diagnostics_export_dir).unwrap()),
+        written_json
+            .starts_with(std::fs::canonicalize(&rt.config().diagnostics_export_dir).unwrap()),
         "exported file must reside strictly inside diagnostics_export_dir"
     );
     assert!(exported.written_markdown_path.as_ref().unwrap().exists());
@@ -645,7 +654,11 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         .call(RpcMethod::EnableAirDrop, serde_json::Value::Null)
         .await
         .unwrap();
-    assert!(enable_resp.ok, "EnableAirDrop failed: {:?}", enable_resp.error);
+    assert!(
+        enable_resp.ok,
+        "EnableAirDrop failed: {:?}",
+        enable_resp.error
+    );
     let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
     assert_eq!(status.state, RadioLifecycleState::RunningUsb);
     assert!(status.crash_marker_present);
@@ -878,7 +891,10 @@ async fn export_redacted_diagnostics_rejects_escape_and_symlink_lpe() {
                 serde_json::json!({ "output_dir": "evil-link" }),
             ))
             .await;
-        assert!(!resp.ok, "symlink escape inside export root MUST be rejected");
+        assert!(
+            !resp.ok,
+            "symlink escape inside export root MUST be rejected"
+        );
         assert_eq!(resp.error.unwrap().code, ServiceErrorCode::CoreError);
         // Verify nothing was written to outside_dir.
         assert_eq!(std::fs::read_dir(outside_dir.path()).unwrap().count(), 0);
@@ -893,7 +909,11 @@ async fn export_redacted_diagnostics_rejects_escape_and_symlink_lpe() {
             serde_json::json!({ "output_dir": valid_inside }),
         ))
         .await;
-    assert!(resp.ok, "confined absolute path should succeed: {:?}", resp.error);
+    assert!(
+        resp.ok,
+        "confined absolute path should succeed: {:?}",
+        resp.error
+    );
     let exported: ExportedDiagnosticsResult = serde_json::from_value(resp.result.unwrap()).unwrap();
     assert!(exported.written_json_path.unwrap().exists());
 }

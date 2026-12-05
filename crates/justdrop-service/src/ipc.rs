@@ -489,8 +489,7 @@ impl DuplexRpcTransport {
 #[cfg(windows)]
 pub mod windows_pipe {
     use super::{
-        CONTROL_PIPE_PATH, ControlRpcRequest, ControlRpcResponse, MAX_RPC_FRAME_BYTES,
-        RpcMethod,
+        CONTROL_PIPE_PATH, ControlRpcRequest, ControlRpcResponse, MAX_RPC_FRAME_BYTES, RpcMethod,
     };
     use crate::acl::{CONTROL_PIPE_SDDL, WindowsSecurityAttributes};
     use crate::error::{Result, ServiceError};
@@ -675,10 +674,7 @@ pub mod windows_pipe {
         }
 
         /// Waits for a local client to connect and serves JSON-RPC v1 frames on that pipe instance.
-        pub async fn accept_and_serve_one<F, Fut>(
-            &mut self,
-            handler: Arc<F>,
-        ) -> Result<()>
+        pub async fn accept_and_serve_one<F, Fut>(&mut self, handler: Arc<F>) -> Result<()>
         where
             F: Fn(ControlRpcRequest) -> Fut + Send + Sync + 'static,
             Fut: Future<Output = ControlRpcResponse> + Send,
@@ -687,12 +683,12 @@ pub mod windows_pipe {
             let connected_pipe = tokio::task::spawn_blocking(move || -> Result<OwnedPipeHandle> {
                 // SAFETY: `pipe.raw()` is a valid server Named Pipe handle.
                 let res = unsafe { ConnectNamedPipe(pipe.raw(), None) };
-                if let Err(err) = res {
-                    if err.code() != ERROR_PIPE_CONNECTED.to_hresult() {
-                        return Err(ServiceError::Ipc {
-                            reason: format!("ConnectNamedPipe failed: {err}"),
-                        });
-                    }
+                if let Err(err) = res
+                    && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
+                {
+                    return Err(ServiceError::Ipc {
+                        reason: format!("ConnectNamedPipe failed: {err}"),
+                    });
                 }
                 Ok(pipe)
             })
@@ -743,10 +739,7 @@ pub mod windows_pipe {
     impl WindowsNamedPipeClient {
         /// Opens a client connection to the given Named Pipe path.
         pub fn connect(pipe_path: &str) -> Result<Self> {
-            let wide_name: Vec<u16> = pipe_path
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide_name: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
             let flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
             // SAFETY: `wide_name` is a NUL-terminated UTF-16 path.

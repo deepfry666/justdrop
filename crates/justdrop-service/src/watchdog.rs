@@ -137,8 +137,7 @@ impl CrashMarkerStore {
         if !self.path.exists() {
             return Ok(None);
         }
-        let bytes =
-            fs::read(&self.path).map_err(|e| ServiceError::io("read crash marker", e))?;
+        let bytes = fs::read(&self.path).map_err(|e| ServiceError::io("read crash marker", e))?;
         let marker: CrashMarker =
             serde_json::from_slice(&bytes).map_err(|e| ServiceError::Watchdog {
                 reason: format!("corrupt crash marker at {}: {e}", self.path.display()),
@@ -295,10 +294,7 @@ impl OsRadioProcessController {
 
     /// Creates a real OS process controller with an explicit RAL `radio_id`
     /// validated via [`justdrop_radio_proto::validate_radio_id`].
-    pub fn with_radio_id(
-        usb_binary: Option<PathBuf>,
-        radio_id: impl Into<String>,
-    ) -> Result<Self> {
+    pub fn with_radio_id(usb_binary: Option<PathBuf>, radio_id: impl Into<String>) -> Result<Self> {
         let radio_id = radio_id.into();
         justdrop_radio_proto::validate_radio_id(&radio_id)?;
 
@@ -567,11 +563,10 @@ impl WindowsJobObject {
         };
 
         // SAFETY: Creating an anonymous Job Object with default security attributes.
-        let handle = unsafe { CreateJobObjectW(None, None) }.map_err(|e| {
-            ServiceError::Watchdog {
+        let handle =
+            unsafe { CreateJobObjectW(None, None) }.map_err(|e| ServiceError::Watchdog {
                 reason: format!("CreateJobObjectW failed: {e}"),
-            }
-        })?;
+            })?;
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

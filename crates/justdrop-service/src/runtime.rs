@@ -488,10 +488,12 @@ impl ServiceRuntime {
             RpcMethod::RestoreWifi => self
                 .restore_wifi_internal(RestoreTrigger::ManualRequest)
                 .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::Shutdown => self
-                .request_shutdown()
-                .await
-                .map(|r| ControlRpcResponse::ok(id, &serde_json::json!({ "shutting_down": true, "restore_report": r }))),
+            RpcMethod::Shutdown => self.request_shutdown().await.map(|r| {
+                ControlRpcResponse::ok(
+                    id,
+                    &serde_json::json!({ "shutting_down": true, "restore_report": r }),
+                )
+            }),
         };
 
         match result {
@@ -570,8 +572,7 @@ impl ServiceRuntime {
         let markdown = redacted.to_markdown(locale);
 
         let (written_json_path, written_markdown_path) = if let Some(dir) = parsed.output_dir {
-            let safe_dir =
-                resolve_confined_export_dir(&self.config.diagnostics_export_dir, &dir)?;
+            let safe_dir = resolve_confined_export_dir(&self.config.diagnostics_export_dir, &dir)?;
             let paths = redacted.write_bundle_dir(&safe_dir, locale)?;
             (Some(paths.json_path), Some(paths.markdown_path))
         } else {
@@ -961,9 +962,11 @@ impl ServiceRuntime {
         );
         sender_cfg.model_name = "Windows".to_string();
         let sender = justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(sender_cfg)
-            .map_err(|e| ServiceError::Core(justdrop_core::CoreError::TlsError {
-                reason: format!("failed to initialize AirDrop sender: {e}"),
-            }))?;
+            .map_err(|e| {
+                ServiceError::Core(justdrop_core::CoreError::TlsError {
+                    reason: format!("failed to initialize AirDrop sender: {e}"),
+                })
+            })?;
 
         let payload =
             justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(parsed.paths);
@@ -971,9 +974,11 @@ impl ServiceRuntime {
         let outcome = sender
             .send(target_addr, &payload, receiver_flags, None)
             .await
-            .map_err(|e| ServiceError::Core(justdrop_core::CoreError::AirDropProtocol {
-                reason: format!("AirDrop send failed: {e}"),
-            }))?;
+            .map_err(|e| {
+                ServiceError::Core(justdrop_core::CoreError::AirDropProtocol {
+                    reason: format!("AirDrop send failed: {e}"),
+                })
+            })?;
 
         let mapped = match outcome {
             justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered => {

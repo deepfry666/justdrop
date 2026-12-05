@@ -1,8 +1,9 @@
 [package]
 name = "justdrop-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 description = "JustDrop MIT protocol core: owly AWDL/AirDrop bridge, WinRT BLE, Wintun awdl0, and Windows-safe receive sandbox"
 publish = false
 

@@ -1,11 +1,11 @@
 [package]
 name = "justdrop-radio-usb"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR BSD-3-Clause"
 description = "JustDrop out-of-process WinUSB radio daemon for Tier 1 Realtek USB Wi-Fi adapters (RTL8812BU / RTL8912AU)"
-repository = "https://github.com/deepfry666/justdrop"
+repository.workspace = true
 keywords = ["airdrop", "awdl", "wifi", "winusb", "realtek"]
 categories = ["hardware-support", "network-programming", "os::windows-apis"]
 

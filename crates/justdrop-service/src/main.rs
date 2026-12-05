@@ -3,9 +3,8 @@
 use clap::Parser;
 use justdrop_diag::NativeProbe;
 use justdrop_service::{
-    CONTROL_PIPE_PATH, CrashMarkerStore, FirewallManager, OsRadioProcessController,
-    RestoreTrigger, ServiceConfig, ServiceRuntime, WifiRestorer, WindowsServiceConfig,
-    run_as_windows_service,
+    CONTROL_PIPE_PATH, CrashMarkerStore, FirewallManager, OsRadioProcessController, RestoreTrigger,
+    ServiceConfig, ServiceRuntime, WifiRestorer, WindowsServiceConfig, run_as_windows_service,
 };
 use std::path::PathBuf;
 use std::sync::Arc;

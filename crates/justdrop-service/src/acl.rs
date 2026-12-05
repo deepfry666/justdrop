@@ -117,7 +117,9 @@ pub fn validate_control_pipe_sddl(sddl: &str) -> Result<ValidatedSddl> {
     };
 
     let Some(first_paren) = rest.find('(') else {
-        return Err(sddl_violation("SDDL DACL must contain explicit ACE entries"));
+        return Err(sddl_violation(
+            "SDDL DACL must contain explicit ACE entries",
+        ));
     };
 
     let dacl_flags = &rest[..first_paren];
@@ -315,8 +317,9 @@ impl WindowsSecurityAttributes {
 
         if sd.0.is_null() {
             return Err(ServiceError::SddlPolicyViolation {
-                reason: "ConvertStringSecurityDescriptorToSecurityDescriptorW returned null descriptor"
-                    .into(),
+                reason:
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW returned null descriptor"
+                        .into(),
             });
         }
 

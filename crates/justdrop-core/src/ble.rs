@@ -86,10 +86,7 @@ impl MockBleAdvertiser {
 
     /// Returns a snapshot of all recorded [`BleAction`]s.
     pub fn history(&self) -> Vec<BleAction> {
-        self.history
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.history.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -142,7 +139,9 @@ impl BleAdvertiser for MockBleAdvertiser {
 /// and `BluetoothLEManufacturerData` (`CoIncrementMTAUsage`, zero PowerShell).
 #[cfg(windows)]
 pub struct WinRtBleAdvertiser {
-    publisher: Mutex<Option<windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisher>>,
+    publisher: Mutex<
+        Option<windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisher>,
+    >,
     active: AtomicBool,
 }
 
@@ -170,9 +169,11 @@ impl WinRtBleAdvertiser {
         let writer = DataWriter::new().map_err(|_| CoreError::BleError {
             reason: "failed to create WinRT DataWriter for BLE payload".to_string(),
         })?;
-        writer.WriteBytes(&payload).map_err(|_| CoreError::BleError {
-            reason: "failed to write AirDrop BLE manufacturer payload".to_string(),
-        })?;
+        writer
+            .WriteBytes(&payload)
+            .map_err(|_| CoreError::BleError {
+                reason: "failed to write AirDrop BLE manufacturer payload".to_string(),
+            })?;
         let buffer = writer.DetachBuffer().map_err(|_| CoreError::BleError {
             reason: "failed to detach WinRT buffer for BLE payload".to_string(),
         })?;
@@ -199,9 +200,11 @@ impl WinRtBleAdvertiser {
         mfg_list.Clear().map_err(|_| CoreError::BleError {
             reason: "failed to clear BLE ManufacturerData collection".to_string(),
         })?;
-        mfg_list.Append(&mfg_data).map_err(|_| CoreError::BleError {
-            reason: "failed to append Apple AirDrop BLE manufacturer data".to_string(),
-        })?;
+        mfg_list
+            .Append(&mfg_data)
+            .map_err(|_| CoreError::BleError {
+                reason: "failed to append Apple AirDrop BLE manufacturer data".to_string(),
+            })?;
 
         Ok(publisher)
     }

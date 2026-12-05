@@ -207,9 +207,7 @@ pub fn compute_file_sha256(path: &Path) -> Result<[u8; 32]> {
 /// Windows DLL search-order hijacking) and that its SHA-256 matches `expected_hex`.
 pub fn verify_dll_sha256(path: &Path, expected_hex: &str) -> Result<[u8; 32]> {
     // Reject bare filenames like "wintun.dll" that would trigger OS search paths.
-    let has_parent = path
-        .parent()
-        .is_some_and(|p| !p.as_os_str().is_empty());
+    let has_parent = path.parent().is_some_and(|p| !p.as_os_str().is_empty());
     if !has_parent {
         return Err(CoreError::WintunIntegrityMismatch {
             reason: "wintun.dll path must be an explicit directory-qualified path".to_string(),
@@ -291,15 +289,14 @@ impl WintunNetif {
         })?;
 
         // 4. Create (or open existing) Wintun adapter `awdl0`.
-        let adapter = wintun::Adapter::create(
-            &wintun_dll,
-            &config.adapter_name,
-            &config.tunnel_type,
-            None,
-        )
-        .map_err(|e| CoreError::WintunError {
-            reason: format!("unable to create Wintun adapter '{}': {e}", config.adapter_name),
-        })?;
+        let adapter =
+            wintun::Adapter::create(&wintun_dll, &config.adapter_name, &config.tunnel_type, None)
+                .map_err(|e| CoreError::WintunError {
+                reason: format!(
+                    "unable to create Wintun adapter '{}': {e}",
+                    config.adapter_name
+                ),
+            })?;
 
         // 5. Configure strictly fe80::/64 link-local IPv6 address (zero default gateway).
         // SAFETY: `NET_LUID_LH` is a transparent 64-bit union whose `Value` field holds the full LUID.
@@ -307,13 +304,11 @@ impl WintunNetif {
         let interface_index = configure_link_local_ipv6(luid_raw, local_ipv6)?;
 
         // 6. Start Wintun packet session and cancel-safe reader thread.
-        let session = Arc::new(
-            adapter
-                .start_session(config.ring_capacity)
-                .map_err(|e| CoreError::WintunError {
-                    reason: format!("unable to start Wintun session: {e}"),
-                })?,
-        );
+        let session = Arc::new(adapter.start_session(config.ring_capacity).map_err(|e| {
+            CoreError::WintunError {
+                reason: format!("unable to start Wintun session: {e}"),
+            }
+        })?);
 
         let (tx, rx) = mpsc::channel(512);
         let stop = Arc::new(AtomicBool::new(false));
@@ -421,8 +416,8 @@ impl Netif for WintunNetif {
 fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32> {
     use windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry,
-        InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
+        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry,
+        MIB_UNICASTIPADDRESS_ROW,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::{

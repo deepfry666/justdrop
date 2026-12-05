@@ -1,10 +1,10 @@
 [package]
 name = "justdrop-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-license = "MIT"
+license.workspace = true
 description = "JustDrop M1 headless CLI: hardware diagnostics, USB radio probe, AirDrop send/receive, loopback self-test, Wi-Fi recovery, and service status"
-repository = "https://github.com/deepfry666/justdrop"
+repository.workspace = true
 publish = false
 
 [lib]

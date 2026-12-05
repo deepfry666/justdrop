@@ -1,8 +1,9 @@
 [package]
 name = "justdrop-service"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 description = "JustDrop Windows Service host: ACL-protected Named Pipe control plane, radio state machine, 10-min visibility fallback, and Wi-Fi watchdog"
 publish = false
 

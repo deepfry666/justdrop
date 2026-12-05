@@ -204,7 +204,11 @@ impl RadioStateMachine {
             }
         }
 
-        Ok(StateTransition { from, to: next, reason })
+        Ok(StateTransition {
+            from,
+            to: next,
+            reason,
+        })
     }
 
     /// Sets active radio metadata after entering a running state.
@@ -273,10 +277,7 @@ pub enum PreflightDecision {
 }
 
 /// Runs the mandatory hardware compatibility preflight gate on a [`DiagnosticReport`].
-pub fn evaluate_preflight(
-    report: &DiagnosticReport,
-    policy: PreflightPolicy,
-) -> PreflightDecision {
+pub fn evaluate_preflight(report: &DiagnosticReport, policy: PreflightPolicy) -> PreflightDecision {
     if !report.os.is_supported() || report.verdict == OverallVerdict::UnsupportedOs {
         return PreflightDecision::Reject {
             verdict: format!("{:?}", report.verdict),

@@ -1,10 +1,10 @@
 [package]
 name = "justdrop-diag"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
-license = "MIT"
+license.workspace = true
 description = "Hardware compatibility checker and privacy-redacted diagnostics engine for JustDrop"
-repository = "https://github.com/deepfry666/justdrop"
+repository.workspace = true
 
 [dependencies]
 regex = "1"

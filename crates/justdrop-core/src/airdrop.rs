@@ -7,10 +7,10 @@ use crate::motw::MotwWriter;
 use crate::security::{LivePhotoPair, ReceiveLimits, sanitize_relative_path};
 use crate::staging::{IsolatedStaging, verify_no_reparse_or_symlink};
 use owly_airdrop::driver::mdns::{Browse, Mdns, Registration};
-use owly_airdrop::driver::receiver::{Options as ReceiverOptions, Receiver, ReceiverEvent, Request};
-use owly_airdrop::driver::sender::{
-    Event as SenderEvent, Payload, Sender,
+use owly_airdrop::driver::receiver::{
+    Options as ReceiverOptions, Receiver, ReceiverEvent, Request,
 };
+use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 use owly_airdrop::proto::mdns::{Burst, RECEIVER_FLAGS, Service};
 use owly_airdrop::proto::messages::Offer;
@@ -320,10 +320,8 @@ impl AirDropEngine {
         let mut rx_proto_cfg = ReceiverProtoConfig::new(config.computer_name.clone());
         rx_proto_cfg.model_name = config.model_name.clone();
         rx_proto_cfg.ask_timeout = config.ask_timeout;
-        rx_proto_cfg.limits.extract.max_entries = config
-            .receive_limits
-            .max_files
-            .min(u32::MAX as usize) as u32;
+        rx_proto_cfg.limits.extract.max_entries =
+            config.receive_limits.max_files.min(u32::MAX as usize) as u32;
         rx_proto_cfg.limits.extract.max_total = config.receive_limits.max_total_bytes;
 
         let mut rx_opts = ReceiverOptions::new(rx_proto_cfg, intake_dir.path().to_path_buf());
@@ -370,10 +368,8 @@ impl AirDropEngine {
                             .await;
                     }
                     ReceiverEvent::Request(req) => {
-                        let current_vis = coord_vis
-                            .read()
-                            .map(|g| *g)
-                            .unwrap_or(VisibilityMode::Off);
+                        let current_vis =
+                            coord_vis.read().map(|g| *g).unwrap_or(VisibilityMode::Off);
                         if !current_vis.allows_unauthenticated_at(SystemTime::now()) {
                             let id = req.id;
                             req.decline();
@@ -609,11 +605,7 @@ impl AirDropEngine {
     }
 
     /// Registers `_airdrop._tcp.local` over IPv6 mDNS on interface `scope_id`.
-    pub async fn register_mdns(
-        &self,
-        scope_id: u32,
-        burst: Option<Burst>,
-    ) -> Result<Registration> {
+    pub async fn register_mdns(&self, scope_id: u32, burst: Option<Burst>) -> Result<Registration> {
         let service = Service {
             instance: self.config.sender_id.clone(),
             host: format!("justdrop-{}", self.config.sender_id),

@@ -77,8 +77,12 @@ async fn awdl_two_nodes_over_mock_air_medium_discover_and_deliver_ipv6() {
             .wait_for(|p| p.iter().any(|peer| peer.mac == MacAddr(mac_a)))
             .await
             .unwrap();
-        up_a.wait_for(|u| u.contains(&MacAddr(mac_b))).await.unwrap();
-        up_b.wait_for(|u| u.contains(&MacAddr(mac_a))).await.unwrap();
+        up_a.wait_for(|u| u.contains(&MacAddr(mac_b)))
+            .await
+            .unwrap();
+        up_b.wait_for(|u| u.contains(&MacAddr(mac_a)))
+            .await
+            .unwrap();
     })
     .await
     .expect("AWDL nodes did not achieve PeerUp over MockAirMedium");
@@ -141,8 +145,12 @@ async fn airdrop_e2e_loopback_multi_file_and_live_photo_with_motw_and_sha256() {
 
     // Prepare multi-file payload including a Live Photo pair (.HEIC + .MOV)
     // and a nested subdirectory.
-    let heic_bytes: Vec<u8> = (0..180_000u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
-    let mov_bytes: Vec<u8> = (0..220_000u32).map(|i| ((i * 17 + 13) % 241) as u8).collect();
+    let heic_bytes: Vec<u8> = (0..180_000u32)
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let mov_bytes: Vec<u8> = (0..220_000u32)
+        .map(|i| ((i * 17 + 13) % 241) as u8)
+        .collect();
     let note_bytes = b"JustDrop AirDrop E2E test note\r\nLine 2".to_vec();
     let nested_bytes: Vec<u8> = (0..65_536u32).map(|i| (i % 256) as u8).collect();
 
@@ -534,12 +542,7 @@ async fn airdrop_e2e_rejects_windows_reserved_name_offer_cross_platform() {
                 .unwrap();
 
         let outcome = sender
-            .send_files(
-                receiver.local_addr(),
-                vec![evil_src],
-                RECEIVER_FLAGS,
-                None,
-            )
+            .send_files(receiver.local_addr(), vec![evil_src], RECEIVER_FLAGS, None)
             .await
             .unwrap();
         assert_eq!(outcome, SendOutcome::Declined);

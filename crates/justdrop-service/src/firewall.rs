@@ -210,7 +210,9 @@ impl FirewallRuleSpec {
 fn validate_rule_name(raw: &str) -> Result<()> {
     let name = raw.trim();
     if name.is_empty() || name.len() > 128 {
-        return Err(fw_violation("firewall rule name must be 1..=128 characters"));
+        return Err(fw_violation(
+            "firewall rule name must be 1..=128 characters",
+        ));
     }
     if name.chars().any(|c| {
         c.is_control()
