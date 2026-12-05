@@ -289,7 +289,7 @@ impl SecretStore for InMemorySecretStore {
 /// persistence, restart reload, and secure file deletion without Windows DPAPI.
 ///
 /// **WARNING**: This store does **NOT** encrypt data at rest and MUST NEVER be used in
-/// production Windows builds (use [`DpapiSecretStore`] on Windows instead).
+/// production Windows builds (use `DpapiSecretStore` on Windows instead).
 pub struct TestFileSecretStore {
     root_dir: PathBuf,
 }

@@ -33,24 +33,45 @@ pub struct DaemonSummary {
     pub pump_errors: u64,
 }
 
+/// Backend-supplied logging hook so each radio backend (`justdrop_radio_usb::daemon`,
+/// `justdrop_radio_pcie::daemon`) emits `tracing` events under its own module log target.
+pub trait DaemonLog {
+    /// Called when `pump_data` returns a non-disconnect error.
+    fn on_data_pump_error(&self, err: &RadioError);
+    /// Called when the RAL control peer disconnects and the loop exits cleanly.
+    fn on_peer_disconnected(&self);
+    /// Called when `pump_once` returns a non-disconnect error during `run`.
+    fn on_tick_error(&self, err: &RadioError);
+}
+
+/// No-op default [`DaemonLog`] implementation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopDaemonLog;
+
+impl DaemonLog for NoopDaemonLog {
+    fn on_data_pump_error(&self, _err: &RadioError) {}
+    fn on_peer_disconnected(&self) {}
+    fn on_tick_error(&self, _err: &RadioError) {}
+}
+
 /// Generic out-of-process RAL daemon loop driving any [`RadioBackend`] over a [`ControlServer`]
 /// and duplex 4+4 MiB SPSC rings.
-pub struct RadioDaemon<S: ControlServer, B: RadioBackend> {
+pub struct RadioDaemon<S: ControlServer, B: RadioBackend, L: DaemonLog = NoopDaemonLog> {
     server: IpcRadioServer<S, B>,
     shutdown: Arc<AtomicBool>,
     summary: DaemonSummary,
-    label: &'static str,
+    log: L,
 }
 
-impl<S: ControlServer, B: RadioBackend> RadioDaemon<S, B> {
-    /// Creates a new [`RadioDaemon`] with a human-readable backend `label` for logs.
-    pub fn new(control: S, rings: DuplexRingEndpoint, backend: B, label: &'static str) -> Self {
+impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
+    /// Creates a new [`RadioDaemon`] with a backend-specific [`DaemonLog`] hook.
+    pub fn new(control: S, rings: DuplexRingEndpoint, backend: B, log: L) -> Self {
         let server = IpcRadioServer::new(control, rings, backend);
         Self {
             server,
             shutdown: Arc::new(AtomicBool::new(false)),
             summary: DaemonSummary::default(),
-            label,
+            log,
         }
     }
 
@@ -111,7 +132,7 @@ impl<S: ControlServer, B: RadioBackend> RadioDaemon<S, B> {
                 }
                 Err(err) => {
                     self.summary.pump_errors += 1;
-                    tracing::warn!(backend = self.label, "data pump error: {err}");
+                    self.log.on_data_pump_error(&err);
                 }
             }
         }
@@ -131,14 +152,11 @@ impl<S: ControlServer, B: RadioBackend> RadioDaemon<S, B> {
             match self.pump_once(poll_timeout, max_batch) {
                 Ok(_) => {}
                 Err(RadioError::Disconnected) => {
-                    tracing::info!(
-                        backend = self.label,
-                        "RAL control peer disconnected; stopping radio cleanly"
-                    );
+                    self.log.on_peer_disconnected();
                     break;
                 }
                 Err(err) => {
-                    tracing::warn!(backend = self.label, "RAL daemon tick error: {err}");
+                    self.log.on_tick_error(&err);
                 }
             }
         }
@@ -147,7 +165,7 @@ impl<S: ControlServer, B: RadioBackend> RadioDaemon<S, B> {
     }
 }
 
-impl<S: ControlServer, B: RadioBackend> Drop for RadioDaemon<S, B> {
+impl<S: ControlServer, B: RadioBackend, L: DaemonLog> Drop for RadioDaemon<S, B, L> {
     fn drop(&mut self) {
         let _ = self.server.backend().stop();
     }

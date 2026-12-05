@@ -10,9 +10,9 @@ use crate::error::UsbRadioError;
 #[cfg(windows)]
 pub use justdrop_radio_proto::windows_pipe;
 use justdrop_radio_proto::{
-    BlockAckConfig, ChannelBandwidth, ControlServer, DuplexRingEndpoint, FrameMeta, RadioBackend,
-    RadioCapabilities, RadioDaemon, RadioError, RadioFrame, RadioStats, Result as ProtoResult,
-    validate_unicast_mac,
+    BlockAckConfig, ChannelBandwidth, ControlServer, DaemonLog, DuplexRingEndpoint, FrameMeta,
+    RadioBackend, RadioCapabilities, RadioDaemon, RadioError, RadioFrame, RadioStats,
+    Result as ProtoResult, validate_unicast_mac,
 };
 pub use justdrop_radio_proto::{DaemonSummary, DaemonTick};
 use std::collections::VecDeque;
@@ -257,9 +257,26 @@ impl<D: UsbRadioDriver> RadioBackend for UsbRadioAdapter<D> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct UsbDaemonLog;
+
+impl DaemonLog for UsbDaemonLog {
+    fn on_data_pump_error(&self, err: &RadioError) {
+        tracing::warn!("USB data pump error: {err}");
+    }
+
+    fn on_peer_disconnected(&self) {
+        tracing::info!("RAL control peer disconnected; stopping USB radio cleanly");
+    }
+
+    fn on_tick_error(&self, err: &RadioError) {
+        tracing::warn!("RAL daemon tick error: {err}");
+    }
+}
+
 /// Out-of-process RAL daemon connecting a [`UsbRadioDriver`] to [`justdrop_radio_proto::RadioDaemon`].
 pub struct UsbRadioDaemon<S: ControlServer, D: UsbRadioDriver> {
-    inner: RadioDaemon<S, UsbRadioAdapter<D>>,
+    inner: RadioDaemon<S, UsbRadioAdapter<D>, UsbDaemonLog>,
 }
 
 impl<S: ControlServer, D: UsbRadioDriver> UsbRadioDaemon<S, D> {
@@ -267,7 +284,7 @@ impl<S: ControlServer, D: UsbRadioDriver> UsbRadioDaemon<S, D> {
     /// and an initialized [`UsbRadioDriver`].
     pub fn new(control: S, rings: DuplexRingEndpoint, driver: D) -> Self {
         Self {
-            inner: RadioDaemon::new(control, rings, UsbRadioAdapter::new(driver), "usb"),
+            inner: RadioDaemon::new(control, rings, UsbRadioAdapter::new(driver), UsbDaemonLog),
         }
     }
 

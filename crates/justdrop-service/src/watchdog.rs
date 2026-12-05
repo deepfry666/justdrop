@@ -340,7 +340,7 @@ impl RadioProcessController for MockRadioProcessController {
 }
 
 /// Real OS process controller that spawns `justdrop-radio-usb` or `justdrop-radio-pcie` and
-/// (on Windows) attaches the child process to a [`WindowsJobObject`] with
+/// (on Windows) attaches the child process to a `WindowsJobObject` with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 pub struct OsRadioProcessController {
     usb_binary: Option<PathBuf>,

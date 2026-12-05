@@ -2,8 +2,8 @@
 //! little-endian descriptor wire codec.
 //!
 //! Pure clean-room bitfield packing/unpacking shared between `justdrop-radio-usb` and
-//! `justdrop-radio-pcie` (reference hardware bitfields attributed to BSD-3-Clause Realtek
-//! `rtw89` / FreeBSD `rtw89` in each backend's `NOTICE.md`).
+//! `justdrop-radio-pcie` (reference hardware bitfields attributed under BSD-3-Clause to
+//! Realtek Semiconductor Corporation in `crates/justdrop-radio-proto/NOTICE.md`).
 
 /// Size in bytes of the `rtw89` TXWD descriptor (24-byte TXWD body + 24-byte TXWD info).
 pub const RTW89_TX_DESC_SIZE: usize = 48;

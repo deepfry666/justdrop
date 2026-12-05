@@ -10,9 +10,9 @@ use crate::rtw89_pci::PcieRadioDriver;
 #[cfg(windows)]
 pub use justdrop_radio_proto::windows_pipe;
 use justdrop_radio_proto::{
-    BlockAckConfig, ChannelBandwidth, ControlServer, DuplexRingEndpoint, FrameMeta, RadioBackend,
-    RadioCapabilities, RadioDaemon, RadioError, RadioFrame, RadioStats, Result as ProtoResult,
-    validate_unicast_mac,
+    BlockAckConfig, ChannelBandwidth, ControlServer, DaemonLog, DuplexRingEndpoint, FrameMeta,
+    RadioBackend, RadioCapabilities, RadioDaemon, RadioError, RadioFrame, RadioStats,
+    Result as ProtoResult, validate_unicast_mac,
 };
 pub use justdrop_radio_proto::{DaemonSummary, DaemonTick};
 use std::collections::VecDeque;
@@ -257,9 +257,26 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PcieDaemonLog;
+
+impl DaemonLog for PcieDaemonLog {
+    fn on_data_pump_error(&self, err: &RadioError) {
+        tracing::warn!("PCIe data pump error: {err}");
+    }
+
+    fn on_peer_disconnected(&self) {
+        tracing::info!("RAL control peer disconnected; stopping PCIe radio cleanly");
+    }
+
+    fn on_tick_error(&self, err: &RadioError) {
+        tracing::warn!("RAL PCIe daemon tick error: {err}");
+    }
+}
+
 /// Out-of-process RAL daemon connecting a [`PcieRadioDriver`] to [`justdrop_radio_proto::RadioDaemon`].
 pub struct PcieRadioDaemon<S: ControlServer, D: PcieRadioDriver> {
-    inner: RadioDaemon<S, PcieRadioAdapter<D>>,
+    inner: RadioDaemon<S, PcieRadioAdapter<D>, PcieDaemonLog>,
 }
 
 impl<S: ControlServer, D: PcieRadioDriver> PcieRadioDaemon<S, D> {
@@ -267,7 +284,7 @@ impl<S: ControlServer, D: PcieRadioDriver> PcieRadioDaemon<S, D> {
     /// and an initialized [`PcieRadioDriver`].
     pub fn new(control: S, rings: DuplexRingEndpoint, driver: D) -> Self {
         Self {
-            inner: RadioDaemon::new(control, rings, PcieRadioAdapter::new(driver), "pcie"),
+            inner: RadioDaemon::new(control, rings, PcieRadioAdapter::new(driver), PcieDaemonLog),
         }
     }
 

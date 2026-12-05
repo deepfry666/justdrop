@@ -206,6 +206,7 @@ jobs:
 
           # Always stage crate notices & LICENSE for portable bundle parity
           Copy-Item -LiteralPath "LICENSE" -Destination "dist\stage\licenses\LICENSE" -Force
+          Copy-Item -LiteralPath "crates\justdrop-radio-proto\NOTICE.md" -Destination "dist\stage\licenses\justdrop-radio-proto-NOTICE.md" -Force
           Copy-Item -LiteralPath "crates\justdrop-radio-usb\NOTICE.md" -Destination "dist\stage\licenses\justdrop-radio-usb-NOTICE.md" -Force
           Copy-Item -LiteralPath "crates\justdrop-radio-pcie\NOTICE.md" -Destination "dist\stage\licenses\justdrop-radio-pcie-NOTICE.md" -Force
           Copy-Item -LiteralPath "crates\justdrop-identity\NOTICE.md" -Destination "dist\stage\licenses\justdrop-identity-NOTICE.md" -Force

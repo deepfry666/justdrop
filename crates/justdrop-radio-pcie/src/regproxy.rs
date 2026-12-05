@@ -39,7 +39,7 @@ pub struct IrqStatus {
 
 /// Portable abstraction over the UMDF 2 `driver/regproxy` IOCTL interface.
 ///
-/// Implemented by [`crate::win_regproxy::WinRegProxyTransport`] on Windows and
+/// Implemented by `crate::win_regproxy::WinRegProxyTransport` on Windows and
 /// [`MockRegProxyTransport`] for hardware-free testing and `--mock` mode.
 pub trait RegProxyTransport: Send + Sync {
     /// Queries static device identity, BAR mapping length, and DMA limits.

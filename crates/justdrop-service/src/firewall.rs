@@ -1,6 +1,6 @@
 //! Strict `awdl0` + IPv6 Link-Local (`fe80::/64`) Windows Firewall rule specification,
 //! validation, portable [`FirewallManager`] trait, [`MockFirewallManager`] for CI, and
-//! `#[cfg(windows)]` [`WindowsFirewallManager`].
+//! `#[cfg(windows)]` `WindowsFirewallManager`.
 //!
 //! Security redline (`docs/ARCHITECTURE.md` §5):
 //! Inbound AirDrop HTTPS (TCP 8771) and mDNS (UDP 5353) rules MUST be scoped exclusively

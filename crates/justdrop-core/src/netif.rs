@@ -5,7 +5,7 @@
 //!   `owly-awdl` nodes over `MockAirMedium` exchange real IPv6 packets.
 //! - [`verify_dll_sha256`] & [`validate_link_local_scope`]: portable security validators for
 //!   dynamic `wintun.dll` loading and `fe80::/64`-only IPv6 link-local scoping.
-//! - [`WintunNetif`] (`#[cfg(windows)]`): dynamically loads `wintun.dll` ONLY from an explicit
+//! - `WintunNetif` (`#[cfg(windows)]`): dynamically loads `wintun.dll` ONLY from an explicit
 //!   path after SHA-256 verification, creates `awdl0` scoped strictly to `fe80::/64` (never
 //!   configuring a default gateway), and bridges IPv6 packets to/from `owly-awdl`.
 

@@ -175,6 +175,7 @@ Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regpr
 ; --- Licenses & Third-Party Notices ---
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\licenses\THIRD_PARTY_NOTICES.md"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion
+Source: "{#RepoRoot}\crates\justdrop-radio-proto\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-proto-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#RepoRoot}\crates\justdrop-radio-usb\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-usb-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#RepoRoot}\crates\justdrop-radio-pcie\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-pcie-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#RepoRoot}\crates\justdrop-identity\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-identity-NOTICE.md"; Components: core; Flags: ignoreversion

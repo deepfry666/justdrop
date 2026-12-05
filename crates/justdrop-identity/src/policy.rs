@@ -110,7 +110,7 @@ pub enum RejectReason {
     UnknownSender,
 }
 
-/// Access control decision returned by [`evaluate_incoming_peer`].
+/// Access control decision returned by `evaluate_incoming_peer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccessDecision {
     /// Cryptographically verified own device with `auto_accept_own_devices` enabled.

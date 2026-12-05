@@ -8,7 +8,7 @@
 //!   Mark-of-the-Web (`Zone.Identifier`, `ZoneId=3`) stamping.
 //! - **AWDL Radio & Virtual Interface Bridge** ([`awdl`], [`netif`]):
 //!   [`RadioAir`] adapting [`justdrop_radio_proto::RadioBackend`] to `owly-awdl`,
-//!   portable [`ChannelNetif`] for hardware-free CI, and Windows [`WintunNetif`]
+//!   portable [`ChannelNetif`] for hardware-free CI, and Windows `WintunNetif`
 //!   with SHA-256-verified dynamic `wintun.dll` loading and `fe80::/64`-only scoping.
 //! - **Native WinRT BLE Advertiser** ([`ble`]):
 //!   Apple AirDrop BLE Continuity advertisements built on `owly-airdrop::proto::ble`

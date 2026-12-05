@@ -42,7 +42,7 @@ pub use control::{
 pub use crc::{crc32, Crc32Hasher};
 #[cfg(windows)]
 pub use daemon::windows_pipe;
-pub use daemon::{DaemonSummary, DaemonTick, RadioDaemon};
+pub use daemon::{DaemonLog, DaemonSummary, DaemonTick, NoopDaemonLog, RadioDaemon};
 pub use error::{RadioError, Result};
 pub use frame::{
     FrameFlags, FrameMeta, RadioFrame, FRAME_HEADER_SIZE, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN,

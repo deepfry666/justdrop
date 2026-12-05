@@ -1386,14 +1386,7 @@ pub fn all_dual_band_channels() -> Vec<u16> {
 }
 
 /// Computes the 16-bit XOR checksum over an even-length slice of little-endian 16-bit words.
-pub fn rtw_tx_desc_checksum(desc: &[u8]) -> u16 {
-    let mut checksum = 0u16;
-    let (chunks, _) = desc.as_chunks::<2>();
-    for chunk in chunks {
-        checksum ^= u16::from_le_bytes(*chunk);
-    }
-    checksum
-}
+pub use justdrop_radio_proto::rtw89_desc::tx_desc_checksum as rtw_tx_desc_checksum;
 
 /// Strips a trailing 4-byte IEEE 802.11 FCS if present (`payload.len() >= 14`).
 pub fn strip_fcs_if_present(payload: &[u8], has_fcs: bool) -> &[u8] {
