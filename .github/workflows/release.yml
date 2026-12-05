@@ -1,0 +1,321 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading 'v' (e.g. 0.1.0-alpha.1 or 1.0.0)"
+        required: false
+        default: ""
+      channel:
+        description: "Update channel override (auto, stable, preview)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - stable
+          - preview
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-windows-release:
+    name: Build Windows x64 Release, Installer & Update Manifest
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version, tag & update channel
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $refType = "${{ github.ref_type }}"
+          $refName = "${{ github.ref_name }}"
+          $inputVer = "${{ inputs.version }}".Trim()
+          $inputChan = "${{ inputs.channel }}".Trim()
+
+          if (-not [string]::IsNullOrWhiteSpace($inputVer)) {
+            $version = $inputVer.TrimStart('v')
+          } elseif ($refType -eq "tag" -and $refName.StartsWith("v")) {
+            $version = $refName.Substring(1)
+          } else {
+            $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+            if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw "Unable to determine version from Cargo.toml"
+            }
+          }
+
+          $tag = "v$version"
+          if ($inputChan -eq "stable" -or $inputChan -eq "preview") {
+            $channel = $inputChan
+          } elseif ($version -match '-') {
+            $channel = "preview"
+          } else {
+            $channel = "stable"
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$($channel -eq 'preview')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release metadata: version=$version tag=$tag channel=$channel"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify binary hygiene (.dll / .bin / .exe / .sys)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import subprocess, sys
+          raw = subprocess.check_output(["git", "ls-files", "-z"])
+          tracked = [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
+          bad = [p for p in tracked if p.lower().endswith((".dll", ".bin", ".exe", ".sys"))]
+          if bad:
+              print("Forbidden tracked binaries:", bad, file=sys.stderr)
+              sys.exit(1)
+          print(f"Binary hygiene PASSED ({len(tracked)} tracked files).")
+          '@ | python -
+
+      - name: Generate THIRD_PARTY_NOTICES.md & enforce license compliance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist\stage\licenses", "dist\release" | Out-Null
+          python scripts/generate-third-party-notices.py `
+            --check-compliance `
+            --require-csproj `
+            --output "dist\stage\licenses\THIRD_PARTY_NOTICES.md"
+          Copy-Item -LiteralPath "dist\stage\licenses\THIRD_PARTY_NOTICES.md" -Destination "dist\release\THIRD_PARTY_NOTICES.md" -Force
+
+      - name: Build Rust workspace (Release x64)
+        run: cargo build --workspace --release
+
+      - name: Stage Rust binaries & ShellExt DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageBin = "dist\stage\bin"
+          New-Item -ItemType Directory -Force -Path $stageBin | Out-Null
+
+          $copyMap = @{
+            "target\release\justdrop.exe"              = "$stageBin\justdrop.exe"
+            "target\release\justdrop-service.exe"      = "$stageBin\justdrop-service.exe"
+            "target\release\justdrop-restore-wifi.exe" = "$stageBin\justdrop-restore-wifi.exe"
+            "target\release\justdrop-radio-usb.exe"    = "$stageBin\justdrop-radio-usb.exe"
+            "target\release\justdrop-radio-pcie.exe"   = "$stageBin\justdrop-radio-pcie.exe"
+            "target\release\justdrop_shell_ext.dll"    = "$stageBin\JustDrop.ShellExt.dll"
+          }
+          foreach ($src in $copyMap.Keys) {
+            if (-not (Test-Path -LiteralPath $src)) {
+              throw "Missing release build artifact: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination $copyMap[$src] -Force
+            Write-Host "Staged $src -> $($copyMap[$src])"
+          }
+
+      - name: Fetch & SHA-256 verify WireGuard signed wintun.dll (0.14.1 amd64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\installer\verify-wintun.ps1 `
+            -OutputDir "dist\stage\bin" `
+            -LicenseDir "dist\stage\licenses"
+
+      - name: Publish WinUI 3 desktop client (Release | win-x64)
+        run: dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 -o dist/stage/app
+
+      - name: Build Inno Setup x64 installer (when iscc is available) & portable ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          $outDir = "dist\release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Always stage crate notices & LICENSE for portable bundle parity
+          Copy-Item -LiteralPath "LICENSE" -Destination "dist\stage\licenses\LICENSE" -Force
+          Copy-Item -LiteralPath "crates\justdrop-radio-usb\NOTICE.md" -Destination "dist\stage\licenses\justdrop-radio-usb-NOTICE.md" -Force
+          Copy-Item -LiteralPath "crates\justdrop-radio-pcie\NOTICE.md" -Destination "dist\stage\licenses\justdrop-radio-pcie-NOTICE.md" -Force
+          Copy-Item -LiteralPath "crates\justdrop-identity\NOTICE.md" -Destination "dist\stage\licenses\justdrop-identity-NOTICE.md" -Force
+
+          # Create portable x64 ZIP archive
+          $portableZip = Join-Path $outDir "JustDrop-$version-win-x64-portable.zip"
+          Compress-Archive -Path "dist\stage\*" -DestinationPath $portableZip -Force
+          Write-Host "Built portable archive: $portableZip"
+
+          # Locate Inno Setup 6 compiler (iscc)
+          $iscc = $null
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($null -ne $cmd) {
+            $iscc = $cmd.Source
+          } else {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            foreach ($cand in $candidates) {
+              if (Test-Path -LiteralPath $cand) {
+                $iscc = $cand
+                break
+              }
+            }
+          }
+
+          $primaryArtifact = $portableZip
+          if ($null -ne $iscc) {
+            Write-Host "Compiling Inno Setup installer using: $iscc"
+            & $iscc "/DMyAppVersion=$version" "/DStageDir=..\dist\stage" "installer\justdrop-setup.iss"
+            if ($LASTEXITCODE -ne 0) {
+              throw "ISCC failed with exit code $LASTEXITCODE"
+            }
+            $installerExe = "dist\installer\JustDrop-Setup-$version-x64.exe"
+            if (-not (Test-Path -LiteralPath $installerExe)) {
+              throw "Expected Inno Setup output not found: $installerExe"
+            }
+            $destInstaller = Join-Path $outDir "JustDrop-Setup-$version-x64.exe"
+            Copy-Item -LiteralPath $installerExe -Destination $destInstaller -Force
+            $primaryArtifact = $destInstaller
+            Write-Host "Built Inno Setup installer: $destInstaller"
+          } else {
+            Write-Warning "Inno Setup compiler (iscc) not found on runner; skipping .exe installer and using portable ZIP as primary artifact."
+          }
+
+          "primary_artifact=$primaryArtifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generate SHA256SUMS.txt & UpdateManifest (update-manifest.json)
+        shell: pwsh
+        env:
+          JD_VERSION: ${{ steps.meta.outputs.version }}
+          JD_TAG: ${{ steps.meta.outputs.tag }}
+          JD_CHANNEL: ${{ steps.meta.outputs.channel }}
+          JD_PRIMARY_ARTIFACT: ${{ steps.package.outputs.primary_artifact }}
+          JD_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          release_dir = Path("dist/release")
+          version = os.environ["JD_VERSION"]
+          tag = os.environ["JD_TAG"]
+          channel = os.environ["JD_CHANNEL"]
+          primary_path = Path(os.environ["JD_PRIMARY_ARTIFACT"])
+          repo = os.environ["JD_REPO"]
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest().lower()
+
+          checksum_lines = []
+          for item in sorted(release_dir.iterdir(), key=lambda p: p.name):
+              if item.is_file() and item.name not in ("SHA256SUMS.txt", "update-manifest.json"):
+                  checksum_lines.append(f"{sha256_file(item)}  {item.name}")
+
+          (release_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
+          primary_sha = sha256_file(primary_path)
+          primary_size = primary_path.stat().st_size
+          published_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          # Schema matches crates/justdrop-service/src/updater.rs (UpdateManifest v1).
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "channel": channel,
+              "published_at_utc": published_utc,
+              "download_url": f"https://github.com/{repo}/releases/download/{tag}/{primary_path.name}",
+              "sha256": primary_sha,
+              "size_bytes": primary_size,
+              "min_windows_build": 19041,
+              "release_notes_en": f"JustDrop {tag} Windows x64 release.",
+              "release_notes_zh": f"JustDrop {tag} Windows x64 发布版。",
+              "mandatory": False,
+          }
+
+          # Validate manifest invariants before publishing.
+          assert manifest["schema_version"] == 1
+          assert manifest["channel"] in ("stable", "preview")
+          assert len(manifest["sha256"]) == 64
+          assert manifest["size_bytes"] > 0
+          assert manifest["download_url"].startswith("https://")
+
+          manifest_path = release_dir / "update-manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(f"Generated {manifest_path}:")
+          print(manifest_path.read_text(encoding="utf-8"))
+          '@ | python -
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: justdrop-windows-x64-${{ steps.meta.outputs.version }}
+          path: dist/release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $isPrerelease = "${{ steps.meta.outputs.is_prerelease }}" -eq "True"
+          $files = @(Get-ChildItem -LiteralPath "dist\release" -File | ForEach-Object { $_.FullName })
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($releaseExists) {
+            & gh release upload $tag @files --clobber
+          } else {
+            $args = @("release", "create", $tag) + $files + @("--title", "JustDrop $tag", "--generate-notes")
+            if ($isPrerelease) {
+              $args += "--prerelease"
+            }
+            & gh @args
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release command failed with exit code $LASTEXITCODE"
+          }
