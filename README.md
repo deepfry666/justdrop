@@ -90,8 +90,32 @@ flowchart TB
 
 ## 当前状态
 
-> **Stage: M0 — 架构规划与工程体系搭建**
-> 本仓库目前已完成竞品底层调研、技术选型、开源合规边界设计、系统架构文档与路线图规划，即将进入 M1 核心引擎与兼容检测原型阶段。
+> **Stage: M1 (`v0.1.0-alpha` — Core Engine, Diagnostics & CLI Ready; Hardware Soak Pending)**
+>
+> 已完成 6 个核心 Rust Crate（`justdrop-radio-proto`、`justdrop-diag`、`justdrop-core`、`justdrop-service`、`justdrop-radio-usb`、`justdrop-cli`）与 GitHub Actions 无硬件 CI 流水线：支持跨平台硬件兼容诊断与隐私脱敏报告、无锁共享内存 RAL 环回、AWDL + AirDrop 端到端环回自检、路径消毒与 MotW 标记、SDDL ACL 服务控制面及 `awdl0` 防火墙隔离。当前待在 Windows 实体机上完成 Tier 1 USB 网卡与 iPhone / Mac 的 1 GB 真机传输压测，随后进入 M2 WinUI 3 桌面端开发。
+
+---
+
+## 开发与验证（Quick Start）
+
+需要安装 Rust 工具链（Edition 2024，支持 Windows / macOS / Linux 进行无硬件构建与回归验证）：
+
+```bash
+# 1. 运行全仓库单元测试、安全测试、SPSC 压测与无硬件 AWDL + AirDrop 环回端到端测试
+cargo test --workspace
+
+# 2. 运行硬件兼容性诊断（支持 --lang zh-CN|en-US、--json、--mock-tier 1..4、--export-redacted <dir>）
+cargo run --package justdrop-cli --bin justdrop -- diag
+
+# 3. 执行无硬件 M1 端到端自检（双节点 MockRadio AWDL + IPv6 环回 AirDrop 多文件/Live Photo + MotW 与 SHA-256 校验）
+cargo run --package justdrop-cli --bin justdrop -- loopback-test
+
+# 4. 探测本机 Tier 1 USB 无线电网卡（RTL8812BU / RTL8912AU，无物理网卡时可加 --mock）
+cargo run --package justdrop-cli --bin justdrop -- radio-probe
+
+# 5. 一键清理无线电进程、awdl0 防火墙规则与崩溃恢复标记（可加 --dry-run 预览）
+cargo run --package justdrop-cli --bin justdrop -- restore-wifi --dry-run
+```
 
 ---
 

@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    M0["M0 架构与基建<br/>（当前已完成）"] --> M1["M1 硬件诊断与<br/>核心收发原型"]
+    M0["M0 架构与基建<br/>（已完成）"] --> M1["M1 硬件诊断与<br/>核心收发引擎<br/>（核心就绪 · 待真机压测）"]
     M1 --> M2["M2 精致桌面体验<br/>Beta 版发布"]
     M2 --> M3["M3 内置网卡插件与<br/>Contacts Only"]
     M3 --> M4["M4 稳定 1.0 与<br/>长期运维体系"]
@@ -16,7 +16,7 @@ flowchart LR
 
 ---
 
-## M0：架构规划与仓库基建（当前已完成）
+## M0：架构规划与仓库基建（已完成）
 - [x] 建立私有仓库 `deepfry666/justdrop` 与工程规范
 - [x] 完成 NekoDrop / winawdl / WirDrop / owly 深度调研与对比
 - [x] 确定技术栈、安全基线、开源许可证边界与 UI 规范
@@ -24,17 +24,19 @@ flowchart LR
 
 ---
 
-## M1：兼容性检测工具 + USB 独立无线电核心引擎（预计 4–6 周）
+## M1：兼容性检测工具 + USB 独立无线电核心引擎（v0.1.0-alpha — 核心软件就绪，待真机压测）
 **目标**：先交付一个可独立运行的命令行诊断与收发闭环，把最硬核的底层链路（BLE + WinUSB + AWDL + Wintun + AirDrop）彻底验证稳定。
 
-- [ ] 搭建 Cargo Workspace（`justdrop-radio-proto` / `justdrop-diag` / `justdrop-core` / `justdrop-service` / `justdrop-radio-usb` / `justdrop-cli`）
-- [ ] 实现 `justdrop-diag`：PCIe / USB 无线网卡识别、WinRT BLE 外设能力检测、JSON/脱敏报告导出
-- [ ] 实现 `justdrop-radio-proto`：Named Pipe 控制通道 + 4+4 MiB 共享内存无锁数据环 + Mock Radio 环回测试（**无硬件也能在 CI 跑完整集成测试**）
-- [ ] 接入 `owly-awdl` + `owly-airdrop` + `Wintun` (`awdl0`) + WinRT 原生 BLE 广播
-- [ ] 实现安全接收层：`cpio` 路径穿越消毒、隔离暂存原子落盘、`Zone.Identifier` (MotW) 写入
-- [ ] 跑通首批 Tier 1 USB 无线网卡（RTL8812BU / RTL8912AU）与 iPhone / Mac 双向大文件传输（目标：无丢包、稳定 ≥ 20 MB/s）
+- [x] 搭建 Cargo Workspace（`justdrop-radio-proto` / `justdrop-diag` / `justdrop-core` / `justdrop-service` / `justdrop-radio-usb` / `justdrop-cli`）
+- [x] 实现 `justdrop-diag`：PCIe / USB 无线网卡识别、WinRT BLE 外设能力检测、JSON/Markdown 脱敏报告导出
+- [x] 实现 `justdrop-radio-proto`：Named Pipe 控制通道 + 4+4 MiB 共享内存无锁数据环 + Mock Radio 环回测试（**无硬件也能在 CI 跑完整集成测试**）
+- [x] 接入 `owly-awdl` + `owly-airdrop` + `Wintun` (`awdl0`) + WinRT 原生 BLE 广播
+- [x] 实现安全接收层与服务基座：`cpio` 路径穿越消毒、隔离暂存原子落盘、`Zone.Identifier` (MotW) 写入，以及 `justdrop-service` SDDL ACL 管道、10 分钟可见性自动回落、`awdl0` 防火墙隔离与 `restore-wifi` 看门狗
+- [x] 实现 `justdrop-radio-usb`（WinUSB 用户态后端、BSD-3-Clause `rtw88`/`rtw89` 芯片驱动框架、预切模与固件 SHA-256 校验）与 `justdrop-cli` 无头工具（`diag` / `radio-probe` / `receive` / `send` / `loopback-test` / `restore-wifi`）
+- [x] 建立 GitHub Actions 无硬件 CI（`.github/workflows/ci.yml`：跨平台 `fmt` / `clippy` / 单元测试 / Mock Radio + AirDrop 环回端到端测试 + 开源许可证与二进制合规审计）
+- [ ] **真机硬件压测（待 Windows 物理机验证）**：跑通首批 Tier 1 USB 无线网卡（RTL8812BU / RTL8912AU）与真机 iPhone / Mac 双向 1 GB 大文件与多图 / Live Photo 传输（目标：无丢包、稳定 ≥ 20 MB/s、本机 Wi-Fi 零中断）
 
-**M1 验收标准**：在无 UI 情况下，通过 `justdrop-cli` 完成「硬件自检 → iPhone 发 PC 1 GB 视频 → PC 发 iPhone 多张照片与 Live Photo」，全程不影响电脑原有 Wi-Fi。
+**M1 验收标准**：在无 UI 情况下，通过 `justdrop-cli` 完成「硬件自检 → iPhone 发 PC 1 GB 视频 → PC 发 iPhone 多张照片与 Live Photo」，全程不影响电脑原有 Wi-Fi。当前已完成全部核心软件链路与无硬件环回端到端验证，剩余 Windows 实体机 + Tier 1 USB 网卡真机压测项待闭环。
 
 ---
 
@@ -50,7 +52,7 @@ flowchart LR
   - [ ] 开机自启设置（延迟启动服务 + 静默托盘）
 - [ ] 实现 `JustDrop.ShellExt`：Windows 11 一级右键菜单「使用 JustDrop 发送」（Sparse MSIX 打包）
 - [ ] 安装与卸载体系：Inno Setup 单安装包，自动配置 `justdrop-service`、仅限 `awdl0` Link-Local 的防火墙规则，卸载零残留
-- [ ] 建立 GitHub Actions CI：Rust `clippy` / 单元测试 / Mock Radio 环回集成测试 + WinUI 3 构建 + 第三方许可证清单自动审计
+- [ ] 扩展 GitHub Actions CI：在 M1 无硬件 Rust CI 与许可证审计基础上，接入 WinUI 3 构建与第三方许可证清单自动打包
 
 **M2 验收标准**：普通用户双击安装包即可完成部署，零命令行、无日常 UAC 弹窗、UI 质感与流畅度接近系统原生工具。
 
@@ -61,7 +63,7 @@ flowchart LR
 
 - [ ] 实现/适配 MIT 许可的 UMDF 2 `driver/regproxy`（含崩溃自动停 DMA 保护与本机自签+即刻删私钥流程）
 - [ ] 建立独立 GPL-2.0 插件仓库（严格按 [docs/LICENSING.md](LICENSING.md) 进程隔离），优先支持市占率最高的 **Intel AX200 / AX201 / AX210 / AX211**（按需模式优先，确保 100% 可靠归还 Windows Wi-Fi）
-- [ ] 实现 `justdrop-restore-wifi` 独立一键恢复工具与开机异常自动还原看门狗
+- [ ] 扩展 `justdrop-restore-wifi` 为完整内置 PCIe 网卡一键恢复工具与开机异常自动还原看门狗（M1 已具备 USB 无线电进程 / `awdl0` 防火墙 / 崩溃标记清理）
 - [ ] 接入 Apple ID 登录（参考 WirDrop MIT 实现，DPAPI 加密会话、不存密码）以支持 **「仅限联系人」** 与「自己的设备免确认接收」
 - [ ] 按社区反馈和实机条件，评估扩展 MediaTek（MT7925 / MT7902）与 Realtek（RTL8852CE / RTL8922AE）插件
 

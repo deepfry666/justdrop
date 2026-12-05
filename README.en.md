@@ -21,6 +21,33 @@ JustDrop brings **native Apple AirDrop** (AWDL + BLE + mDNS + HTTPS/TLS) to Wind
 - **Transparent Hardware Diagnostics**: Upfront wireless adapter & Bluetooth LE compatibility scanner with clear tiering and actionable guidance before touching any network driver.
 - **Clean License Hygiene**: Built on MIT-licensed Rust AWDL/AirDrop foundations (`owly`) with a process-isolated Radio Abstraction Layer (RAL) to respect every upstream license cleanly.
 
+## Current Status
+
+> **Stage: M1 (`v0.1.0-alpha` — Core Engine, Diagnostics & CLI Ready; Hardware Soak Pending)**
+>
+> All six M1 Rust crates (`justdrop-radio-proto`, `justdrop-diag`, `justdrop-core`, `justdrop-service`, `justdrop-radio-usb`, `justdrop-cli`) and the GitHub Actions hardware-free CI workflow are implemented—covering adapter diagnostics & consistent PII redaction, lock-free SPSC RAL rings, hardware-free AWDL + AirDrop loopback E2E tests, safe `cpio` extraction with Mark-of-the-Web (`ZoneId=3`), SDDL-protected service IPC, and `awdl0`-scoped firewall & Wi-Fi recovery. Physical Windows + Tier 1 USB adapter soak testing with real iPhone/Mac devices is the remaining gate before M2 (WinUI 3 desktop app).
+
+## Quick Start
+
+Requires a Rust toolchain (Edition 2024). All unit, security, and hardware-free loopback checks run on Windows, macOS, and Linux:
+
+```bash
+# 1. Run all unit, security, SPSC stress, and hardware-free AWDL + AirDrop loopback tests
+cargo test --workspace
+
+# 2. Run hardware compatibility diagnostics (supports --lang en-US|zh-CN, --json, --mock-tier 1..4, --export-redacted <dir>)
+cargo run --package justdrop-cli --bin justdrop -- diag --lang en-US
+
+# 3. Run hardware-free M1 loopback self-test (two-node MockRadio AWDL + IPv6 AirDrop multi-file/Live Photo + MotW & SHA-256 check)
+cargo run --package justdrop-cli --bin justdrop -- loopback-test
+
+# 4. Probe Tier 1 USB radio adapters (RTL8812BU / RTL8912AU; add --mock without physical hardware)
+cargo run --package justdrop-cli --bin justdrop -- radio-probe
+
+# 5. Clean up radio processes, awdl0 firewall rules, and crash recovery markers (use --dry-run to preview)
+cargo run --package justdrop-cli --bin justdrop -- restore-wifi --dry-run --lang en-US
+```
+
 ## Documentation
 
 | Document | Scope |
