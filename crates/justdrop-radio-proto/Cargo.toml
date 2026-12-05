@@ -1,0 +1,23 @@
+[package]
+name = "justdrop-radio-proto"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+description = "JustDrop Radio Abstraction Layer (RAL): versioned IPC control protocol, 4+4 MiB lock-free SPSC ring buffer, and MockRadio for hardware-free CI"
+repository = "https://github.com/deepfry666/justdrop"
+keywords = ["airdrop", "awdl", "wifi", "ipc", "ring-buffer"]
+categories = ["network-programming", "os::windows-apis", "concurrency"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+] }
