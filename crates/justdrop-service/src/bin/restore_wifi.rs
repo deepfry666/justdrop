@@ -118,21 +118,7 @@ fn discover_oem_script(explicit: Option<PathBuf>) -> Option<PathBuf> {
     if explicit.is_some() {
         return explicit;
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for rel in [
-            "restore-oem-wifi.ps1",
-            "scripts\\restore-oem-wifi.ps1",
-            "scripts/restore-oem-wifi.ps1",
-        ] {
-            let candidate = dir.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    justdrop_service::discover_installed_oem_wifi_script()
 }
 
 fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {

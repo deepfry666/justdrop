@@ -30,6 +30,30 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// Default secret store key for the persisted Apple ID identity session.
 pub const SESSION_SECRET_KEY: &str = "apple_id_session_v1";
 
+/// Builds a validated per-user-SID secret store key (`apple_id_session_v1_<sid>`) so a
+/// SYSTEM service never shares one Apple ID session across multiple Windows accounts (Issue #19).
+pub fn session_key_for_user_sid(user_sid: &str) -> Result<String> {
+    let sanitized: String = user_sid
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return Err(IdentityError::InvalidSecretKey {
+            reason: "user SID cannot be empty".to_string(),
+        });
+    }
+    let key = format!("{SESSION_SECRET_KEY}_{sanitized}");
+    crate::secret_store::validate_secret_key(&key)?;
+    Ok(key)
+}
+
 /// Default renewal lead time before certificate/session expiry (7 days).
 pub const DEFAULT_RENEWAL_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
@@ -285,6 +309,33 @@ impl<S: SecretStore> IdentityManager<S> {
             renewal_window_secs,
             session: None,
         }
+    }
+
+    /// Creates a new [`IdentityManager`] scoped to a specific Windows user SID (Issue #19).
+    pub fn for_user_sid(store: S, user_sid: &str) -> Result<Self> {
+        let secret_key = session_key_for_user_sid(user_sid)?;
+        Ok(Self {
+            store,
+            secret_key,
+            renewal_window_secs: DEFAULT_RENEWAL_WINDOW_SECS,
+            session: None,
+        })
+    }
+
+    /// Returns the active [`SecretStore`] key used by this manager.
+    pub fn secret_key(&self) -> &str {
+        &self.secret_key
+    }
+
+    /// Switches the active [`SecretStore`] key to a specific Windows user SID, clearing any
+    /// cached in-memory session from a previous user and loading the new user's persisted session.
+    pub fn switch_user_sid(&mut self, user_sid: &str) -> Result<IdentityStatus> {
+        let next_key = session_key_for_user_sid(user_sid)?;
+        if self.secret_key != next_key {
+            self.session = None;
+            self.secret_key = next_key;
+        }
+        self.load_session()
     }
 
     /// Returns a shared reference to the underlying [`SecretStore`].

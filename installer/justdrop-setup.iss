@@ -60,7 +60,7 @@ MinVersion=10.0.19041
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
 CloseApplications=yes
-CloseApplicationsFilter=JustDrop.App.exe,justdrop.exe,justdrop-radio-usb.exe,justdrop-radio-pcie.exe
+CloseApplicationsFilter=JustDrop.App.exe,justdrop.exe,justdrop-service.exe,justdrop-radio-usb.exe,justdrop-radio-pcie.exe
 RestartApplications=no
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -134,22 +134,29 @@ Name: "regproxy"; Description: "{cm:CompRegProxy}"; Types: full custom
 Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[Dirs]
+; Issue #10: Harden C:\ProgramData\JustDrop against standard-user writes & symlink planting (SYSTEM/Admins Full, Users ReadExec)
+Name: "{commonappdata}\JustDrop"; Permissions: system-full admins-full users-readexec
+Name: "{commonappdata}\JustDrop\logs"; Permissions: system-full admins-full users-readexec
+Name: "{commonappdata}\JustDrop\diagnostics"; Permissions: system-full admins-full users-readexec
+Name: "{commonappdata}\JustDrop\firmware"; Permissions: system-full admins-full users-readexec
+
 [Files]
 ; --- Core Rust binaries ---
-Source: "{#StageDir}\bin\justdrop-service.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
-Source: "{#StageDir}\bin\justdrop-restore-wifi.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
-Source: "{#StageDir}\bin\justdrop-radio-usb.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
-Source: "{#StageDir}\bin\justdrop-radio-pcie.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
-Source: "{#StageDir}\bin\justdrop.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\bin\justdrop-service.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace
+Source: "{#StageDir}\bin\justdrop-restore-wifi.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace
+Source: "{#StageDir}\bin\justdrop-radio-usb.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace
+Source: "{#StageDir}\bin\justdrop-radio-pcie.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace
+Source: "{#StageDir}\bin\justdrop.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace
 
 ; --- WireGuard signed wintun.dll (downloaded & SHA-256 verified at build time via verify-wintun.ps1; never in git) ---
-Source: "{#StageDir}\bin\wintun.dll"; DestDir: "{app}"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\bin\wintun.dll"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace skipifsourcedoesntexist
 
 ; --- WinUI 3 Desktop Application (self-contained x64 publish directory, containing JustDrop.App.exe at root) ---
-Source: "{#StageDir}\app\*"; DestDir: "{app}"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\app\*"; DestDir: "{app}"; Components: core; Flags: ignoreversion restartreplace recursesubdirs createallsubdirs
 
 ; --- Windows 11 File Explorer Shell Extension & Sparse MSIX registration ---
-Source: "{#StageDir}\bin\JustDrop.ShellExt.dll"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion
+Source: "{#StageDir}\bin\JustDrop.ShellExt.dll"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion restartreplace
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\AppxManifest.xml"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\Assets\*.png"; DestDir: "{app}\Assets"; Components: shellext; Flags: ignoreversion
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\win10-fallback.reg"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
@@ -185,26 +192,21 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JustDrop"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-; 1. Register / update JustDropService with DelayedAutoStart, failure recovery, and start it
+; 1. Register / update JustDropService with DelayedAutoStart, failure recovery, and start it (strict error checking, Issue #13)
+;    Note (Issue #2): awdl0 firewall rules are installed dynamically by justdrop-service AFTER Wintun creates awdl0.
 Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$svc = '{#MyServiceName}'; $q = [char]34; $bs = [char]92; $binVal = $q + $bs + $q + '{app}\justdrop-service.exe' + $bs + $q + $q; $dispVal = $q + '{#MyServiceDisplayName}' + $q; if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {{ Start-Process -FilePath sc.exe -NoNewWindow -Wait -ArgumentList ('stop ' + $svc); Start-Sleep -Milliseconds 500; Start-Process -FilePath sc.exe -NoNewWindow -Wait -ArgumentList ('config ' + $svc + ' binPath= ' + $binVal + ' start= delayed-auto DisplayName= ' + $dispVal + ' obj= LocalSystem') } else {{ Start-Process -FilePath sc.exe -NoNewWindow -Wait -ArgumentList ('create ' + $svc + ' binPath= ' + $binVal + ' start= delayed-auto DisplayName= ' + $dispVal + ' obj= LocalSystem') }; sc.exe description $svc 'Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts.' | Out-Null; sc.exe failure $svc reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null; sc.exe start $svc | Out-Null"""; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ErrorActionPreference='Stop'; $svc='{#MyServiceName}'; $bin='\""{app}\justdrop-service.exe\""'; if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {{ & sc.exe config $svc ('binPath= ' + $bin) 'start= delayed-auto' ('DisplayName= ' + '""{#MyServiceDisplayName}""') 'obj= LocalSystem'; if ($LASTEXITCODE -ne 0) {{ throw ('sc config failed: ' + $LASTEXITCODE) } } else {{ & sc.exe create $svc ('binPath= ' + $bin) 'start= delayed-auto' ('DisplayName= ' + '""{#MyServiceDisplayName}""') 'obj= LocalSystem'; if ($LASTEXITCODE -ne 0) {{ throw ('sc create failed: ' + $LASTEXITCODE) } }; & sc.exe description $svc 'Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts.' | Out-Null; & sc.exe failure $svc reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null; & sc.exe start $svc; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1056) {{ throw ('sc start failed: ' + $LASTEXITCODE) }"""; \
   StatusMsg: "{cm:StatusRegisterService}"; \
   Flags: runhidden waituntilterminated
 
-; 2. Configure strict awdl0-only + fe80::/64 inbound Windows Firewall rules (TCP 8771 & UDP 5353)
+; 2. Register Windows 11 Sparse MSIX File Explorer context menu under interactive user identity (strict exit check, Issue #13)
 Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$rules = @(@{{Name='JustDrop AirDrop HTTPS (awdl0)';Proto='TCP';Port=8771}, @{{Name='JustDrop AirDrop mDNS (awdl0)';Proto='UDP';Port=5353}); foreach ($r in $rules) {{ Remove-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName $r.Name -Group 'JustDrop AWDL' -Direction Inbound -Action Allow -InterfaceAlias 'awdl0' -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress 'fe80::/64' -Profile Any -Enabled True | Out-Null }"""; \
-  StatusMsg: "{cm:StatusConfigureFirewall}"; \
-  Flags: runhidden waituntilterminated
-
-; 3. Register Windows 11 Sparse MSIX File Explorer context menu under interactive user identity
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ext = '{app}'; $msix = Join-Path $ext 'JustDrop.ShellExt.msix'; $script = Join-Path $ext 'scripts\register-sparse-package.ps1'; if (Test-Path -LiteralPath $msix) {{ & $script -ExternalLocation $ext -MsixPath $msix } else {{ & $script -ExternalLocation $ext -ManifestPath (Join-Path $ext 'AppxManifest.xml') }"""; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ErrorActionPreference='Stop'; $ext='{app}'; $msix=Join-Path $ext 'JustDrop.ShellExt.msix'; $script=Join-Path $ext 'scripts\register-sparse-package.ps1'; if (Test-Path -LiteralPath $msix) {{ & $script -ExternalLocation $ext -MsixPath $msix } else {{ & $script -ExternalLocation $ext -ManifestPath (Join-Path $ext 'AppxManifest.xml') }"""; \
   StatusMsg: "{cm:StatusRegisterShellExt}"; \
   Components: shellext; \
   Flags: runhidden waituntilterminated runasoriginaluser
 
-; 4. Optionally launch JustDrop WinUI 3 client as standard user
+; 3. Optionally launch JustDrop WinUI 3 client as standard user
 Filename: "{app}\{#MyAppExeName}"; \
   Description: "{cm:LaunchApp}"; \
   Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -243,8 +245,9 @@ Filename: "powershell.exe"; \
   Flags: runhidden waituntilterminated runasoriginaluser
 
 [UninstallDelete]
-; Remove runtime logs, crash markers, and temporary directories so uninstall leaves zero residue
+; Remove runtime logs, crash markers, SYSTEM per-SID DPAPI identity blobs (Issue #19), and temporary directories
 Type: filesandordirs; Name: "{commonappdata}\JustDrop"
+Type: filesandordirs; Name: "{sys}\config\systemprofile\AppData\Local\JustDrop"
 Type: filesandordirs; Name: "{localappdata}\JustDrop\Activation"
 Type: dirifempty; Name: "{localappdata}\JustDrop"
 Type: dirifempty; Name: "{app}\driver\regproxy\scripts"
@@ -287,13 +290,40 @@ begin
   Result := S;
 end;
 
+procedure StopJustDropServiceAndWait();
+var
+  ResultCode: Integer;
+begin
+  // Issue #14: Stop JustDropService and poll until STOPPED (max 15s) before overwriting or uninstalling binaries.
+  Exec('powershell.exe',
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$svc = Get-Service -Name ''{#MyServiceName}'' -ErrorAction SilentlyContinue; ' +
+    'if ($svc -and $svc.Status -ne ''Stopped'') { ' +
+    '  & sc.exe stop ''{#MyServiceName}'' | Out-Null; ' +
+    '  $deadline = (Get-Date).AddSeconds(15); ' +
+    '  while ((Get-Date) -lt $deadline) { ' +
+    '    $svc.Refresh(); ' +
+    '    if ($svc.Status -eq ''Stopped'') { break } ' +
+    '    Start-Sleep -Milliseconds 300; ' +
+    '  } ' +
+    '}"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopJustDropServiceAndWait();
+  Result := '';
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    // Ensure tray client is closed before uninstalling files and Sparse MSIX
+    // Ensure tray client and service are stopped cleanly before uninstalling files and Sparse MSIX (Issue #14)
     Exec('taskkill.exe', '/F /IM JustDrop.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    StopJustDropServiceAndWait();
   end;
 end;

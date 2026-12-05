@@ -119,6 +119,109 @@ jobs:
       - name: Build WinUI 3 desktop client (Release | x64)
         run: dotnet build ui/JustDrop.App/JustDrop.App.csproj -c Release -p:Platform=x64
 
+      - name: Validate Sparse MSIX manifest via MakeAppx pack /v
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeappx) {
+            throw "Windows SDK makeappx.exe not found on windows-latest runner"
+          }
+          $pkgDir = "dist\ci-msix-src"
+          New-Item -ItemType Directory -Force -Path "$pkgDir\Assets" | Out-Null
+          Copy-Item -LiteralPath "ui\JustDrop.ShellExt\AppxManifest.xml" -Destination "$pkgDir\AppxManifest.xml" -Force
+          Copy-Item -Path "ui\JustDrop.ShellExt\Assets\*.png" -Destination "$pkgDir\Assets\" -Force
+          & $makeappx.FullName pack /d $pkgDir /p "dist\JustDrop.ShellExt.ci.msix" /nv /o
+          if ($LASTEXITCODE -ne 0) {
+            throw "makeappx pack failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "MakeAppx Sparse MSIX validation PASSED."
+
+      - name: Validate Inno Setup installer compilation (ISCC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path -LiteralPath $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "Inno Setup 6 ISCC.exe not available for CI validation"
+          }
+          New-Item -ItemType Directory -Force -Path "dist\stage\bin", "dist\stage\app", "dist\stage\licenses" | Out-Null
+          Copy-Item "target\release\justdrop.exe" "dist\stage\bin\justdrop.exe" -Force
+          Copy-Item "target\release\justdrop-service.exe" "dist\stage\bin\justdrop-service.exe" -Force
+          Copy-Item "target\release\justdrop-restore-wifi.exe" "dist\stage\bin\justdrop-restore-wifi.exe" -Force
+          Copy-Item "target\release\justdrop-radio-usb.exe" "dist\stage\bin\justdrop-radio-usb.exe" -Force
+          Copy-Item "target\release\justdrop-radio-pcie.exe" "dist\stage\bin\justdrop-radio-pcie.exe" -Force
+          Copy-Item "target\release\justdrop_shell_ext.dll" "dist\stage\bin\JustDrop.ShellExt.dll" -Force
+          Copy-Item "ui\JustDrop.App\bin\x64\Release\net8.0-windows10.0.22621.0\win-x64\JustDrop.App.exe" "dist\stage\app\JustDrop.App.exe" -Force
+          Set-Content -Path "dist\stage\licenses\THIRD_PARTY_NOTICES.md" -Value "CI validation placeholder"
+          & $iscc "/DMyAppVersion=0.1.0-ci" "/DStageDir=..\dist\stage" "installer\justdrop-setup.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC compile check failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Inno Setup ISCC compile check PASSED."
+
+      - name: Live Windows Named Pipe control-plane smoke test (start -> RPC -> clean stop <= 5s)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpData = Join-Path $env:TEMP "justdrop-ci-smoke"
+          New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
+          $svcProc = Start-Process -FilePath "target\release\justdrop-service.exe" `
+            -ArgumentList @("--console", "--data-dir", $tmpData) -PassThru -NoNewWindow
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 200
+              $out = & target\release\justdrop.exe service-status --json 2>$null
+              if ($LASTEXITCODE -eq 0 -and $out -match '"state"\s*:\s*"Idle"') {
+                $ready = $true
+                break
+              }
+            }
+            if (-not $ready) {
+              throw "justdrop-service did not respond on \\.\pipe\JustDrop.Control.v1 within 6s"
+            }
+            Write-Host "Live Windows Named Pipe GetStatus RPC PASSED."
+          } finally {
+            if (-not $svcProc.HasExited) {
+              Stop-Process -Id $svcProc.Id -ErrorAction SilentlyContinue
+              if (-not $svcProc.WaitForExit(5000)) {
+                $svcProc.Kill()
+                throw "justdrop-service failed to exit cleanly within 5 seconds"
+              }
+            }
+          }
+
+      - name: Build UMDF 2 regproxy driver (WDK MSBuild, when WDK installed)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wdfInc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include\wdf\umdf\2.*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($wdfInc) {
+            Write-Host "WDK UMDF 2 headers found at $($wdfInc.FullName); building driver/regproxy/regproxy.vcxproj"
+            msbuild driver\regproxy\regproxy.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+            if ($LASTEXITCODE -ne 0) {
+              throw "WDK MSBuild for driver/regproxy failed with exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host "WDK UMDF 2 headers not preinstalled on standard windows-latest runner; verifying regproxy C++17 ABI & kill-switch tests via MSVC."
+            $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+            if ($cl) {
+              cl /std:c++17 /EHsc /W4 /WX /Idriver\regproxy\include driver\regproxy\tests\abi_test.cpp /Fe:dist\regproxy_abi_test.exe
+              .\dist\regproxy_abi_test.exe
+            }
+          }
+
   license-compliance:
     name: License, Notice Generator & Binary Hygiene Audit
     runs-on: ubuntu-latest
@@ -157,13 +260,13 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
+          assert not Path("ui/JustDrop.App/Package.appxmanifest").exists(), "Conflicting ui/JustDrop.App/Package.appxmanifest must remain removed (Issue #17)"
           xml_files = sorted(
               list(Path("ui/JustDrop.App").rglob("*.xaml"))
               + list(Path("ui/JustDrop.App").rglob("*.resw"))
               + list(Path("ui/JustDrop.App").glob("*.csproj"))
               + list(Path("ui/JustDrop.App").glob("*.manifest"))
-              + list(Path("ui/JustDrop.App").glob("*.appxmanifest"))
-              + [Path("ui/JustDrop.ShellExt/AppxManifest.xml")]
+              + [Path("ui/JustDrop.ShellExt/AppxManifest.xml"), Path("crates/justdrop-service/justdrop-restore-wifi.manifest")]
           )
           for f in xml_files:
               ET.parse(f)

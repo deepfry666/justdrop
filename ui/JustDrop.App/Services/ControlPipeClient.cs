@@ -46,7 +46,7 @@ public sealed class ControlPipeClient : IDisposable
     }
 
     // ========================================================================
-    // All 15 Allowlisted Control Plane v1 RPC Methods
+    // All 18 Allowlisted Control Plane v1 RPC Methods
     // ========================================================================
 
     public Task<RpcCallResult<ServiceStatus>> GetStatusAsync(CancellationToken ct = default) =>
@@ -92,6 +92,26 @@ public sealed class ControlPipeClient : IDisposable
 
     public Task<RpcCallResult<List<PeerInfo>>> ListPeersAsync(CancellationToken ct = default) =>
         CallAsync<List<PeerInfo>>(RpcMethods.ListPeers, null, ct);
+
+    public Task<RpcCallResult<List<PendingOfferSummary>>> ListPendingTransfersAsync(CancellationToken ct = default) =>
+        CallAsync<List<PendingOfferSummary>>(RpcMethods.ListPendingTransfers, null, ct);
+
+    public Task<RpcCallResult<WaitEventsResult>> WaitEventsAsync(
+        ulong sinceSeq,
+        ulong? timeoutMs = 10_000,
+        CancellationToken ct = default) =>
+        CallAsync<WaitEventsResult>(
+            RpcMethods.WaitEvents,
+            new WaitEventsParams { SinceSeq = sinceSeq, TimeoutMs = timeoutMs },
+            ct);
+
+    public Task<RpcCallResult<SetReceiveDirectoryResult>> SetReceiveDirectoryAsync(
+        string path,
+        CancellationToken ct = default) =>
+        CallAsync<SetReceiveDirectoryResult>(
+            RpcMethods.SetReceiveDirectory,
+            new SetReceiveDirectoryParams { Path = path },
+            ct);
 
     public Task<RpcCallResult<TransferActionResult>> AcceptTransferAsync(
         ulong transferId,
@@ -278,13 +298,14 @@ public sealed class ControlPipeClient : IDisposable
         }
 
         ResetConnection();
-        // SECURITY_IDENTIFICATION matches crates/justdrop-service/src/ipc.rs WindowsNamedPipeClient
+        // SECURITY_IMPERSONATION matches crates/justdrop-service/src/ipc.rs WindowsNamedPipeClient
+        // so LocalSystem can verify caller SID and per-user file ACLs (Issues #1, #15, #19).
         var client = new NamedPipeClientStream(
             serverName: ".",
             pipeName: JustDropProtocol.ControlPipeName,
             direction: PipeDirection.InOut,
             options: PipeOptions.Asynchronous,
-            impersonationLevel: TokenImpersonationLevel.Identification);
+            impersonationLevel: TokenImpersonationLevel.Impersonation);
 
         try
         {

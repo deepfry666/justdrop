@@ -246,16 +246,32 @@ pub mod scm {
         report_status(status_handle, SERVICE_STOPPED, exit_code, 0);
     }
 
-    fn run_service_body(config: ServiceConfig, status_handle: SERVICE_STATUS_HANDLE) -> Result<()> {
+    fn run_service_body(
+        mut config: ServiceConfig,
+        status_handle: SERVICE_STATUS_HANDLE,
+    ) -> Result<()> {
+        // Issue #10: Verify ProgramData directory is owned by SYSTEM/Administrators with no
+        // non-admin write ACEs before running privileged service logic.
+        if let Some(parent) = config.crash_marker_path.parent()
+            && parent.exists()
+        {
+            crate::acl::verify_hardened_service_dir(parent)?;
+        }
+
+        // Issue #4: Enable live Wintun + AWDL + mDNS dataplane in production Windows SCM mode.
+        config.enable_real_radio_dataplane = true;
+
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| ServiceError::io("build Tokio runtime for SCM service", e))?;
 
-        rt.block_on(async move {
+        let result = rt.block_on(async move {
             let probe = Arc::new(NativeProbe);
             let firewall = Arc::new(WindowsFirewallManager::new());
-            let proc_ctrl = Arc::new(OsRadioProcessController::new(None)?);
+            // Issue #3: Discover sibling justdrop-radio-usb.exe / justdrop-radio-pcie.exe
+            // next to justdrop-service.exe instead of leaving binary paths None.
+            let proc_ctrl = Arc::new(OsRadioProcessController::discover_from_current_exe()?);
             let pipe_cfg = WindowsPipeConfig {
                 pipe_path: config.pipe_path.clone(),
                 sddl: config.sddl.clone(),
@@ -273,36 +289,50 @@ pub mod scm {
                 .cloned()
                 .unwrap_or_else(|| Arc::new(Notify::new()));
             let rpc_shutdown = service.shutdown_notifier();
+            let pipe_shutdown = Arc::new(Notify::new());
 
-            let handler = {
+            // Bridge SCM stop OR RPC Shutdown into pipe server cancellation (Issue #9).
+            let stop_bridge = {
+                let scm_stop = Arc::clone(&scm_stop);
+                let rpc_shutdown = Arc::clone(&rpc_shutdown);
+                let pipe_shutdown = Arc::clone(&pipe_shutdown);
                 let svc = Arc::clone(&service);
-                Arc::new(move |req| {
-                    let svc = Arc::clone(&svc);
-                    async move { svc.handle_rpc(req).await }
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = scm_stop.notified() => {
+                            let _ = svc.request_shutdown().await;
+                        }
+                        _ = rpc_shutdown.notified() => {}
+                    }
+                    pipe_shutdown.notify_waiters();
                 })
             };
 
-            loop {
-                tokio::select! {
-                    _ = scm_stop.notified() => {
-                        let _ = service.request_shutdown().await;
-                        break;
-                    }
-                    _ = rpc_shutdown.notified() => {
-                        break;
-                    }
-                    res = pipe_server.accept_and_serve_one(Arc::clone(&handler)) => {
-                        if let Err(err) = res {
-                            tracing::warn!("Control Pipe client session ended with error: {err}");
-                        }
-                    }
-                }
+            let handler = {
+                let svc = Arc::clone(&service);
+                Arc::new(move |req, caller| {
+                    let svc = Arc::clone(&svc);
+                    async move { svc.handle_rpc_with_caller(req, caller).await }
+                })
+            };
+
+            // Issue #8 & #9: Overlapped multi-client async pipe server exits promptly on stop.
+            if let Err(err) = pipe_server
+                .serve_until_shutdown(Arc::clone(&pipe_shutdown), handler)
+                .await
+            {
+                tracing::error!("Control Pipe server exited with error: {err}");
             }
 
             report_status(status_handle, SERVICE_STOP_PENDING, 0, 5000);
+            stop_bridge.abort();
             watchdog_handle.abort();
             Ok(())
-        })
+        });
+
+        // Issue #9: Bounded runtime shutdown guarantees SCM reaches SERVICE_STOPPED within 3s.
+        rt.shutdown_timeout(std::time::Duration::from_secs(3));
+        result
     }
 }
 

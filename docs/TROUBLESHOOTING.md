@@ -82,7 +82,11 @@
    Get-Service JustDropService
    ```
    若已停止，以管理员执行 `Start-Service JustDropService`。
-2. `\\.\pipe\JustDrop.Control.v1` 配置了严格 SDDL ACL（仅允许交互式登录用户、`Administrators` 与 `SYSTEM`），远程网络/匿名客户端会被系统自动拒绝。
+2. 查看滚动服务日志（默认按 5 MiB 自动轮转至 `.1` 备份，路径也会随 `justdrop service-status --json` 的 `log_file_path` 返回）：
+   ```powershell
+   Get-Content "$env:ProgramData\JustDrop\logs\justdrop-service.log" -Tail 100
+   ```
+3. `\\.\pipe\JustDrop.Control.v1` 配置了严格 SDDL ACL（仅允许交互式登录用户、`Administrators` 与 `SYSTEM`，且显式排除 `FILE_CREATE_PIPE_INSTANCE`），远程网络/匿名客户端会被系统自动拒绝。
 
 ---
 

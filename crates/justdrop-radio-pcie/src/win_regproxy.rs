@@ -32,14 +32,30 @@ mod platform {
     };
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-        WIN32_ERROR,
+        ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, WIN32_ERROR,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
     };
-    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::IO::{
+        CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+    };
+    use windows::Win32::System::Threading::CreateEventW;
     use windows::core::PCWSTR;
+
+    struct EventGuard(HANDLE);
+
+    impl Drop for EventGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                // SAFETY: Closing our owned Win32 manual-reset event handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     /// Safety cap on SetupAPI device interface detail buffer size (64 KiB).
     const MAX_INTERFACE_DETAIL_BYTES: u32 = 64 * 1024;
@@ -104,6 +120,8 @@ mod platform {
 
             // SAFETY: `wide_path` is a NUL-terminated UTF-16 device interface path.
             // `FILE_SHARE_MODE(0)` matches `regproxy`'s single-client exclusive-open security model.
+            // `FILE_FLAG_OVERLAPPED` (Issue #16) enables concurrent `WAIT_IRQ` and immediate
+            // cancellation via `CancelIoEx` before `IOCTL_REGPROXY_RESET_DMA` in `Drop`.
             let raw_handle = unsafe {
                 CreateFileW(
                     PCWSTR(wide_path.as_ptr()),
@@ -111,7 +129,7 @@ mod platform {
                     FILE_SHARE_MODE(0),
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                     None,
                 )
             }
@@ -141,23 +159,64 @@ mod platform {
             Ok(transport)
         }
 
-        fn query_device_info_locked(&self) -> Result<RegProxyDeviceInfo> {
-            let mut out = RegProxyDeviceInfo::default();
+        /// Executes an overlapped `DeviceIoControl` with an isolated per-call manual-reset Event
+        /// so `WAIT_IRQ` never serializes register I/O or blocks `Drop`'s `RESET_DMA` (Issue #16).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn ioctl_overlapped(
+            &self,
+            op_name: &str,
+            code: u32,
+            in_ptr: Option<*const c_void>,
+            in_len: u32,
+            out_ptr: Option<*mut c_void>,
+            out_len: u32,
+        ) -> Result<u32> {
+            let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map_err(|e| map_win32_error("CreateEventW", e))?;
+            let _ev_guard = EventGuard(ev);
+            let mut ov = OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            };
             let mut bytes_returned = 0u32;
-            // SAFETY: `self.handle` is an open regproxy handle; `out` is a valid `#[repr(C)]` struct.
-            unsafe {
+
+            let res = unsafe {
                 DeviceIoControl(
                     self.handle,
+                    code,
+                    in_ptr,
+                    in_len,
+                    out_ptr,
+                    out_len,
+                    Some(&mut bytes_returned),
+                    Some(&mut ov),
+                )
+            };
+
+            match res {
+                Ok(()) => Ok(bytes_returned),
+                Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => {
+                    unsafe { GetOverlappedResult(self.handle, &ov, &mut bytes_returned, true) }
+                        .map_err(|e| map_win32_error(op_name, e))?;
+                    Ok(bytes_returned)
+                }
+                Err(err) => Err(map_win32_error(op_name, err)),
+            }
+        }
+
+        fn query_device_info_locked(&self) -> Result<RegProxyDeviceInfo> {
+            let mut out = RegProxyDeviceInfo::default();
+            // SAFETY: `self.handle` is an open overlapped regproxy handle; `out` is `#[repr(C)]`.
+            let bytes_returned = unsafe {
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_GET_DEVICE_INFO",
                     IOCTL_REGPROXY_GET_DEVICE_INFO,
                     None,
                     0,
                     Some((&mut out as *mut RegProxyDeviceInfo).cast::<c_void>()),
                     size_of::<RegProxyDeviceInfo>() as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_GET_DEVICE_INFO", e))?;
+                )?
+            };
 
             if (bytes_returned as usize) < size_of::<RegProxyDeviceInfo>() {
                 return Err(PcieRadioError::Transport(format!(
@@ -182,22 +241,18 @@ mod platform {
                 value: 0,
             };
             let mut resp = RegProxyRegAccess::default();
-            let mut bytes_returned = 0u32;
 
             // SAFETY: `req` and `resp` are stack-allocated `#[repr(C)]` structs of exact ABI size.
-            unsafe {
-                DeviceIoControl(
-                    self.handle,
+            let bytes_returned = unsafe {
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_READ_REG",
                     IOCTL_REGPROXY_READ_REG,
                     Some((&req as *const RegProxyRegAccess).cast::<c_void>()),
                     size_of::<RegProxyRegAccess>() as u32,
                     Some((&mut resp as *mut RegProxyRegAccess).cast::<c_void>()),
                     size_of::<RegProxyRegAccess>() as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_READ_REG", e))?;
+                )?
+            };
 
             if (bytes_returned as usize) < size_of::<RegProxyRegAccess>() {
                 return Err(PcieRadioError::Transport(format!(
@@ -221,22 +276,18 @@ mod platform {
                 width,
                 value,
             };
-            let mut bytes_returned = 0u32;
 
             // SAFETY: `req` is a stack-allocated `#[repr(C)]` struct of exact ABI size.
             unsafe {
-                DeviceIoControl(
-                    self.handle,
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_WRITE_REG",
                     IOCTL_REGPROXY_WRITE_REG,
                     Some((&req as *const RegProxyRegAccess).cast::<c_void>()),
                     size_of::<RegProxyRegAccess>() as u32,
                     None,
                     0,
-                    Some(&mut bytes_returned),
-                    None,
-                )
+                )?;
             }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_WRITE_REG", e))?;
             Ok(())
         }
 
@@ -244,30 +295,31 @@ mod platform {
             if self.handle.is_invalid() || self.handle.0.is_null() {
                 return Ok(());
             }
-            let mut bytes_returned = 0u32;
             // SAFETY: Issuing `IOCTL_REGPROXY_RESET_DMA` with empty in/out buffers on valid handle.
             unsafe {
-                DeviceIoControl(
-                    self.handle,
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_RESET_DMA",
                     IOCTL_REGPROXY_RESET_DMA,
                     None,
                     0,
                     None,
                     0,
-                    Some(&mut bytes_returned),
-                    None,
-                )
+                )?;
             }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_RESET_DMA", e))?;
             Ok(())
         }
     }
 
     impl Drop for WinRegProxyTransport {
         fn drop(&mut self) {
-            // Mandatory hardware DMA kill-switch BEFORE closing the Win32 device handle.
-            let _ = self.reset_dma_raw();
             if !self.handle.is_invalid() && !self.handle.0.is_null() {
+                // Issue #16: Cancel any parked overlapped `WAIT_IRQ` BEFORE issuing `RESET_DMA`.
+                // SAFETY: `self.handle` is a valid overlapped handle owned by `self`.
+                unsafe {
+                    let _ = CancelIoEx(self.handle, None);
+                }
+                // Mandatory hardware DMA kill-switch BEFORE closing the Win32 device handle.
+                let _ = self.reset_dma_raw();
                 // SAFETY: Closing our owned Win32 regproxy handle once on drop.
                 unsafe {
                     let _ = CloseHandle(self.handle);
@@ -323,22 +375,18 @@ mod platform {
                 reserved: 0,
             };
             let mut resp = RegProxyDmaAllocResp::default();
-            let mut bytes_returned = 0u32;
 
             // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
-            unsafe {
-                DeviceIoControl(
-                    self.handle,
+            let bytes_returned = unsafe {
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_ALLOC_DMA",
                     IOCTL_REGPROXY_ALLOC_DMA,
                     Some((&req as *const RegProxyDmaAllocReq).cast::<c_void>()),
                     size_of::<RegProxyDmaAllocReq>() as u32,
                     Some((&mut resp as *mut RegProxyDmaAllocResp).cast::<c_void>()),
                     size_of::<RegProxyDmaAllocResp>() as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_ALLOC_DMA", e))?;
+                )?
+            };
 
             if (bytes_returned as usize) < size_of::<RegProxyDmaAllocResp>() {
                 return Err(PcieRadioError::Dma(format!(
@@ -364,22 +412,18 @@ mod platform {
                 handle,
                 reserved: 0,
             };
-            let mut bytes_returned = 0u32;
 
             // SAFETY: `req` matches the exact `RegProxyDmaFreeReq` ABI layout.
             unsafe {
-                DeviceIoControl(
-                    self.handle,
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_FREE_DMA",
                     IOCTL_REGPROXY_FREE_DMA,
                     Some((&req as *const RegProxyDmaFreeReq).cast::<c_void>()),
                     size_of::<RegProxyDmaFreeReq>() as u32,
                     None,
                     0,
-                    Some(&mut bytes_returned),
-                    None,
-                )
+                )?;
             }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_FREE_DMA", e))?;
             Ok(())
         }
 
@@ -404,22 +448,18 @@ mod platform {
                 length: buf.len() as u32,
                 reserved: 0,
             };
-            let mut bytes_returned = 0u32;
 
             // SAFETY: `hdr` is a valid input header and `buf` is an exclusively borrowed output slice.
-            unsafe {
-                DeviceIoControl(
-                    self.handle,
+            let bytes_returned = unsafe {
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_READ_DMA",
                     IOCTL_REGPROXY_READ_DMA,
                     Some((&hdr as *const RegProxyDmaIoHeader).cast::<c_void>()),
                     size_of::<RegProxyDmaIoHeader>() as u32,
                     Some(buf.as_mut_ptr().cast::<c_void>()),
                     buf.len() as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_READ_DMA", e))?;
+                )?
+            };
             Ok((bytes_returned as usize).min(buf.len()))
         }
 
@@ -448,21 +488,17 @@ mod platform {
             packet.extend_from_slice(&hdr.to_le_bytes());
             packet.extend_from_slice(data);
 
-            let mut bytes_returned = 0u32;
             // SAFETY: `packet` holds the 16-byte `RegProxyDmaIoHeader` immediately followed by payload bytes.
             unsafe {
-                DeviceIoControl(
-                    self.handle,
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_WRITE_DMA",
                     IOCTL_REGPROXY_WRITE_DMA,
                     Some(packet.as_ptr().cast::<c_void>()),
                     packet.len() as u32,
                     None,
                     0,
-                    Some(&mut bytes_returned),
-                    None,
-                )
+                )?;
             }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_WRITE_DMA", e))?;
             Ok(data.len())
         }
 
@@ -475,29 +511,22 @@ mod platform {
         }
 
         fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
-
+            // Issue #16: Intentionally do NOT hold `self.io_lock` across an overlapped `WAIT_IRQ`
+            // so concurrent register reads and `Drop`'s `CancelIoEx` + `RESET_DMA` never block!
             let req = RegProxyWaitIrqReq { timeout_ms, mask };
             let mut resp = RegProxyWaitIrqResp::default();
-            let mut bytes_returned = 0u32;
 
             // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
-            unsafe {
-                DeviceIoControl(
-                    self.handle,
+            let bytes_returned = unsafe {
+                self.ioctl_overlapped(
+                    "IOCTL_REGPROXY_WAIT_IRQ",
                     IOCTL_REGPROXY_WAIT_IRQ,
                     Some((&req as *const RegProxyWaitIrqReq).cast::<c_void>()),
                     size_of::<RegProxyWaitIrqReq>() as u32,
                     Some((&mut resp as *mut RegProxyWaitIrqResp).cast::<c_void>()),
                     size_of::<RegProxyWaitIrqResp>() as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            }
-            .map_err(|e| map_win32_error("IOCTL_REGPROXY_WAIT_IRQ", e))?;
+                )?
+            };
 
             if (bytes_returned as usize) < size_of::<RegProxyWaitIrqResp>() {
                 return Err(PcieRadioError::Transport(format!(

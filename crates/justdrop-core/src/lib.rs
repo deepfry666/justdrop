@@ -52,9 +52,10 @@ pub use motw::{
 #[cfg(windows)]
 pub use netif::WintunNetif;
 pub use netif::{
-    AWDL_LINK_LOCAL_PREFIX_LEN, ChannelNetif, ChannelNetifHandle, DEFAULT_WINTUN_ADAPTER_NAME,
-    DEFAULT_WINTUN_RING_CAPACITY, DEFAULT_WINTUN_TUNNEL_TYPE, WintunConfig, compute_file_sha256,
-    parse_sha256_hex, validate_link_local_scope, verify_dll_sha256,
+    AWDL_ADAPTER_GUID, AWDL_LINK_LOCAL_PREFIX_LEN, ChannelNetif, ChannelNetifHandle,
+    DEFAULT_WINTUN_ADAPTER_NAME, DEFAULT_WINTUN_RING_CAPACITY, DEFAULT_WINTUN_TUNNEL_TYPE,
+    WINTUN_0_14_1_AMD64_SHA256, WintunConfig, compute_file_sha256, parse_sha256_hex,
+    validate_link_local_scope, verify_dll_sha256,
 };
 pub use security::{
     CPIO_MODE_BLOCKDEV, CPIO_MODE_CHARDEV, CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR,

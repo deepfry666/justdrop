@@ -156,7 +156,62 @@ jobs:
       - name: Publish WinUI 3 desktop client (Release | win-x64)
         run: dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 -o dist/stage/app
 
-      - name: Build Inno Setup x64 installer (when iscc is available) & portable ZIP
+      - name: Pack Sparse MSIX (JustDrop.ShellExt.msix) & optional Authenticode signing
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX_BASE64: ${{ secrets.SIGNING_CERT_PFX_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeappx) {
+            throw "Windows SDK makeappx.exe not found on release runner"
+          }
+          $pkgDir = "dist\msix-src"
+          New-Item -ItemType Directory -Force -Path "$pkgDir\Assets", "dist\stage\msix" | Out-Null
+          Copy-Item -LiteralPath "ui\JustDrop.ShellExt\AppxManifest.xml" -Destination "$pkgDir\AppxManifest.xml" -Force
+          Copy-Item -Path "ui\JustDrop.ShellExt\Assets\*.png" -Destination "$pkgDir\Assets\" -Force
+          $outMsix = "dist\stage\msix\JustDrop.ShellExt.msix"
+          & $makeappx.FullName pack /d $pkgDir /p $outMsix /nv /o
+          if ($LASTEXITCODE -ne 0) {
+            throw "makeappx pack failed with exit code $LASTEXITCODE"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_CERT_PFX_BASE64)) {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found for MSIX signing" }
+            $pfxPath = Join-Path $env:TEMP "justdrop-release-cert.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_CERT_PFX_BASE64))
+            try {
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $outMsix
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+            } finally {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Packed and signed $outMsix"
+          } else {
+            Write-Warning "SIGNING_CERT_PFX_BASE64 secret not set; JustDrop.ShellExt.msix is unsigned (installing Sparse MSIX requires Developer Mode or code-signing)."
+          }
+
+      - name: Build UMDF 2 regproxy driver (when WDK is installed on runner)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wdfInc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include\wdf\umdf\2.*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($wdfInc) {
+            msbuild driver\regproxy\regproxy.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+            if ($LASTEXITCODE -ne 0) {
+              throw "WDK MSBuild for driver/regproxy failed with exit code $LASTEXITCODE"
+            }
+            New-Item -ItemType Directory -Force -Path "dist\stage\driver\regproxy" | Out-Null
+            Copy-Item "driver\regproxy\x64\Release\justdrop_regproxy.dll" "dist\stage\driver\regproxy\justdrop_regproxy.dll" -Force
+            Write-Host "Staged WDK-built justdrop_regproxy.dll"
+          } else {
+            Write-Warning "WDK UMDF 2 headers not preinstalled on runner; staging regproxy INF/scripts only."
+          }
+
+      - name: Build Inno Setup x64 installer (required) & portable ZIP
         id: package
         shell: pwsh
         run: |
@@ -176,7 +231,7 @@ jobs:
           Compress-Archive -Path "dist\stage\*" -DestinationPath $portableZip -Force
           Write-Host "Built portable archive: $portableZip"
 
-          # Locate Inno Setup 6 compiler (iscc)
+          # Locate or install Inno Setup 6 compiler (iscc) — HARD FAILURE if unavailable (Issue #13)
           $iscc = $null
           $cmd = Get-Command iscc -ErrorAction SilentlyContinue
           if ($null -ne $cmd) {
@@ -193,25 +248,29 @@ jobs:
               }
             }
           }
-
-          $primaryArtifact = $portableZip
-          if ($null -ne $iscc) {
-            Write-Host "Compiling Inno Setup installer using: $iscc"
-            & $iscc "/DMyAppVersion=$version" "/DStageDir=..\dist\stage" "installer\justdrop-setup.iss"
-            if ($LASTEXITCODE -ne 0) {
-              throw "ISCC failed with exit code $LASTEXITCODE"
+          if ($null -eq $iscc) {
+            choco install innosetup -y --no-progress
+            if (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") {
+              $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
             }
-            $installerExe = "dist\installer\JustDrop-Setup-$version-x64.exe"
-            if (-not (Test-Path -LiteralPath $installerExe)) {
-              throw "Expected Inno Setup output not found: $installerExe"
-            }
-            $destInstaller = Join-Path $outDir "JustDrop-Setup-$version-x64.exe"
-            Copy-Item -LiteralPath $installerExe -Destination $destInstaller -Force
-            $primaryArtifact = $destInstaller
-            Write-Host "Built Inno Setup installer: $destInstaller"
-          } else {
-            Write-Warning "Inno Setup compiler (iscc) not found on runner; skipping .exe installer and using portable ZIP as primary artifact."
           }
+          if ($null -eq $iscc) {
+            throw "Inno Setup 6 (iscc) is required for Windows releases; refusing silent ZIP-only fallback."
+          }
+
+          Write-Host "Compiling Inno Setup installer using: $iscc"
+          & $iscc "/DMyAppVersion=$version" "/DStageDir=..\dist\stage" "installer\justdrop-setup.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+          $installerExe = "dist\installer\JustDrop-Setup-$version-x64.exe"
+          if (-not (Test-Path -LiteralPath $installerExe)) {
+            throw "Expected Inno Setup output not found: $installerExe"
+          }
+          $destInstaller = Join-Path $outDir "JustDrop-Setup-$version-x64.exe"
+          Copy-Item -LiteralPath $installerExe -Destination $destInstaller -Force
+          $primaryArtifact = $destInstaller
+          Write-Host "Built Inno Setup installer: $destInstaller"
 
           "primary_artifact=$primaryArtifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 

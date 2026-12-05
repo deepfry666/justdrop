@@ -362,6 +362,58 @@ constexpr uint32_t MT_WFDMA0_HOST_INT_STA = 0xD4200u;
 constexpr size_t MAX_KILL_SWITCH_OPS = 12u;
 
 /**
+ * Per-chip DMA register write deny-list (Issue #7 DMA safety).
+ *
+ * Prevents user-mode processes from directly programming raw DMA descriptor ring
+ * base addresses or enabling PCIe HCI DMA engines via IOCTL_REGPROXY_WRITE_REG,
+ * ensuring descriptor rings and DMA arming remain driver-owned under IOMMU.
+ */
+inline bool ranges_overlap(uint64_t a_start, uint64_t a_len, uint64_t b_start, uint64_t b_len) noexcept {
+    if (a_len == 0u || b_len == 0u) {
+        return false;
+    }
+    const uint64_t a_end = a_start + a_len;
+    const uint64_t b_end = b_start + b_len;
+    return a_start < b_end && b_start < a_end;
+}
+
+inline bool is_usermode_write_denied(
+    PciChipFamily family,
+    uint32_t offset,
+    uint32_t width
+) noexcept {
+    const uint64_t off = static_cast<uint64_t>(offset);
+    const uint64_t len = static_cast<uint64_t>(width);
+
+    switch (family) {
+    case PciChipFamily::RealtekRtw8852ce:
+        /* Block PCIe HCI DMA enable (R_AX_PCIE_INIT_CFG1 = 0x1000) and all
+         * TXBD / RXBD ring base-address descriptor registers (0x1100..0x13FF). */
+        return ranges_overlap(off, len, rtw8852ce_regs::R_AX_PCIE_INIT_CFG1, 4u) ||
+               ranges_overlap(off, len, 0x1100u, 0x300u);
+
+    case PciChipFamily::RealtekRtw8922ae:
+        /* Block BE PCIe HCI DMA enable (0x3000) and TXBD/RXBD base registers (0x3100..0x33FF). */
+        return ranges_overlap(off, len, rtw8922ae_regs::R_BE_PCIE_INIT_CFG1, 4u) ||
+               ranges_overlap(off, len, 0x3100u, 0x300u);
+
+    case PciChipFamily::IntelIwl:
+        /* Block Intel FH/TFD/RFH DMA base address & control windows. */
+        return ranges_overlap(off, len, 0x1800u, 0x0800u);
+
+    case PciChipFamily::MediaTekMt79:
+        /* Block WFDMA0/1 global DMA enable and TX/RX ring base registers. */
+        return ranges_overlap(off, len, mtk_mt79_regs::MT_WFDMA0_GLO_CFG, 4u) ||
+               ranges_overlap(off, len, 0xD4300u, 0x0300u);
+
+    case PciChipFamily::Unknown:
+    default:
+        /* Fail closed: unknown chip families cannot accept user-mode MMIO writes. */
+        return true;
+    }
+}
+
+/**
  * Emits the bounds-checked hardware DMA kill-switch sequence for `family`
  * given `bar_length`. Any register outside [0, bar_length - 4] is skipped
  * safely so MMIO faults can never occur.

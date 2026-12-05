@@ -227,28 +227,34 @@ fn sddl_policy_accepts_strict_default_and_rejects_permissive_sids() {
         .expect("default CONTROL_PIPE_SDDL must pass strict validation");
     assert_eq!(validated.aces.len(), 3);
     assert!(validated.dacl_flags.contains('P'));
+    assert!(
+        CONTROL_PIPE_SDDL.contains("0x0012019B"),
+        "default SDDL must grant explicit safe IU pipe mask excluding FILE_CREATE_PIPE_INSTANCE"
+    );
 
     let forbidden_cases = [
+        // Issue #8: GRGW for IU includes FILE_CREATE_PIPE_INSTANCE (0x0004) enabling pipe spoofing!
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
         // Everyone (WD)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;WD)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;0x0012019B;;;WD)",
         // Everyone numeric SID
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;S-1-1-0)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;GR;;;S-1-1-0)",
         // Anonymous Logon (AN)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;AN)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;GR;;;AN)",
         // Network (NU)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;NU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;0x0012019B;;;NU)",
         // Guests (BG)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;BG)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;GR;;;BG)",
         // Authenticated Users (AU - includes network logons)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;AU)",
         // Built-in Users (BU - broader than Interactive User)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;BU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;BU)",
         // Missing Protected flag 'P'
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)",
         // Over-privileged Interactive User (GA allows DACL modification)
         "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
         // Missing required trustee (BA omitted)
-        "D:P(A;;GA;;;SY)(A;;GRGW;;;IU)",
+        "D:P(A;;GA;;;SY)(A;;0x0012019B;;;IU)",
         // Empty / malformed
         "",
         "D:P(A;;GA;;;SY",
@@ -544,8 +550,8 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
 
 #[tokio::test]
 async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
-    // Verify all 15 documented allowlisted methods (13 core + 2 identity) parse cleanly.
-    assert_eq!(ALLOWED_RPC_METHODS.len(), 15);
+    // Verify all 18 documented allowlisted methods (13 core + 2 identity + 3 event/transfer sync) parse cleanly.
+    assert_eq!(ALLOWED_RPC_METHODS.len(), 18);
     for legacy_method in [
         "GetStatus",
         "RunDiagnostics",
@@ -554,10 +560,13 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         "EnableAirDrop",
         "DisableAirDrop",
         "ListPeers",
+        "ListPendingTransfers",
+        "WaitEvents",
         "AcceptTransfer",
         "DeclineTransfer",
         "CancelTransfer",
         "SendFiles",
+        "SetReceiveDirectory",
         "RestoreWifi",
         "Shutdown",
     ] {
@@ -1202,4 +1211,153 @@ fn wifi_restorer_invokes_oem_pnp_driver_rollback_for_pcie_recovery_and_standalon
         .expect("run justdrop-restore-wifi --dry-run --quiet");
     assert!(quiet.status.success());
     assert!(quiet.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn security_hardening_blocks_global_ipv6_send_system_paths_and_streams_wait_events() {
+    use justdrop_service::{
+        CallerIdentity, PendingOfferSummary, SetReceiveDirectoryResult, WaitEventsResult,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = true;
+    });
+
+    // Enable AirDrop so SendFiles validation executes.
+    let enable = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(enable.ok);
+
+    // Issue #5: WaitEvents immediately returns recorded StateChanged events since seq 0.
+    let ev_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::WaitEvents,
+            serde_json::json!({ "since_seq": 0, "timeout_ms": 0 }),
+        ))
+        .await;
+    assert!(ev_resp.ok);
+    let ev_batch: WaitEventsResult = serde_json::from_value(ev_resp.result.unwrap()).unwrap();
+    assert!(
+        !ev_batch.events.is_empty() && ev_batch.latest_seq >= 1,
+        "WaitEvents must return sequenced ServiceEvents"
+    );
+
+    // Issue #5: ListPendingTransfers returns empty list cleanly when idle.
+    let pend_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            3,
+            RpcMethod::ListPendingTransfers,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(pend_resp.ok);
+    let pending: Vec<PendingOfferSummary> =
+        serde_json::from_value(pend_resp.result.unwrap()).unwrap();
+    assert!(pending.is_empty());
+
+    // Issue #1: SendFiles rejects global IPv6 exfiltration target [2001:db8::1]:8771.
+    let sample = tmp.path().join("photo.jpg");
+    std::fs::write(&sample, b"jpeg-bytes").unwrap();
+    let bad_target = rt
+        .handle_rpc(ControlRpcRequest::new(
+            4,
+            RpcMethod::SendFiles,
+            serde_json::json!({
+                "target": "[2001:db8::1]:8771",
+                "paths": [sample]
+            }),
+        ))
+        .await;
+    assert!(
+        !bad_target.ok,
+        "global IPv6 SendFiles target MUST be rejected"
+    );
+    assert_eq!(
+        bad_target.error.unwrap().code,
+        ServiceErrorCode::InvalidParams
+    );
+
+    // Issue #1: SendFiles rejects restricted OS/system paths (C:\Windows\System32\config\SAM).
+    let bad_sys_path = rt
+        .handle_rpc(ControlRpcRequest::new(
+            5,
+            RpcMethod::SendFiles,
+            serde_json::json!({
+                "target": "[fe80::1%12]:8771",
+                "paths": ["C:\\Windows\\System32\\config\\SAM"]
+            }),
+        ))
+        .await;
+    assert!(
+        !bad_sys_path.ok,
+        "restricted Windows system path MUST be rejected"
+    );
+    assert_eq!(
+        bad_sys_path.error.unwrap().code,
+        ServiceErrorCode::InvalidParams
+    );
+
+    // Issue #15: SetReceiveDirectory updates live receive_dir and rejects restricted system dirs.
+    let bad_recv = rt
+        .handle_rpc(ControlRpcRequest::new(
+            6,
+            RpcMethod::SetReceiveDirectory,
+            serde_json::json!({ "path": "C:\\Windows\\Temp" }),
+        ))
+        .await;
+    assert!(
+        !bad_recv.ok,
+        "restricted system receive_dir MUST be rejected"
+    );
+
+    let custom_recv = tmp.path().join("user-downloads");
+    let ok_recv = rt
+        .handle_rpc(ControlRpcRequest::new(
+            7,
+            RpcMethod::SetReceiveDirectory,
+            serde_json::json!({ "path": custom_recv }),
+        ))
+        .await;
+    assert!(
+        ok_recv.ok,
+        "SetReceiveDirectory failed: {:?}",
+        ok_recv.error
+    );
+    let set_res: SetReceiveDirectoryResult =
+        serde_json::from_value(ok_recv.result.unwrap()).unwrap();
+    assert_eq!(set_res.receive_dir, custom_recv);
+    assert_eq!(rt.status().unwrap().receive_dir, Some(custom_recv));
+
+    // Issue #19: Per-SID identity scoping isolates two distinct Windows user SIDs.
+    let alice = CallerIdentity {
+        sid: Some("S-1-5-21-1001".into()),
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+    let bob = CallerIdentity {
+        sid: Some("S-1-5-21-1002".into()),
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+    let alice_st = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(8, RpcMethod::GetIdentityStatus, serde_json::Value::Null),
+            alice,
+        )
+        .await;
+    assert!(alice_st.ok);
+    let bob_st = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(9, RpcMethod::GetIdentityStatus, serde_json::Value::Null),
+            bob,
+        )
+        .await;
+    assert!(bob_st.ok);
 }

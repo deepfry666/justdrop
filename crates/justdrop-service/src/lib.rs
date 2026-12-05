@@ -32,8 +32,9 @@ pub mod windows_service;
 #[cfg(windows)]
 pub use acl::WindowsSecurityAttributes;
 pub use acl::{
-    AllowedTrustee, CONTROL_PIPE_SDDL, FORBIDDEN_ALLOW_TRUSTEES, ParsedAce, ValidatedSddl,
-    validate_control_pipe_sddl,
+    AllowedTrustee, CONTROL_PIPE_SDDL, FORBIDDEN_ALLOW_TRUSTEES, IU_SAFE_PIPE_RIGHTS_MASK,
+    PROGRAMDATA_DIR_SDDL, ParsedAce, ValidatedSddl, validate_control_pipe_sddl,
+    verify_hardened_service_dir,
 };
 pub use error::{Result, RpcError, ServiceError, ServiceErrorCode};
 #[cfg(windows)]
@@ -49,16 +50,18 @@ pub use ipc::windows_pipe::{
     OwnedPipeHandle, WindowsNamedPipeClient, WindowsNamedPipeServer, WindowsPipeConfig,
 };
 pub use ipc::{
-    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_RPC_VERSION, ControlRpcClient,
+    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_RPC_VERSION, CallerIdentity, ControlRpcClient,
     ControlRpcRequest, ControlRpcResponse, DuplexRpcTransport, EnableAirDropParams,
-    ExportRedactedDiagnosticsParams, MAX_RPC_FRAME_BYTES, PeerInfo, RpcMethod,
-    RunDiagnosticsParams, SendFilesParams, ServiceEvent, SetVisibilityParams, TransferIdParams,
-    read_rpc_frame, serve_rpc_stream, write_rpc_frame,
+    ExportRedactedDiagnosticsParams, MAX_RPC_FRAME_BYTES, PeerInfo, PendingOfferSummary, RpcMethod,
+    RunDiagnosticsParams, SendFilesParams, SequencedServiceEvent, ServiceEvent,
+    SetReceiveDirectoryParams, SetVisibilityParams, TransferIdParams, WaitEventsParams,
+    WaitEventsResult, read_rpc_frame, serve_rpc_stream, write_rpc_frame,
 };
 pub use runtime::{
     DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult, ServiceConfig,
-    ServiceRuntime, ServiceStatus, SharedSecretStore, SignOutIdentityResult, TransferActionResult,
-    VisibilityStatusResult, resolve_confined_export_dir,
+    ServiceRuntime, ServiceStatus, SetReceiveDirectoryResult, SharedSecretStore,
+    SignOutIdentityResult, TransferActionResult, VisibilityStatusResult,
+    resolve_confined_export_dir,
 };
 pub use state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -78,7 +81,7 @@ pub use watchdog::{
     DEFAULT_USB_RADIO_ID, MockOemWifiDriverRestorer, MockRadioProcessController,
     OemDriverRestoreResult, OemWifiDriverRestorer, OsOemWifiDriverRestorer,
     OsRadioProcessController, RadioProcessController, RadioTakeoverKind, RestoreReport,
-    RestoreTrigger, WifiRestorer,
+    RestoreTrigger, WifiRestorer, discover_installed_oem_wifi_script,
 };
 pub use windows_service::{
     ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,

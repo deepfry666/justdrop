@@ -46,10 +46,13 @@ public static class RpcMethods
     public const string EnableAirDrop = "EnableAirDrop";
     public const string DisableAirDrop = "DisableAirDrop";
     public const string ListPeers = "ListPeers";
+    public const string ListPendingTransfers = "ListPendingTransfers";
+    public const string WaitEvents = "WaitEvents";
     public const string AcceptTransfer = "AcceptTransfer";
     public const string DeclineTransfer = "DeclineTransfer";
     public const string CancelTransfer = "CancelTransfer";
     public const string SendFiles = "SendFiles";
+    public const string SetReceiveDirectory = "SetReceiveDirectory";
     public const string RestoreWifi = "RestoreWifi";
     public const string Shutdown = "Shutdown";
     public const string GetIdentityStatus = "GetIdentityStatus";
@@ -64,10 +67,13 @@ public static class RpcMethods
         EnableAirDrop,
         DisableAirDrop,
         ListPeers,
+        ListPendingTransfers,
+        WaitEvents,
         AcceptTransfer,
         DeclineTransfer,
         CancelTransfer,
         SendFiles,
+        SetReceiveDirectory,
         RestoreWifi,
         Shutdown,
         GetIdentityStatus,
@@ -278,6 +284,12 @@ public sealed class ServiceStatus
 
     [JsonPropertyName("startup_recovery")]
     public RestoreReport? StartupRecovery { get; set; }
+
+    [JsonPropertyName("receive_dir")]
+    public string? ReceiveDir { get; set; }
+
+    [JsonPropertyName("log_file_path")]
+    public string? LogFilePath { get; set; }
 }
 
 // ============================================================================
@@ -332,6 +344,66 @@ public sealed class SendFilesParams
     public List<string> Paths { get; set; } = new();
 }
 
+public sealed class WaitEventsParams
+{
+    [JsonPropertyName("since_seq")]
+    public ulong SinceSeq { get; set; }
+
+    [JsonPropertyName("timeout_ms")]
+    public ulong? TimeoutMs { get; set; }
+}
+
+public sealed class SequencedServiceEvent
+{
+    [JsonPropertyName("seq")]
+    public ulong Seq { get; set; }
+
+    [JsonPropertyName("event")]
+    public ServiceEvent? Event { get; set; }
+}
+
+public sealed class WaitEventsResult
+{
+    [JsonPropertyName("latest_seq")]
+    public ulong LatestSeq { get; set; }
+
+    [JsonPropertyName("events")]
+    public List<SequencedServiceEvent> Events { get; set; } = new();
+}
+
+public sealed class PendingOfferSummary
+{
+    [JsonPropertyName("transfer_id")]
+    public ulong TransferId { get; set; }
+
+    [JsonPropertyName("sender_name")]
+    public string SenderName { get; set; } = string.Empty;
+
+    [JsonPropertyName("sender_model")]
+    public string? SenderModel { get; set; }
+
+    [JsonPropertyName("file_names")]
+    public List<string> FileNames { get; set; } = new();
+
+    [JsonPropertyName("urls")]
+    public List<string> Urls { get; set; } = new();
+
+    [JsonPropertyName("total_bytes")]
+    public ulong TotalBytes { get; set; }
+}
+
+public sealed class SetReceiveDirectoryParams
+{
+    [JsonPropertyName("path")]
+    public string Path { get; set; } = string.Empty;
+}
+
+public sealed class SetReceiveDirectoryResult
+{
+    [JsonPropertyName("receive_dir")]
+    public string ReceiveDir { get; set; } = string.Empty;
+}
+
 // ============================================================================
 // RPC Response Payloads
 // ============================================================================
@@ -367,6 +439,7 @@ public sealed class SendOutcome
     public SendOutcomeKind Kind { get; init; }
     public string? FailureReason { get; init; }
 
+    public static SendOutcome Queued => new() { Kind = SendOutcomeKind.Queued };
     public static SendOutcome Delivered => new() { Kind = SendOutcomeKind.Delivered };
     public static SendOutcome Declined => new() { Kind = SendOutcomeKind.Declined };
     public static SendOutcome Failed(string reason) => new() { Kind = SendOutcomeKind.Failed, FailureReason = reason };
@@ -374,6 +447,7 @@ public sealed class SendOutcome
 
 public enum SendOutcomeKind
 {
+    Queued,
     Delivered,
     Declined,
     Failed,
@@ -386,6 +460,9 @@ public sealed class SendFilesResult
 
     [JsonPropertyName("outcome")]
     public SendOutcome Outcome { get; set; } = SendOutcome.Delivered;
+
+    [JsonPropertyName("transfer_id")]
+    public ulong? TransferId { get; set; }
 }
 
 public sealed class RestoreReport
@@ -987,6 +1064,7 @@ public sealed class SendOutcomeJsonConverter : JsonConverter<SendOutcome>
             var token = reader.GetString();
             return token switch
             {
+                "Queued" => SendOutcome.Queued,
                 "Delivered" => SendOutcome.Delivered,
                 "Declined" => SendOutcome.Declined,
                 _ => SendOutcome.Failed(token ?? "unknown outcome"),
@@ -1009,6 +1087,9 @@ public sealed class SendOutcomeJsonConverter : JsonConverter<SendOutcome>
     {
         switch (value.Kind)
         {
+            case SendOutcomeKind.Queued:
+                writer.WriteStringValue("Queued");
+                break;
             case SendOutcomeKind.Delivered:
                 writer.WriteStringValue("Delivered");
                 break;

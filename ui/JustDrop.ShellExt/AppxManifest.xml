@@ -11,13 +11,13 @@
 
   <Identity
       Name="JustDrop.ShellExt"
-      Publisher="CN=JustDrop"
+      Publisher="CN=JustDrop Contributors"
       Version="0.1.0.0"
       ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>JustDrop</DisplayName>
-    <PublisherDisplayName>JustDrop</PublisherDisplayName>
+    <PublisherDisplayName>JustDrop Contributors</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <!-- Sparse Package flag: binds package identity to unpackaged ExternalLocation directory. -->
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>

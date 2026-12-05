@@ -3,13 +3,91 @@
 use clap::Parser;
 use justdrop_diag::NativeProbe;
 use justdrop_service::{
-    CONTROL_PIPE_PATH, CrashMarkerStore, FirewallManager, OsRadioProcessController, RestoreTrigger,
-    ServiceConfig, ServiceRuntime, WifiRestorer, WindowsServiceConfig, run_as_windows_service,
+    CONTROL_PIPE_PATH, CrashMarkerStore, FirewallManager, OsOemWifiDriverRestorer,
+    OsRadioProcessController, RestoreTrigger, ServiceConfig, ServiceRuntime, WifiRestorer,
+    WindowsServiceConfig, discover_installed_oem_wifi_script, run_as_windows_service,
 };
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+
+/// Simple rolling-size file writer for SCM service mode (Issue #18 — max 5 MiB + 1 backup).
+struct RollingLogWriter {
+    path: PathBuf,
+    max_bytes: u64,
+    lock: Arc<Mutex<()>>,
+}
+
+impl RollingLogWriter {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            max_bytes: 5 * 1024 * 1024,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RollingLogWriter {
+    type Writer = RollingFileSink;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RollingFileSink {
+            path: self.path.clone(),
+            max_bytes: self.max_bytes,
+            lock: Arc::clone(&self.lock),
+        }
+    }
+}
+
+struct RollingFileSink {
+    path: PathBuf,
+    max_bytes: u64,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Write for RollingFileSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = fs::metadata(&self.path)
+            && meta.len().saturating_add(buf.len() as u64) > self.max_bytes
+        {
+            let backup = self.path.with_extension("log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&self.path, &backup);
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        f.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn init_logging(console_mode: bool, log_file: &Path) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if console_mode {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    } else {
+        let writer = RollingLogWriter::new(log_file.to_path_buf());
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .try_init();
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -96,12 +174,6 @@ fn build_service_config(cli: &Cli) -> ServiceConfig {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
 
     if cli.print_service_config {
@@ -111,12 +183,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = build_service_config(&cli);
+    let log_file = config
+        .log_file_path
+        .clone()
+        .unwrap_or_else(|| default_data_dir().join("logs").join("justdrop-service.log"));
+    init_logging(cli.console || cli.restore_wifi, &log_file);
 
     if cli.restore_wifi {
         let marker_store = CrashMarkerStore::new(&config.crash_marker_path);
         let firewall = default_firewall();
-        let proc_ctrl = Arc::new(OsRadioProcessController::new(None)?);
-        let restorer = WifiRestorer::new(marker_store, firewall, proc_ctrl);
+        let proc_ctrl = Arc::new(OsRadioProcessController::discover_from_current_exe()?);
+        let oem = Arc::new(OsOemWifiDriverRestorer::new(
+            discover_installed_oem_wifi_script(),
+        ));
+        let restorer = WifiRestorer::new(marker_store, firewall, proc_ctrl).with_oem_restorer(oem);
         let report = restorer.restore_wifi(RestoreTrigger::ManualRequest)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -131,10 +211,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async move {
+    let res = rt.block_on(async move {
         let probe = Arc::new(NativeProbe);
         let firewall = default_firewall();
-        let proc_ctrl = Arc::new(OsRadioProcessController::new(None)?);
+        let proc_ctrl = Arc::new(OsRadioProcessController::discover_from_current_exe()?);
         let service = ServiceRuntime::new(config.clone(), probe, firewall, proc_ctrl)?;
         let watchdog = service.spawn_visibility_watchdog();
 
@@ -142,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(
             state = %status.state,
             pipe = %status.pipe_path,
+            log_file = ?status.log_file_path,
             "justdrop-service started in foreground --console mode (press Ctrl+C to stop)"
         );
 
@@ -154,30 +235,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..WindowsPipeConfig::default()
             };
             let mut pipe_server = WindowsNamedPipeServer::new(pipe_cfg)?;
-            let shutdown = service.shutdown_notifier();
-            let handler = {
+            let rpc_shutdown = service.shutdown_notifier();
+            let pipe_shutdown = Arc::new(tokio::sync::Notify::new());
+
+            let stop_bridge = {
                 let svc = Arc::clone(&service);
-                Arc::new(move |req| {
-                    let svc = Arc::clone(&svc);
-                    async move { svc.handle_rpc(req).await }
+                let rpc_shutdown = Arc::clone(&rpc_shutdown);
+                let pipe_shutdown = Arc::clone(&pipe_shutdown);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            tracing::info!("Ctrl+C received; shutting down and restoring Wi-Fi");
+                            let _ = svc.request_shutdown().await;
+                        }
+                        _ = rpc_shutdown.notified() => {}
+                    }
+                    pipe_shutdown.notify_waiters();
                 })
             };
 
-            loop {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        tracing::info!("Ctrl+C received; shutting down and restoring Wi-Fi");
-                        let _ = service.request_shutdown().await;
-                        break;
-                    }
-                    _ = shutdown.notified() => break,
-                    res = pipe_server.accept_and_serve_one(Arc::clone(&handler)) => {
-                        if let Err(err) = res {
-                            tracing::warn!("Control Pipe client session ended: {err}");
-                        }
-                    }
-                }
-            }
+            let handler = {
+                let svc = Arc::clone(&service);
+                Arc::new(move |req, caller| {
+                    let svc = Arc::clone(&svc);
+                    async move { svc.handle_rpc_with_caller(req, caller).await }
+                })
+            };
+
+            pipe_server
+                .serve_until_shutdown(Arc::clone(&pipe_shutdown), handler)
+                .await?;
+            stop_bridge.abort();
         }
 
         #[cfg(not(windows))]
@@ -194,5 +282,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         watchdog.abort();
         Ok::<(), Box<dyn std::error::Error>>(())
-    })
+    });
+
+    rt.shutdown_timeout(Duration::from_secs(3));
+    res
 }

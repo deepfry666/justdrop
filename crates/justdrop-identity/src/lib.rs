@@ -40,5 +40,6 @@ pub use secret_store::{
 };
 pub use session::{
     CertificateRotation, DEFAULT_RENEWAL_WINDOW_SECS, IdentityManager, IdentityStatus,
-    SESSION_SECRET_KEY, VerifiedSessionInput, redact_account_hint, unix_now,
+    SESSION_SECRET_KEY, VerifiedSessionInput, redact_account_hint, session_key_for_user_sid,
+    unix_now,
 };

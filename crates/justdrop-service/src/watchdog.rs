@@ -101,37 +101,98 @@ impl CrashMarkerStore {
         self.path.exists()
     }
 
-    /// Persists `marker` atomically so an unexpected power loss never leaves a half-written file.
+    /// Persists `marker` atomically without following symlinks or reparse points (Issue #10).
+    ///
+    /// Uses a unique `create_new` temporary file (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows),
+    /// flushes to disk, and commits atomically via `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
     pub fn write(&self, marker: &CrashMarker) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
                 .map_err(|e| ServiceError::io("create crash marker parent directory", e))?;
+            justdrop_core::verify_no_reparse_or_symlink(parent, &self.path)?;
         }
 
         let payload = serde_json::to_vec_pretty(marker).map_err(|e| ServiceError::Watchdog {
             reason: format!("failed to serialize crash marker: {e}"),
         })?;
 
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.tmp",
+            ".{}.{}.{}.tmp",
             self.path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("justdrop-crash-marker")
+                .unwrap_or("justdrop-crash-marker"),
+            std::process::id(),
+            seq
         );
         let tmp_path = self.path.with_file_name(tmp_name);
-        fs::write(&tmp_path, &payload)
-            .map_err(|e| ServiceError::io("write temporary crash marker", e))?;
 
-        // Replace destination marker atomically (remove old first on Windows where rename may fail
-        // if destination exists).
-        if self.path.exists() {
-            let _ = fs::remove_file(&self.path);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        fs::rename(&tmp_path, &self.path)
-            .map_err(|e| ServiceError::io("commit crash marker atomically", e))?;
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| ServiceError::io("create temporary crash marker", e))?;
+        file.write_all(&payload)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                ServiceError::io("write temporary crash marker", e)
+            })?;
+        drop(file);
+
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Storage::FileSystem::{
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+            };
+            use windows::core::PCWSTR;
+
+            let src_w: Vec<u16> = OsStr::new(&tmp_path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dst_w: Vec<u16> = OsStr::new(&self.path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: Both paths are NUL-terminated UTF-16; replaces atomically with write-through.
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                ServiceError::Watchdog {
+                    reason: format!("MoveFileExW commit crash marker failed: {e}"),
+                }
+            })?;
+        }
+
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp_path, &self.path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                ServiceError::io("commit crash marker atomically", e)
+            })?;
+        }
         Ok(())
     }
 
@@ -378,6 +439,48 @@ impl OsRadioProcessController {
             RadioTakeoverKind::Pcie => self.build_pcie_radio_args(),
         }
     }
+
+    /// Discovers sibling `justdrop-radio-usb` and `justdrop-radio-pcie` binaries relative to
+    /// `std::env::current_exe().parent()` so production services actually launch radio daemons (Issue #3).
+    pub fn discover_from_current_exe() -> Result<Self> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let (usb_name, pcie_name) = if cfg!(windows) {
+            ("justdrop-radio-usb.exe", "justdrop-radio-pcie.exe")
+        } else {
+            ("justdrop-radio-usb", "justdrop-radio-pcie")
+        };
+        let usb_bin = exe_dir
+            .as_ref()
+            .map(|d| d.join(usb_name))
+            .filter(|p| p.is_file());
+        let pcie_bin = exe_dir
+            .as_ref()
+            .map(|d| d.join(pcie_name))
+            .filter(|p| p.is_file());
+        Self::with_binaries(usb_bin, pcie_bin)
+    }
+}
+
+/// Discovers the installed `restore-oem-wifi.ps1` script relative to `current_exe().parent()` (Issue #11).
+pub fn discover_installed_oem_wifi_script() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))?;
+    for rel in [
+        r"driver\regproxy\scripts\restore-oem-wifi.ps1",
+        "driver/regproxy/scripts/restore-oem-wifi.ps1",
+        r"scripts\restore-oem-wifi.ps1",
+        "scripts/restore-oem-wifi.ps1",
+        "restore-oem-wifi.ps1",
+    ] {
+        let candidate = exe_dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 impl RadioProcessController for OsRadioProcessController {
@@ -387,11 +490,15 @@ impl RadioProcessController for OsRadioProcessController {
             RadioTakeoverKind::Pcie => &self.pcie_binary,
         };
         let Some(binary) = binary_opt else {
-            // No external radio binary configured (e.g. headless/mock runtime mode).
-            if let Ok(mut v) = self.virtual_adapter_open.lock() {
-                *v = true;
-            }
-            return Ok(None);
+            let expected = match kind {
+                RadioTakeoverKind::Usb => "justdrop-radio-usb",
+                RadioTakeoverKind::Pcie => "justdrop-radio-pcie",
+            };
+            return Err(ServiceError::Watchdog {
+                reason: format!(
+                    "radio backend binary '{expected}' was not found beside justdrop-service; refusing to report active radio without a live backend"
+                ),
+            });
         };
 
         let args = self.build_radio_args(kind)?;
@@ -776,16 +883,34 @@ impl WifiRestorer {
             .map(|r| format!("，原厂驱动回滚={}（{}）", r.restored, r.method))
             .unwrap_or_default();
 
+        let oem_ok = match (previous_mode, &oem_driver_rollback) {
+            (Some(RadioTakeoverKind::Pcie), Some(r)) => r.restored,
+            (Some(RadioTakeoverKind::Pcie), None) => false,
+            (_, Some(r)) => r.restored,
+            (_, None) => true,
+        };
+
+        let status_tail_en = if oem_ok {
+            "Built-in Windows Wi-Fi recovery verified."
+        } else {
+            "WARNING: OEM Wi-Fi driver rollback did NOT complete; run justdrop-restore-wifi.exe as Administrator."
+        };
+        let status_tail_zh = if oem_ok {
+            "系统原厂 Wi-Fi 恢复已确认。"
+        } else {
+            "警告：原厂 Wi-Fi 驱动回滚未完成，请以管理员身份运行 justdrop-restore-wifi.exe。"
+        };
+
         let summary_en = format!(
             "Wi-Fi recovery completed ({trigger:?}): radio_stopped={radio_process_terminated}, \
              firewall_rules_removed={}, awdl0_torn_down={virtual_adapter_torn_down}, \
-             crash_marker_cleared={crash_marker_cleared}{oem_note_en}. Built-in Windows Wi-Fi is safe.",
+             crash_marker_cleared={crash_marker_cleared}{oem_note_en}. {status_tail_en}",
             removed_firewall_rules.len()
         );
         let summary_zh = format!(
             "Wi-Fi 恢复已完成（触发原因：{trigger:?}）：停止无线电子进程={radio_process_terminated}，\
              清理 awdl0 防火墙规则={} 条，回收虚拟网卡={virtual_adapter_torn_down}，\
-             清除异常退出标记={crash_marker_cleared}{oem_note_zh}。系统原厂 Wi-Fi 已确认就绪。",
+             清除异常退出标记={crash_marker_cleared}{oem_note_zh}。{status_tail_zh}",
             removed_firewall_rules.len()
         );
 

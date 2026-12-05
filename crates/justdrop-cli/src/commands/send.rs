@@ -174,7 +174,7 @@ pub async fn run(args: &SendArgs) -> Result<String> {
     );
 
     match outcome {
-        SendOutcome::Delivered => Ok(String::new()),
+        SendOutcome::Delivered | SendOutcome::Queued => Ok(String::new()),
         SendOutcome::Declined => Err(CliError::TransferFailed(
             "receiver declined or timed out the /Ask offer".to_string(),
         )),

@@ -30,7 +30,7 @@ param(
     [string]$RollbackStatePath = (Join-Path $env:ProgramData 'JustDrop\regproxy-rollback.json'),
 
     [Parameter(Mandatory = $false)]
-    [string]$CrashMarkerPath = (Join-Path $env:ProgramData 'JustDrop\crash-marker.json'),
+    [string]$CrashMarkerPath = (Join-Path $env:ProgramData 'JustDrop\radio_takeover.marker.json'),
 
     [Parameter(Mandatory = $false)]
     [switch]$KeepCertificate

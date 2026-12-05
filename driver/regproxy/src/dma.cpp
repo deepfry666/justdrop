@@ -18,6 +18,7 @@
 NTSTATUS
 RegProxyDmaInitialize(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
 {
+#if defined(REGPROXY_KMDF_DMA) && !defined(UMDF_VERSION_MAJOR)
     if (ctx->DmaEnabler != WDF_NO_HANDLE) {
         return STATUS_SUCCESS;
     }
@@ -68,6 +69,14 @@ RegProxyDmaInitialize(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
     ctx->DmaCapable = FALSE;
     ctx->Dma64Bit   = FALSE;
     return status;
+#else
+    /* UMDF 2.x has no WdfDmaEnabler / WdfCommonBuffer API (KMDF-only).
+     * Expose DmaCapable = FALSE cleanly so UMDF 2 builds & loads without
+     * unresolved KMDF symbols; IOCTL_REGPROXY_ALLOC_DMA returns STATUS_NOT_SUPPORTED. */
+    ctx->DmaCapable = FALSE;
+    ctx->Dma64Bit   = FALSE;
+    return STATUS_SUCCESS;
+#endif
 }
 
 static VOID
@@ -87,9 +96,11 @@ RegProxyFreeSingleSlotLocked(_In_ PREGPROXY_DEVICE_CONTEXT ctx, _In_ UINT32 slot
         SecureZeroMemory(slot.VirtualAddress, slot.Size);
     }
 
+#if defined(REGPROXY_KMDF_DMA) && !defined(UMDF_VERSION_MAJOR)
     if (slot.CommonBuffer != WDF_NO_HANDLE) {
         WdfObjectDelete(slot.CommonBuffer);
     }
+#endif
 
     RtlZeroMemory(&slot, sizeof(slot));
     if (ctx->ActiveDmaCount > 0u) {
@@ -113,10 +124,12 @@ RegProxyDmaShutdown(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
 {
     RegProxyFreeAllDmaSlotsLocked(ctx);
 
+#if defined(REGPROXY_KMDF_DMA) && !defined(UMDF_VERSION_MAJOR)
     if (ctx->DmaEnabler != WDF_NO_HANDLE) {
         WdfObjectDelete(ctx->DmaEnabler);
         ctx->DmaEnabler = WDF_NO_HANDLE;
     }
+#endif
     ctx->DmaCapable = FALSE;
     ctx->Dma64Bit   = FALSE;
 }
@@ -217,8 +230,9 @@ RegProxyDmaAlloc(
     _Out_ RegProxyDmaAllocResp*      resp
 )
 {
+#if defined(REGPROXY_KMDF_DMA) && !defined(UMDF_VERSION_MAJOR)
     if (!ctx->DmaCapable || ctx->DmaEnabler == WDF_NO_HANDLE) {
-        return STATUS_DEVICE_NOT_READY;
+        return STATUS_NOT_SUPPORTED;
     }
 
     UINT32 effectiveAlignment = 0u;
@@ -283,12 +297,19 @@ RegProxyDmaAlloc(
     slot.InUse          = TRUE;
     ++ctx->ActiveDmaCount;
 
+    /* Issue #7: Never expose raw physical/bus addresses to user mode. */
     RtlZeroMemory(resp, sizeof(*resp));
     resp->handle      = handle;
     resp->size        = req->size;
-    resp->device_addr = static_cast<UINT64>(la.QuadPart);
+    resp->device_addr = 0u;
     resp->reserved    = 0u;
     return STATUS_SUCCESS;
+#else
+    UNREFERENCED_PARAMETER(ctx);
+    UNREFERENCED_PARAMETER(req);
+    RtlZeroMemory(resp, sizeof(*resp));
+    return STATUS_NOT_SUPPORTED;
+#endif
 }
 
 NTSTATUS

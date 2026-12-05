@@ -27,10 +27,13 @@ pub const ALLOWED_RPC_METHODS: &[&str] = &[
     "EnableAirDrop",
     "DisableAirDrop",
     "ListPeers",
+    "ListPendingTransfers",
+    "WaitEvents",
     "AcceptTransfer",
     "DeclineTransfer",
     "CancelTransfer",
     "SendFiles",
+    "SetReceiveDirectory",
     "RestoreWifi",
     "Shutdown",
     "GetIdentityStatus",
@@ -54,6 +57,10 @@ pub enum RpcMethod {
     DisableAirDrop,
     /// List currently discovered nearby AirDrop peers.
     ListPeers,
+    /// List currently pending incoming AirDrop offers awaiting accept/decline (Issue #5).
+    ListPendingTransfers,
+    /// Long-poll sequenced [`ServiceEvent`] updates since `since_seq` (Issue #5).
+    WaitEvents,
     /// Accept a pending incoming AirDrop offer by transfer ID.
     AcceptTransfer,
     /// Decline a pending incoming AirDrop offer by transfer ID.
@@ -62,6 +69,8 @@ pub enum RpcMethod {
     CancelTransfer,
     /// Send one or more files to a discovered peer.
     SendFiles,
+    /// Configure the active user-owned receive directory (Issue #15).
+    SetReceiveDirectory,
     /// Run full Wi-Fi recovery (kill radio, clean `awdl0` firewall rules, clear crash marker).
     RestoreWifi,
     /// Gracefully shut down `justdrop-service`.
@@ -83,10 +92,13 @@ impl RpcMethod {
             Self::EnableAirDrop => "EnableAirDrop",
             Self::DisableAirDrop => "DisableAirDrop",
             Self::ListPeers => "ListPeers",
+            Self::ListPendingTransfers => "ListPendingTransfers",
+            Self::WaitEvents => "WaitEvents",
             Self::AcceptTransfer => "AcceptTransfer",
             Self::DeclineTransfer => "DeclineTransfer",
             Self::CancelTransfer => "CancelTransfer",
             Self::SendFiles => "SendFiles",
+            Self::SetReceiveDirectory => "SetReceiveDirectory",
             Self::RestoreWifi => "RestoreWifi",
             Self::Shutdown => "Shutdown",
             Self::GetIdentityStatus => "GetIdentityStatus",
@@ -107,10 +119,13 @@ impl RpcMethod {
             "EnableAirDrop" => Ok(Self::EnableAirDrop),
             "DisableAirDrop" => Ok(Self::DisableAirDrop),
             "ListPeers" => Ok(Self::ListPeers),
+            "ListPendingTransfers" => Ok(Self::ListPendingTransfers),
+            "WaitEvents" => Ok(Self::WaitEvents),
             "AcceptTransfer" => Ok(Self::AcceptTransfer),
             "DeclineTransfer" => Ok(Self::DeclineTransfer),
             "CancelTransfer" => Ok(Self::CancelTransfer),
             "SendFiles" => Ok(Self::SendFiles),
+            "SetReceiveDirectory" => Ok(Self::SetReceiveDirectory),
             "RestoreWifi" => Ok(Self::RestoreWifi),
             "Shutdown" => Ok(Self::Shutdown),
             "GetIdentityStatus" => Ok(Self::GetIdentityStatus),
@@ -362,6 +377,103 @@ pub struct SendFilesParams {
     pub paths: Vec<PathBuf>,
 }
 
+/// Parameters for `WaitEvents` (Issue #5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitEventsParams {
+    /// Return events with sequence number strictly greater than `since_seq`.
+    #[serde(default)]
+    pub since_seq: u64,
+    /// Maximum long-poll wait in milliseconds (clamped to `0..=30_000`, default `5_000`).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Single sequenced event entry returned by `WaitEvents` (Issue #5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencedServiceEvent {
+    /// Monotonically increasing event sequence number.
+    pub seq: u64,
+    /// Underlying [`ServiceEvent`].
+    pub event: ServiceEvent,
+}
+
+/// Response payload for `WaitEvents` (Issue #5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitEventsResult {
+    /// Latest event sequence number currently recorded by the service.
+    pub latest_seq: u64,
+    /// Ordered events with `seq > since_seq`.
+    pub events: Vec<SequencedServiceEvent>,
+}
+
+/// Summary of an active pending incoming AirDrop offer returned by `ListPendingTransfers` (Issue #5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOfferSummary {
+    /// Transfer identifier for `AcceptTransfer` / `DeclineTransfer`.
+    pub transfer_id: u64,
+    /// Sender computer name.
+    pub sender_name: String,
+    /// Optional sender model name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_model: Option<String>,
+    /// Offered file display names.
+    pub file_names: Vec<String>,
+    /// Offered URLs (if URL share).
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Declared total byte size.
+    pub total_bytes: u64,
+}
+
+/// Parameters for `SetReceiveDirectory` (Issue #15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetReceiveDirectoryParams {
+    /// Target directory under the interactive user's profile where received files will be saved.
+    pub path: PathBuf,
+}
+
+/// Verified caller identity attached to a Control Plane RPC session (Issues #1, #15, #19).
+#[derive(Debug, Clone, Default)]
+pub struct CallerIdentity {
+    /// Windows user SID string (e.g. `S-1-5-21-...`), when extracted from the Named Pipe token.
+    pub sid: Option<String>,
+    /// Windows Terminal Services session ID (`GetNamedPipeClientSessionId`).
+    pub session_id: Option<u32>,
+    /// Optional user profile directory derived for the caller (for path confinement).
+    pub user_profile_dir: Option<PathBuf>,
+    /// `true` when the caller is LocalSystem, Administrators, or an in-process test harness.
+    pub is_privileged: bool,
+    /// Duplicated Windows impersonation token from the Named Pipe client for kernel-enforced
+    /// per-caller file/directory ACL verification (Issue #1, Issue #15).
+    #[cfg(windows)]
+    pub impersonation_token: Option<std::sync::Arc<windows_pipe::OwnedImpersonationToken>>,
+}
+
+impl CallerIdentity {
+    /// Verifies that the connected Named Pipe caller (not `LocalSystem`) has OS-enforced
+    /// read (or write, for receive directories) permission on `path` without following reparse
+    /// points (Issues #1, #15).
+    pub fn verify_path_access(&self, path: &std::path::Path, require_write: bool) -> Result<()> {
+        #[cfg(windows)]
+        {
+            if !self.is_privileged {
+                let Some(token) = self.impersonation_token.as_ref() else {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason: "caller impersonation token unavailable; refusing LocalSystem path access"
+                            .into(),
+                    });
+                };
+                token.verify_path_access(path, require_write)?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, require_write);
+        }
+        Ok(())
+    }
+}
+
 /// Encodes and writes a length-prefixed JSON frame onto any `AsyncWrite` stream.
 pub async fn write_rpc_frame<W, T>(writer: &mut W, msg: &T) -> Result<()>
 where
@@ -499,26 +611,35 @@ impl DuplexRpcTransport {
 #[cfg(windows)]
 pub mod windows_pipe {
     use super::{
-        CONTROL_PIPE_PATH, ControlRpcRequest, ControlRpcResponse, MAX_RPC_FRAME_BYTES, RpcMethod,
+        CONTROL_PIPE_PATH, CallerIdentity, ControlRpcRequest, ControlRpcResponse,
+        MAX_RPC_FRAME_BYTES, RpcMethod, read_rpc_frame, write_rpc_frame,
     };
     use crate::acl::{CONTROL_PIPE_SDDL, WindowsSecurityAttributes};
     use crate::error::{Result, ServiceError};
+    use std::ffi::c_void;
     use std::future::Future;
+    use std::os::windows::io::AsRawHandle;
     use std::sync::Arc;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use tokio::sync::{Notify, watch};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        DuplicateToken, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf,
+        SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, FlushFileBuffers,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
-        SECURITY_SQOS_PRESENT, WriteFile,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FlushFileBuffers, OPEN_EXISTING, ReadFile, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
+        WriteFile,
     };
-    use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-    };
-    use windows::core::PCWSTR;
+    use windows::Win32::System::Pipes::{GetNamedPipeClientSessionId, ImpersonateNamedPipeClient};
+    use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    use windows::core::{PCWSTR, PWSTR};
 
     /// Maximum concurrent local pipe instances served simultaneously.
     pub const DEFAULT_MAX_PIPE_INSTANCES: u32 = 16;
@@ -621,7 +742,208 @@ pub mod windows_pipe {
         }
     }
 
-    /// Windows Named Pipe control plane listener secured with SDDL + `PIPE_REJECT_REMOTE_CLIENTS`.
+    /// Owned duplicated Win32 impersonation token closed automatically on drop.
+    #[derive(Debug)]
+    pub struct OwnedImpersonationToken(HANDLE);
+
+    // SAFETY: Win32 token handles are kernel objects safe to share across threads for brief
+    // ImpersonateLoggedOnUser -> CreateFileW -> RevertToSelf checks.
+    unsafe impl Send for OwnedImpersonationToken {}
+    unsafe impl Sync for OwnedImpersonationToken {}
+
+    impl Drop for OwnedImpersonationToken {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    struct RevertGuard;
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RevertToSelf();
+            }
+        }
+    }
+
+    impl OwnedImpersonationToken {
+        /// Briefly impersonates the Named Pipe caller on the current thread to verify that the
+        /// caller's own Windows token (not `LocalSystem`) is permitted to open `path` (or its
+        /// nearest existing ancestor when creating a new directory) without following reparse points.
+        pub fn verify_path_access(
+            &self,
+            path: &std::path::Path,
+            require_write: bool,
+        ) -> Result<()> {
+            use std::os::windows::ffi::OsStrExt;
+            let probe_path = if path.exists() {
+                path.to_path_buf()
+            } else if require_write {
+                let mut cur = path.parent();
+                let mut found = None;
+                while let Some(p) = cur {
+                    if p.exists() {
+                        found = Some(p.to_path_buf());
+                        break;
+                    }
+                    cur = p.parent();
+                }
+                found.ok_or_else(|| ServiceError::InvalidParams {
+                    reason: format!(
+                        "receive directory '{}' has no existing parent directory",
+                        path.display()
+                    ),
+                })?
+            } else {
+                return Err(ServiceError::InvalidParams {
+                    reason: format!("file does not exist: {}", path.display()),
+                });
+            };
+
+            let is_dir = probe_path.is_dir();
+            let wide: Vec<u16> = probe_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // SAFETY: Impersonates the caller's duplicated token for the duration of `CreateFileW`,
+            // and `RevertGuard` guarantees `RevertToSelf` executes on every return path.
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!("failed to impersonate caller token for access check: {e}"),
+                })?;
+            }
+            let _revert = RevertGuard;
+
+            let desired_access = if require_write {
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0
+            } else {
+                FILE_GENERIC_READ.0
+            };
+            let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+            if is_dir {
+                flags |= FILE_FLAG_BACKUP_SEMANTICS;
+            }
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    desired_access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    flags,
+                    None,
+                )
+            };
+            match handle {
+                Ok(h) => {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "caller does not have permission to access '{}': {e}",
+                        probe_path.display()
+                    ),
+                }),
+            }
+        }
+    }
+
+    /// Extracts the connected client's session ID, user SID, and duplicated impersonation token
+    /// by impersonating the Named Pipe client briefly (`ImpersonateNamedPipeClient` + `OpenThreadToken` + `RevertToSelf`).
+    fn extract_pipe_caller_identity(raw_handle: HANDLE) -> CallerIdentity {
+        let mut session_id = 0u32;
+        let session_opt =
+            if unsafe { GetNamedPipeClientSessionId(raw_handle, &mut session_id) }.is_ok() {
+                Some(session_id)
+            } else {
+                None
+            };
+
+        let mut sid_opt = None;
+        let mut imp_token_opt = None;
+        if unsafe { ImpersonateNamedPipeClient(raw_handle) }.is_ok() {
+            let mut token = HANDLE::default();
+            let thread = unsafe { GetCurrentThread() };
+            if unsafe {
+                OpenThreadToken(
+                    thread,
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
+                    true,
+                    &mut token,
+                )
+            }
+            .is_ok()
+            {
+                let mut needed = 0u32;
+                let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+                if needed > 0 && needed <= 64 * 1024 {
+                    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+                    if unsafe {
+                        GetTokenInformation(
+                            token,
+                            TokenUser,
+                            Some(buf.as_mut_ptr().cast()),
+                            needed,
+                            &mut needed,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+                        let mut pwstr = PWSTR::null();
+                        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut pwstr) }.is_ok()
+                            && !pwstr.is_null()
+                        {
+                            sid_opt = unsafe { pwstr.to_string().ok() };
+                            unsafe {
+                                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+                            }
+                        }
+                    }
+                }
+                let mut dup = HANDLE::default();
+                if unsafe { DuplicateToken(token, SecurityImpersonation, &mut dup) }.is_ok()
+                    && !dup.is_invalid()
+                    && !dup.0.is_null()
+                {
+                    imp_token_opt = Some(Arc::new(OwnedImpersonationToken(dup)));
+                }
+                unsafe {
+                    let _ = CloseHandle(token);
+                }
+            }
+            unsafe {
+                let _ = RevertToSelf();
+            }
+        }
+
+        let is_privileged = matches!(sid_opt.as_deref(), Some("S-1-5-18" | "S-1-5-32-544"));
+        CallerIdentity {
+            sid: sid_opt,
+            session_id: session_opt,
+            user_profile_dir: None,
+            is_privileged,
+            impersonation_token: imp_token_opt,
+        }
+    }
+
+    /// Windows Named Pipe control plane listener using overlapped async Tokio I/O
+    /// (`ServerOptions` + SDDL + `reject_remote_clients` + `first_pipe_instance`).
+    ///
+    /// Solves Issues #8 & #9:
+    /// - Keeps a listening pipe instance alive continuously across the service lifetime;
+    /// - Spawns a concurrent Tokio task per accepted client (App + WaitEvents + CLI + ShellExt);
+    /// - Cancels cleanly on shutdown without hanging in blocking `ConnectNamedPipe`/`ReadFile`.
     pub struct WindowsNamedPipeServer {
         config: WindowsPipeConfig,
         security: Arc<WindowsSecurityAttributes>,
@@ -639,108 +961,106 @@ pub mod windows_pipe {
             })
         }
 
-        /// Creates one ACL-protected Named Pipe instance (`FILE_FLAG_FIRST_PIPE_INSTANCE` on the
-        /// initial call, `PIPE_REJECT_REMOTE_CLIENTS` on every instance).
-        pub fn create_instance(&mut self) -> Result<OwnedPipeHandle> {
-            let wide_name: Vec<u16> = self
-                .config
-                .pipe_path
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+        /// Creates one overlapped ACL-protected [`NamedPipeServer`] instance.
+        fn create_overlapped_instance(&mut self) -> Result<NamedPipeServer> {
+            let mut sa: SECURITY_ATTRIBUTES = self.security.as_security_attributes();
+            let first = !self.first_bound;
+            let mut opts = ServerOptions::new();
+            opts.first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .in_buffer_size(DEFAULT_PIPE_BUFFER_SIZE)
+                .out_buffer_size(DEFAULT_PIPE_BUFFER_SIZE)
+                .max_instances(self.config.max_instances.clamp(2, 254) as usize);
 
-            let mut open_mode = PIPE_ACCESS_DUPLEX;
-            if !self.first_bound {
-                open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-            }
-            let pipe_mode =
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-            let sa = self.security.as_security_attributes();
-
-            // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa` points to a valid
-            // security descriptor kept alive by `self.security` for the duration of the call.
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide_name.as_ptr()),
-                    open_mode,
-                    pipe_mode,
-                    self.config.max_instances,
-                    DEFAULT_PIPE_BUFFER_SIZE,
-                    DEFAULT_PIPE_BUFFER_SIZE,
-                    0,
-                    Some(&sa),
+            // SAFETY: `sa` points to a valid security descriptor owned by `self.security` for the
+            // duration of `create_with_security_attributes_raw`.
+            let server = unsafe {
+                opts.create_with_security_attributes_raw(
+                    &self.config.pipe_path,
+                    (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
                 )
-            };
-
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(ServiceError::io(
-                    format!("CreateNamedPipeW({})", self.config.pipe_path),
-                    std::io::Error::last_os_error(),
-                ));
             }
+            .map_err(|e| {
+                ServiceError::io(format!("CreateNamedPipeW({})", self.config.pipe_path), e)
+            })?;
 
             self.first_bound = true;
-            Ok(OwnedPipeHandle(handle))
+            Ok(server)
         }
 
-        /// Waits for a local client to connect and serves JSON-RPC v1 frames on that pipe instance.
-        pub async fn accept_and_serve_one<F, Fut>(&mut self, handler: Arc<F>) -> Result<()>
+        /// Accepts concurrent local clients using overlapped async I/O until `shutdown` fires.
+        pub async fn serve_until_shutdown<F, Fut>(
+            &mut self,
+            shutdown: Arc<Notify>,
+            handler: Arc<F>,
+        ) -> Result<()>
         where
-            F: Fn(ControlRpcRequest) -> Fut + Send + Sync + 'static,
+            F: Fn(ControlRpcRequest, CallerIdentity) -> Fut + Send + Sync + 'static,
             Fut: Future<Output = ControlRpcResponse> + Send,
         {
-            let pipe = self.create_instance()?;
-            let connected_pipe = tokio::task::spawn_blocking(move || -> Result<OwnedPipeHandle> {
-                // SAFETY: `pipe.raw()` is a valid server Named Pipe handle.
-                let res = unsafe { ConnectNamedPipe(pipe.raw(), None) };
-                if let Err(err) = res
-                    && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
-                {
-                    return Err(ServiceError::Ipc {
-                        reason: format!("ConnectNamedPipe failed: {err}"),
-                    });
-                }
-                Ok(pipe)
-            })
-            .await
-            .map_err(|e| ServiceError::Ipc {
-                reason: format!("ConnectNamedPipe worker panicked: {e}"),
-            })??;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let mut next_server = self.create_overlapped_instance()?;
 
-            let pipe = Arc::new(connected_pipe);
             loop {
-                let reader = Arc::clone(&pipe);
-                let maybe_req = tokio::task::spawn_blocking(move || {
-                    reader.read_frame_sync::<ControlRpcRequest>()
-                })
-                .await
-                .map_err(|e| ServiceError::Ipc {
-                    reason: format!("pipe read task panicked: {e}"),
-                })??;
+                tokio::select! {
+                    _ = shutdown.notified() => {
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                    connect_res = next_server.connect() => {
+                        if let Err(err) = connect_res {
+                            tracing::warn!("Control Pipe connect() failed: {err}");
+                            next_server = self.create_overlapped_instance()?;
+                            continue;
+                        }
+                        let connected = next_server;
+                        // Create the replacement listening instance IMMEDIATELY so there is never
+                        // a squatting gap or ERROR_PIPE_BUSY window (Issue #8).
+                        next_server = self.create_overlapped_instance()?;
 
-                let Some(req) = maybe_req else {
-                    break;
-                };
+                        let raw_handle = HANDLE(connected.as_raw_handle());
+                        let caller = extract_pipe_caller_identity(raw_handle);
+                        let client_handler = Arc::clone(&handler);
+                        let mut client_cancel = cancel_rx.clone();
 
-                let resp = handler(req).await;
-                let writer = Arc::clone(&pipe);
-                tokio::task::spawn_blocking(move || writer.write_frame_sync(&resp))
-                    .await
-                    .map_err(|e| ServiceError::Ipc {
-                        reason: format!("pipe write task panicked: {e}"),
-                    })??;
-            }
-
-            // SAFETY: Disconnects client cleanly before handle drops.
-            unsafe {
-                let _ = DisconnectNamedPipe(pipe.raw());
+                        tokio::spawn(async move {
+                            let mut stream = connected;
+                            loop {
+                                tokio::select! {
+                                    _ = client_cancel.changed() => {
+                                        if *client_cancel.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    read_res = read_rpc_frame::<_, ControlRpcRequest>(&mut stream) => {
+                                        match read_res {
+                                            Ok(Some(req)) => {
+                                                let resp = client_handler(req, caller.clone()).await;
+                                                if let Err(err) = write_rpc_frame(&mut stream, &resp).await {
+                                                    tracing::debug!("Control Pipe write failed: {err}");
+                                                    break;
+                                                }
+                                            }
+                                            Ok(None) => break,
+                                            Err(err) => {
+                                                tracing::debug!("Control Pipe read failed: {err}");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = stream.disconnect();
+                        });
+                    }
+                }
             }
             Ok(())
         }
     }
 
     /// Windows Named Pipe client connecting to `\\.\pipe\JustDrop.Control.v1` with
-    /// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+    /// `SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION` (Issue #1).
     pub struct WindowsNamedPipeClient {
         handle: OwnedPipeHandle,
         next_id: u64,
@@ -750,7 +1070,7 @@ pub mod windows_pipe {
         /// Opens a client connection to the given Named Pipe path.
         pub fn connect(pipe_path: &str) -> Result<Self> {
             let wide_name: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
-            let flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+            let flags = SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION;
 
             // SAFETY: `wide_name` is a NUL-terminated UTF-16 path.
             let handle = unsafe {

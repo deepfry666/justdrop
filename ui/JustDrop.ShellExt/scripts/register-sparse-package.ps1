@@ -73,12 +73,16 @@ if ($Existing) {
 
 if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
     $ResolvedMsix = (Resolve-Path -LiteralPath $MsixPath).Path
-    Write-Host "[JustDrop.ShellExt] Registering signed sparse MSIX '$ResolvedMsix' with ExternalLocation '$ResolvedExternal'..."
-    Add-AppxPackage -Path $ResolvedMsix -ExternalLocation $ResolvedExternal
+    Write-Host "[JustDrop.ShellExt] Registering sparse MSIX '$ResolvedMsix' with ExternalLocation '$ResolvedExternal'..."
+    Add-AppxPackage -Path $ResolvedMsix -ExternalLocation $ResolvedExternal -ErrorAction Stop
 } else {
     $ResolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
+    $devMode = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+    if ($devMode -ne 1) {
+        throw "Unsigned loose-manifest registration requires Windows Developer Mode (Settings -> System -> For developers), or a signed JustDrop.ShellExt.msix package (-MsixPath). See docs/TROUBLESHOOTING.md."
+    }
     Write-Host "[JustDrop.ShellExt] Registering developer sparse manifest '$ResolvedManifest' with ExternalLocation '$ResolvedExternal'..."
-    Add-AppxPackage -Register $ResolvedManifest -ExternalLocation $ResolvedExternal
+    Add-AppxPackage -Register $ResolvedManifest -ExternalLocation $ResolvedExternal -ErrorAction Stop
 }
 
 $Installed = Get-AppxPackage -Name $PackageName -ErrorAction Stop

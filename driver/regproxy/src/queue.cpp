@@ -355,6 +355,12 @@ HandleWriteReg(
         return RegProxyValidationToNtStatus(vs);
     }
 
+    /* Issue #7: Enforce per-chip DMA register write deny-list so user mode
+     * cannot aim hardware DMA at arbitrary physical memory. */
+    if (regproxy::is_usermode_write_denied(ctx->ChipFamily, req.offset, req.width)) {
+        return STATUS_ACCESS_DENIED;
+    }
+
     UINT8* addr = static_cast<UINT8*>(bar.MappedAddress) + req.offset;
     switch (req.width) {
     case 1u:

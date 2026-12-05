@@ -23,6 +23,11 @@ use tokio::sync::{mpsc, watch};
 pub const DEFAULT_WINTUN_ADAPTER_NAME: &str = "awdl0";
 /// Default Windows Wintun tunnel type identifier.
 pub const DEFAULT_WINTUN_TUNNEL_TYPE: &str = "JustDrop AWDL";
+/// Fixed deterministic adapter GUID for `awdl0` so Windows preserves a stable interface identity (Issues #2/#4).
+pub const AWDL_ADAPTER_GUID: u128 = 0x9f2b_7c41_8e13_4d6a_a52c_3b8e_9d0f_1a75;
+/// Pinned official WireGuard Wintun 0.14.1 amd64 `wintun.dll` SHA-256 hex digest.
+pub const WINTUN_0_14_1_AMD64_SHA256: &str =
+    "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
 /// Default Wintun ring buffer capacity (4 MiB).
 pub const DEFAULT_WINTUN_RING_CAPACITY: u32 = 4 * 1024 * 1024;
 /// Required IPv6 prefix length for AWDL link-local scoping (`fe80::/64`).
@@ -288,15 +293,19 @@ impl WintunNetif {
             }
         })?;
 
-        // 4. Create (or open existing) Wintun adapter `awdl0`.
-        let adapter =
-            wintun::Adapter::create(&wintun_dll, &config.adapter_name, &config.tunnel_type, None)
-                .map_err(|e| CoreError::WintunError {
-                reason: format!(
-                    "unable to create Wintun adapter '{}': {e}",
-                    config.adapter_name
-                ),
-            })?;
+        // 4. Create (or open existing) Wintun adapter `awdl0` with fixed deterministic GUID.
+        let adapter = wintun::Adapter::create(
+            &wintun_dll,
+            &config.adapter_name,
+            &config.tunnel_type,
+            Some(AWDL_ADAPTER_GUID),
+        )
+        .map_err(|e| CoreError::WintunError {
+            reason: format!(
+                "unable to create Wintun adapter '{}': {e}",
+                config.adapter_name
+            ),
+        })?;
 
         // 5. Configure strictly fe80::/64 link-local IPv6 address (zero default gateway).
         // SAFETY: `NET_LUID_LH` is a transparent 64-bit union whose `Value` field holds the full LUID.

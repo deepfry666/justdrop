@@ -27,6 +27,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     private const int MaxRecentTransfers = 5;
 
     private readonly ControlPipeClient _rpc;
+    private readonly ControlPipeClient _eventRpc;
     private readonly LocalizationService _localization;
     private readonly ThemeService _theme;
     private readonly string _settingsPath;
@@ -34,7 +35,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     private readonly SynchronizationContext? _uiContext;
 
     private Task? _syncLoopTask;
+    private Task? _eventLoopTask;
     private PeriodicTimer? _countdownTimer;
+    private string? _lastSyncedReceiveDir;
     private bool _disposed;
 
     [ObservableProperty]
@@ -107,6 +110,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         ThemeService theme)
     {
         _rpc = rpc;
+        _eventRpc = new ControlPipeClient(localization);
         _localization = localization;
         _theme = theme;
         _uiContext = SynchronizationContext.Current;
@@ -148,6 +152,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         if (_syncLoopTask is not null) return;
         _syncLoopTask = Task.Run(() => SyncAndReconnectLoopAsync(_cts.Token));
+        _eventLoopTask = Task.Run(() => EventPollLoopAsync(_cts.Token));
         _countdownTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         _ = Task.Run(() => CountdownLoopAsync(_cts.Token));
     }
@@ -407,9 +412,20 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (result.Success && result.Value is not null)
         {
             var outcome = result.Value.Outcome;
+            var assignedId = result.Value.TransferId;
             DispatchToUi(() =>
             {
-                if (outcome.Kind == SendOutcomeKind.Delivered)
+                if (assignedId.HasValue)
+                {
+                    outbound.TransferId = assignedId.Value;
+                }
+                if (outcome.Kind == SendOutcomeKind.Queued)
+                {
+                    // Async outbound transfer queued by service; WaitEvents will drive
+                    // TransferProgress / TransferCompleted / TransferFailed updates (Issues #5, #8).
+                    outbound.Stage = TransferCardStage.InProgress;
+                }
+                else if (outcome.Kind == SendOutcomeKind.Delivered)
                 {
                     outbound.Stage = TransferCardStage.Completed;
                     outbound.BytesTransferred = outbound.TotalBytes;
@@ -532,7 +548,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
                         if (Settings.AutoOpenFolderOnComplete)
                         {
-                            OpenDownloadsFolder();
+                            OpenDownloadsFolder(completed.CommittedPaths.FirstOrDefault());
                         }
                     }
                     break;
@@ -584,6 +600,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             ApplyAutoStartRegistry(_settings.AutoStart);
             _localization.ApplyPreference(_settings.Language);
             _theme.ApplySettings(_settings.Theme, _settings.AccentColor);
+            _ = SyncReceiveDirectoryToServiceAsync(_settings.SaveDirectory, _cts.Token);
         }
         catch
         {
@@ -688,6 +705,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 {
                     backoffMs = 1000;
                     ApplyServiceStatus(statusRes.Value);
+                    await SyncReceiveDirectoryToServiceAsync(_settings.SaveDirectory, ct).ConfigureAwait(false);
 
                     if (statusRes.Value.State is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie)
                     {
@@ -719,6 +737,92 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             {
                 await Task.Delay(backoffMs, ct).ConfigureAwait(false);
                 backoffMs = Math.Min(backoffMs * 2, 8000);
+            }
+        }
+    }
+
+    private async Task SyncReceiveDirectoryToServiceAsync(string? saveDir, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(saveDir)) return;
+        if (string.Equals(_lastSyncedReceiveDir, saveDir, StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            Directory.CreateDirectory(saveDir);
+            var res = await _rpc.SetReceiveDirectoryAsync(saveDir, ct).ConfigureAwait(false);
+            if (res.Success)
+            {
+                _lastSyncedReceiveDir = saveDir;
+            }
+        }
+        catch
+        {
+            // Service may be offline; retry on next reconnect cycle.
+        }
+    }
+
+    private async Task EventPollLoopAsync(CancellationToken ct)
+    {
+        ulong lastSeq = 0;
+        var syncedInitialPending = false;
+        var backoffMs = 500;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (!syncedInitialPending)
+                {
+                    var pendingRes = await _eventRpc.ListPendingTransfersAsync(ct).ConfigureAwait(false);
+                    if (pendingRes.Success && pendingRes.Value is not null)
+                    {
+                        syncedInitialPending = true;
+                        foreach (var offer in pendingRes.Value)
+                        {
+                            ApplyServiceEvent(new TransferIncomingEvent
+                            {
+                                TransferId = offer.TransferId,
+                                SenderName = offer.SenderName,
+                                SenderModel = offer.SenderModel ?? "Apple Device",
+                                Files = offer.FileNames,
+                            });
+                        }
+                    }
+                }
+
+                var evRes = await _eventRpc.WaitEventsAsync(lastSeq, 10_000, ct).ConfigureAwait(false);
+                if (evRes.Success && evRes.Value is not null)
+                {
+                    backoffMs = 500;
+                    if (evRes.Value.LatestSeq > lastSeq)
+                    {
+                        lastSeq = evRes.Value.LatestSeq;
+                    }
+                    foreach (var item in evRes.Value.Events)
+                    {
+                        if (item.Seq > lastSeq) lastSeq = item.Seq;
+                        if (item.Event is not null)
+                        {
+                            ApplyServiceEvent(item.Event);
+                        }
+                    }
+                }
+                else
+                {
+                    syncedInitialPending = false;
+                    _lastSyncedReceiveDir = null;
+                    await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                    backoffMs = Math.Min(backoffMs * 2, 5000);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                syncedInitialPending = false;
+                await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                backoffMs = Math.Min(backoffMs * 2, 5000);
             }
         }
     }
@@ -880,6 +984,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         _disposed = true;
         _cts.Cancel();
         _countdownTimer?.Dispose();
+        _eventRpc.Dispose();
         _cts.Dispose();
     }
 }

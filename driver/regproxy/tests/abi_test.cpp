@@ -356,6 +356,20 @@ void test_dma_kill_switch_and_lifecycle() {
     const size_t tinyCount = regproxy::build_dma_kill_switch_ops(
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x100u, ops, regproxy::MAX_KILL_SWITCH_OPS);
     EXPECT_EQ(tinyCount, 0u);
+
+    /* Issue #7: DMA register write deny-list protects ring base & HCI_EN */
+    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, regproxy::rtw8852ce_regs::R_AX_PCIE_INIT_CFG1, 4u));
+    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, 0x1100u, 4u));
+    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, 0x13FCu, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, 0x0080u, 4u));
+    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8922ae, regproxy::rtw8922ae_regs::R_BE_PCIE_INIT_CFG1, 4u));
+    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::Unknown, 0x0080u, 4u));
 }
 
 } /* namespace */

@@ -4,11 +4,13 @@
 
 use crate::acl::{CONTROL_PIPE_SDDL, validate_control_pipe_sddl};
 use crate::error::{Result, ServiceError};
-use crate::firewall::{FirewallManager, FirewallRuleSpec};
+use crate::firewall::{FirewallManager, FirewallRuleSpec, is_in_fe80_slash_64};
 use crate::ipc::{
-    CONTROL_PIPE_PATH, ControlRpcRequest, ControlRpcResponse, EnableAirDropParams,
-    ExportRedactedDiagnosticsParams, PeerInfo, RpcMethod, RunDiagnosticsParams, SendFilesParams,
-    ServiceEvent, SetVisibilityParams, TransferIdParams, serve_rpc_stream,
+    CONTROL_PIPE_PATH, CallerIdentity, ControlRpcRequest, ControlRpcResponse, EnableAirDropParams,
+    ExportRedactedDiagnosticsParams, PeerInfo, PendingOfferSummary, RpcMethod,
+    RunDiagnosticsParams, SendFilesParams, SequencedServiceEvent, ServiceEvent,
+    SetReceiveDirectoryParams, SetVisibilityParams, TransferIdParams, WaitEventsParams,
+    WaitEventsResult, serve_rpc_stream,
 };
 use crate::state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -16,8 +18,9 @@ use crate::state_machine::{
     VisibilityConfig, VisibilityController,
 };
 use crate::watchdog::{
-    CrashMarker, CrashMarkerStore, RadioProcessController, RadioTakeoverKind, RestoreReport,
-    RestoreTrigger, WifiRestorer,
+    CrashMarker, CrashMarkerStore, OsOemWifiDriverRestorer, RadioProcessController,
+    RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
+    discover_installed_oem_wifi_script,
 };
 use justdrop_core::{
     AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MotwWriter, ReceiveLimits,
@@ -31,14 +34,22 @@ use justdrop_identity::{
     SecretStore, VerifiedSessionInput, VisibilityMode as IdentityVisibilityMode, unix_now,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
+
+/// Maximum number of sequenced [`ServiceEvent`] items retained in the in-memory ring buffer
+/// for `WaitEvents` long-polling clients (Issue #5).
+const MAX_EVENT_HISTORY: usize = 256;
+
+/// Monotonic outbound transfer identifier generator for async `SendFiles` (Issue #8).
+static NEXT_OUTBOUND_TRANSFER_ID: AtomicU64 = AtomicU64::new(100_000);
 
 /// Configuration for [`ServiceRuntime`].
 #[derive(Debug, Clone)]
@@ -68,12 +79,24 @@ pub struct ServiceConfig {
     pub bind_airdrop_engine: bool,
     /// IPv6 socket address for the AirDrop HTTPS listener (defaults to `[::1]:0` for portability).
     pub airdrop_bind_addr: SocketAddrV6,
+    /// Rolling service log file path under `%ProgramData%\JustDrop\logs` (Issue #18).
+    pub log_file_path: Option<PathBuf>,
+    /// Explicit path to SHA-256-verified `wintun.dll` (defaults to sibling of `current_exe()`).
+    pub wintun_dll_path: Option<PathBuf>,
+    /// When `true` on Windows, `EnableAirDrop` opens Wintun `awdl0`, connects RAL rings,
+    /// spawns `AwdlNodeHandle`, binds AirDrop on `awdl0:8771`, and runs mDNS register/browse (Issues #2/#3/#4).
+    pub enable_real_radio_dataplane: bool,
+    /// Allows `[::1]` loopback target in `SendFiles` (for hardware-free CI tests only; `false` in production, Issue #1).
+    pub allow_loopback_send_target: bool,
 }
 
 impl ServiceConfig {
     /// Creates a [`ServiceConfig`] with secure production defaults rooted under `data_dir`.
     pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let dir = data_dir.into();
+        let wintun_dll_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("wintun.dll")));
         Self {
             device_name: "JustDrop PC".to_string(),
             receive_dir: dir.join("downloads"),
@@ -87,6 +110,10 @@ impl ServiceConfig {
             locale: Locale::EnUs,
             bind_airdrop_engine: true,
             airdrop_bind_addr: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            log_file_path: Some(dir.join("logs").join("justdrop-service.log")),
+            wintun_dll_path,
+            enable_real_radio_dataplane: false,
+            allow_loopback_send_target: false,
         }
     }
 }
@@ -124,6 +151,12 @@ pub struct ServiceStatus {
     /// Startup crash recovery report, if dirty state was cleaned on service start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_recovery: Option<RestoreReport>,
+    /// Active receive directory where incoming transfers are committed (Issue #15).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receive_dir: Option<PathBuf>,
+    /// Service rolling log file path for diagnostics & troubleshooting (Issue #18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_file_path: Option<PathBuf>,
 }
 
 /// Response payload returned by `RunDiagnostics`.
@@ -171,8 +204,18 @@ pub struct VisibilityStatusResult {
 pub struct SendFilesResult {
     /// Target peer address used.
     pub target: String,
-    /// Outcome reported by `justdrop-core`.
+    /// Outcome reported by `justdrop-core` (`Queued` when dispatched asynchronously).
     pub outcome: SendOutcome,
+    /// Async outbound transfer identifier for tracking `TransferProgress`/`TransferCompleted` events (Issue #8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<u64>,
+}
+
+/// Response payload returned by `SetReceiveDirectory` (Issue #15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetReceiveDirectoryResult {
+    /// Validated receive directory now active in `justdrop-service`.
+    pub receive_dir: PathBuf,
 }
 
 /// Response payload returned by transfer decision RPCs (`AcceptTransfer` / `DeclineTransfer` / `CancelTransfer`).
@@ -222,13 +265,19 @@ struct RuntimeInner {
     state_machine: RadioStateMachine,
     visibility: VisibilityController,
     identity: IdentityManager<SharedSecretStore>,
+    receive_dir: PathBuf,
     airdrop_engine: Option<AirDropEngine>,
     airdrop_event_task: Option<JoinHandle<()>>,
+    mdns_browse_task: Option<JoinHandle<()>>,
+    mdns_registration: Option<justdrop_core::upstream::owly_airdrop::driver::mdns::Registration>,
+    awdl_node: Option<justdrop_core::AwdlNodeHandle>,
     pending_offers: HashMap<u64, IncomingOffer>,
     peers: Vec<PeerInfo>,
     last_diagnostic_report: Option<DiagnosticReport>,
     startup_recovery: Option<RestoreReport>,
     shutdown_requested: bool,
+    event_history: VecDeque<SequencedServiceEvent>,
+    next_event_seq: u64,
 }
 
 /// Main service runtime orchestrating diagnostics, radio state machine, visibility fallback,
@@ -241,6 +290,7 @@ pub struct ServiceRuntime {
     motw: Arc<dyn MotwWriter>,
     inner: Mutex<RuntimeInner>,
     event_tx: broadcast::Sender<ServiceEvent>,
+    event_notify: Arc<Notify>,
     visibility_wake: Arc<Notify>,
     shutdown_notify: Arc<Notify>,
 }
@@ -295,8 +345,28 @@ impl ServiceRuntime {
         validate_control_pipe_sddl(&config.sddl)?;
 
         let marker_store = CrashMarkerStore::new(&config.crash_marker_path);
-        let restorer = WifiRestorer::new(marker_store, Arc::clone(&firewall), process_controller);
+        // Issue #11: Always attach OsOemWifiDriverRestorer (auto-discovering installed
+        // driver\regproxy\scripts\restore-oem-wifi.ps1) when running in production Windows mode.
+        let mut restorer =
+            WifiRestorer::new(marker_store, Arc::clone(&firewall), process_controller);
+        if config.enable_real_radio_dataplane || discover_installed_oem_wifi_script().is_some() {
+            restorer = restorer.with_oem_restorer(Arc::new(OsOemWifiDriverRestorer::new(
+                discover_installed_oem_wifi_script(),
+            )));
+        }
         let (event_tx, _) = broadcast::channel(128);
+        let event_notify = Arc::new(Notify::new());
+        let mut event_history = VecDeque::with_capacity(MAX_EVENT_HISTORY);
+        let mut next_event_seq = 1u64;
+        let mut push_init_event = |ev: ServiceEvent| {
+            let _ = event_tx.send(ev.clone());
+            let seq = next_event_seq;
+            next_event_seq += 1;
+            if event_history.len() >= MAX_EVENT_HISTORY {
+                event_history.pop_front();
+            }
+            event_history.push_back(SequencedServiceEvent { seq, event: ev });
+        };
 
         let mut state_machine = RadioStateMachine::new();
         let mut startup_recovery = None;
@@ -307,7 +377,7 @@ impl ServiceRuntime {
                 RadioLifecycleState::Restoring,
                 "stale crash marker detected on startup; recovering Wi-Fi",
             )?;
-            let _ = event_tx.send(ServiceEvent::StateChanged {
+            push_init_event(ServiceEvent::StateChanged {
                 from: t1.from,
                 to: t1.to,
                 reason: t1.reason,
@@ -320,12 +390,12 @@ impl ServiceRuntime {
                 RadioLifecycleState::Idle,
                 "startup crash recovery completed; Wi-Fi restored",
             )?;
-            let _ = event_tx.send(ServiceEvent::StateChanged {
+            push_init_event(ServiceEvent::StateChanged {
                 from: t2.from,
                 to: t2.to,
                 reason: t2.reason,
             });
-            let _ = event_tx.send(ServiceEvent::WifiRestored {
+            push_init_event(ServiceEvent::WifiRestored {
                 report: report.clone(),
             });
             startup_recovery = Some(report);
@@ -341,6 +411,7 @@ impl ServiceRuntime {
             tracing::warn!("failed to load persisted Apple ID identity session at startup: {err}");
         }
 
+        let initial_receive_dir = config.receive_dir.clone();
         Ok(Arc::new(Self {
             config,
             probe,
@@ -351,18 +422,47 @@ impl ServiceRuntime {
                 state_machine,
                 visibility,
                 identity,
+                receive_dir: initial_receive_dir,
                 airdrop_engine: None,
                 airdrop_event_task: None,
+                mdns_browse_task: None,
+                mdns_registration: None,
+                awdl_node: None,
                 pending_offers: HashMap::new(),
                 peers: Vec::new(),
                 last_diagnostic_report: None,
                 startup_recovery,
                 shutdown_requested: false,
+                event_history,
+                next_event_seq,
             }),
             event_tx,
+            event_notify,
             visibility_wake: Arc::new(Notify::new()),
             shutdown_notify: Arc::new(Notify::new()),
         }))
+    }
+
+    fn record_event_locked(&self, guard: &mut RuntimeInner, event: ServiceEvent) {
+        let _ = self.event_tx.send(event.clone());
+        let seq = guard.next_event_seq;
+        guard.next_event_seq = guard.next_event_seq.saturating_add(1);
+        if guard.event_history.len() >= MAX_EVENT_HISTORY {
+            guard.event_history.pop_front();
+        }
+        guard
+            .event_history
+            .push_back(SequencedServiceEvent { seq, event });
+        self.event_notify.notify_waiters();
+    }
+
+    fn emit_event(&self, event: ServiceEvent) {
+        if let Ok(mut guard) = self.inner.lock() {
+            self.record_event_locked(&mut guard, event);
+        } else {
+            let _ = self.event_tx.send(event);
+            self.event_notify.notify_waiters();
+        }
     }
 
     /// Subscribes to real-time [`ServiceEvent`] broadcasts.
@@ -398,11 +498,14 @@ impl ServiceRuntime {
                         if let Some(engine) = guard.airdrop_engine.as_ref() {
                             engine.set_visibility(guard.visibility.to_core_visibility());
                         }
-                        let _ = runtime.event_tx.send(ServiceEvent::VisibilityChanged {
-                            mode: transition.mode,
-                            expires_at_unix_ms: transition.expires_at_unix_ms,
-                            reason: transition.reason,
-                        });
+                        runtime.record_event_locked(
+                            &mut guard,
+                            ServiceEvent::VisibilityChanged {
+                                mode: transition.mode,
+                                expires_at_unix_ms: transition.expires_at_unix_ms,
+                                reason: transition.reason,
+                            },
+                        );
                     }
                     (guard.visibility.next_deadline(), guard.shutdown_requested)
                 };
@@ -459,6 +562,8 @@ impl ServiceRuntime {
             pending_transfer_count: guard.pending_offers.len(),
             crash_marker_present: self.restorer.marker_store().exists(),
             startup_recovery: guard.startup_recovery.clone(),
+            receive_dir: Some(guard.receive_dir.clone()),
+            log_file_path: self.config.log_file_path.clone(),
         })
     }
 
@@ -471,9 +576,7 @@ impl ServiceRuntime {
             guard.peers.push(peer);
         }
         let snapshot = guard.peers.clone();
-        let _ = self
-            .event_tx
-            .send(ServiceEvent::PeersUpdated { peers: snapshot });
+        self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
         Ok(())
     }
 
@@ -527,12 +630,20 @@ impl ServiceRuntime {
             guard.shutdown_requested = true;
             let running = guard.state_machine.state().is_running()
                 || guard.airdrop_engine.is_some()
+                || guard.awdl_node.is_some()
                 || self.restorer.marker_store().exists();
             if let Some(engine) = guard.airdrop_engine.take() {
                 engine.shutdown();
             }
             if let Some(task) = guard.airdrop_event_task.take() {
                 task.abort();
+            }
+            if let Some(task) = guard.mdns_browse_task.take() {
+                task.abort();
+            }
+            guard.mdns_registration = None;
+            if let Some(node) = guard.awdl_node.take() {
+                node.stop();
             }
             guard.pending_offers.clear();
             running
@@ -545,18 +656,51 @@ impl ServiceRuntime {
             None
         };
 
-        let _ = self.event_tx.send(ServiceEvent::ShutdownRequested);
+        self.emit_event(ServiceEvent::ShutdownRequested);
         self.shutdown_notify.notify_waiters();
         Ok(report)
     }
 
-    /// Dispatches a single [`ControlRpcRequest`] through the version & strict allowlist gate.
+    /// Dispatches a single [`ControlRpcRequest`] through the version & strict allowlist gate
+    /// with default (in-process/privileged) caller identity.
     pub async fn handle_rpc(self: &Arc<Self>, request: ControlRpcRequest) -> ControlRpcResponse {
+        self.handle_rpc_with_caller(
+            request,
+            CallerIdentity {
+                is_privileged: true,
+                ..CallerIdentity::default()
+            },
+        )
+        .await
+    }
+
+    /// Dispatches a single [`ControlRpcRequest`] with verified Named Pipe [`CallerIdentity`]
+    /// enforcing per-user SID scoping and anti-LPE checks (Issues #1, #5, #15, #19).
+    pub async fn handle_rpc_with_caller(
+        self: &Arc<Self>,
+        request: ControlRpcRequest,
+        caller: CallerIdentity,
+    ) -> ControlRpcResponse {
         let id = request.id;
         let method = match request.validate() {
             Ok(m) => m,
             Err(err) => return ControlRpcResponse::err(id, &err),
         };
+
+        // Issue #1: State-changing RPCs over Windows Named Pipes require a verified caller
+        // session/SID when not running in privileged/in-process test mode.
+        #[cfg(windows)]
+        if !caller.is_privileged && is_state_changing_method(method) && caller.sid.is_none() {
+            return ControlRpcResponse::err(
+                id,
+                &ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "RPC '{}' rejected: unable to verify caller SID (client must connect with Impersonation level)",
+                        method.as_str()
+                    ),
+                },
+            );
+        }
 
         let result = match method {
             RpcMethod::GetStatus => self.status().map(|s| ControlRpcResponse::ok(id, &s)),
@@ -579,6 +723,13 @@ impl ServiceRuntime {
             RpcMethod::ListPeers => self
                 .rpc_list_peers()
                 .map(|r| ControlRpcResponse::ok(id, &r)),
+            RpcMethod::ListPendingTransfers => self
+                .rpc_list_pending_transfers()
+                .map(|r| ControlRpcResponse::ok(id, &r)),
+            RpcMethod::WaitEvents => self
+                .rpc_wait_events(request.params)
+                .await
+                .map(|r| ControlRpcResponse::ok(id, &r)),
             RpcMethod::AcceptTransfer => self
                 .rpc_transfer_decision(request.params, TransferDecision::Accept)
                 .map(|r| ControlRpcResponse::ok(id, &r)),
@@ -589,8 +740,11 @@ impl ServiceRuntime {
                 .rpc_transfer_decision(request.params, TransferDecision::Cancel)
                 .map(|r| ControlRpcResponse::ok(id, &r)),
             RpcMethod::SendFiles => self
-                .rpc_send_files(request.params)
+                .rpc_send_files(request.params, &caller)
                 .await
+                .map(|r| ControlRpcResponse::ok(id, &r)),
+            RpcMethod::SetReceiveDirectory => self
+                .rpc_set_receive_directory(request.params, &caller)
                 .map(|r| ControlRpcResponse::ok(id, &r)),
             RpcMethod::RestoreWifi => self
                 .restore_wifi_internal(RestoreTrigger::ManualRequest)
@@ -602,10 +756,10 @@ impl ServiceRuntime {
                 )
             }),
             RpcMethod::GetIdentityStatus => self
-                .identity_status()
+                .identity_status_for_caller(&caller)
                 .map(|s| ControlRpcResponse::ok(id, &s)),
             RpcMethod::SignOutIdentity => self
-                .sign_out_identity()
+                .sign_out_identity_for_caller(&caller)
                 .map(|r| ControlRpcResponse::ok(id, &r)),
         };
 
@@ -613,6 +767,109 @@ impl ServiceRuntime {
             Ok(resp) => resp,
             Err(err) => ControlRpcResponse::err(id, &err),
         }
+    }
+
+    fn identity_status_for_caller(&self, caller: &CallerIdentity) -> Result<IdentityStatus> {
+        let mut guard = self.lock_inner()?;
+        if let Some(sid) = caller.sid.as_deref() {
+            return Ok(guard.identity.switch_user_sid(sid)?);
+        }
+        Ok(guard.identity.status(unix_now()))
+    }
+
+    fn sign_out_identity_for_caller(
+        &self,
+        caller: &CallerIdentity,
+    ) -> Result<SignOutIdentityResult> {
+        let mut guard = self.lock_inner()?;
+        if let Some(sid) = caller.sid.as_deref() {
+            let _ = guard.identity.switch_user_sid(sid);
+        }
+        guard.identity.sign_out()?;
+        Ok(SignOutIdentityResult {
+            signed_out: true,
+            status: guard.identity.status(unix_now()),
+        })
+    }
+
+    fn rpc_list_pending_transfers(&self) -> Result<Vec<PendingOfferSummary>> {
+        let guard = self.lock_inner()?;
+        let mut items: Vec<PendingOfferSummary> = guard
+            .pending_offers
+            .values()
+            .map(|o| PendingOfferSummary {
+                transfer_id: o.id,
+                sender_name: o.sender_computer_name.clone(),
+                sender_model: Some(o.sender_model_name.clone()),
+                file_names: o.files.iter().map(|f| f.name.clone()).collect(),
+                urls: o.urls.clone(),
+                total_bytes: o.files.iter().filter_map(|f| f.size).sum(),
+            })
+            .collect();
+        items.sort_by_key(|i| i.transfer_id);
+        Ok(items)
+    }
+
+    async fn rpc_wait_events(&self, params: serde_json::Value) -> Result<WaitEventsResult> {
+        let parsed: WaitEventsParams = if params.is_null() {
+            WaitEventsParams::default()
+        } else {
+            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
+                reason: format!("invalid WaitEvents params: {e}"),
+            })?
+        };
+        let timeout = Duration::from_millis(parsed.timeout_ms.unwrap_or(5_000).min(30_000));
+
+        let collect = |since: u64| -> Result<WaitEventsResult> {
+            let guard = self.lock_inner()?;
+            let latest_seq = guard.next_event_seq.saturating_sub(1);
+            let events = guard
+                .event_history
+                .iter()
+                .filter(|e| e.seq > since)
+                .cloned()
+                .collect();
+            Ok(WaitEventsResult { latest_seq, events })
+        };
+
+        let initial = collect(parsed.since_seq)?;
+        if !initial.events.is_empty() || timeout.is_zero() {
+            return Ok(initial);
+        }
+
+        let notified = self.event_notify.notified();
+        tokio::select! {
+            _ = notified => {}
+            _ = self.shutdown_notify.notified() => {}
+            _ = tokio::time::sleep(timeout) => {}
+        }
+        collect(parsed.since_seq)
+    }
+
+    fn rpc_set_receive_directory(
+        &self,
+        params: serde_json::Value,
+        caller: &CallerIdentity,
+    ) -> Result<SetReceiveDirectoryResult> {
+        let parsed: SetReceiveDirectoryParams =
+            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
+                reason: format!("invalid SetReceiveDirectory params: {e}"),
+            })?;
+        validate_user_owned_path(&parsed.path, caller, true)?;
+        if !parsed.path.exists() {
+            std::fs::create_dir_all(&parsed.path)
+                .map_err(|e| ServiceError::io("create receive directory", e))?;
+        }
+        verify_no_reparse_or_symlink(&parsed.path, &parsed.path)?;
+
+        let mut guard = self.lock_inner()?;
+        if let Some(engine) = guard.airdrop_engine.as_ref() {
+            engine.set_receive_dir(parsed.path.clone())?;
+        }
+        guard.receive_dir = parsed.path.clone();
+        Ok(SetReceiveDirectoryResult {
+            receive_dir: parsed.path,
+        })
     }
 
     /// Serves Control Plane v1 RPC calls over any portable async stream (`DuplexStream`, etc.).
@@ -722,7 +979,7 @@ impl ServiceRuntime {
             (tr, guard.visibility.everyone_timeout().as_secs())
         };
 
-        let _ = self.event_tx.send(ServiceEvent::VisibilityChanged {
+        self.emit_event(ServiceEvent::VisibilityChanged {
             mode: transition.mode,
             expires_at_unix_ms: transition.expires_at_unix_ms,
             reason: transition.reason,
@@ -754,11 +1011,14 @@ impl ServiceRuntime {
             let tr = guard
                 .state_machine
                 .transition(RadioLifecycleState::Probing, "EnableAirDrop requested")?;
-            let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                from: tr.from,
-                to: tr.to,
-                reason: tr.reason,
-            });
+            self.record_event_locked(
+                &mut guard,
+                ServiceEvent::StateChanged {
+                    from: tr.from,
+                    to: tr.to,
+                    reason: tr.reason,
+                },
+            );
         }
 
         // 2. Run mandatory hardware preflight via justdrop-diag.
@@ -778,11 +1038,14 @@ impl ServiceRuntime {
                     RadioLifecycleState::Idle,
                     format!("diagnostics probe failed: {err}"),
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
                 return Err(err);
             }
         };
@@ -793,11 +1056,14 @@ impl ServiceRuntime {
             match guard.state_machine.apply_preflight(&report, policy) {
                 Ok(d) => d,
                 Err(err) => {
-                    let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                        from: RadioLifecycleState::Probing,
-                        to: RadioLifecycleState::Unsupported,
-                        reason: err.to_string(),
-                    });
+                    self.record_event_locked(
+                        &mut guard,
+                        ServiceEvent::StateChanged {
+                            from: RadioLifecycleState::Probing,
+                            to: RadioLifecycleState::Unsupported,
+                            reason: err.to_string(),
+                        },
+                    );
                     return Err(err);
                 }
             }
@@ -831,7 +1097,57 @@ impl ServiceRuntime {
             return Err(err);
         }
 
-        // 4. Install strict awdl0 / fe80::/64 firewall rules.
+        // 4. In production Windows real-radio mode, bring up Wintun `awdl0` FIRST so
+        //    `New-NetFirewallRule -InterfaceAlias 'awdl0'` succeeds (Issues #2/#3/#4).
+        #[cfg(windows)]
+        let mut live_wintun_netif: Option<justdrop_core::WintunNetif> = None;
+        #[cfg(windows)]
+        let mut live_scope_id: Option<u32> = None;
+        #[cfg(windows)]
+        let mut live_mac =
+            justdrop_core::upstream::owly_awdl::MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x01]);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut effective_bind_addr = self.config.airdrop_bind_addr;
+
+        #[cfg(windows)]
+        if self.config.enable_real_radio_dataplane {
+            let dll_path = self
+                .config
+                .wintun_dll_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("wintun.dll"));
+            let mut mac_bytes = [0x02, 0x4A, 0x44, 0x00, 0x00, 0x01];
+            let hash_byte = radio_info
+                .hardware_id
+                .bytes()
+                .fold(0u8, |acc, b| acc.wrapping_add(b));
+            mac_bytes[5] = hash_byte.max(1);
+            live_mac = justdrop_core::upstream::owly_awdl::MacAddr(mac_bytes);
+            let wintun_cfg = justdrop_core::WintunConfig::new(
+                dll_path,
+                justdrop_core::WINTUN_0_14_1_AMD64_SHA256,
+                live_mac,
+            );
+            match justdrop_core::WintunNetif::open(wintun_cfg) {
+                Ok(netif) => {
+                    let scope = netif.interface_index();
+                    let ll = netif.local_ipv6();
+                    effective_bind_addr =
+                        SocketAddrV6::new(ll, justdrop_core::DEFAULT_AIRDROP_PORT, 0, scope);
+                    live_scope_id = Some(scope);
+                    live_wintun_netif = Some(netif);
+                }
+                Err(err) => {
+                    let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
+                    self.rollback_probe_to_idle(&format!(
+                        "failed to open Wintun awdl0 adapter: {err}"
+                    ));
+                    return Err(err.into());
+                }
+            }
+        }
+
+        // 5. Install strict awdl0 / fe80::/64 firewall rules (now after `awdl0` exists!).
         let rules = FirewallRuleSpec::justdrop_default_rules();
         if let Err(err) = self.firewall.ensure_rules(&rules) {
             let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
@@ -839,7 +1155,7 @@ impl ServiceRuntime {
             return Err(err);
         }
 
-        // 5. Spawn child radio process (enclosed in Windows Job Object on Windows).
+        // 6. Spawn child radio process (enclosed in Windows Job Object on Windows).
         let pid = match self
             .restorer
             .process_controller()
@@ -857,16 +1173,19 @@ impl ServiceRuntime {
             let _ = self.restorer.marker_store().write(&marker);
         }
 
-        // 6. Optionally start justdrop-core AirDropEngine.
+        // 7. Start justdrop-core AirDropEngine (+ mDNS register/browse & AWDL bridge on live awdl0).
         let started_engine = if self.config.bind_airdrop_engine {
-            let core_vis = {
+            let (core_vis, active_receive_dir) = {
                 let guard = self.lock_inner()?;
-                guard.visibility.to_core_visibility()
+                (
+                    guard.visibility.to_core_visibility(),
+                    guard.receive_dir.clone(),
+                )
             };
             let mut engine_cfg = AirDropConfig::new(
                 self.config.device_name.clone(),
-                self.config.receive_dir.clone(),
-                self.config.airdrop_bind_addr,
+                active_receive_dir,
+                effective_bind_addr,
             );
             engine_cfg.visibility = core_vis;
             match AirDropEngine::start(engine_cfg, Arc::clone(&self.motw)).await {
@@ -881,7 +1200,75 @@ impl ServiceRuntime {
             None
         };
 
-        // 7. Commit transition Probing -> RunningUsb / RunningPcie.
+        #[cfg(windows)]
+        let mut live_mdns_reg = None;
+        #[cfg(windows)]
+        let mut live_mdns_browse_task: Option<JoinHandle<()>> = None;
+        #[cfg(windows)]
+        let mut live_awdl_node: Option<justdrop_core::AwdlNodeHandle> = None;
+        #[cfg(windows)]
+        if self.config.enable_real_radio_dataplane {
+            if let Some(netif) = live_wintun_netif.take() {
+                let radio_id = match takeover_kind {
+                    RadioTakeoverKind::Usb => crate::watchdog::DEFAULT_USB_RADIO_ID,
+                    RadioTakeoverKind::Pcie => crate::watchdog::DEFAULT_PCIE_RADIO_ID,
+                };
+                let device_name = self.config.device_name.clone();
+                let awdl_mac = live_mac;
+                let awdl_res = tokio::task::spawn_blocking(move || {
+                    connect_ral_and_spawn_awdl(radio_id, &device_name, awdl_mac, netif)
+                })
+                .await
+                .map_err(|e| ServiceError::Watchdog {
+                    reason: format!("RAL handshake task panicked: {e}"),
+                })
+                .and_then(|r| r);
+                match awdl_res {
+                    Ok(handle) => live_awdl_node = Some(handle),
+                    Err(err) => {
+                        if let Some((engine, _)) = started_engine {
+                            engine.shutdown();
+                        }
+                        let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
+                        self.rollback_probe_to_idle(&format!(
+                            "failed to connect RAL radio backend or start AWDL node: {err}"
+                        ));
+                        return Err(err);
+                    }
+                }
+            }
+            if let (Some(scope_id), Some((engine, _))) = (live_scope_id, started_engine.as_ref()) {
+                match engine.register_mdns(scope_id, None).await {
+                    Ok(reg) => live_mdns_reg = Some(reg),
+                    Err(err) => {
+                        tracing::warn!("mDNS registration on awdl0 scope {scope_id} failed: {err}");
+                    }
+                }
+                match engine.browse_mdns(scope_id).await {
+                    Ok(mut browse) => {
+                        let rt_browse = Arc::clone(self);
+                        live_mdns_browse_task = Some(tokio::spawn(async move {
+                            while let Some(ev) = browse.events.recv().await {
+                                if let justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Found(svc) = ev {
+                                    let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
+                                    let _ = rt_browse.upsert_peer(PeerInfo {
+                                        peer_id: svc.instance.clone(),
+                                        computer_name: svc.host.clone(),
+                                        model_name: None,
+                                        address: addr.to_string(),
+                                    });
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) => {
+                        tracing::warn!("mDNS browse on awdl0 scope {scope_id} failed: {err}");
+                    }
+                }
+            }
+        }
+
+        // 8. Commit transition Probing -> RunningUsb / RunningPcie.
         {
             let mut guard = self.lock_inner()?;
             if let Some((engine, mut engine_rx)) = started_engine {
@@ -893,17 +1280,26 @@ impl ServiceRuntime {
                     }
                 }));
             }
+            #[cfg(windows)]
+            {
+                guard.mdns_registration = live_mdns_reg;
+                guard.mdns_browse_task = live_mdns_browse_task;
+                guard.awdl_node = live_awdl_node;
+            }
             let reason = format!(
                 "radio active: {} ({})",
                 radio_info.chipset, radio_info.hardware_id
             );
             guard.state_machine.set_active_radio(radio_info);
             let tr = guard.state_machine.transition(target_state, reason)?;
-            let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                from: tr.from,
-                to: tr.to,
-                reason: tr.reason,
-            });
+            self.record_event_locked(
+                &mut guard,
+                ServiceEvent::StateChanged {
+                    from: tr.from,
+                    to: tr.to,
+                    reason: tr.reason,
+                },
+            );
         }
 
         self.status()
@@ -923,11 +1319,14 @@ impl ServiceRuntime {
                     RadioLifecycleState::Idle,
                     "user acknowledged unsupported hardware state",
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
                 drop(guard);
                 self.status()
             }
@@ -945,6 +1344,13 @@ impl ServiceRuntime {
                     if let Some(task) = guard.airdrop_event_task.take() {
                         task.abort();
                     }
+                    if let Some(task) = guard.mdns_browse_task.take() {
+                        task.abort();
+                    }
+                    guard.mdns_registration = None;
+                    if let Some(node) = guard.awdl_node.take() {
+                        node.stop();
+                    }
                     guard.pending_offers.clear();
                 }
                 let _ = self.restorer.restore_wifi(RestoreTrigger::Shutdown)?;
@@ -953,11 +1359,14 @@ impl ServiceRuntime {
                     RadioLifecycleState::Idle,
                     "AirDrop USB backend stopped cleanly",
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
                 drop(guard);
                 self.status()
             }
@@ -1009,7 +1418,11 @@ impl ServiceRuntime {
         })
     }
 
-    async fn rpc_send_files(&self, params: serde_json::Value) -> Result<SendFilesResult> {
+    async fn rpc_send_files(
+        self: &Arc<Self>,
+        params: serde_json::Value,
+        caller: &CallerIdentity,
+    ) -> Result<SendFilesResult> {
         let parsed: SendFilesParams =
             serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
                 reason: format!("invalid SendFiles params: {e}"),
@@ -1019,41 +1432,63 @@ impl ServiceRuntime {
                 reason: "SendFiles requires at least one file path".into(),
             });
         }
+        // Issue #1: Enforce non-symlink, non-system-directory path confinement on every file
+        // BEFORE LocalSystem ever opens it for upload.
         for path in &parsed.paths {
+            validate_user_owned_path(path, caller, false)?;
             if !path.exists() {
                 return Err(ServiceError::InvalidParams {
                     reason: format!("file does not exist: {}", path.display()),
                 });
             }
+            if path.is_dir() {
+                verify_no_reparse_or_symlink(path, path)?;
+            } else if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                verify_no_reparse_or_symlink(parent, path)?;
+            }
         }
 
-        let target_addr: SocketAddrV6 = {
+        let (target_addr, is_known_peer) = {
             let guard = self.lock_inner()?;
             if !guard.state_machine.state().is_running() {
                 return Err(ServiceError::NotRunning {
                     state: guard.state_machine.state().to_string(),
                 });
             }
-            let addr_str = guard
+            let matched = guard
                 .peers
                 .iter()
-                .find(|p| p.peer_id == parsed.target)
-                .map(|p| p.address.as_str())
-                .unwrap_or(parsed.target.as_str());
-            addr_str
-                .parse::<SocketAddrV6>()
-                .map_err(|_| ServiceError::InvalidParams {
-                    reason: format!(
-                        "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
-                        parsed.target
-                    ),
-                })?
+                .find(|p| p.peer_id == parsed.target || p.address == parsed.target)
+                .map(|p| p.address.as_str());
+            let addr_str = matched.unwrap_or(parsed.target.as_str());
+            let parsed_addr =
+                addr_str
+                    .parse::<SocketAddrV6>()
+                    .map_err(|_| ServiceError::InvalidParams {
+                        reason: format!(
+                            "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
+                            parsed.target
+                        ),
+                    })?;
+            (parsed_addr, matched.is_some())
         };
 
-        // Ensure AirDropEngine is running; we cannot hold the std::sync::Mutex across `.await`.
-        // Extract a cloned Arc? `AirDropEngine` is owned by RuntimeInner; for M1 we validate
-        // availability and construct a lightweight sender via `justdrop_core` if needed, or
-        // report `NotRunning` when `bind_airdrop_engine` is disabled.
+        // Issue #1: Restrict outbound target strictly to known peers or `fe80::/64` with non-zero
+        // scope_id (never global routable IPv6 addresses like `2001:db8::1`!).
+        let ip = *target_addr.ip();
+        let allowed_link_local = is_in_fe80_slash_64(ip) && target_addr.scope_id() != 0;
+        let allowed_loopback = self.config.allow_loopback_send_target && ip.is_loopback();
+        if !is_known_peer && !allowed_link_local && !allowed_loopback {
+            return Err(ServiceError::InvalidParams {
+                reason: format!(
+                    "SendFiles target '{}' rejected: must be a discovered peer or fe80::/64 link-local address with scope ID",
+                    target_addr
+                ),
+            });
+        }
+
         let engine_running = {
             let guard = self.lock_inner()?;
             guard.airdrop_engine.is_some()
@@ -1064,50 +1499,95 @@ impl ServiceRuntime {
             });
         }
 
-        // Use a dedicated ephemeral sender engine bound to localhost or justdrop-core's sender.
-        // Because `AirDropEngine::send_files` needs `&self` across `.await`, we spin up an
-        // outbound-only `AirDropEngine`? No, even cleaner: use `owly_airdrop` sender via
-        // `justdrop_core::upstream::owly_airdrop::driver::sender::Sender` directly!
-        justdrop_core::ensure_crypto_provider();
-        let mut sender_cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
-            &self.config.device_name,
-            "000000000001",
-        );
-        sender_cfg.model_name = "Windows".to_string();
-        let sender = justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(sender_cfg)
-            .map_err(|e| {
-                ServiceError::Core(justdrop_core::CoreError::TlsError {
-                    reason: format!("failed to initialize AirDrop sender: {e}"),
-                })
-            })?;
+        // Issue #8: Dispatch outbound AirDrop upload asynchronously so the Control Pipe never
+        // blocks status polling or CancelTransfer; stream progress & completion via `ServiceEvent` (#5).
+        let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let runtime = Arc::clone(self);
+        let device_name = self.config.device_name.clone();
+        let paths = parsed.paths;
+        let target_str = target_addr.to_string();
 
-        let payload =
-            justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(parsed.paths);
-        let receiver_flags = justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
-        let outcome = sender
-            .send(target_addr, &payload, receiver_flags, None)
-            .await
-            .map_err(|e| {
-                ServiceError::Core(justdrop_core::CoreError::AirDropProtocol {
-                    reason: format!("AirDrop send failed: {e}"),
-                })
-            })?;
+        tokio::spawn(async move {
+            justdrop_core::ensure_crypto_provider();
+            let mut sender_cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
+                &device_name,
+                "000000000001",
+            );
+            sender_cfg.model_name = "Windows".to_string();
+            let sender = match justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(
+                sender_cfg,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    runtime.emit_event(ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: format!("failed to initialize AirDrop sender: {e}"),
+                    });
+                    return;
+                }
+            };
 
-        let mapped = match outcome {
-            justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered => {
-                SendOutcome::Delivered
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let prog_rt = Arc::clone(&runtime);
+            let prog_task = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if let justdrop_core::upstream::owly_airdrop::driver::sender::Event::Progress(
+                        p,
+                    ) = ev
+                    {
+                        prog_rt.emit_event(ServiceEvent::TransferProgress {
+                            transfer_id,
+                            bytes_transferred: p.sent,
+                            total_bytes: p.total,
+                        });
+                    }
+                }
+            });
+
+            let payload = justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(
+                paths.clone(),
+            );
+            let receiver_flags = justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
+            let res = sender
+                .send(target_addr, &payload, receiver_flags, Some(tx))
+                .await;
+            let _ = prog_task.await;
+
+            match res {
+                Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered) => {
+                    runtime.emit_event(ServiceEvent::TransferCompleted {
+                        transfer_id,
+                        committed_paths: paths.iter().map(|p| p.display().to_string()).collect(),
+                        total_bytes: 0,
+                    });
+                }
+                Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined) => {
+                    runtime.emit_event(ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: "receiver declined the AirDrop offer".to_string(),
+                    });
+                }
+                Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Failed(
+                    reason,
+                )) => {
+                    runtime.emit_event(ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason,
+                    });
+                }
+                Err(err) => {
+                    runtime.emit_event(ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: format!("AirDrop send failed: {err}"),
+                    });
+                }
             }
-            justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined => {
-                SendOutcome::Declined
-            }
-            justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Failed(reason) => {
-                SendOutcome::Failed(reason)
-            }
-        };
+        });
 
         Ok(SendFilesResult {
-            target: target_addr.to_string(),
-            outcome: mapped,
+            target: target_str,
+            outcome: SendOutcome::Queued,
+            transfer_id: Some(transfer_id),
         })
     }
 
@@ -1120,6 +1600,13 @@ impl ServiceRuntime {
             if let Some(task) = guard.airdrop_event_task.take() {
                 task.abort();
             }
+            if let Some(task) = guard.mdns_browse_task.take() {
+                task.abort();
+            }
+            guard.mdns_registration = None;
+            if let Some(node) = guard.awdl_node.take() {
+                node.stop();
+            }
             guard.pending_offers.clear();
 
             if guard.state_machine.state() == RadioLifecycleState::Unsupported {
@@ -1127,33 +1614,42 @@ impl ServiceRuntime {
                     RadioLifecycleState::Idle,
                     "resetting Unsupported before RestoreWifi",
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
             }
             if guard.state_machine.state() == RadioLifecycleState::Probing {
                 let tr = guard.state_machine.transition(
                     RadioLifecycleState::Idle,
                     "cancelling Probing before RestoreWifi",
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
             }
             if guard.state_machine.state() != RadioLifecycleState::Restoring {
                 let tr = guard.state_machine.transition(
                     RadioLifecycleState::Restoring,
                     format!("RestoreWifi triggered ({trigger:?})"),
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
             }
         }
 
@@ -1166,17 +1662,23 @@ impl ServiceRuntime {
                     RadioLifecycleState::Idle,
                     "Wi-Fi restored and verified ready",
                 )?;
-                let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                });
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: tr.from,
+                        to: tr.to,
+                        reason: tr.reason,
+                    },
+                );
             }
+            self.record_event_locked(
+                &mut guard,
+                ServiceEvent::WifiRestored {
+                    report: report.clone(),
+                },
+            );
         }
 
-        let _ = self.event_tx.send(ServiceEvent::WifiRestored {
-            report: report.clone(),
-        });
         Ok(report)
     }
 
@@ -1187,11 +1689,14 @@ impl ServiceRuntime {
                 .state_machine
                 .transition(RadioLifecycleState::Idle, reason)
         {
-            let _ = self.event_tx.send(ServiceEvent::StateChanged {
-                from: tr.from,
-                to: tr.to,
-                reason: tr.reason,
-            });
+            self.record_event_locked(
+                &mut guard,
+                ServiceEvent::StateChanged {
+                    from: tr.from,
+                    to: tr.to,
+                    reason: tr.reason,
+                },
+            );
         }
     }
 
@@ -1229,7 +1734,7 @@ impl ServiceRuntime {
                 if let AccessDecision::Reject(reason) = decision {
                     let transfer_id = offer.id;
                     offer.decline();
-                    let _ = self.event_tx.send(ServiceEvent::TransferFailed {
+                    self.emit_event(ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: format!("rejected by identity policy: {reason:?}"),
                     });
@@ -1244,20 +1749,30 @@ impl ServiceRuntime {
                 };
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.pending_offers.insert(offer.id, *offer);
+                    self.record_event_locked(&mut guard, ev);
+                } else {
+                    self.emit_event(ev);
                 }
-                let _ = self.event_tx.send(ev);
             }
             EngineEvent::Withdrawn { id } => {
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.pending_offers.remove(&id);
+                    self.record_event_locked(
+                        &mut guard,
+                        ServiceEvent::TransferFailed {
+                            transfer_id: id,
+                            reason: "sender withdrew or offer timed out".to_string(),
+                        },
+                    );
+                } else {
+                    self.emit_event(ServiceEvent::TransferFailed {
+                        transfer_id: id,
+                        reason: "sender withdrew or offer timed out".to_string(),
+                    });
                 }
-                let _ = self.event_tx.send(ServiceEvent::TransferFailed {
-                    transfer_id: id,
-                    reason: "sender withdrew or offer timed out".to_string(),
-                });
             }
             EngineEvent::TransferReceived(done) => {
-                let _ = self.event_tx.send(ServiceEvent::TransferCompleted {
+                self.emit_event(ServiceEvent::TransferCompleted {
                     transfer_id: done.id,
                     committed_paths: done
                         .committed_paths
@@ -1268,19 +1783,19 @@ impl ServiceRuntime {
                 });
             }
             EngineEvent::TransferRejected { id, reason } => {
-                let _ = self.event_tx.send(ServiceEvent::TransferFailed {
+                self.emit_event(ServiceEvent::TransferFailed {
                     transfer_id: id,
                     reason,
                 });
             }
             EngineEvent::TransferFailed { id, error } => {
-                let _ = self.event_tx.send(ServiceEvent::TransferFailed {
+                self.emit_event(ServiceEvent::TransferFailed {
                     transfer_id: id,
                     reason: error.to_string(),
                 });
             }
             EngineEvent::UrlsReceived { id, urls } => {
-                let _ = self.event_tx.send(ServiceEvent::TransferCompleted {
+                self.emit_event(ServiceEvent::TransferCompleted {
                     transfer_id: id,
                     committed_paths: urls,
                     total_bytes: 0,
@@ -1294,11 +1809,14 @@ impl ServiceRuntime {
             if let Some(engine) = guard.airdrop_engine.as_ref() {
                 engine.set_visibility(guard.visibility.to_core_visibility());
             }
-            let _ = self.event_tx.send(ServiceEvent::VisibilityChanged {
-                mode: transition.mode,
-                expires_at_unix_ms: transition.expires_at_unix_ms,
-                reason: transition.reason,
-            });
+            self.record_event_locked(
+                guard,
+                ServiceEvent::VisibilityChanged {
+                    mode: transition.mode,
+                    expires_at_unix_ms: transition.expires_at_unix_ms,
+                    reason: transition.reason,
+                },
+            );
         }
     }
 
@@ -1452,4 +1970,271 @@ pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Resu
     }
 
     Ok(canonical_target)
+}
+
+/// Returns `true` for Control Plane RPCs that mutate service state, read/write user paths,
+/// or affect radio/identity state (used for Issue #1 caller-SID verification).
+#[cfg(windows)]
+fn is_state_changing_method(method: RpcMethod) -> bool {
+    !matches!(
+        method,
+        RpcMethod::GetStatus
+            | RpcMethod::RunDiagnostics
+            | RpcMethod::ListPeers
+            | RpcMethod::ListPendingTransfers
+            | RpcMethod::WaitEvents
+            | RpcMethod::GetIdentityStatus
+    )
+}
+
+/// Validates a caller-supplied file path (`SendFiles`) or receive directory (`SetReceiveDirectory`)
+/// against anti-LPE rules before `LocalSystem` ever touches the path (Issues #1 & #15).
+///
+/// Rejects:
+/// - Empty paths, relative paths, `..` traversal, UNC/device prefixes (`\\?\`, `\\.\`, `\\server\`),
+///   and Windows Alternate Data Streams (`:` outside drive letter);
+/// - Sensitive OS/system directories (`\Windows`, `\ProgramData`, `\Program Files*`, `\System Volume Information`, etc.);
+/// - On Windows, enforces kernel-level ACL check via `caller.verify_path_access(path, require_write)`
+///   under the caller's own impersonated token (`FILE_FLAG_OPEN_REPARSE_POINT`).
+pub fn validate_user_owned_path(
+    path: &Path,
+    caller: &CallerIdentity,
+    require_write: bool,
+) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(ServiceError::InvalidParams {
+            reason: "path must not be empty".into(),
+        });
+    }
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err(ServiceError::InvalidParams {
+            reason: format!(
+                "UNC or Windows device path '{}' is not permitted",
+                path.display()
+            ),
+        });
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ServiceError::InvalidParams {
+            reason: format!(
+                "path '{}' must not contain '..' traversal segments",
+                path.display()
+            ),
+        });
+    }
+    for comp in path.components() {
+        if let Component::Normal(part) = comp {
+            let s = part.to_string_lossy();
+            if s.contains(':') {
+                return Err(ServiceError::InvalidParams {
+                    reason: format!(
+                        "path '{}' contains disallowed Alternate Data Stream separator ':'",
+                        path.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    // Block sensitive OS/system directories regardless of drive letter or slash style.
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
+        &norm[2..]
+    } else {
+        norm.as_str()
+    };
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "/windows",
+        "/programdata",
+        "/program files",
+        "/program files (x86)",
+        "/system volume information",
+        "/$recycle.bin",
+        "/recovery",
+        "/boot",
+        "/efi",
+        "/perflogs",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/root",
+    ];
+    for prefix in BLOCKED_PREFIXES {
+        if trimmed == *prefix
+            || trimmed
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(ServiceError::InvalidParams {
+                reason: format!(
+                    "path '{}' targets a restricted system directory and is rejected",
+                    path.display()
+                ),
+            });
+        }
+    }
+
+    // Kernel-enforced impersonated access check on Windows (no-op on non-Windows/privileged tests).
+    caller.verify_path_access(path, require_write)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+struct NamedPipeRalClient {
+    stream: Mutex<justdrop_radio_proto::FramedControlStream<std::fs::File>>,
+    next_id: AtomicU64,
+    events: Mutex<VecDeque<justdrop_radio_proto::ControlEvent>>,
+}
+
+#[cfg(windows)]
+impl NamedPipeRalClient {
+    fn connect_with_retry(radio_id: &str, timeout: Duration) -> Result<Self> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
+        use windows::core::PCWSTR;
+
+        let pipe_path =
+            justdrop_radio_proto::control_pipe_path(radio_id).map_err(|e| ServiceError::Ipc {
+                reason: format!("invalid RAL radio_id '{radio_id}': {e}"),
+            })?;
+        let wide: Vec<u16> = OsStr::new(&pipe_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0),
+                    None,
+                )
+            };
+            match handle {
+                Ok(h) if h != INVALID_HANDLE_VALUE && !h.0.is_null() => {
+                    let file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
+                    return Ok(Self {
+                        stream: Mutex::new(justdrop_radio_proto::FramedControlStream::new(file)),
+                        next_id: AtomicU64::new(1),
+                        events: Mutex::new(VecDeque::new()),
+                    });
+                }
+                Ok(_) | Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    return Err(ServiceError::Ipc {
+                        reason: format!("failed to connect to RAL pipe '{pipe_path}': {e}"),
+                    });
+                }
+                Ok(_) => {
+                    return Err(ServiceError::Ipc {
+                        reason: format!("RAL pipe '{pipe_path}' returned invalid handle"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl justdrop_radio_proto::ControlClient for NamedPipeRalClient {
+    fn call(
+        &self,
+        request: justdrop_radio_proto::ControlRequest,
+    ) -> justdrop_radio_proto::Result<justdrop_radio_proto::ControlResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut stream = self
+            .stream
+            .lock()
+            .map_err(|_| justdrop_radio_proto::RadioError::Disconnected)?;
+        stream.send_packet(&justdrop_radio_proto::ControlPacket::request(id, request))?;
+        loop {
+            let pkt = stream.recv_packet()?;
+            match pkt.message {
+                justdrop_radio_proto::ControlWireMessage::Response {
+                    id: resp_id,
+                    response,
+                } if resp_id == id => return Ok(response),
+                justdrop_radio_proto::ControlWireMessage::Event(ev) => {
+                    if let Ok(mut q) = self.events.lock() {
+                        q.push_back(ev);
+                    }
+                }
+                other => {
+                    return Err(justdrop_radio_proto::RadioError::InvalidHeader(format!(
+                        "unexpected RAL message on client pipe: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn try_recv_event(
+        &self,
+    ) -> justdrop_radio_proto::Result<Option<justdrop_radio_proto::ControlEvent>> {
+        let mut q = self
+            .events
+            .lock()
+            .map_err(|_| justdrop_radio_proto::RadioError::Disconnected)?;
+        Ok(q.pop_front())
+    }
+}
+
+/// Connects to the spawned child radio daemon's RAL pipe + named 4+4 MiB SPSC shared-memory
+/// rings, starts the radio, and spawns `owly-awdl` over `RadioAir` + `WintunNetif` (Issues #3 & #4).
+#[cfg(windows)]
+fn connect_ral_and_spawn_awdl(
+    radio_id: &str,
+    device_name: &str,
+    mac: justdrop_core::upstream::owly_awdl::MacAddr,
+    netif: justdrop_core::WintunNetif,
+) -> Result<justdrop_core::AwdlNodeHandle> {
+    use justdrop_radio_proto::{
+        DuplexRingEndpoint, IpcRadioClient, RadioBackend, ShmRegion, shm_rx_name, shm_tx_name,
+    };
+
+    let ctrl_client = NamedPipeRalClient::connect_with_retry(radio_id, Duration::from_secs(5))?;
+    let tx_name = shm_tx_name(radio_id).map_err(|e| ServiceError::Ipc {
+        reason: format!("invalid TX SHM name: {e}"),
+    })?;
+    let rx_name = shm_rx_name(radio_id).map_err(|e| ServiceError::Ipc {
+        reason: format!("invalid RX SHM name: {e}"),
+    })?;
+    let tx_shm = ShmRegion::open_named(&tx_name).map_err(|e| ServiceError::Ipc {
+        reason: format!("failed to open RAL TX SHM '{tx_name}': {e}"),
+    })?;
+    let rx_shm = ShmRegion::open_named(&rx_name).map_err(|e| ServiceError::Ipc {
+        reason: format!("failed to open RAL RX SHM '{rx_name}': {e}"),
+    })?;
+    // Host writes TX -> daemon consumes TX; daemon writes RX -> host consumes RX.
+    let (host_tx, _daemon_rx) = tx_shm.split();
+    let (_daemon_tx, host_rx) = rx_shm.split();
+    let host_rings = DuplexRingEndpoint {
+        tx: host_tx,
+        rx: host_rx,
+    };
+
+    let radio_client = Arc::new(
+        IpcRadioClient::connect(ctrl_client, host_rings).map_err(|e| ServiceError::Ipc {
+            reason: format!("RAL capability handshake failed: {e}"),
+        })?,
+    );
+    radio_client.start().map_err(|e| ServiceError::Ipc {
+        reason: format!("RAL StartRadio failed: {e}"),
+    })?;
+
+    let awdl_cfg = justdrop_core::AwdlNodeConfig::fixed(mac, device_name, 149);
+    justdrop_core::AwdlNodeHandle::spawn(awdl_cfg, radio_client, netif).map_err(Into::into)
 }

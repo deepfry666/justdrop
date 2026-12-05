@@ -12,13 +12,24 @@ use crate::error::{Result, ServiceError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Safe Win32 Named Pipe access mask for Interactive User (`IU`):
+/// `FILE_GENERIC_READ (0x00120089) | FILE_WRITE_DATA (0x0002) | FILE_WRITE_EA (0x0010) | FILE_WRITE_ATTRIBUTES (0x0100)`.
+///
+/// Crucially **excludes** `FILE_APPEND_DATA` (`0x0004` = `FILE_CREATE_PIPE_INSTANCE`),
+/// preventing any unprivileged interactive user from creating rogue server instances
+/// of `\\.\pipe\JustDrop.Control.v1` and spoofing `justdrop-service` (Issue #8).
+pub const IU_SAFE_PIPE_RIGHTS_MASK: u32 = 0x0012_019B;
+
+/// `FILE_CREATE_PIPE_INSTANCE` (same bit as `FILE_APPEND_DATA`) — MUST NEVER be granted to `IU`.
+const FILE_CREATE_PIPE_INSTANCE_BIT: u32 = 0x0004;
+
 /// Default strict SDDL applied to `\\.\pipe\JustDrop.Control.v1`.
 ///
 /// - `D:P` — Protected DACL (no inherited ACEs)
 /// - `(A;;GA;;;SY)` — Allow `GENERIC_ALL` to Local SYSTEM
 /// - `(A;;GA;;;BA)` — Allow `GENERIC_ALL` to Built-in Administrators
-/// - `(A;;GRGW;;;IU)` — Allow `GENERIC_READ | GENERIC_WRITE` to Interactive User only
-pub const CONTROL_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// - `(A;;0x0012019B;;;IU)` — Allow read/write data to Interactive User WITHOUT `FILE_CREATE_PIPE_INSTANCE`
+pub const CONTROL_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)";
 
 /// Explicitly forbidden SIDs / trustee abbreviations that must NEVER appear in an Allow ACE
 /// on the JustDrop Control Pipe.
@@ -247,13 +258,33 @@ fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<
         )));
     }
 
-    // Disallow raw hex masks for Interactive User so overly permissive masks cannot sneak past.
+    // Issue #8: Interactive User (IU) MUST NOT be granted `GW` / `FW` / `GA` or any mask
+    // setting `FILE_CREATE_PIPE_INSTANCE` (`0x0004`), which allows spoofing the Named Pipe server.
     if trustee == AllowedTrustee::InteractiveUser {
-        if r.starts_with("0X") {
-            return Err(sddl_violation(
-                "Interactive User (IU) must use explicit symbolic rights (GR/GW), not raw hex masks",
-            ));
+        if let Some(hex) = r.strip_prefix("0X") {
+            let mask = u32::from_str_radix(hex, 16).map_err(|_| {
+                sddl_violation(format!(
+                    "malformed hex rights mask '{r}' for Interactive User (IU)"
+                ))
+            })?;
+            if mask == 0 {
+                return Err(sddl_violation(
+                    "Interactive User (IU) rights mask must be non-zero",
+                ));
+            }
+            if (mask & FILE_CREATE_PIPE_INSTANCE_BIT) != 0 {
+                return Err(sddl_violation(format!(
+                    "Interactive User (IU) rights mask '{r}' includes FILE_CREATE_PIPE_INSTANCE (0x4)"
+                )));
+            }
+            if (mask & !IU_SAFE_PIPE_RIGHTS_MASK) != 0 {
+                return Err(sddl_violation(format!(
+                    "Interactive User (IU) rights mask '{r}' exceeds safe non-spoofable pipe mask 0x{IU_SAFE_PIPE_RIGHTS_MASK:08X}"
+                )));
+            }
+            return Ok(());
         }
+
         if !r.len().is_multiple_of(2) {
             return Err(sddl_violation(format!(
                 "malformed symbolic rights '{r}' for Interactive User (IU)"
@@ -261,10 +292,161 @@ fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<
         }
         for chunk in r.as_bytes().as_chunks::<2>().0 {
             let code = std::str::from_utf8(chunk).unwrap_or("");
-            if !matches!(code, "GR" | "GW" | "FR" | "FW") {
+            // Only read-only symbolic rights are safe without hex; GW/FW include FILE_CREATE_PIPE_INSTANCE.
+            if !matches!(code, "GR" | "FR") {
                 return Err(sddl_violation(format!(
-                    "Interactive User (IU) must not be granted privileged right '{code}' (only GR/GW/FR/FW allowed)"
+                    "Interactive User (IU) must not be granted '{code}' (GW/FW include FILE_CREATE_PIPE_INSTANCE; use 0x0012019B)"
                 )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Hardened SDDL expected on `%ProgramData%\JustDrop` (`SYSTEM` + `Administrators` Full Control,
+/// `Users` Read & Execute only, protected DACL blocking inherited `CREATOR OWNER` write ACEs).
+pub const PROGRAMDATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+/// Verifies that a privileged service data directory is not a symlink/reparse point and
+/// (on Windows under `%ProgramData%`) is owned by SYSTEM or Administrators with no
+/// unprivileged write ACEs (Issue #10).
+pub fn verify_hardened_service_dir(path: &std::path::Path) -> Result<()> {
+    justdrop_core::verify_no_reparse_or_symlink(path, path)?;
+
+    #[cfg(windows)]
+    {
+        verify_windows_dir_owner_and_dacl(path)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    // Only enforce strict SYSTEM/Admin ownership for paths under ProgramData (allow temp/test dirs).
+    let path_upper = path.to_string_lossy().to_ascii_uppercase();
+    let is_programdata = path_upper.contains(r"\PROGRAMDATA\");
+    if !is_programdata {
+        return Ok(());
+    }
+
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut owner_sid = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; `sd` is freed via `LocalFree` below.
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        )
+    };
+    if err.is_err() {
+        return Err(sddl_violation(format!(
+            "GetNamedSecurityInfoW('{}') failed: {err:?}",
+            path.display()
+        )));
+    }
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd);
+
+    let sid_to_string = |sid: PSID| -> Option<String> {
+        let mut pwstr = PWSTR::null();
+        if unsafe { ConvertSidToStringSidW(sid, &mut pwstr) }.is_ok() && !pwstr.is_null() {
+            let s = unsafe { pwstr.to_string().ok() };
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+            }
+            s
+        } else {
+            None
+        }
+    };
+
+    // 1. Owner MUST be LocalSystem (S-1-5-18) or Built-in Administrators (S-1-5-32-544).
+    let owner_str = sid_to_string(owner_sid).unwrap_or_default();
+    if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
+        return Err(sddl_violation(format!(
+            "ProgramData directory '{}' has untrusted owner SID '{owner_str}' (expected SYSTEM or Administrators)",
+            path.display()
+        )));
+    }
+
+    // 2. Reject any Allow ACE granting write/delete/DACL rights to non-admin SIDs.
+    const WRITE_DANGEROUS_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000; // WRITE_OWNER
+
+    if !dacl.is_null() {
+        let mut info = ACL_SIZE_INFORMATION::default();
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        }
+        .is_ok()
+        {
+            for idx in 0..info.AceCount {
+                let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_ok() && !ace_ptr.is_null() {
+                    let hdr = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+                    // ACCESS_ALLOWED_ACE_TYPE == 0
+                    if hdr.AceType == 0 {
+                        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                        let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                        let sid_str = sid_to_string(ace_sid).unwrap_or_default();
+                        let is_privileged = matches!(sid_str.as_str(), "S-1-5-18" | "S-1-5-32-544");
+                        if !is_privileged && (ace.Mask & WRITE_DANGEROUS_MASK) != 0 {
+                            return Err(sddl_violation(format!(
+                                "ProgramData directory '{}' grants write access (0x{:08X}) to non-admin SID '{sid_str}'",
+                                path.display(),
+                                ace.Mask
+                            )));
+                        }
+                    }
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -186,9 +187,17 @@ public sealed class ActivationPipeServer : IDisposable
             {
                 break;
             }
-            catch
+            catch (Exception ex)
             {
-                await Task.Delay(200, ct).ConfigureAwait(false);
+                LogPipeWarning($"Activation pipe listener error: {ex.GetType().Name}: {ex.Message}");
+                try
+                {
+                    await Task.Delay(250, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
             }
             finally
             {
@@ -202,6 +211,9 @@ public sealed class ActivationPipeServer : IDisposable
 
     /// <summary>
     /// Restricts <c>\\.\pipe\JustDrop.App.Activation.v1</c> to the current user SID + local clients only.
+    /// Does NOT combine <see cref="PipeOptions.CurrentUserOnly"/> with non-null <see cref="PipeSecurity"/>
+    /// (which throws <see cref="ArgumentException"/> in .NET, Issue #12), and omits
+    /// <see cref="PipeAccessRights.CreateNewInstance"/> to prevent peer pipe squatting.
     /// </summary>
     private static NamedPipeServerStream CreateCurrentUserPipeServer()
     {
@@ -211,7 +223,7 @@ public sealed class ActivationPipeServer : IDisposable
         {
             security.AddAccessRule(new PipeAccessRule(
                 currentUser,
-                PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
+                PipeAccessRights.ReadWrite,
                 AccessControlType.Allow));
         }
 
@@ -220,10 +232,29 @@ public sealed class ActivationPipeServer : IDisposable
             direction: PipeDirection.In,
             maxNumberOfServerInstances: 4,
             transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
+            options: PipeOptions.Asynchronous,
             inBufferSize: 64 * 1024,
             outBufferSize: 4 * 1024,
             pipeSecurity: security);
+    }
+
+    private static void LogPipeWarning(string message)
+    {
+        Debug.WriteLine(message);
+        try
+        {
+            var logDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "JustDrop");
+            Directory.CreateDirectory(logDir);
+            File.AppendAllText(
+                Path.Combine(logDir, "activation-pipe.log"),
+                $"[{DateTimeOffset.UtcNow:O}] {message}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Non-fatal diagnostic log write failure
+        }
     }
 
     private static void TryDeleteTempManifest(string path)

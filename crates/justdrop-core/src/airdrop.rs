@@ -221,6 +221,8 @@ pub struct DiscoveredPeer {
 /// Outcome of an outbound AirDrop transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendOutcome {
+    /// Outbound transfer was accepted asynchronously and is executing in the background.
+    Queued,
     /// Receiver accepted and completed the transfer.
     Delivered,
     /// Receiver declined or timed out the `/Ask` prompt.
@@ -280,6 +282,7 @@ pub struct AirDropEngine {
     identity: Identity,
     local_addr: SocketAddrV6,
     visibility: Arc<RwLock<VisibilityMode>>,
+    destination_dir: Arc<RwLock<PathBuf>>,
     sender: Sender,
     _intake_dir: tempfile::TempDir,
     receiver_task: JoinHandle<()>,
@@ -350,7 +353,8 @@ impl AirDropEngine {
             receiver.run().await;
         });
 
-        let coord_dest = config.destination_dir.clone();
+        let destination_dir = Arc::new(RwLock::new(config.destination_dir.clone()));
+        let coord_dest = Arc::clone(&destination_dir);
         let coord_intake = intake_dir.path().to_path_buf();
         let coord_limits = config.receive_limits;
         let coord_vis = Arc::clone(&visibility);
@@ -434,7 +438,10 @@ impl AirDropEngine {
                         let _ = event_tx.send(EngineEvent::UrlsReceived { id, urls }).await;
                     }
                     ReceiverEvent::Received { id, paths } => {
-                        let dest = coord_dest.clone();
+                        let dest = coord_dest
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| coord_intake.clone());
                         let intake = coord_intake.clone();
                         let motw_clone = Arc::clone(&motw);
                         let commit_res = tokio::task::spawn_blocking(move || {
@@ -486,6 +493,7 @@ impl AirDropEngine {
                 identity,
                 local_addr,
                 visibility,
+                destination_dir,
                 sender,
                 _intake_dir: intake_dir,
                 receiver_task,
@@ -518,6 +526,26 @@ impl AirDropEngine {
         if let Ok(mut guard) = self.visibility.write() {
             *guard = mode;
         }
+    }
+
+    /// Returns the currently configured destination directory for committed transfers.
+    pub fn receive_dir(&self) -> PathBuf {
+        self.destination_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.config.destination_dir.clone())
+    }
+
+    /// Updates the destination directory used when committing future received transfers (Issue #15).
+    pub fn set_receive_dir(&self, dir: PathBuf) -> Result<()> {
+        if !dir.exists() {
+            fs::create_dir_all(&dir).map_err(|e| CoreError::io("create receive_dir", e))?;
+        }
+        verify_no_reparse_or_symlink(&dir, &dir)?;
+        if let Ok(mut guard) = self.destination_dir.write() {
+            *guard = dir;
+        }
+        Ok(())
     }
 
     /// Queries a remote AirDrop receiver's `/Discover` endpoint.

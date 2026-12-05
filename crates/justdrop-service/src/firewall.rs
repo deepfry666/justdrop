@@ -158,22 +158,57 @@ impl FirewallRuleSpec {
     }
 
     /// Builds a strictly validated `powershell.exe` argument vector invoking
-    /// `New-NetFirewallRule` bound directly to `-InterfaceAlias 'awdl0'` and
-    /// `-RemoteAddress 'fe80::/64'` (never exposing Wi-Fi or Ethernet interfaces).
+    /// `New-NetFirewallRule` bound to `-InterfaceAlias 'awdl0'`, `-LocalAddress`,
+    /// `-RemoteAddress 'fe80::/64'`, optional `-Program` scoping, and `-ErrorAction Stop`
+    /// (Issue #2).
     pub fn build_windows_add_rule_args(&self) -> Result<Vec<String>> {
+        self.build_windows_add_rule_args_for_program(None, true)
+    }
+
+    /// Builds a strictly validated `powershell.exe` argument vector with explicit control
+    /// over optional `-Program` path scoping and `-InterfaceAlias` binding (Issue #2).
+    ///
+    /// When `bind_interface_alias` is `true`, `awdl0` MUST already exist (created by Wintun
+    /// prior to rule installation). When `false`, scopes strictly to `-LocalAddress 'fe80::/64'`,
+    /// `-RemoteAddress 'fe80::/64'`, and `-Program` so rule installation never fails with
+    /// "No MSFT_NetAdapter objects found".
+    pub fn build_windows_add_rule_args_for_program(
+        &self,
+        program_path: Option<&std::path::Path>,
+        bind_interface_alias: bool,
+    ) -> Result<Vec<String>> {
         self.validate()?;
         let local_addr_clause = match self.local_address {
             Some(ip) => format!(" -LocalAddress '{ip}'"),
-            None => String::new(),
+            None => " -LocalAddress 'fe80::/64'".to_string(),
+        };
+        let iface_clause = if bind_interface_alias {
+            format!(" -InterfaceAlias '{}'", self.interface_alias)
+        } else {
+            String::new()
+        };
+        let program_clause = if let Some(prog) = program_path {
+            let s = prog.to_string_lossy();
+            if s.chars()
+                .any(|c| c.is_control() || matches!(c, ';' | '|' | '&' | '\'' | '`' | '$'))
+            {
+                return Err(fw_violation(
+                    "program path contains forbidden PowerShell metacharacters",
+                ));
+            }
+            format!(" -Program '{s}'")
+        } else {
+            String::new()
         };
         let command = format!(
-            "New-NetFirewallRule -DisplayName '{name}' -Group '{group}' \
-             -Direction Inbound -Action Allow -InterfaceAlias '{iface}' \
+            "$ErrorActionPreference = 'Stop'; \
+             Remove-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue; \
+             New-NetFirewallRule -DisplayName '{name}' -Group '{group}' \
+             -Direction Inbound -Action Allow{iface_clause}{program_clause} \
              -Protocol {proto} -LocalPort {port} -RemoteAddress '{remote}'{local_addr_clause} \
-             -Profile Any -Enabled True | Out-Null",
+             -Profile Any -Enabled True -ErrorAction Stop | Out-Null",
             name = self.name.trim(),
             group = FIREWALL_RULE_GROUP,
-            iface = self.interface_alias,
             proto = self.protocol.as_str(),
             port = self.local_port,
             remote = self.remote_address,
@@ -381,23 +416,40 @@ impl WindowsFirewallManager {
             .output()
             .map_err(|e| ServiceError::io("execute Windows NetFirewallRule command", e))
     }
+
+    fn adapter_alias_exists(alias: &str) -> bool {
+        let cmd = format!(
+            "if (Get-NetAdapter -Name '{alias}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
+        );
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            cmd,
+        ];
+        Self::run_powershell(&args)
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(windows)]
 impl FirewallManager for WindowsFirewallManager {
     fn ensure_rules(&self, rules: &[FirewallRuleSpec]) -> Result<Vec<String>> {
+        let program_path = std::env::current_exe().ok();
+        let awdl_exists = Self::adapter_alias_exists(REQUIRED_FIREWALL_INTERFACE);
         let mut arg_sets = Vec::with_capacity(rules.len());
         for rule in rules {
-            arg_sets.push((rule, rule.build_windows_add_rule_args()?));
+            arg_sets.push((
+                rule,
+                rule.build_windows_add_rule_args_for_program(program_path.as_deref(), awdl_exists)?,
+            ));
         }
 
         let mut applied = Vec::with_capacity(rules.len());
         for (rule, add_args) in arg_sets {
-            // Remove any stale rule with the same display name first to keep operation idempotent.
-            if let Ok(del_args) = FirewallRuleSpec::build_windows_remove_rule_args(&rule.name) {
-                let _ = Self::run_powershell(&del_args);
-            }
-
             let out = Self::run_powershell(&add_args)?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);

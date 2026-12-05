@@ -46,9 +46,15 @@ typedef struct _REGPROXY_BAR_MAPPING {
 
 /* -------------------------------------------------------------------------
  * Active Common-Buffer DMA Pool Slot
+ *
+ * NOTE (Issue #6): UMDF 2.x does NOT expose WdfDmaEnabler / WdfCommonBuffer
+ * APIs (those exist only in KMDF). Guard KMDF-only DMA handles behind
+ * `REGPROXY_KMDF_DMA` so this driver compiles cleanly under WDK UMDF 2.
  * ------------------------------------------------------------------------- */
 typedef struct _REGPROXY_DMA_SLOT {
+#if defined(REGPROXY_KMDF_DMA) && !defined(UMDF_VERSION_MAJOR)
     WDFCOMMONBUFFER  CommonBuffer;
+#endif
     PVOID            VirtualAddress;
     PHYSICAL_ADDRESS LogicalAddress;
     UINT32           Size;
@@ -66,7 +72,9 @@ typedef struct _REGPROXY_DEVICE_CONTEXT {
     WDFQUEUE             IrqWaitQueue;
     WDFTIMER             IrqWaitTimer;
     WDFWAITLOCK          StateLock;
+#if defined(REGPROXY_KMDF_DMA) && !defined(UMDF_VERSION_MAJOR)
     WDFDMAENABLER        DmaEnabler;
+#endif
     WDFINTERRUPT         Interrupt;
 
     /* PCIe Identity & Hardware Family */
