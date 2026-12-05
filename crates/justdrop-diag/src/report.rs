@@ -1,0 +1,476 @@
+use crate::database::{
+    classify_adapter, recommended_tier1_usb_specs, AdapterClassification, BusType, HardwareId,
+    MatchKind, MilestoneStage, RadioMode, RecommendedUsbSpec, SupportTier, UnsupportedReason,
+};
+use crate::i18n::{self, Locale};
+use crate::probe::{
+    BleCapabilities, HostMetadata, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment,
+    TelemetrySnapshot, VirtualAdapterConflict,
+};
+use serde::{Deserialize, Serialize};
+
+/// Overall compatibility verdict for the host machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverallVerdict {
+    /// OS supported, compatible wireless adapter ready, and BLE peripheral advertising operational.
+    Ready,
+    /// OS and wireless adapter are ready, but Bluetooth is off or lacks BLE peripheral advertising.
+    ReceiveOnly,
+    /// OS is supported, but no immediately usable compatible wireless adapter is present.
+    NeedsCompatibleAdapter,
+    /// Operating system version, platform, or architecture is unsupported.
+    UnsupportedOs,
+}
+
+/// Severity level for a 3-part guidance item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Stable machine-readable code for every guidance message (`docs/UI_DESIGN.md` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuidanceCode {
+    UnsupportedOs,
+    Win10LegacyUiNotice,
+    Tier1DedicatedUsbReady,
+    Tier1NeedsModeSwitch,
+    Tier2BuiltInOnDemand,
+    Tier3ExperimentalAdapter,
+    Tier4UnsupportedAdapter,
+    NoWirelessAdapterFound,
+    BleRadioOff,
+    BlePeripheralUnsupported,
+    BleAdapterMissing,
+    BleServiceStopped,
+    ConflictingVirtualAdapter,
+    MissingLockMemoryPrivilege,
+}
+
+/// Three-part user-friendly guidance ("what happened + why + how to fix").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidanceItem {
+    pub code: GuidanceCode,
+    pub severity: Severity,
+    pub what_happened: String,
+    pub why: String,
+    pub how_to_fix: String,
+}
+
+/// Actionable next step rendered as a CTA button in UI/CLI (`docs/COMPATIBILITY.md` §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextAction {
+    EnableDedicatedUsb,
+    SwitchUsbAdapterMode,
+    EnableBuiltInOnDemand,
+    EnableExperimentalBuiltIn,
+    TurnOnBluetooth,
+    CleanConflictingVirtualAdapters,
+    AcquireTier1UsbAdapter,
+    UpgradeWindows,
+}
+
+/// Localized action button entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalizedAction {
+    pub action: NextAction,
+    pub label: String,
+}
+
+/// Options controlling how adapter tiers count toward [`OverallVerdict::Ready`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalOptions {
+    /// Whether Tier 2 built-in PCIe adapters (M3) count as compatible for the overall verdict.
+    /// Defaults to `true` for full hardware capability evaluation; set `false` via
+    /// [`EvalOptions::m1_usb_only`] to enforce strict M1 USB-only readiness.
+    pub allow_builtin_tier2: bool,
+    /// Whether Tier 3 experimental adapters (M3+) count as compatible (manual opt-in).
+    pub allow_experimental_tier3: bool,
+}
+
+impl Default for EvalOptions {
+    fn default() -> Self {
+        Self {
+            allow_builtin_tier2: true,
+            allow_experimental_tier3: false,
+        }
+    }
+}
+
+impl EvalOptions {
+    /// Strict M1 policy: only Tier 1 dedicated USB adapters satisfy readiness.
+    pub const fn m1_usb_only() -> Self {
+        Self {
+            allow_builtin_tier2: false,
+            allow_experimental_tier3: false,
+        }
+    }
+
+    /// Experimental opt-in policy: accepts Tier 1, Tier 2, and Tier 3 adapters.
+    pub const fn with_experimental() -> Self {
+        Self {
+            allow_builtin_tier2: true,
+            allow_experimental_tier3: true,
+        }
+    }
+}
+
+/// Evaluated wireless adapter card ready for UI display or diagnostic export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluatedAdapter {
+    pub friendly_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_id: Option<HardwareId>,
+    pub hardware_id_display: String,
+    pub raw_hardware_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_provider: Option<String>,
+    pub bus: BusType,
+    pub vendor_name: String,
+    pub chipset: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_generation: Option<String>,
+    pub tier: SupportTier,
+    pub recommended_mode: RadioMode,
+    pub milestone: MilestoneStage,
+    pub needs_modeswitch: bool,
+    pub match_kind: MatchKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<UnsupportedReason>,
+    pub is_enabled: bool,
+    pub is_wireless: bool,
+    /// Sensitive fields retained in unredacted report; pseudonymized on export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv4_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv6_addresses: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected_ssid: Option<String>,
+}
+
+/// Complete unredacted diagnostic evaluation report.
+///
+/// Before sharing externally or exporting to disk for bug reports, pass this report through
+/// [`crate::redact::redact_report`] to strip/pseudonymize all personal identifiers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticReport {
+    pub schema_version: u32,
+    pub collected_at_utc: String,
+    pub verdict: OverallVerdict,
+    pub best_tier: Option<SupportTier>,
+    pub recommended_mode: RadioMode,
+    pub modeswitch_required: bool,
+    pub m1_strict_mode: bool,
+    pub os: OsInfo,
+    pub adapters: Vec<EvaluatedAdapter>,
+    pub ble: BleCapabilities,
+    pub conflicting_virtual_adapters: Vec<VirtualAdapterConflict>,
+    pub security: SecurityEnvironment,
+    pub host: HostMetadata,
+    pub telemetry: TelemetrySnapshot,
+    pub next_actions: Vec<NextAction>,
+    pub recommended_usb_specs: Vec<RecommendedUsbSpec>,
+}
+
+impl DiagnosticReport {
+    /// Evaluate a [`RawSystemSnapshot`] using default [`EvalOptions`].
+    pub fn evaluate(snapshot: &RawSystemSnapshot) -> Self {
+        Self::evaluate_with_options(snapshot, EvalOptions::default())
+    }
+
+    /// Evaluate a [`RawSystemSnapshot`] with explicit tier acceptance policy.
+    pub fn evaluate_with_options(snapshot: &RawSystemSnapshot, options: EvalOptions) -> Self {
+        let mut adapters: Vec<EvaluatedAdapter> = snapshot
+            .adapters
+            .iter()
+            .filter(|a| a.is_wireless || has_known_catalog_hwid(a))
+            .map(evaluate_adapter)
+            .collect();
+
+        // Sort adapters: best tier first, ready before modeswitch, then by friendly name.
+        adapters.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| a.needs_modeswitch.cmp(&b.needs_modeswitch))
+                .then_with(|| a.friendly_name.cmp(&b.friendly_name))
+        });
+
+        let has_ready_tier1 = adapters
+            .iter()
+            .any(|a| a.tier == SupportTier::Tier1 && !a.needs_modeswitch);
+        let has_modeswitch_tier1 = adapters
+            .iter()
+            .any(|a| a.tier == SupportTier::Tier1 && a.needs_modeswitch);
+        let has_tier2 = adapters.iter().any(|a| a.tier == SupportTier::Tier2);
+        let has_tier3 = adapters.iter().any(|a| a.tier == SupportTier::Tier3);
+
+        let modeswitch_required = !has_ready_tier1 && has_modeswitch_tier1;
+
+        let best_tier = adapters.first().map(|a| a.tier);
+
+        let usable_adapter = has_ready_tier1
+            || (options.allow_builtin_tier2 && has_tier2)
+            || (options.allow_experimental_tier3 && has_tier3);
+
+        let recommended_mode = if has_ready_tier1 || has_modeswitch_tier1 {
+            RadioMode::DedicatedUsb
+        } else if has_tier2 {
+            RadioMode::BuiltInOnDemand
+        } else if has_tier3 {
+            RadioMode::ExperimentalBuiltIn
+        } else {
+            RadioMode::Unsupported
+        };
+
+        let verdict = if !snapshot.os.is_supported() {
+            OverallVerdict::UnsupportedOs
+        } else if !usable_adapter {
+            OverallVerdict::NeedsCompatibleAdapter
+        } else if snapshot.ble.can_initiate_send() {
+            OverallVerdict::Ready
+        } else {
+            OverallVerdict::ReceiveOnly
+        };
+
+        let mut next_actions = Vec::new();
+        if !snapshot.os.is_supported() {
+            next_actions.push(NextAction::UpgradeWindows);
+        } else if has_ready_tier1 {
+            next_actions.push(NextAction::EnableDedicatedUsb);
+        } else if modeswitch_required {
+            next_actions.push(NextAction::SwitchUsbAdapterMode);
+        } else if has_tier2 {
+            if options.allow_builtin_tier2 {
+                next_actions.push(NextAction::EnableBuiltInOnDemand);
+            } else {
+                next_actions.push(NextAction::AcquireTier1UsbAdapter);
+            }
+        } else if has_tier3 {
+            next_actions.push(NextAction::EnableExperimentalBuiltIn);
+            next_actions.push(NextAction::AcquireTier1UsbAdapter);
+        } else {
+            next_actions.push(NextAction::AcquireTier1UsbAdapter);
+        }
+
+        if snapshot.os.is_supported()
+            && usable_adapter
+            && snapshot.ble.adapter_present
+            && snapshot.ble.is_low_energy_supported
+            && snapshot.ble.is_peripheral_role_supported
+            && !snapshot.ble.is_radio_on
+        {
+            next_actions.push(NextAction::TurnOnBluetooth);
+        }
+
+        if !snapshot.conflicting_virtual_adapters.is_empty() {
+            next_actions.push(NextAction::CleanConflictingVirtualAdapters);
+        }
+
+        let include_usb_specs = !has_ready_tier1
+            && !modeswitch_required
+            && (best_tier.is_none()
+                || best_tier == Some(SupportTier::Tier4)
+                || best_tier == Some(SupportTier::Tier3)
+                || (!options.allow_builtin_tier2 && best_tier == Some(SupportTier::Tier2)));
+
+        let recommended_usb_specs = if include_usb_specs {
+            recommended_tier1_usb_specs()
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            schema_version: 1,
+            collected_at_utc: snapshot.collected_at_utc.clone(),
+            verdict,
+            best_tier,
+            recommended_mode,
+            modeswitch_required,
+            m1_strict_mode: !options.allow_builtin_tier2,
+            os: snapshot.os.clone(),
+            adapters,
+            ble: snapshot.ble.clone(),
+            conflicting_virtual_adapters: snapshot.conflicting_virtual_adapters.clone(),
+            security: snapshot.security.clone(),
+            host: snapshot.host.clone(),
+            telemetry: snapshot.telemetry.clone(),
+            next_actions,
+            recommended_usb_specs,
+        }
+    }
+
+    /// Return the localized overall verdict badge text.
+    pub const fn verdict_badge(&self, locale: Locale) -> &'static str {
+        i18n::verdict_badge(self.verdict, locale)
+    }
+
+    /// Return localized next-action labels.
+    pub fn localized_actions(&self, locale: Locale) -> Vec<LocalizedAction> {
+        self.next_actions
+            .iter()
+            .copied()
+            .map(|action| LocalizedAction {
+                action,
+                label: i18n::next_action_label(action, locale).to_string(),
+            })
+            .collect()
+    }
+
+    /// Generate localized 3-part user-friendly guidance items ("what happened + why + how to fix").
+    pub fn guidance(&self, locale: Locale) -> Vec<GuidanceItem> {
+        let mut items = Vec::new();
+
+        // 1. OS checks
+        if !self.os.is_supported() {
+            let os_desc = format!("{} {}", self.os.product_name, self.os.version_summary());
+            items.push(i18n::guidance_unsupported_os(
+                &os_desc,
+                &self.os.arch,
+                locale,
+            ));
+        } else if !self.os.is_recommended_win11() {
+            items.push(i18n::guidance_win10_upgrade_hint(self.os.build, locale));
+        }
+
+        // 2. Wireless adapter checks
+        if let Some(best) = self.adapters.first() {
+            match best.tier {
+                SupportTier::Tier1 if !best.needs_modeswitch => {
+                    items.push(i18n::guidance_tier1_ready(
+                        &best.chipset,
+                        &best.hardware_id_display,
+                        locale,
+                    ));
+                }
+                SupportTier::Tier1 => {
+                    items.push(i18n::guidance_tier1_needs_modeswitch(
+                        &best.hardware_id_display,
+                        locale,
+                    ));
+                }
+                SupportTier::Tier2 => {
+                    items.push(i18n::guidance_tier2_builtin(
+                        &best.chipset,
+                        &best.hardware_id_display,
+                        self.m1_strict_mode,
+                        locale,
+                    ));
+                }
+                SupportTier::Tier3 => {
+                    items.push(i18n::guidance_tier3_experimental(
+                        &best.chipset,
+                        &best.hardware_id_display,
+                        locale,
+                    ));
+                }
+                SupportTier::Tier4 => {
+                    items.push(i18n::guidance_tier4_unsupported(
+                        &best.chipset,
+                        &best.hardware_id_display,
+                        best.unsupported_reason
+                            .unwrap_or(UnsupportedReason::UnknownAdapter),
+                        locale,
+                    ));
+                }
+            }
+        } else {
+            items.push(i18n::guidance_no_wireless_adapter(locale));
+        }
+
+        // 3. Bluetooth LE checks
+        if self.os.is_supported() {
+            if self.ble.bluetooth_service_running == Some(false) {
+                items.push(i18n::guidance_ble_service_stopped(locale));
+            }
+            if !self.ble.adapter_present || !self.ble.is_low_energy_supported {
+                items.push(i18n::guidance_ble_missing(locale));
+            } else if !self.ble.is_peripheral_role_supported {
+                items.push(i18n::guidance_ble_peripheral_unsupported(locale));
+            } else if !self.ble.is_radio_on {
+                items.push(i18n::guidance_ble_radio_off(locale));
+            }
+        }
+
+        // 4. Conflicting virtual adapters
+        if !self.conflicting_virtual_adapters.is_empty() {
+            let names: Vec<String> = self
+                .conflicting_virtual_adapters
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            items.push(i18n::guidance_conflicting_virtual_adapters(&names, locale));
+        }
+
+        // 5. SeLockMemoryPrivilege notice when Tier 2/3 PCIe mode is relevant
+        let has_pcie_candidate = self
+            .adapters
+            .iter()
+            .any(|a| matches!(a.tier, SupportTier::Tier2 | SupportTier::Tier3));
+        if self.os.is_supported() && has_pcie_candidate && !self.security.se_lock_memory_privilege {
+            items.push(i18n::guidance_missing_lock_memory(locale));
+        }
+
+        items
+    }
+}
+
+fn has_known_catalog_hwid(adapter: &RawAdapter) -> bool {
+    HardwareId::parse_best(adapter.hardware_ids.iter().map(String::as_str))
+        .and_then(|id| crate::database::lookup_exact(&id))
+        .is_some()
+}
+
+fn evaluate_adapter(raw: &RawAdapter) -> EvaluatedAdapter {
+    let parsed = HardwareId::parse_best(raw.hardware_ids.iter().map(String::as_str));
+    let name_for_lookup = if !raw.friendly_name.is_empty() {
+        Some(raw.friendly_name.as_str())
+    } else {
+        raw.description.as_deref()
+    };
+    let class: AdapterClassification = classify_adapter(parsed.as_ref(), name_for_lookup);
+
+    let hardware_id_display = parsed
+        .as_ref()
+        .map(ToString::to_string)
+        .or_else(|| raw.hardware_ids.first().cloned())
+        .unwrap_or_else(|| "UNKNOWN".into());
+
+    EvaluatedAdapter {
+        friendly_name: raw.friendly_name.clone(),
+        hardware_id: parsed,
+        hardware_id_display,
+        raw_hardware_ids: raw.hardware_ids.clone(),
+        driver_version: raw.driver_version.clone(),
+        driver_provider: raw.driver_provider.clone(),
+        bus: if class.bus != BusType::Unknown {
+            class.bus
+        } else {
+            raw.bus_hint
+        },
+        vendor_name: class.vendor_name,
+        chipset: class.chipset,
+        wifi_generation: class.wifi_generation,
+        tier: class.tier,
+        recommended_mode: class.recommended_mode,
+        milestone: class.milestone,
+        needs_modeswitch: class.needs_modeswitch,
+        match_kind: class.match_kind,
+        unsupported_reason: class.unsupported_reason,
+        is_enabled: raw.is_enabled,
+        is_wireless: raw.is_wireless,
+        mac_address: raw.mac_address.clone(),
+        ipv4_addresses: raw.ipv4_addresses.clone(),
+        ipv6_addresses: raw.ipv6_addresses.clone(),
+        connected_ssid: raw.connected_ssid.clone(),
+    }
+}

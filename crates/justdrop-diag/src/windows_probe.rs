@@ -1,0 +1,859 @@
+#![cfg(windows)]
+
+use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId};
+use crate::error::DiagError;
+use crate::probe::{
+    current_utc_timestamp, BleCapabilities, ConflictKind, HostMetadata, OsInfo, RawAdapter,
+    RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
+};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::windows::ffi::OsStringExt;
+use windows::core::{w, PCWSTR};
+use windows::Devices::Bluetooth::BluetoothAdapter;
+use windows::Devices::Radios::RadioState;
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_NET,
+    GUID_DEVCLASS_USB, HDEVINFO, SETUP_DI_REGISTRY_PROPERTY, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME,
+    SPDRP_HARDWAREID, SPDRP_MFG, SP_DEVINFO_DATA,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion, DEVPROPTYPE,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+    LUID, RPC_E_CHANGED_MODE, WIN32_ERROR,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenPrivileges,
+    SE_LOCK_MEMORY_NAME, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    REG_SZ, REG_VALUE_TYPE,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+    SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+};
+use windows::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+struct HKeyGuard(HKEY);
+impl Drop for HKeyGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was successfully opened by `RegOpenKeyExW`.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+struct DevInfoGuard(HDEVINFO);
+impl Drop for DevInfoGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid device info set returned by `SetupDiGetClassDevsW`.
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(self.0);
+        }
+    }
+}
+
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned Win32 kernel handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ScHandleGuard(SC_HANDLE);
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned service control manager / service handle.
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Collect a full Windows system diagnostic snapshot using read-only, unprivileged Win32 & WinRT APIs.
+pub fn probe_windows_system() -> Result<RawSystemSnapshot, DiagError> {
+    let os = probe_os_info();
+    let (ip_map, conflicting_virtual_adapters) = probe_ip_helper();
+    let mut adapters = probe_setupapi_adapters(&ip_map);
+
+    // Deduplicate any adapter enumerated under both NET and USB by canonical HWID + friendly name.
+    dedup_adapters(&mut adapters);
+
+    let ble = probe_ble_capabilities();
+    let security = probe_security_environment();
+    let host = probe_host_metadata();
+
+    Ok(RawSystemSnapshot {
+        collected_at_utc: current_utc_timestamp(),
+        os,
+        adapters,
+        ble,
+        conflicting_virtual_adapters,
+        security,
+        host,
+        telemetry: TelemetrySnapshot::default(),
+    })
+}
+
+fn probe_os_info() -> OsInfo {
+    let mut product_name = String::from("Windows");
+    let mut major = 10u32;
+    let mut minor = 0u32;
+    let mut build = 0u32;
+    let mut display_version = None;
+
+    let mut key = HKEY::default();
+    // SAFETY: Read-only query of `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+    };
+
+    if open_res == ERROR_SUCCESS {
+        let _guard = HKeyGuard(key);
+
+        if let Some(val) = query_reg_dword(key, w!("CurrentMajorVersionNumber")) {
+            major = val;
+        }
+        if let Some(val) = query_reg_dword(key, w!("CurrentMinorVersionNumber")) {
+            minor = val;
+        }
+        if let Some(val) = query_reg_string(key, w!("CurrentBuildNumber")) {
+            if let Ok(parsed) = val.trim().parse::<u32>() {
+                build = parsed;
+            }
+        }
+        if let Some(val) = query_reg_string(key, w!("ProductName")) {
+            product_name = normalize_windows_product_name(val, build);
+        }
+        display_version = query_reg_string(key, w!("DisplayVersion"))
+            .or_else(|| query_reg_string(key, w!("ReleaseId")));
+    }
+
+    OsInfo {
+        platform: "windows".into(),
+        product_name,
+        major,
+        minor,
+        build,
+        display_version,
+        arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
+fn normalize_windows_product_name(raw: String, build: u32) -> String {
+    if build >= 22000 && raw.starts_with("Windows 10") {
+        raw.replacen("Windows 10", "Windows 11", 1)
+    } else {
+        raw
+    }
+}
+
+fn query_reg_dword(key: HKEY, name: PCWSTR) -> Option<u32> {
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut data = 0u32;
+    let mut data_len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Buffer points to valid 4-byte `u32` storage.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&mut value_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_len),
+        )
+    };
+    if status == ERROR_SUCCESS && value_type == REG_DWORD {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn query_reg_string(key: HKEY, name: PCWSTR) -> Option<String> {
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    // SAFETY: Query required buffer length first.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status != ERROR_SUCCESS || value_type != REG_SZ || byte_len == 0 {
+        return None;
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; word_len];
+    let mut actual_len = (buf.len() * 2) as u32;
+    // SAFETY: Buffer is sized to `actual_len` bytes for UTF-16 registry string.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&mut actual_len),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    Some(utf16_z_to_string(&buf))
+}
+
+#[derive(Debug, Default, Clone)]
+struct IpAdapterRuntimeInfo {
+    is_wireless: bool,
+    is_up: bool,
+    mac_address: Option<String>,
+    ipv4_addresses: Vec<String>,
+    ipv6_addresses: Vec<String>,
+}
+
+fn probe_ip_helper() -> (
+    HashMap<String, IpAdapterRuntimeInfo>,
+    Vec<VirtualAdapterConflict>,
+) {
+    let mut map = HashMap::new();
+    let mut conflicts = Vec::new();
+
+    let mut buf_len = 16 * 1024u32;
+    let mut buf = vec![0u8; buf_len as usize];
+
+    let status = loop {
+        // SAFETY: `buf` is valid writable memory of `buf_len` bytes.
+        let code = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                GAA_FLAG_INCLUDE_PREFIX,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut buf_len,
+            )
+        };
+        if WIN32_ERROR(code) == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        break WIN32_ERROR(code);
+    };
+
+    if status != ERROR_SUCCESS {
+        return (map, conflicts);
+    }
+
+    let mut current = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !current.is_null() {
+        // SAFETY: `current` points within `buf` populated by `GetAdaptersAddresses`.
+        let adapter = unsafe { &*current };
+        let friendly = pwstr_to_string(adapter.FriendlyName);
+        let description = pwstr_to_string(adapter.Description);
+        let is_up = adapter.OperStatus == IfOperStatusUp;
+        let is_wireless = adapter.IfType == IF_TYPE_IEEE80211;
+
+        // Detect conflicting virtual adapters (residual awdl0 / Wintun)
+        let name_lower = friendly.to_ascii_lowercase();
+        let desc_lower = description.to_ascii_lowercase();
+        if name_lower.contains("awdl") || desc_lower.contains("awdl") {
+            conflicts.push(VirtualAdapterConflict {
+                name: friendly.clone(),
+                description: description.clone(),
+                kind: ConflictKind::ResidualAwdl,
+                is_active: is_up,
+            });
+        } else if name_lower.contains("wintun") || desc_lower.contains("wintun") {
+            conflicts.push(VirtualAdapterConflict {
+                name: friendly.clone(),
+                description: description.clone(),
+                kind: ConflictKind::WintunTunnel,
+                is_active: is_up,
+            });
+        }
+
+        let mac_address = if adapter.PhysicalAddressLength == 6 {
+            let m = &adapter.PhysicalAddress[..6];
+            Some(format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            ))
+        } else {
+            None
+        };
+
+        let mut ipv4_addresses = Vec::new();
+        let mut ipv6_addresses = Vec::new();
+        let mut unicast = adapter.FirstUnicastAddress;
+        while !unicast.is_null() {
+            // SAFETY: Linked list entries reside inside `buf`.
+            let entry = unsafe { &*unicast };
+            let sa = entry.Address.lpSockaddr;
+            if !sa.is_null() {
+                // SAFETY: Reading `sa_family` from valid `SOCKADDR`.
+                let family = unsafe { (*sa).sa_family };
+                if family == AF_INET {
+                    // SAFETY: Family verified as `AF_INET`.
+                    let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                    let bytes = unsafe { sin.sin_addr.S_un.S_un_b };
+                    let ip = Ipv4Addr::new(bytes.s_b1, bytes.s_b2, bytes.s_b3, bytes.s_b4);
+                    ipv4_addresses.push(ip.to_string());
+                } else if family == AF_INET6 {
+                    // SAFETY: Family verified as `AF_INET6`.
+                    let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                    let octets = unsafe { sin6.sin6_addr.u.Byte };
+                    let ip = Ipv6Addr::from(octets);
+                    ipv6_addresses.push(ip.to_string());
+                }
+            }
+            unicast = entry.Next;
+        }
+
+        let info = IpAdapterRuntimeInfo {
+            is_wireless,
+            is_up,
+            mac_address,
+            ipv4_addresses,
+            ipv6_addresses,
+        };
+        if !description.is_empty() {
+            map.insert(description.to_ascii_lowercase(), info.clone());
+        }
+        if !friendly.is_empty() {
+            map.insert(friendly.to_ascii_lowercase(), info);
+        }
+
+        current = adapter.Next;
+    }
+
+    (map, conflicts)
+}
+
+fn probe_setupapi_adapters(ip_map: &HashMap<String, IpAdapterRuntimeInfo>) -> Vec<RawAdapter> {
+    let mut adapters = Vec::new();
+    enumerate_device_class(&GUID_DEVCLASS_NET, false, ip_map, &mut adapters);
+    enumerate_device_class(&GUID_DEVCLASS_USB, true, ip_map, &mut adapters);
+    adapters
+}
+
+fn enumerate_device_class(
+    class_guid: &windows::core::GUID,
+    usb_class_filter: bool,
+    ip_map: &HashMap<String, IpAdapterRuntimeInfo>,
+    out: &mut Vec<RawAdapter>,
+) {
+    // SAFETY: Read-only SetupAPI enumeration of currently present devices.
+    let dev_info = unsafe { SetupDiGetClassDevsW(Some(class_guid), None, None, DIGCF_PRESENT) };
+    let Ok(dev_info) = dev_info else {
+        return;
+    };
+    let _guard = DevInfoGuard(dev_info);
+
+    let mut index = 0u32;
+    loop {
+        let mut dev_data = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dev_data.cbSize` is initialized and `dev_info` is valid.
+        let ok = unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) };
+        if let Err(err) = ok {
+            let _ = err;
+            // SAFETY: Break on `ERROR_NO_MORE_ITEMS` or any enumeration failure.
+            if WIN32_ERROR::from_error(&windows::core::Error::from_thread())
+                == Some(ERROR_NO_MORE_ITEMS)
+            {
+                break;
+            }
+            break;
+        }
+        index += 1;
+
+        let hardware_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_HARDWAREID);
+        if hardware_ids.is_empty() {
+            continue;
+        }
+        let parsed = HardwareId::parse_best(hardware_ids.iter().map(String::as_str));
+
+        let friendly_name = get_reg_sz(dev_info, &dev_data, SPDRP_FRIENDLYNAME)
+            .or_else(|| get_reg_sz(dev_info, &dev_data, SPDRP_DEVICEDESC))
+            .unwrap_or_default();
+        let description = get_reg_sz(dev_info, &dev_data, SPDRP_DEVICEDESC);
+        let manufacturer = get_reg_sz(dev_info, &dev_data, SPDRP_MFG);
+        let driver_version = get_devprop_string(dev_info, &dev_data, &DEVPKEY_Device_DriverVersion);
+        let driver_provider =
+            get_devprop_string(dev_info, &dev_data, &DEVPKEY_Device_DriverProvider);
+
+        // For GUID_DEVCLASS_USB, keep only known USB Wi-Fi / pre-modeswitch dongles or wireless-named USB devices
+        // so mice, keyboards, hubs, and audio dongles are not reported as Wi-Fi hardware.
+        if usb_class_filter {
+            let is_known_usb = parsed.as_ref().is_some_and(is_known_usb_wifi_or_modeswitch);
+            let name_hint = looks_wireless_name(&friendly_name)
+                || description.as_deref().is_some_and(looks_wireless_name);
+            if !is_known_usb && !name_hint {
+                continue;
+            }
+        }
+
+        let ip_info = description
+            .as_deref()
+            .and_then(|d| ip_map.get(&d.to_ascii_lowercase()))
+            .or_else(|| ip_map.get(&friendly_name.to_ascii_lowercase()));
+
+        let is_known_catalog = parsed.as_ref().and_then(lookup_exact).is_some();
+        let is_wireless = is_known_catalog
+            || ip_info.is_some_and(|i| i.is_wireless)
+            || looks_wireless_name(&friendly_name)
+            || description.as_deref().is_some_and(looks_wireless_name);
+
+        // Skip virtual miniports (WAN Miniport, Hyper-V, Bluetooth PAN, etc.) that are neither
+        // PCI/USB wireless devices nor known catalog adapters.
+        if parsed.is_none() && !is_wireless {
+            continue;
+        }
+
+        let bus_hint = parsed.as_ref().map_or(BusType::Unknown, HardwareId::bus);
+
+        out.push(RawAdapter {
+            friendly_name,
+            description,
+            manufacturer,
+            hardware_ids,
+            driver_version,
+            driver_provider,
+            bus_hint,
+            is_present: true,
+            is_enabled: ip_info.is_none_or(|i| i.is_up || is_known_catalog),
+            is_wireless,
+            mac_address: ip_info.and_then(|i| i.mac_address.clone()),
+            ipv4_addresses: ip_info.map_or_else(Vec::new, |i| i.ipv4_addresses.clone()),
+            ipv6_addresses: ip_info.map_or_else(Vec::new, |i| i.ipv6_addresses.clone()),
+            connected_ssid: None,
+        });
+    }
+}
+
+fn looks_wireless_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("virtual")
+        || lower.contains("wan miniport")
+        || lower.contains("bluetooth device")
+        || lower.contains("loopback")
+    {
+        return false;
+    }
+    lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wireless")
+        || lower.contains("wlan")
+        || lower.contains("802.11")
+        || lower.contains("fastconnect")
+        || lower.contains("rtl8812")
+        || lower.contains("rtl8912")
+        || lower.contains("ax200")
+        || lower.contains("ax201")
+        || lower.contains("ax210")
+        || lower.contains("ax211")
+        || lower.contains("be200")
+        || lower.contains("be201")
+}
+
+fn dedup_adapters(adapters: &mut Vec<RawAdapter>) {
+    let mut seen = Vec::<(Option<String>, String)>::new();
+    adapters.retain(|adapter| {
+        let key = (
+            HardwareId::parse_best(adapter.hardware_ids.iter().map(String::as_str))
+                .map(|id| id.short_id()),
+            adapter.friendly_name.to_ascii_lowercase(),
+        );
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+}
+
+fn get_reg_sz(
+    dev_info: HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+    prop: SETUP_DI_REGISTRY_PROPERTY,
+) -> Option<String> {
+    let mut required = 0u32;
+    // SAFETY: Query required buffer size.
+    let _ = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(dev_info, dev_data, prop, None, None, Some(&mut required))
+    };
+    if required == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; required as usize];
+    // SAFETY: `buf` is sized to `required` bytes.
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            dev_info,
+            dev_data,
+            prop,
+            None,
+            Some(&mut buf),
+            Some(&mut required),
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let utf16: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let s = utf16_z_to_string(&utf16);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn get_reg_multi_sz(
+    dev_info: HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+    prop: SETUP_DI_REGISTRY_PROPERTY,
+) -> Vec<String> {
+    let mut required = 0u32;
+    // SAFETY: Query required buffer size.
+    let _ = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(dev_info, dev_data, prop, None, None, Some(&mut required))
+    };
+    if required == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; required as usize];
+    // SAFETY: `buf` is sized to `required` bytes.
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            dev_info,
+            dev_data,
+            prop,
+            None,
+            Some(&mut buf),
+            Some(&mut required),
+        )
+    };
+    if ok.is_err() {
+        return Vec::new();
+    }
+    let utf16: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+
+    utf16
+        .split(|&c| c == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| OsString::from_wide(slice).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn get_devprop_string(
+    dev_info: HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+    key: &DEVPROPKEY,
+) -> Option<String> {
+    let mut prop_type = DEVPROPTYPE::default();
+    let mut required = 0u32;
+    // SAFETY: Query required buffer size for `DEVPROPKEY`.
+    let _ = unsafe {
+        SetupDiGetDevicePropertyW(
+            dev_info,
+            dev_data,
+            key,
+            &mut prop_type,
+            None,
+            Some(&mut required),
+            0,
+        )
+    };
+    if required == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; required as usize];
+    // SAFETY: `buf` is sized to `required` bytes.
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            dev_info,
+            dev_data,
+            key,
+            &mut prop_type,
+            Some(&mut buf),
+            Some(&mut required),
+            0,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let utf16: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let s = utf16_z_to_string(&utf16);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn probe_ble_capabilities() -> BleCapabilities {
+    let bluetooth_service_running = query_bluetooth_service_running();
+
+    // Initialize COM MTA if needed for WinRT async calls.
+    // SAFETY: `CoInitializeEx` is thread-safe and `ComGuard` pairs uninitialization.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com_guard = ComGuard {
+        should_uninit: com_hr.is_ok() && com_hr != RPC_E_CHANGED_MODE,
+    };
+
+    let async_op = match BluetoothAdapter::GetDefaultAsync() {
+        Ok(op) => op,
+        Err(err) => {
+            return BleCapabilities {
+                bluetooth_service_running,
+                probe_error: Some(format!("WinRT BluetoothAdapter unavailable: {err}")),
+                ..BleCapabilities::default()
+            };
+        }
+    };
+
+    let adapter = match async_op.join() {
+        Ok(adapter) => adapter,
+        Err(err) => {
+            return BleCapabilities {
+                bluetooth_service_running,
+                probe_error: Some(format!("No default Bluetooth adapter: {err}")),
+                ..BleCapabilities::default()
+            };
+        }
+    };
+
+    let is_low_energy_supported = adapter.IsLowEnergySupported().unwrap_or(false);
+    let is_peripheral_role_supported = adapter.IsPeripheralRoleSupported().unwrap_or(false);
+    let is_advertisement_offload_supported =
+        adapter.IsAdvertisementOffloadSupported().unwrap_or(false);
+    let adapter_name = adapter.DeviceId().ok().map(|s| s.to_string());
+
+    let is_radio_on = adapter
+        .GetRadioAsync()
+        .ok()
+        .and_then(|op| op.join().ok())
+        .and_then(|radio| radio.State().ok())
+        .is_some_and(|state| state == RadioState::On);
+
+    BleCapabilities {
+        adapter_present: true,
+        adapter_name,
+        is_low_energy_supported,
+        is_peripheral_role_supported,
+        is_advertisement_offload_supported,
+        is_radio_on,
+        bluetooth_service_running,
+        probe_error: None,
+    }
+}
+
+fn query_bluetooth_service_running() -> Option<bool> {
+    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`).
+    let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?;
+    let _scm_guard = ScHandleGuard(scm);
+    // SAFETY: Read-only query of `bthserv`.
+    let svc = unsafe { OpenServiceW(scm, w!("bthserv"), SERVICE_QUERY_STATUS) }.ok()?;
+    let _svc_guard = ScHandleGuard(svc);
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: Valid `SERVICE_STATUS` out pointer.
+    unsafe { QueryServiceStatus(svc, &mut status) }.ok()?;
+    Some(status.dwCurrentState == SERVICE_RUNNING)
+}
+
+fn probe_security_environment() -> SecurityEnvironment {
+    let mut token = HANDLE::default();
+    // SAFETY: Opening current process token with read-only `TOKEN_QUERY`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return SecurityEnvironment::default();
+    }
+    let _guard = HandleGuard(token);
+
+    let se_lock_memory_privilege = has_token_privilege(token, SE_LOCK_MEMORY_NAME);
+    let is_elevated = is_token_elevated(token);
+
+    SecurityEnvironment {
+        se_lock_memory_privilege,
+        is_elevated,
+    }
+}
+
+fn has_token_privilege(token: HANDLE, privilege_name: PCWSTR) -> bool {
+    let mut target_luid = LUID::default();
+    // SAFETY: Read-only privilege LUID lookup.
+    if unsafe { LookupPrivilegeValueW(None, privilege_name, &mut target_luid) }.is_err() {
+        return false;
+    }
+
+    let mut required = 0u32;
+    // SAFETY: First call queries required buffer size.
+    let _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut required) };
+    if required == 0 {
+        return false;
+    }
+
+    let mut buf = vec![0u8; required as usize];
+    // SAFETY: `buf` is allocated with `required` bytes for `TOKEN_PRIVILEGES`.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            Some(buf.as_mut_ptr().cast()),
+            required,
+            &mut required,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    // SAFETY: `buf` holds a valid `TOKEN_PRIVILEGES` header followed by `PrivilegeCount` entries.
+    let tp = unsafe { &*(buf.as_ptr().cast::<TOKEN_PRIVILEGES>()) };
+    let count = tp.PrivilegeCount as usize;
+    let first = tp.Privileges.as_ptr();
+    // SAFETY: `GetTokenInformation` guarantees `count` `LUID_AND_ATTRIBUTES` entries fit in `buf`.
+    let slice = unsafe { std::slice::from_raw_parts(first, count) };
+    slice.iter().any(|entry| {
+        entry.Luid.LowPart == target_luid.LowPart && entry.Luid.HighPart == target_luid.HighPart
+    })
+}
+
+fn is_token_elevated(token: HANDLE) -> bool {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    // SAFETY: `elevation` is valid `TOKEN_ELEVATION` storage.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    ok.is_ok() && elevation.TokenIsElevated != 0
+}
+
+fn probe_host_metadata() -> HostMetadata {
+    let hostname = query_computer_name().or_else(|| std::env::var("COMPUTERNAME").ok());
+    let username = std::env::var("USERNAME").ok().filter(|s| !s.is_empty());
+
+    HostMetadata {
+        hostname,
+        username,
+        known_peers: Vec::new(),
+        recent_files: Vec::new(),
+        recent_ssids: Vec::new(),
+    }
+}
+
+fn query_computer_name() -> Option<String> {
+    let mut len = 0u32;
+    // SAFETY: Query required UTF-16 buffer length.
+    let _ = unsafe { GetComputerNameExW(ComputerNameDnsHostname, None, &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` is sized to `len` UTF-16 code units.
+    let ok = unsafe {
+        GetComputerNameExW(
+            ComputerNameDnsHostname,
+            Some(windows::core::PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let s = utf16_z_to_string(&buf[..len as usize]);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn utf16_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    OsString::from_wide(&buf[..end])
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: `ptr` is a valid null-terminated UTF-16 string owned by the IP Helper buffer.
+    unsafe { ptr.to_string().unwrap_or_default() }
+}
