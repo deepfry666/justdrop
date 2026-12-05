@@ -1,0 +1,473 @@
+//! Virtual network interface bridges implementing [`owly_awdl::driver::Netif`].
+//!
+//! Provides:
+//! - [`ChannelNetif`]: portable in-memory `Netif` enabling hardware-free CI tests where two
+//!   `owly-awdl` nodes over `MockAirMedium` exchange real IPv6 packets.
+//! - [`verify_dll_sha256`] & [`validate_link_local_scope`]: portable security validators for
+//!   dynamic `wintun.dll` loading and `fe80::/64`-only IPv6 link-local scoping.
+//! - [`WintunNetif`] (`#[cfg(windows)]`): dynamically loads `wintun.dll` ONLY from an explicit
+//!   path after SHA-256 verification, creates `awdl0` scoped strictly to `fe80::/64` (never
+//!   configuring a default gateway), and bridges IPv6 packets to/from `owly-awdl`.
+
+use crate::error::{CoreError, Result};
+use owly_awdl::driver::Netif;
+use owly_awdl::{Ipv6Packet, MacAddr};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::Ipv6Addr;
+use std::path::{Path, PathBuf};
+use tokio::sync::{mpsc, watch};
+
+/// Default Windows Wintun adapter name for AWDL.
+pub const DEFAULT_WINTUN_ADAPTER_NAME: &str = "awdl0";
+/// Default Windows Wintun tunnel type identifier.
+pub const DEFAULT_WINTUN_TUNNEL_TYPE: &str = "JustDrop AWDL";
+/// Default Wintun ring buffer capacity (4 MiB).
+pub const DEFAULT_WINTUN_RING_CAPACITY: u32 = 4 * 1024 * 1024;
+/// Required IPv6 prefix length for AWDL link-local scoping (`fe80::/64`).
+pub const AWDL_LINK_LOCAL_PREFIX_LEN: u8 = 64;
+
+/// Portable in-memory [`Netif`] backed by Tokio channels for hardware-free testing.
+pub struct ChannelNetif {
+    outbound_rx: mpsc::UnboundedReceiver<Ipv6Packet>,
+    delivered_tx: mpsc::UnboundedSender<Ipv6Packet>,
+    peers_tx: watch::Sender<Vec<MacAddr>>,
+}
+
+/// Host-side handle paired with a [`ChannelNetif`].
+pub struct ChannelNetifHandle {
+    outbound_tx: mpsc::UnboundedSender<Ipv6Packet>,
+    delivered_rx: mpsc::UnboundedReceiver<Ipv6Packet>,
+    peers_rx: watch::Receiver<Vec<MacAddr>>,
+}
+
+impl ChannelNetif {
+    /// Creates a connected `(`[`ChannelNetif`]`, `[`ChannelNetifHandle`]`)` pair.
+    pub fn new() -> (Self, ChannelNetifHandle) {
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (delivered_tx, delivered_rx) = mpsc::unbounded_channel();
+        let (peers_tx, peers_rx) = watch::channel(Vec::new());
+        (
+            Self {
+                outbound_rx,
+                delivered_tx,
+                peers_tx,
+            },
+            ChannelNetifHandle {
+                outbound_tx,
+                delivered_rx,
+                peers_rx,
+            },
+        )
+    }
+}
+
+impl Netif for ChannelNetif {
+    async fn recv(&mut self) -> io::Result<Ipv6Packet> {
+        self.outbound_rx
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "channel netif closed"))
+    }
+
+    fn deliver(&mut self, packet: Ipv6Packet) {
+        let _ = self.delivered_tx.send(packet);
+    }
+
+    fn peer_up(&mut self, mac: MacAddr) {
+        self.peers_tx.send_modify(|peers| {
+            if !peers.contains(&mac) {
+                peers.push(mac);
+            }
+        });
+    }
+
+    fn peer_down(&mut self, mac: MacAddr) {
+        self.peers_tx.send_modify(|peers| {
+            peers.retain(|&m| m != mac);
+        });
+    }
+}
+
+impl ChannelNetifHandle {
+    /// Enqueues an outbound IPv6 packet to be transmitted over AWDL.
+    pub fn send_packet(&self, packet: Ipv6Packet) -> Result<()> {
+        self.outbound_tx
+            .send(packet)
+            .map_err(|_| CoreError::AwdlError {
+                reason: "AWDL netif outbound channel closed".to_string(),
+            })
+    }
+
+    /// Receives the next IPv6 packet delivered by the AWDL node.
+    pub async fn recv_packet(&mut self) -> Option<Ipv6Packet> {
+        self.delivered_rx.recv().await
+    }
+
+    /// Returns a watch receiver tracking peers reported via `peer_up` / `peer_down`.
+    pub fn peers_up(&self) -> watch::Receiver<Vec<MacAddr>> {
+        self.peers_rx.clone()
+    }
+}
+
+/// Configuration for dynamically loading `wintun.dll` and creating `awdl0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WintunConfig {
+    /// Explicit filesystem path to `wintun.dll` (must include a directory component;
+    /// never loaded from ambient `PATH`).
+    pub dll_path: PathBuf,
+    /// Expected lowercase or uppercase 64-character hex SHA-256 digest of `wintun.dll`.
+    pub expected_sha256: String,
+    /// Virtual adapter name (defaults to `"awdl0"`).
+    pub adapter_name: String,
+    /// Tunnel type name (defaults to `"JustDrop AWDL"`).
+    pub tunnel_type: String,
+    /// Local AWDL MAC address used to derive the `fe80::/64` link-local IPv6 address.
+    pub local_mac: MacAddr,
+    /// Wintun ring buffer capacity in bytes (defaults to 4 MiB).
+    pub ring_capacity: u32,
+}
+
+impl WintunConfig {
+    /// Creates a new [`WintunConfig`] with safe defaults (`awdl0`, 4 MiB ring).
+    pub fn new(dll_path: PathBuf, expected_sha256: impl Into<String>, local_mac: MacAddr) -> Self {
+        Self {
+            dll_path,
+            expected_sha256: expected_sha256.into(),
+            adapter_name: DEFAULT_WINTUN_ADAPTER_NAME.to_string(),
+            tunnel_type: DEFAULT_WINTUN_TUNNEL_TYPE.to_string(),
+            local_mac,
+            ring_capacity: DEFAULT_WINTUN_RING_CAPACITY,
+        }
+    }
+
+    /// Returns the modified EUI-64 IPv6 link-local address (`fe80::/64`) for this adapter.
+    pub const fn link_local_ipv6(&self) -> Ipv6Addr {
+        self.local_mac.link_local()
+    }
+}
+
+/// Parses a 64-character hex string into a 32-byte SHA-256 digest.
+pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err(CoreError::WintunIntegrityMismatch {
+            reason: format!(
+                "expected 64-character hex SHA-256 digest, got {} characters",
+                trimmed.len()
+            ),
+        });
+    }
+    let mut out = [0u8; 32];
+    for (i, &[hi_b, lo_b]) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = decode_hex_nibble(hi_b)?;
+        let lo = decode_hex_nibble(lo_b)?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(CoreError::WintunIntegrityMismatch {
+            reason: "non-hex character in expected SHA-256 digest".to_string(),
+        }),
+    }
+}
+
+/// Streams a file and computes its SHA-256 digest.
+pub fn compute_file_sha256(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path).map_err(|e| CoreError::WintunIntegrityMismatch {
+        reason: format!("unable to open DLL for SHA-256 verification: {e}"),
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| CoreError::WintunIntegrityMismatch {
+                reason: format!("unable to read DLL for SHA-256 verification: {e}"),
+            })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+/// Verifies that `path` is an explicit file path (not a bare filename susceptible to
+/// Windows DLL search-order hijacking) and that its SHA-256 matches `expected_hex`.
+pub fn verify_dll_sha256(path: &Path, expected_hex: &str) -> Result<[u8; 32]> {
+    // Reject bare filenames like "wintun.dll" that would trigger OS search paths.
+    let has_parent = path
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+    if !has_parent {
+        return Err(CoreError::WintunIntegrityMismatch {
+            reason: "wintun.dll path must be an explicit directory-qualified path".to_string(),
+        });
+    }
+
+    let expected = parse_sha256_hex(expected_hex)?;
+    let actual = compute_file_sha256(path)?;
+
+    // Constant-time comparison to avoid any side-channel habit.
+    let mut diff = 0u8;
+    for (&a, &b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CoreError::WintunIntegrityMismatch {
+            reason: "SHA-256 digest of wintun.dll does not match expected hash".to_string(),
+        });
+    }
+    Ok(actual)
+}
+
+/// Enforces that an interface IPv6 configuration is strictly scoped to `fe80::/64`
+/// link-local addresses and never installs a global or default-gateway (`::/0`) route.
+pub fn validate_link_local_scope(addr: Ipv6Addr, prefix_len: u8) -> Result<()> {
+    let segs = addr.segments();
+    let is_fe80_64 = segs[0] == 0xfe80 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    if !is_fe80_64 {
+        return Err(CoreError::InvalidConfig {
+            reason: "awdl0 address must be an IPv6 link-local address in fe80::/64".to_string(),
+        });
+    }
+    if prefix_len != AWDL_LINK_LOCAL_PREFIX_LEN {
+        return Err(CoreError::InvalidConfig {
+            reason: format!(
+                "awdl0 prefix length must be {AWDL_LINK_LOCAL_PREFIX_LEN} (got {prefix_len}); default gateway routes are forbidden"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Windows Wintun virtual adapter (`awdl0`) implementing [`owly_awdl::driver::Netif`].
+///
+/// Dynamically loads `wintun.dll` from an explicit path ONLY after SHA-256 verification,
+/// configures only the `fe80::/64` IPv6 link-local address (never setting a default
+/// gateway), and pumps IPv6 packets to/from `owly-awdl`.
+#[cfg(windows)]
+pub struct WintunNetif {
+    _adapter: std::sync::Arc<wintun::Adapter>,
+    session: std::sync::Arc<wintun::Session>,
+    rx: mpsc::Receiver<io::Result<Ipv6Packet>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    interface_index: u32,
+    local_ipv6: Ipv6Addr,
+}
+
+#[cfg(windows)]
+impl WintunNetif {
+    /// Opens and configures the `awdl0` Wintun virtual adapter after verifying `wintun.dll` SHA-256.
+    pub fn open(config: WintunConfig) -> Result<Self> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Mandatory SHA-256 verification before loading any external DLL.
+        verify_dll_sha256(&config.dll_path, &config.expected_sha256)?;
+
+        // 2. Enforce strict fe80::/64 link-local scope (never default gateway).
+        let local_ipv6 = config.link_local_ipv6();
+        validate_link_local_scope(local_ipv6, AWDL_LINK_LOCAL_PREFIX_LEN)?;
+
+        // 3. Dynamically load verified wintun.dll from explicit path.
+        // SAFETY: `config.dll_path` is directory-qualified and SHA-256 verified above.
+        let wintun_dll = unsafe { wintun::load_from_path(&config.dll_path) }.map_err(|e| {
+            CoreError::WintunError {
+                reason: format!("unable to load verified wintun.dll: {e}"),
+            }
+        })?;
+
+        // 4. Create (or open existing) Wintun adapter `awdl0`.
+        let adapter = wintun::Adapter::create(
+            &wintun_dll,
+            &config.adapter_name,
+            &config.tunnel_type,
+            None,
+        )
+        .map_err(|e| CoreError::WintunError {
+            reason: format!("unable to create Wintun adapter '{}': {e}", config.adapter_name),
+        })?;
+
+        // 5. Configure strictly fe80::/64 link-local IPv6 address (zero default gateway).
+        // SAFETY: `NET_LUID_LH` is a transparent 64-bit union whose `Value` field holds the full LUID.
+        let luid_raw = unsafe { adapter.get_luid().Value };
+        let interface_index = configure_link_local_ipv6(luid_raw, local_ipv6)?;
+
+        // 6. Start Wintun packet session and cancel-safe reader thread.
+        let session = Arc::new(
+            adapter
+                .start_session(config.ring_capacity)
+                .map_err(|e| CoreError::WintunError {
+                    reason: format!("unable to start Wintun session: {e}"),
+                })?,
+        );
+
+        let (tx, rx) = mpsc::channel(512);
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_session = Arc::clone(&session);
+        let reader_stop = Arc::clone(&stop);
+
+        let reader = std::thread::Builder::new()
+            .name("justdrop-wintun-rx".to_string())
+            .spawn(move || {
+                while !reader_stop.load(Ordering::Acquire) {
+                    match reader_session.receive_blocking() {
+                        Ok(packet) => {
+                            let bytes = packet.bytes();
+                            // Filter to IPv6 packets only (version nibble == 6) and derive
+                            // AWDL link-layer MACs from modified EUI-64 / multicast addresses.
+                            if let Some(ipv6) = Ipv6Packet::from_ip(bytes.to_vec())
+                                && tx.blocking_send(Ok(ipv6)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if reader_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = tx.blocking_send(Err(io::Error::other(format!(
+                                "Wintun receive error: {err}"
+                            ))));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| CoreError::io("spawn Wintun RX thread", e))?;
+
+        Ok(Self {
+            _adapter: adapter,
+            session,
+            rx,
+            stop,
+            reader: Some(reader),
+            interface_index,
+            local_ipv6,
+        })
+    }
+
+    /// Returns the Windows IPv6 interface index (`scope_id`) of `awdl0` for mDNS & sockets.
+    pub const fn interface_index(&self) -> u32 {
+        self.interface_index
+    }
+
+    /// Returns the configured IPv6 link-local address on `awdl0`.
+    pub const fn local_ipv6(&self) -> Ipv6Addr {
+        self.local_ipv6
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WintunNetif {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Release);
+        let _ = self.session.shutdown();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Netif for WintunNetif {
+    async fn recv(&mut self) -> io::Result<Ipv6Packet> {
+        self.rx
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Wintun RX channel closed"))?
+    }
+
+    fn deliver(&mut self, packet: Ipv6Packet) {
+        let Ok(len) = u16::try_from(packet.data.len()) else {
+            return;
+        };
+        match self.session.allocate_send_packet(len) {
+            Ok(mut out) => {
+                out.bytes_mut().copy_from_slice(&packet.data);
+                self.session.send_packet(out);
+            }
+            Err(err) => {
+                tracing::debug!("Wintun send ring full, dropping packet: {err}");
+            }
+        }
+    }
+
+    fn peer_up(&mut self, mac: MacAddr) {
+        tracing::debug!(peer = %mac, ipv6 = %mac.link_local(), "AWDL peer up on awdl0");
+    }
+
+    fn peer_down(&mut self, mac: MacAddr) {
+        tracing::debug!(peer = %mac, "AWDL peer down on awdl0");
+    }
+}
+
+/// Assigns `local_ipv6/64` to the Wintun adapter LUID without touching any default gateway.
+#[cfg(windows)]
+fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32> {
+    use windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry,
+        InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET6, IN6_ADDR, IN6_ADDR_0, IpDadStatePreferred, SOCKADDR_IN6,
+    };
+
+    let luid = NET_LUID_LH { Value: luid_raw };
+    let mut if_index: u32 = 0;
+
+    // SAFETY: `luid` and `if_index` are valid stack values for the Win32 call.
+    let idx_err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut if_index) };
+    if idx_err != NO_ERROR {
+        return Err(CoreError::WintunError {
+            reason: "unable to resolve interface index for awdl0".to_string(),
+        });
+    }
+
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    // SAFETY: `row` is a properly aligned mutable stack struct.
+    unsafe {
+        InitializeUnicastIpAddressEntry(&mut row);
+    }
+    row.InterfaceLuid = luid;
+    row.InterfaceIndex = if_index;
+    row.OnLinkPrefixLength = AWDL_LINK_LOCAL_PREFIX_LEN;
+    row.DadState = IpDadStatePreferred;
+    row.Address.Ipv6 = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: IN6_ADDR {
+            u: IN6_ADDR_0 {
+                Byte: local_ipv6.octets(),
+            },
+        },
+        ..Default::default()
+    };
+
+    // SAFETY: `row` is fully initialized with a validated fe80::/64 address.
+    let err = unsafe { CreateUnicastIpAddressEntry(&row) };
+    if err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS {
+        return Err(CoreError::WintunError {
+            reason: "unable to assign fe80::/64 link-local IPv6 address to awdl0".to_string(),
+        });
+    }
+
+    Ok(if_index)
+}

@@ -1,0 +1,39 @@
+[package]
+name = "justdrop-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "JustDrop MIT protocol core: owly AWDL/AirDrop bridge, WinRT BLE, Wintun awdl0, and Windows-safe receive sandbox"
+publish = false
+
+[dependencies]
+justdrop-radio-proto = { path = "../justdrop-radio-proto" }
+owly-awdl = { git = "https://github.com/t4t5/owly.git", rev = "9d4b0fe23ba0625922eb500115093a0d738da749", features = ["driver"] }
+owly-airdrop = { git = "https://github.com/t4t5/owly.git", rev = "9d4b0fe23ba0625922eb500115093a0d738da749", features = ["mdns"] }
+tokio = { version = "1", features = ["rt-multi-thread", "rt", "net", "time", "sync", "fs", "io-util", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+bytes = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5.1"
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
