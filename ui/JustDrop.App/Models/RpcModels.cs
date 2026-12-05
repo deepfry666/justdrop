@@ -364,6 +364,9 @@ public sealed class SequencedServiceEvent
 
 public sealed class WaitEventsResult
 {
+    [JsonPropertyName("instance_id")]
+    public string? InstanceId { get; set; }
+
     [JsonPropertyName("latest_seq")]
     public ulong LatestSeq { get; set; }
 

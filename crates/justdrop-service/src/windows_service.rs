@@ -250,12 +250,12 @@ pub mod scm {
         mut config: ServiceConfig,
         status_handle: SERVICE_STATUS_HANDLE,
     ) -> Result<()> {
-        // Issue #10: Verify ProgramData directory is owned by SYSTEM/Administrators with no
-        // non-admin write ACEs before running privileged service logic.
+        // Issue #10: Ensure ProgramData directory is owned by SYSTEM/Administrators and has a
+        // protected DACL with no non-admin write ACEs before running privileged service logic.
         if let Some(parent) = config.crash_marker_path.parent()
-            && parent.exists()
+            && !parent.as_os_str().is_empty()
         {
-            crate::acl::verify_hardened_service_dir(parent)?;
+            crate::acl::ensure_hardened_service_dir(parent)?;
         }
 
         // Issue #4: Enable live Wintun + AWDL + mDNS dataplane in production Windows SCM mode.
@@ -289,13 +289,12 @@ pub mod scm {
                 .cloned()
                 .unwrap_or_else(|| Arc::new(Notify::new()));
             let rpc_shutdown = service.shutdown_notifier();
-            let pipe_shutdown = Arc::new(Notify::new());
+            let (pipe_shutdown_tx, pipe_shutdown_rx) = tokio::sync::watch::channel(false);
 
-            // Bridge SCM stop OR RPC Shutdown into pipe server cancellation (Issue #9).
+            // Bridge SCM stop OR RPC Shutdown into sticky watch cancellation (Issue #9).
             let stop_bridge = {
                 let scm_stop = Arc::clone(&scm_stop);
                 let rpc_shutdown = Arc::clone(&rpc_shutdown);
-                let pipe_shutdown = Arc::clone(&pipe_shutdown);
                 let svc = Arc::clone(&service);
                 tokio::spawn(async move {
                     tokio::select! {
@@ -304,7 +303,7 @@ pub mod scm {
                         }
                         _ = rpc_shutdown.notified() => {}
                     }
-                    pipe_shutdown.notify_waiters();
+                    let _ = pipe_shutdown_tx.send(true);
                 })
             };
 
@@ -318,7 +317,7 @@ pub mod scm {
 
             // Issue #8 & #9: Overlapped multi-client async pipe server exits promptly on stop.
             if let Err(err) = pipe_server
-                .serve_until_shutdown(Arc::clone(&pipe_shutdown), handler)
+                .serve_until_shutdown(pipe_shutdown_rx, handler)
                 .await
             {
                 tracing::error!("Control Pipe server exited with error: {err}");

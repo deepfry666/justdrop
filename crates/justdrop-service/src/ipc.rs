@@ -400,6 +400,10 @@ pub struct SequencedServiceEvent {
 /// Response payload for `WaitEvents` (Issue #5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitEventsResult {
+    /// Per-start unique service runtime instance identifier so clients detect restarts and
+    /// reset their `since_seq` cursor cleanly (Issue #5).
+    #[serde(default)]
+    pub instance_id: String,
     /// Latest event sequence number currently recorded by the service.
     pub latest_seq: u64,
     /// Ordered events with `seq > since_seq`.
@@ -471,6 +475,27 @@ impl CallerIdentity {
             let _ = (path, require_write);
         }
         Ok(())
+    }
+
+    /// Opens `path` for read strictly under the caller's own impersonated Windows token with
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` and verifies `GetFinalPathNameByHandleW` against blocked
+    /// system paths, returning the already-open `File` handle so `SendFiles` is completely
+    /// immune to TOCTOU junction/symlink swaps (Issue #1).
+    pub fn open_file_for_read(&self, path: &std::path::Path) -> Result<std::fs::File> {
+        #[cfg(windows)]
+        {
+            if !self.is_privileged {
+                let Some(token) = self.impersonation_token.as_ref() else {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason:
+                            "caller impersonation token unavailable; refusing LocalSystem file read"
+                                .into(),
+                    });
+                };
+                return token.open_file_for_read(path);
+            }
+        }
+        std::fs::File::open(path).map_err(|e| ServiceError::io("open file for send", e))
     }
 }
 
@@ -621,21 +646,23 @@ pub mod windows_pipe {
     use std::os::windows::io::AsRawHandle;
     use std::sync::Arc;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use tokio::sync::{Notify, watch};
+    use tokio::sync::watch;
     use windows::Win32::Foundation::{
         CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
     };
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
     use windows::Win32::Security::{
-        DuplicateToken, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf,
-        SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        DuplicateToken, GetTokenInformation, ImpersonateLoggedOnUser, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SecurityImpersonation,
+        TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FlushFileBuffers, OPEN_EXISTING, ReadFile, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
-        WriteFile,
+        FlushFileBuffers, GetFinalPathNameByHandleW, OPEN_EXISTING, ReadFile,
+        SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
     };
     use windows::Win32::System::Pipes::{GetNamedPipeClientSessionId, ImpersonateNamedPipeClient};
     use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
@@ -856,6 +883,87 @@ pub mod windows_pipe {
                 }),
             }
         }
+
+        /// Opens a regular file strictly while impersonating the Named Pipe caller with
+        /// `FILE_FLAG_OPEN_REPARSE_POINT`, validates `GetFinalPathNameByHandleW` on that exact
+        /// open handle to block junction/symlink swaps, and returns the live `std::fs::File`
+        /// handle (eliminating the `SendFiles` TOCTOU window, Issue #1).
+        pub fn open_file_for_read(&self, path: &std::path::Path) -> Result<std::fs::File> {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{FromRawHandle, RawHandle};
+
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!("failed to impersonate caller token for file open: {e}"),
+                })?;
+            }
+            let _revert = RevertGuard;
+
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_GENERIC_READ.0,
+                    FILE_SHARE_READ | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            }
+            .map_err(|e| ServiceError::SddlPolicyViolation {
+                reason: format!(
+                    "caller cannot read '{}' without reparse traversal: {e}",
+                    path.display()
+                ),
+            })?;
+
+            // Wrap in `std::fs::File` immediately so handle is always closed on error paths.
+            let file = unsafe { std::fs::File::from_raw_handle(handle.0 as RawHandle) };
+            let meta = file
+                .metadata()
+                .map_err(|e| ServiceError::io("stat opened send file", e))?;
+            if !meta.is_file() {
+                return Err(ServiceError::InvalidParams {
+                    reason: format!(
+                        "path '{}' is not a regular file (reparse points and directories are rejected)",
+                        path.display()
+                    ),
+                });
+            }
+
+            // Resolve the real kernel canonical path of THIS open handle and re-verify it does
+            // not resolve into a restricted OS/system directory (defeats intermediate junction swaps).
+            let mut buf = vec![0u16; 1024];
+            let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, VOLUME_NAME_DOS) };
+            if len == 0 || (len as usize) >= buf.len() {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "unable to resolve canonical path for opened handle '{}'",
+                        path.display()
+                    ),
+                });
+            }
+            let final_str = String::from_utf16_lossy(&buf[..len as usize]);
+            let stripped = final_str
+                .strip_prefix(r"\\?\")
+                .unwrap_or(final_str.as_str());
+            if crate::runtime::is_restricted_system_path(std::path::Path::new(stripped)) {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "canonical path '{}' resolves inside a restricted system directory",
+                        stripped
+                    ),
+                });
+            }
+
+            Ok(file)
+        }
     }
 
     /// Extracts the connected client's session ID, user SID, and duplicated impersonation token
@@ -988,24 +1096,38 @@ pub mod windows_pipe {
             Ok(server)
         }
 
-        /// Accepts concurrent local clients using overlapped async I/O until `shutdown` fires.
+        /// Accepts concurrent local clients using overlapped async I/O until `shutdown` signals `true`.
+        ///
+        /// Uses a sticky `watch::Receiver<bool>` instead of `Notify::notify_waiters` so a stop
+        /// signal arriving between loop iterations is never lost (Issue #9), and cleanly terminates
+        /// client tasks on channel close without spinning.
         pub async fn serve_until_shutdown<F, Fut>(
             &mut self,
-            shutdown: Arc<Notify>,
+            mut shutdown: watch::Receiver<bool>,
             handler: Arc<F>,
         ) -> Result<()>
         where
             F: Fn(ControlRpcRequest, CallerIdentity) -> Fut + Send + Sync + 'static,
             Fut: Future<Output = ControlRpcResponse> + Send,
         {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let mut next_server = self.create_overlapped_instance()?;
 
             loop {
+                if *shutdown.borrow() {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
                 tokio::select! {
-                    _ = shutdown.notified() => {
-                        let _ = cancel_tx.send(true);
-                        break;
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            let _ = cancel_tx.send(true);
+                            break;
+                        }
                     }
                     connect_res = next_server.connect() => {
                         if let Err(err) = connect_res {
@@ -1026,9 +1148,13 @@ pub mod windows_pipe {
                         tokio::spawn(async move {
                             let mut stream = connected;
                             loop {
+                                if *client_cancel.borrow() {
+                                    break;
+                                }
                                 tokio::select! {
-                                    _ = client_cancel.changed() => {
-                                        if *client_cancel.borrow() {
+                                    biased;
+                                    changed = client_cancel.changed() => {
+                                        if changed.is_err() || *client_cancel.borrow() {
                                             break;
                                         }
                                     }
@@ -1059,15 +1185,70 @@ pub mod windows_pipe {
         }
     }
 
+    /// Verifies that the connected Named Pipe object is owned by `NT AUTHORITY\SYSTEM` (`S-1-5-18`)
+    /// or `BUILTIN\Administrators` (`S-1-5-32-544`) BEFORE sending any RPC frames, preventing
+    /// cross-user pipe-squatting impersonation attacks when `JustDropService` is stopped or
+    /// restarting (Issues #1 & #8).
+    fn verify_pipe_owner_is_privileged(handle: HANDLE, pipe_path: &str) -> Result<()> {
+        let mut owner_sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        if err.is_err() {
+            return Err(ServiceError::SddlPolicyViolation {
+                reason: format!("GetSecurityInfo('{pipe_path}') owner check failed: {err:?}"),
+            });
+        }
+        let owner_str = {
+            let mut pwstr = PWSTR::null();
+            let s = if unsafe { ConvertSidToStringSidW(owner_sid, &mut pwstr) }.is_ok()
+                && !pwstr.is_null()
+            {
+                let out = unsafe { pwstr.to_string().ok() };
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+                }
+                out.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !sd.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(sd.0)));
+                }
+            }
+            s
+        };
+        if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
+            return Err(ServiceError::SddlPolicyViolation {
+                reason: format!(
+                    "refusing Control Pipe '{pipe_path}' owned by untrusted SID '{owner_str}' (expected SYSTEM or Administrators)"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Windows Named Pipe client connecting to `\\.\pipe\JustDrop.Control.v1` with
-    /// `SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION` (Issue #1).
+    /// `SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION` and mandatory server-owner verification
+    /// (`S-1-5-18` / `S-1-5-32-544`) before transmitting any data (Issues #1 & #8).
     pub struct WindowsNamedPipeClient {
         handle: OwnedPipeHandle,
         next_id: u64,
     }
 
     impl WindowsNamedPipeClient {
-        /// Opens a client connection to the given Named Pipe path.
+        /// Opens a client connection to the given Named Pipe path and verifies server ownership.
         pub fn connect(pipe_path: &str) -> Result<Self> {
             let wide_name: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
             let flags = SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION;
@@ -1088,8 +1269,12 @@ pub mod windows_pipe {
                 reason: format!("CreateFileW({pipe_path}) failed: {e}"),
             })?;
 
+            let owned = OwnedPipeHandle(handle);
+            // Issue #1/#8: Reject squatted pipes owned by unprivileged users BEFORE sending any data.
+            verify_pipe_owner_is_privileged(owned.raw(), pipe_path)?;
+
             Ok(Self {
-                handle: OwnedPipeHandle(handle),
+                handle: owned,
                 next_id: 1,
             })
         }

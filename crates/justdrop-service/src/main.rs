@@ -183,6 +183,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = build_service_config(&cli);
+    // Issue #10: Verify and harden the service data directory (%ProgramData%\JustDrop) BEFORE
+    // opening the rolling log file or writing any runtime artifacts.
+    if let Some(parent) = config.crash_marker_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        justdrop_service::ensure_hardened_service_dir(parent)?;
+    }
     let log_file = config
         .log_file_path
         .clone()
@@ -236,12 +243,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut pipe_server = WindowsNamedPipeServer::new(pipe_cfg)?;
             let rpc_shutdown = service.shutdown_notifier();
-            let pipe_shutdown = Arc::new(tokio::sync::Notify::new());
+            let (pipe_shutdown_tx, pipe_shutdown_rx) = tokio::sync::watch::channel(false);
 
             let stop_bridge = {
                 let svc = Arc::clone(&service);
                 let rpc_shutdown = Arc::clone(&rpc_shutdown);
-                let pipe_shutdown = Arc::clone(&pipe_shutdown);
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
@@ -250,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ = rpc_shutdown.notified() => {}
                     }
-                    pipe_shutdown.notify_waiters();
+                    let _ = pipe_shutdown_tx.send(true);
                 })
             };
 
@@ -263,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             pipe_server
-                .serve_until_shutdown(Arc::clone(&pipe_shutdown), handler)
+                .serve_until_shutdown(pipe_shutdown_rx, handler)
                 .await?;
             stop_bridge.abort();
         }

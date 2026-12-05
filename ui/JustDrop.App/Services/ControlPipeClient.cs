@@ -310,6 +310,10 @@ public sealed class ControlPipeClient : IDisposable
         try
         {
             await client.ConnectAsync(1500, ct).ConfigureAwait(false);
+            // Issue #1/#8: Verify the pipe server is owned by NT AUTHORITY\SYSTEM (S-1-5-18) or
+            // BUILTIN\Administrators (S-1-5-32-544) BEFORE sending any RPC frames, blocking
+            // cross-user pipe-squatting impersonation attacks when JustDropService is stopped/restarting.
+            VerifyPipeServerOwnerIsPrivileged(client);
             _pipe = client;
             ConnectionStateChanged?.Invoke(this, true);
             return client;
@@ -318,6 +322,19 @@ public sealed class ControlPipeClient : IDisposable
         {
             client.Dispose();
             throw;
+        }
+    }
+
+    private static void VerifyPipeServerOwnerIsPrivileged(NamedPipeClientStream client)
+    {
+        var security = client.GetAccessControl();
+        var owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+        if (owner is null
+            || (!owner.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                && !owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)))
+        {
+            throw new UnauthorizedAccessException(
+                "Refused Control Pipe owned by untrusted account (expected SYSTEM or Administrators).");
         }
     }
 

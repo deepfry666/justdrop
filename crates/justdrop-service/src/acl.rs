@@ -322,6 +322,163 @@ pub fn verify_hardened_service_dir(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Ensures a privileged service data directory (`%ProgramData%\JustDrop`) exists, is NOT a
+/// symlink/reparse point, is owned by `SYSTEM` or `Administrators` (failing closed if planted
+/// by a standard user), strips inherited `ProgramData` write ACEs by applying
+/// [`PROGRAMDATA_DIR_SDDL`] with `PROTECTED_DACL_SECURITY_INFORMATION`, and verifies the
+/// resulting owner and DACL (Issue #10).
+pub fn ensure_hardened_service_dir(path: &std::path::Path) -> Result<()> {
+    if !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|e| ServiceError::io("create service data directory", e))?;
+    }
+    justdrop_core::verify_no_reparse_or_symlink(path, path)?;
+
+    #[cfg(windows)]
+    {
+        apply_hardened_programdata_dacl(path)?;
+        verify_windows_dir_owner_and_dacl(path)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_hardened_programdata_dacl(path: &std::path::Path) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+
+    let path_upper = path.to_string_lossy().to_ascii_uppercase();
+    if !path_upper.contains(r"\PROGRAMDATA\") {
+        return Ok(());
+    }
+
+    let wide_path: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Step 1: Verify existing owner is SYSTEM or Administrators BEFORE modifying DACL.
+    // Never bless a directory planted by an unprivileged user!
+    let mut owner_sid = PSID::default();
+    let mut existing_sd = PSECURITY_DESCRIPTOR::default();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            None,
+            None,
+            &mut existing_sd,
+        )
+    };
+    if err.is_err() {
+        return Err(sddl_violation(format!(
+            "GetNamedSecurityInfoW owner check failed for '{}': {err:?}",
+            path.display()
+        )));
+    }
+    let owner_str = {
+        let mut pwstr = PWSTR::null();
+        let s = if unsafe { ConvertSidToStringSidW(owner_sid, &mut pwstr) }.is_ok()
+            && !pwstr.is_null()
+        {
+            let out = unsafe { pwstr.to_string().ok() };
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+            }
+            out.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !existing_sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(existing_sd.0)));
+            }
+        }
+        s
+    };
+    if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
+        return Err(sddl_violation(format!(
+            "refusing to harden ProgramData directory '{}' owned by untrusted SID '{owner_str}'",
+            path.display()
+        )));
+    }
+
+    // Step 2: Apply protected DACL from PROGRAMDATA_DIR_SDDL, stripping inherited ProgramData write ACEs.
+    let wide_sddl: Vec<u16> = PROGRAMDATA_DIR_SDDL
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut new_sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide_sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut new_sd,
+            None,
+        )
+        .map_err(|e| sddl_violation(format!("parse PROGRAMDATA_DIR_SDDL failed: {e}")))?;
+    }
+
+    let mut dacl_present = BOOL(0);
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL(0);
+    let dacl_res = unsafe {
+        GetSecurityDescriptorDacl(
+            new_sd,
+            &mut dacl_present,
+            &mut new_dacl,
+            &mut dacl_defaulted,
+        )
+    };
+    let set_res = if dacl_res.is_ok() && dacl_present.as_bool() && !new_dacl.is_null() {
+        let mut wide_mut = wide_path;
+        unsafe {
+            SetNamedSecurityInfoW(
+                PWSTR(wide_mut.as_mut_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(new_dacl),
+                None,
+            )
+        }
+    } else {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(new_sd.0)));
+        }
+        return Err(sddl_violation(
+            "PROGRAMDATA_DIR_SDDL did not yield a valid DACL",
+        ));
+    };
+
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(new_sd.0)));
+    }
+
+    if set_res.is_err() {
+        return Err(sddl_violation(format!(
+            "SetNamedSecurityInfoW failed to harden '{}': {set_res:?}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
     use std::ffi::OsStr;

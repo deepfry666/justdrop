@@ -192,21 +192,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JustDrop"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-; 1. Register / update JustDropService with DelayedAutoStart, failure recovery, and start it (strict error checking, Issue #13)
-;    Note (Issue #2): awdl0 firewall rules are installed dynamically by justdrop-service AFTER Wintun creates awdl0.
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ErrorActionPreference='Stop'; $svc='{#MyServiceName}'; $bin='\""{app}\justdrop-service.exe\""'; if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {{ & sc.exe config $svc ('binPath= ' + $bin) 'start= delayed-auto' ('DisplayName= ' + '""{#MyServiceDisplayName}""') 'obj= LocalSystem'; if ($LASTEXITCODE -ne 0) {{ throw ('sc config failed: ' + $LASTEXITCODE) } } else {{ & sc.exe create $svc ('binPath= ' + $bin) 'start= delayed-auto' ('DisplayName= ' + '""{#MyServiceDisplayName}""') 'obj= LocalSystem'; if ($LASTEXITCODE -ne 0) {{ throw ('sc create failed: ' + $LASTEXITCODE) } }; & sc.exe description $svc 'Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts.' | Out-Null; & sc.exe failure $svc reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null; & sc.exe start $svc; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1056) {{ throw ('sc start failed: ' + $LASTEXITCODE) }"""; \
-  StatusMsg: "{cm:StatusRegisterService}"; \
-  Flags: runhidden waituntilterminated
-
-; 2. Register Windows 11 Sparse MSIX File Explorer context menu under interactive user identity (strict exit check, Issue #13)
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ErrorActionPreference='Stop'; $ext='{app}'; $msix=Join-Path $ext 'JustDrop.ShellExt.msix'; $script=Join-Path $ext 'scripts\register-sparse-package.ps1'; if (Test-Path -LiteralPath $msix) {{ & $script -ExternalLocation $ext -MsixPath $msix } else {{ & $script -ExternalLocation $ext -ManifestPath (Join-Path $ext 'AppxManifest.xml') }"""; \
-  StatusMsg: "{cm:StatusRegisterShellExt}"; \
-  Components: shellext; \
-  Flags: runhidden waituntilterminated runasoriginaluser
-
-; 3. Optionally launch JustDrop WinUI 3 client as standard user
+; Note: ProgramData ACL hardening (icacls), JustDropService registration (sc.exe), and
+; Sparse MSIX ShellExt registration run in [Code] CurStepChanged(ssPostInstall) with
+; explicit exit-code verification and visible error dialogs (Issues #2, #10, #13).
+; Optionally launch JustDrop WinUI 3 client as standard user after install completes:
 Filename: "{app}\{#MyAppExeName}"; \
   Description: "{cm:LaunchApp}"; \
   Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -314,6 +303,101 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopJustDropServiceAndWait();
   Result := '';
+end;
+
+procedure HardenProgramDataDirectory();
+var
+  DataDir: String;
+  ResultCode: Integer;
+begin
+  // Issue #10: Strip inherited C:\ProgramData write/CREATOR OWNER ACEs and enforce
+  // SYSTEM + Administrators Full Control, Built-in Users Read & Execute only.
+  // Run /setowner and /inheritance:r + /grant:r as two separate icacls invocations.
+  DataDir := ExpandConstant('{commonappdata}\JustDrop');
+  if not Exec('icacls.exe', '"' + DataDir + '" /setowner *S-1-5-32-544 /T /C', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Log('ERROR: icacls /setowner failed on ' + DataDir + ' (exit=' + IntToStr(ResultCode) + ')');
+    SuppressibleMsgBox('Failed to set owner on ' + DataDir + ' (exit code ' + IntToStr(ResultCode) + '). JustDropService may refuse to start.', mbError, MB_OK, IDOK);
+  end;
+  if not Exec('icacls.exe', '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Log('ERROR: icacls /inheritance:r /grant:r failed on ' + DataDir + ' (exit=' + IntToStr(ResultCode) + ')');
+    SuppressibleMsgBox('Failed to harden ACL on ' + DataDir + ' (exit code ' + IntToStr(ResultCode) + '). JustDropService may refuse to start.', mbError, MB_OK, IDOK);
+  end;
+end;
+
+procedure RegisterAndStartJustDropService();
+var
+  SvcBin, SvcArgs: String;
+  QueryCode, ResultCode: Integer;
+begin
+  // Issue #13: Invoke sc.exe directly with separate `option=` and value arguments so
+  // PowerShell never re-quotes `binPath=`, and report any failure visibly.
+  SvcBin := ExpandConstant('{app}\justdrop-service.exe');
+  SvcArgs := '{#MyServiceName} binPath= "\"' + SvcBin + '\"" start= delayed-auto DisplayName= "{#MyServiceDisplayName}" obj= LocalSystem';
+
+  if Exec('sc.exe', 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, QueryCode) and (QueryCode = 0) then
+  begin
+    if not Exec('sc.exe', 'config ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    begin
+      Log('ERROR: sc.exe config failed (exit=' + IntToStr(ResultCode) + ')');
+      SuppressibleMsgBox('Failed to configure {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
+      Exit;
+    end;
+  end
+  else
+  begin
+    if not Exec('sc.exe', 'create ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    begin
+      Log('ERROR: sc.exe create failed (exit=' + IntToStr(ResultCode) + ')');
+      SuppressibleMsgBox('Failed to register {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
+      Exit;
+    end;
+  end;
+
+  Exec('sc.exe', 'description {#MyServiceName} "Manages JustDrop AWDL radio, BLE discovery, Wi-Fi recovery watchdog, and safe AirDrop transfers without UAC prompts."', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('sc.exe', 'failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  if not Exec('sc.exe', 'start {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or ((ResultCode <> 0) and (ResultCode <> 1056)) then
+  begin
+    Log('ERROR: sc.exe start failed (exit=' + IntToStr(ResultCode) + ')');
+    SuppressibleMsgBox('Failed to start {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + '). Check %ProgramData%\JustDrop\logs\justdrop-service.log.', mbError, MB_OK, IDOK);
+  end;
+end;
+
+procedure RegisterSparseShellExtension();
+var
+  AppDir, ScriptPath, MsixPath, ManifestPath, Params: String;
+  ResultCode: Integer;
+begin
+  if not WizardIsComponentSelected('shellext') then
+    Exit;
+
+  AppDir := ExpandConstant('{app}');
+  ScriptPath := AppDir + '\scripts\register-sparse-package.ps1';
+  MsixPath := AppDir + '\JustDrop.ShellExt.msix';
+  ManifestPath := AppDir + '\AppxManifest.xml';
+
+  if FileExists(MsixPath) then
+    Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -ExternalLocation "' + AppDir + '" -MsixPath "' + MsixPath + '"'
+  else
+    Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -ExternalLocation "' + AppDir + '" -ManifestPath "' + ManifestPath + '"';
+
+  if not ExecAsOriginalUser('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Log('WARNING: Sparse MSIX registration failed (exit=' + IntToStr(ResultCode) + ')');
+    SuppressibleMsgBox('Windows 11 File Explorer context menu registration returned exit code ' + IntToStr(ResultCode) + '. Unsigned preview builds require Windows Developer Mode, or see docs/TROUBLESHOOTING.md.', mbInformation, MB_OK, IDOK);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    HardenProgramDataDirectory();
+    RegisterAndStartJustDropService();
+    RegisterSparseShellExtension();
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

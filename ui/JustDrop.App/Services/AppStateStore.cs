@@ -763,19 +763,23 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     private async Task EventPollLoopAsync(CancellationToken ct)
     {
         ulong lastSeq = 0;
-        var syncedInitialPending = false;
+        string? serviceInstanceId = null;
+        var cursorInitialized = false;
         var backoffMs = 500;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                if (!syncedInitialPending)
+                if (!cursorInitialized)
                 {
+                    // Issue #5: On initial connect or reconnect, hydrate active pending offers via
+                    // ListPendingTransfers, then snapshot `latest_seq` & `instance_id` via a
+                    // zero-timeout WaitEvents(0, 0) WITHOUT replaying stale historical events
+                    // (prevents duplicate history items & unwanted Explorer launches on App startup).
                     var pendingRes = await _eventRpc.ListPendingTransfersAsync(ct).ConfigureAwait(false);
                     if (pendingRes.Success && pendingRes.Value is not null)
                     {
-                        syncedInitialPending = true;
                         foreach (var offer in pendingRes.Value)
                         {
                             ApplyServiceEvent(new TransferIncomingEvent
@@ -787,12 +791,57 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                             });
                         }
                     }
+
+                    var initEv = await _eventRpc.WaitEventsAsync(0, 0, ct).ConfigureAwait(false);
+                    if (initEv.Success && initEv.Value is not null)
+                    {
+                        lastSeq = initEv.Value.LatestSeq;
+                        serviceInstanceId = initEv.Value.InstanceId;
+                        cursorInitialized = true;
+                        backoffMs = 500;
+                        continue;
+                    }
+
+                    _lastSyncedReceiveDir = null;
+                    await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                    backoffMs = Math.Min(backoffMs * 2, 5000);
+                    continue;
                 }
 
                 var evRes = await _eventRpc.WaitEventsAsync(lastSeq, 10_000, ct).ConfigureAwait(false);
                 if (evRes.Success && evRes.Value is not null)
                 {
                     backoffMs = 500;
+                    var restarted =
+                        (!string.IsNullOrEmpty(evRes.Value.InstanceId)
+                            && !string.IsNullOrEmpty(serviceInstanceId)
+                            && !string.Equals(evRes.Value.InstanceId, serviceInstanceId, StringComparison.Ordinal))
+                        || evRes.Value.LatestSeq < lastSeq;
+
+                    if (restarted)
+                    {
+                        // Service restarted and reset its monotonic sequence counter: reset cursor
+                        // and re-sync active pending offers cleanly without losing future events.
+                        serviceInstanceId = evRes.Value.InstanceId;
+                        lastSeq = 0;
+                        _lastSyncedReceiveDir = null;
+                        var restartEv = await _eventRpc.WaitEventsAsync(0, 0, ct).ConfigureAwait(false);
+                        if (restartEv.Success && restartEv.Value is not null)
+                        {
+                            lastSeq = restartEv.Value.LatestSeq;
+                            foreach (var item in restartEv.Value.Events)
+                            {
+                                if (item.Seq > lastSeq) lastSeq = item.Seq;
+                                if (item.Event is not null) ApplyServiceEvent(item.Event);
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(evRes.Value.InstanceId))
+                    {
+                        serviceInstanceId = evRes.Value.InstanceId;
+                    }
                     if (evRes.Value.LatestSeq > lastSeq)
                     {
                         lastSeq = evRes.Value.LatestSeq;
@@ -808,7 +857,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 }
                 else
                 {
-                    syncedInitialPending = false;
+                    cursorInitialized = false;
                     _lastSyncedReceiveDir = null;
                     await Task.Delay(backoffMs, ct).ConfigureAwait(false);
                     backoffMs = Math.Min(backoffMs * 2, 5000);
@@ -820,7 +869,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             }
             catch
             {
-                syncedInitialPending = false;
+                cursorInitialized = false;
                 await Task.Delay(backoffMs, ct).ConfigureAwait(false);
                 backoffMs = Math.Min(backoffMs * 2, 5000);
             }

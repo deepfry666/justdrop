@@ -33,8 +33,8 @@ pub mod windows_service;
 pub use acl::WindowsSecurityAttributes;
 pub use acl::{
     AllowedTrustee, CONTROL_PIPE_SDDL, FORBIDDEN_ALLOW_TRUSTEES, IU_SAFE_PIPE_RIGHTS_MASK,
-    PROGRAMDATA_DIR_SDDL, ParsedAce, ValidatedSddl, validate_control_pipe_sddl,
-    verify_hardened_service_dir,
+    PROGRAMDATA_DIR_SDDL, ParsedAce, ValidatedSddl, ensure_hardened_service_dir,
+    validate_control_pipe_sddl, verify_hardened_service_dir,
 };
 pub use error::{Result, RpcError, ServiceError, ServiceErrorCode};
 #[cfg(windows)]

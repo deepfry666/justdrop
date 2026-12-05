@@ -69,8 +69,8 @@ AddReg = JustDropRegProxy_HW_AddReg
 [JustDropRegProxy_HW_AddReg]
 ; Defense-in-depth SDDL: NT AUTHORITY\SYSTEM and BUILTIN\Administrators ONLY
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
-; Require IOMMU / Kernel DMA Protection remapping compatibility (Issue #7)
-HKR,,DmaRemappingCompatible,0x00010001,2
+; Opt in to Windows Kernel DMA Protection / IOMMU remapping (Microsoft WDK documented key/value, Issue #7)
+HKR,Parameters,DmaRemappingCompatible,0x00010001,1
 ; Enable MSI / MSI-X interrupts when supported by the PCIe wireless card
 HKR,"Interrupt Management",0x00000010
 HKR,"Interrupt Management\MessageSignaledInterruptProperties",0x00000010

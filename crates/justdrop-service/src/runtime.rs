@@ -284,6 +284,7 @@ struct RuntimeInner {
 /// AirDrop engine, firewall rules, watchdog recovery, and Control Plane v1 RPC handling.
 pub struct ServiceRuntime {
     config: ServiceConfig,
+    instance_id: String,
     probe: Arc<dyn SystemProbe + Send + Sync>,
     firewall: Arc<dyn FirewallManager>,
     restorer: WifiRestorer,
@@ -412,8 +413,17 @@ impl ServiceRuntime {
         }
 
         let initial_receive_dir = config.receive_dir.clone();
+        let instance_id = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
         Ok(Arc::new(Self {
             config,
+            instance_id,
             probe,
             firewall,
             restorer,
@@ -829,15 +839,25 @@ impl ServiceRuntime {
                 .filter(|e| e.seq > since)
                 .cloned()
                 .collect();
-            Ok(WaitEventsResult { latest_seq, events })
+            Ok(WaitEventsResult {
+                instance_id: self.instance_id.clone(),
+                latest_seq,
+                events,
+            })
         };
+
+        // Register notification waiter BEFORE reading `event_history` so an event emitted
+        // concurrently between `collect` and `select!` wakes immediately instead of sleeping
+        // for the full timeout.
+        let notified = self.event_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
 
         let initial = collect(parsed.since_seq)?;
         if !initial.events.is_empty() || timeout.is_zero() {
             return Ok(initial);
         }
 
-        let notified = self.event_notify.notified();
         tokio::select! {
             _ = notified => {}
             _ = self.shutdown_notify.notified() => {}
@@ -1215,8 +1235,15 @@ impl ServiceRuntime {
                 };
                 let device_name = self.config.device_name.clone();
                 let awdl_mac = live_mac;
+                let expected_radio_pid = pid;
                 let awdl_res = tokio::task::spawn_blocking(move || {
-                    connect_ral_and_spawn_awdl(radio_id, &device_name, awdl_mac, netif)
+                    connect_ral_and_spawn_awdl(
+                        radio_id,
+                        &device_name,
+                        awdl_mac,
+                        expected_radio_pid,
+                        netif,
+                    )
                 })
                 .await
                 .map_err(|e| ServiceError::Watchdog {
@@ -1250,6 +1277,11 @@ impl ServiceRuntime {
                         live_mdns_browse_task = Some(tokio::spawn(async move {
                             while let Some(ev) = browse.events.recv().await {
                                 if let justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Found(svc) = ev {
+                                    // Never admit non-link-local mDNS advertisements (prevents global IPv6 pivot).
+                                    if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 {
+                                        tracing::warn!(addr = %svc.addr, "ignoring non-link-local mDNS peer advertisement");
+                                        continue;
+                                    }
                                     let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
                                     let _ = rt_browse.upsert_peer(PeerInfo {
                                         peer_id: svc.instance.clone(),
@@ -1450,7 +1482,7 @@ impl ServiceRuntime {
             }
         }
 
-        let (target_addr, is_known_peer) = {
+        let target_addr = {
             let guard = self.lock_inner()?;
             if !guard.state_machine.state().is_running() {
                 return Err(ServiceError::NotRunning {
@@ -1463,27 +1495,25 @@ impl ServiceRuntime {
                 .find(|p| p.peer_id == parsed.target || p.address == parsed.target)
                 .map(|p| p.address.as_str());
             let addr_str = matched.unwrap_or(parsed.target.as_str());
-            let parsed_addr =
-                addr_str
-                    .parse::<SocketAddrV6>()
-                    .map_err(|_| ServiceError::InvalidParams {
-                        reason: format!(
-                            "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
-                            parsed.target
-                        ),
-                    })?;
-            (parsed_addr, matched.is_some())
+            addr_str
+                .parse::<SocketAddrV6>()
+                .map_err(|_| ServiceError::InvalidParams {
+                    reason: format!(
+                        "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
+                        parsed.target
+                    ),
+                })?
         };
 
-        // Issue #1: Restrict outbound target strictly to known peers or `fe80::/64` with non-zero
-        // scope_id (never global routable IPv6 addresses like `2001:db8::1`!).
+        // Issue #1: Restrict ALL outbound targets (including discovered peers) strictly to
+        // `fe80::/64` with non-zero scope_id (never global routable IPv6 addresses like `2001:db8::1`!).
         let ip = *target_addr.ip();
         let allowed_link_local = is_in_fe80_slash_64(ip) && target_addr.scope_id() != 0;
         let allowed_loopback = self.config.allow_loopback_send_target && ip.is_loopback();
-        if !is_known_peer && !allowed_link_local && !allowed_loopback {
+        if !allowed_link_local && !allowed_loopback {
             return Err(ServiceError::InvalidParams {
                 reason: format!(
-                    "SendFiles target '{}' rejected: must be a discovered peer or fe80::/64 link-local address with scope ID",
+                    "SendFiles target '{}' rejected: must be a fe80::/64 link-local address with scope ID",
                     target_addr
                 ),
             });
@@ -1499,15 +1529,40 @@ impl ServiceRuntime {
             });
         }
 
+        // Issue #1 (TOCTOU-proof): Open EVERY requested file right now while impersonating the
+        // caller's own token (`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`), and
+        // copy bytes from those ALREADY-OPEN handles into a private service-owned staging folder
+        // before spawning `Sender::send`. LocalSystem NEVER re-opens caller-controlled paths!
+        let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let staging_root = self
+            .config
+            .crash_marker_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                p.join(".outbound_staging")
+                    .join(format!("tx-{transfer_id}"))
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("justdrop-send-{transfer_id}")));
+        let staged = stage_caller_files_for_send(&parsed.paths, caller, &staging_root)?;
+
         // Issue #8: Dispatch outbound AirDrop upload asynchronously so the Control Pipe never
         // blocks status polling or CancelTransfer; stream progress & completion via `ServiceEvent` (#5).
-        let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
         let runtime = Arc::clone(self);
         let device_name = self.config.device_name.clone();
-        let paths = parsed.paths;
+        let original_display_paths: Vec<String> = parsed
+            .paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         let target_str = target_addr.to_string();
 
         tokio::spawn(async move {
+            // Keep `_staging_guard` alive until `Sender::send` completes; removes staged copies on drop.
+            let _staging_guard = staged.cleanup_guard;
+            let staged_paths = staged.staged_paths;
+            let total_staged_bytes = staged.total_bytes;
+
             justdrop_core::ensure_crypto_provider();
             let mut sender_cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
                 &device_name,
@@ -1544,9 +1599,8 @@ impl ServiceRuntime {
                 }
             });
 
-            let payload = justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(
-                paths.clone(),
-            );
+            let payload =
+                justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(staged_paths);
             let receiver_flags = justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
             let res = sender
                 .send(target_addr, &payload, receiver_flags, Some(tx))
@@ -1557,8 +1611,8 @@ impl ServiceRuntime {
                 Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered) => {
                     runtime.emit_event(ServiceEvent::TransferCompleted {
                         transfer_id,
-                        committed_paths: paths.iter().map(|p| p.display().to_string()).collect(),
-                        total_bytes: 0,
+                        committed_paths: original_display_paths,
+                        total_bytes: total_staged_bytes,
                     });
                 }
                 Ok(justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined) => {
@@ -2038,6 +2092,23 @@ pub fn validate_user_owned_path(
     }
 
     // Block sensitive OS/system directories regardless of drive letter or slash style.
+    if is_restricted_system_path(path) {
+        return Err(ServiceError::InvalidParams {
+            reason: format!(
+                "path '{}' targets a restricted system directory and is rejected",
+                path.display()
+            ),
+        });
+    }
+
+    // Kernel-enforced impersonated access check on Windows (no-op on non-Windows/privileged tests).
+    caller.verify_path_access(path, require_write)?;
+    Ok(())
+}
+
+/// Returns `true` if `path` resides inside a sensitive OS/system directory.
+pub(crate) fn is_restricted_system_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
     let norm = raw.replace('\\', "/").to_ascii_lowercase();
     let trimmed = if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
         &norm[2..]
@@ -2060,24 +2131,91 @@ pub fn validate_user_owned_path(
         "/sys",
         "/root",
     ];
-    for prefix in BLOCKED_PREFIXES {
-        if trimmed == *prefix
+    BLOCKED_PREFIXES.iter().any(|prefix| {
+        trimmed == *prefix
             || trimmed
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return Err(ServiceError::InvalidParams {
+    })
+}
+
+/// RAII cleanup guard deleting a private outbound send staging directory on drop.
+struct OutboundStagingGuard(PathBuf);
+
+impl Drop for OutboundStagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct StagedOutboundFiles {
+    staged_paths: Vec<PathBuf>,
+    total_bytes: u64,
+    cleanup_guard: OutboundStagingGuard,
+}
+
+/// Maximum total bytes staged for a single outbound `SendFiles` transfer (2 GiB safety quota).
+const MAX_OUTBOUND_STAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Opens every source file immediately via `caller.open_file_for_read` (impersonated caller
+/// token + `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW` check) and copies
+/// contents from those already-open handles into a private service-owned staging folder so
+/// `LocalSystem` never re-opens user-controlled paths during the async AirDrop TLS upload (Issue #1).
+fn stage_caller_files_for_send(
+    paths: &[PathBuf],
+    caller: &CallerIdentity,
+    staging_dir: &Path,
+) -> Result<StagedOutboundFiles> {
+    use std::io::Read;
+
+    std::fs::create_dir_all(staging_dir)
+        .map_err(|e| ServiceError::io("create outbound send staging directory", e))?;
+    let cleanup_guard = OutboundStagingGuard(staging_dir.to_path_buf());
+    let limits = ReceiveLimits::default();
+    let mut staged_paths = Vec::with_capacity(paths.len());
+    let mut total_bytes = 0u64;
+
+    for (idx, src_path) in paths.iter().enumerate() {
+        let mut src_file = caller.open_file_for_read(src_path)?;
+        let raw_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ServiceError::InvalidParams {
                 reason: format!(
-                    "path '{}' targets a restricted system directory and is rejected",
-                    path.display()
+                    "send file '{}' has invalid UTF-8 filename",
+                    src_path.display()
                 ),
+            })?;
+        validate_component(raw_name, &limits).map_err(|e| ServiceError::InvalidParams {
+            reason: format!("unsafe send filename '{raw_name}': {e}"),
+        })?;
+        let mut dest = staging_dir.join(raw_name);
+        if dest.exists() {
+            dest = staging_dir.join(format!("{idx}_{raw_name}"));
+        }
+        let mut out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|e| ServiceError::io("create staged outbound file", e))?;
+
+        let remaining = MAX_OUTBOUND_STAGE_BYTES.saturating_sub(total_bytes);
+        let copied = std::io::copy(&mut (&mut src_file).take(remaining + 1), &mut out_file)
+            .map_err(|e| ServiceError::io("copy caller file to outbound staging", e))?;
+        if copied > remaining {
+            return Err(ServiceError::InvalidParams {
+                reason: "outbound SendFiles batch exceeds 2 GiB safety limit".into(),
             });
         }
+        total_bytes = total_bytes.saturating_add(copied);
+        staged_paths.push(dest);
     }
 
-    // Kernel-enforced impersonated access check on Windows (no-op on non-Windows/privileged tests).
-    caller.verify_path_access(path, require_write)?;
-    Ok(())
+    Ok(StagedOutboundFiles {
+        staged_paths,
+        total_bytes,
+        cleanup_guard,
+    })
 }
 
 #[cfg(windows)]
@@ -2089,15 +2227,22 @@ struct NamedPipeRalClient {
 
 #[cfg(windows)]
 impl NamedPipeRalClient {
-    fn connect_with_retry(radio_id: &str, timeout: Duration) -> Result<Self> {
+    fn connect_with_retry(
+        radio_id: &str,
+        expected_pid: Option<u32>,
+        timeout: Duration,
+    ) -> Result<Self> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::io::{FromRawHandle, RawHandle};
-        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows::Win32::Foundation::{
+            CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
             SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
         };
+        use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
         use windows::core::PCWSTR;
 
         let pipe_path =
@@ -2123,6 +2268,21 @@ impl NamedPipeRalClient {
             };
             match handle {
                 Ok(h) if h != INVALID_HANDLE_VALUE && !h.0.is_null() => {
+                    if let Some(want_pid) = expected_pid {
+                        let mut server_pid = 0u32;
+                        if unsafe { GetNamedPipeServerProcessId(h, &mut server_pid) }.is_err()
+                            || server_pid != want_pid
+                        {
+                            unsafe {
+                                let _ = CloseHandle(h);
+                            }
+                            return Err(ServiceError::SddlPolicyViolation {
+                                reason: format!(
+                                    "RAL pipe '{pipe_path}' served by unexpected PID {server_pid} (expected {want_pid})"
+                                ),
+                            });
+                        }
+                    }
                     let file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
                     return Ok(Self {
                         stream: Mutex::new(justdrop_radio_proto::FramedControlStream::new(file)),
@@ -2199,13 +2359,18 @@ fn connect_ral_and_spawn_awdl(
     radio_id: &str,
     device_name: &str,
     mac: justdrop_core::upstream::owly_awdl::MacAddr,
+    expected_radio_pid: Option<u32>,
     netif: justdrop_core::WintunNetif,
 ) -> Result<justdrop_core::AwdlNodeHandle> {
     use justdrop_radio_proto::{
         DuplexRingEndpoint, IpcRadioClient, RadioBackend, ShmRegion, shm_rx_name, shm_tx_name,
     };
 
-    let ctrl_client = NamedPipeRalClient::connect_with_retry(radio_id, Duration::from_secs(5))?;
+    let ctrl_client = NamedPipeRalClient::connect_with_retry(
+        radio_id,
+        expected_radio_pid,
+        Duration::from_secs(5),
+    )?;
     let tx_name = shm_tx_name(radio_id).map_err(|e| ServiceError::Ipc {
         reason: format!("invalid TX SHM name: {e}"),
     })?;

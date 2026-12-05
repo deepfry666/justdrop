@@ -169,15 +169,18 @@ jobs:
             throw "Windows SDK makeappx.exe not found on release runner"
           }
           $pkgDir = "dist\msix-src"
-          New-Item -ItemType Directory -Force -Path "$pkgDir\Assets", "dist\stage\msix" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$pkgDir\Assets", "dist\msix-unsigned" | Out-Null
           Copy-Item -LiteralPath "ui\JustDrop.ShellExt\AppxManifest.xml" -Destination "$pkgDir\AppxManifest.xml" -Force
           Copy-Item -Path "ui\JustDrop.ShellExt\Assets\*.png" -Destination "$pkgDir\Assets\" -Force
-          $outMsix = "dist\stage\msix\JustDrop.ShellExt.msix"
-          & $makeappx.FullName pack /d $pkgDir /p $outMsix /nv /o
+          $unsignedMsix = "dist\msix-unsigned\JustDrop.ShellExt.msix"
+          & $makeappx.FullName pack /d $pkgDir /p $unsignedMsix /nv /o
           if ($LASTEXITCODE -ne 0) {
             throw "makeappx pack failed with exit code $LASTEXITCODE"
           }
           if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_CERT_PFX_BASE64)) {
+            New-Item -ItemType Directory -Force -Path "dist\stage\msix" | Out-Null
+            $outMsix = "dist\stage\msix\JustDrop.ShellExt.msix"
+            Copy-Item -LiteralPath $unsignedMsix -Destination $outMsix -Force
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
               Sort-Object FullName -Descending | Select-Object -First 1
             if (-not $signtool) { throw "signtool.exe not found for MSIX signing" }
@@ -189,9 +192,9 @@ jobs:
             } finally {
               Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
             }
-            Write-Host "Packed and signed $outMsix"
+            Write-Host "Packed, signed, and staged $outMsix"
           } else {
-            Write-Warning "SIGNING_CERT_PFX_BASE64 secret not set; JustDrop.ShellExt.msix is unsigned (installing Sparse MSIX requires Developer Mode or code-signing)."
+            Write-Warning "SIGNING_CERT_PFX_BASE64 secret not set; skipping unsigned JustDrop.ShellExt.msix from installer stage (validated via makeappx only; installer will use AppxManifest.xml with Developer Mode check)."
           }
 
       - name: Build UMDF 2 regproxy driver (when WDK is installed on runner)
