@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+
+  <!-- App & Tray -->
+  <data name="AppDisplayName" xml:space="preserve"><value>JustDrop</value></data>
+  <data name="TrayTooltipStopped" xml:space="preserve"><value>JustDrop · Stopped</value></data>
+  <data name="TrayTooltipReady" xml:space="preserve"><value>JustDrop · Ready</value></data>
+  <data name="TrayTooltipReceivingFmt" xml:space="preserve"><value>JustDrop · Receiving {0}% ({1})</value></data>
+  <data name="TrayTooltipSendingFmt" xml:space="preserve"><value>JustDrop · Sending {0}% ({1})</value></data>
+  <data name="TrayMenuVisibility" xml:space="preserve"><value>Visibility</value></data>
+  <data name="TrayMenuVisibilityOff" xml:space="preserve"><value>Receiving Off</value></data>
+  <data name="TrayMenuVisibilityContacts" xml:space="preserve"><value>Contacts Only</value></data>
+  <data name="TrayMenuVisibilityEveryone" xml:space="preserve"><value>Everyone (10 Min)</value></data>
+  <data name="TrayMenuOpenDownloads" xml:space="preserve"><value>Open Downloads Folder</value></data>
+  <data name="TrayMenuCompatibility" xml:space="preserve"><value>Hardware Compatibility</value></data>
+  <data name="TrayMenuRestoreWifi" xml:space="preserve"><value>Restore Windows Wi-Fi</value></data>
+  <data name="TrayMenuSettings" xml:space="preserve"><value>Settings</value></data>
+  <data name="TrayMenuOpenMainWindow" xml:space="preserve"><value>Open JustDrop</value></data>
+  <data name="TrayMenuExit" xml:space="preserve"><value>Exit JustDrop</value></data>
+
+  <!-- Visibility & Radio States -->
+  <data name="VisibilityOff" xml:space="preserve"><value>Off</value></data>
+  <data name="VisibilityContactsOnly" xml:space="preserve"><value>Contacts Only</value></data>
+  <data name="VisibilityEveryone10Min" xml:space="preserve"><value>Everyone (10m)</value></data>
+  <data name="VisibilityCountdownFmt" xml:space="preserve"><value>{0} left</value></data>
+  <data name="RadioStateIdle" xml:space="preserve"><value>Radio Idle · No Adapter Taken Over</value></data>
+  <data name="RadioStateProbing" xml:space="preserve"><value>Running Hardware Preflight…</value></data>
+  <data name="RadioStateRunningUsb" xml:space="preserve"><value>Dedicated USB Radio · Ready</value></data>
+  <data name="RadioStateRunningPcie" xml:space="preserve"><value>Built-in PCIe Radio · On-Demand Active</value></data>
+  <data name="RadioStateRestoring" xml:space="preserve"><value>Restoring Windows Wi-Fi Safely…</value></data>
+  <data name="RadioStateUnsupported" xml:space="preserve"><value>Unsupported Hardware · Open Diagnostics</value></data>
+  <data name="RadioStateOffline" xml:space="preserve"><value>Service Offline · Reconnecting…</value></data>
+  <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>Receive Only (BLE advertising unavailable)</value></data>
+
+  <!-- Quick Flyout -->
+  <data name="FlyoutTitle" xml:space="preserve"><value>JustDrop Quick Controls</value></data>
+  <data name="FlyoutToggleAutomation" xml:space="preserve"><value>Toggle JustDrop AirDrop radio</value></data>
+  <data name="FlyoutDeviceNameLabel" xml:space="preserve"><value>Visible Device Name</value></data>
+  <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>Receiving Visibility</value></data>
+  <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>Radio Mode</value></data>
+  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>Drop files to send to nearby Apple devices</value></data>
+  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>Or click to pick files / folders</value></data>
+  <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>Hardware Check</value></data>
+  <data name="FlyoutLinkHistory" xml:space="preserve"><value>History</value></data>
+  <data name="FlyoutLinkSettings" xml:space="preserve"><value>Settings</value></data>
+
+  <!-- Ephemeral Transfer Card -->
+  <data name="TransferCardTitle" xml:space="preserve"><value>JustDrop AirDrop</value></data>
+  <data name="TransferFromDeviceFmt" xml:space="preserve"><value>From "{0}"</value></data>
+  <data name="TransferToDeviceFmt" xml:space="preserve"><value>Sending to "{0}"</value></data>
+  <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} and {1} items · {2}</value></data>
+  <data name="TransferBtnAccept" xml:space="preserve"><value>Accept</value></data>
+  <data name="TransferBtnDecline" xml:space="preserve"><value>Decline</value></data>
+  <data name="TransferBtnCancel" xml:space="preserve"><value>Cancel</value></data>
+  <data name="TransferBtnOpenFolder" xml:space="preserve"><value>Open Folder</value></data>
+  <data name="TransferBtnCopyImage" xml:space="preserve"><value>Copy Image</value></data>
+  <data name="TransferCopiedToast" xml:space="preserve"><value>Copied to Clipboard</value></data>
+  <data name="TransferCompletedSavedFmt" xml:space="preserve"><value>Saved to {0}</value></data>
+  <data name="TransferFailedTitle" xml:space="preserve"><value>Transfer Failed</value></data>
+  <data name="TransferEtaSecondsFmt" xml:space="preserve"><value>~{0}s left</value></data>
+  <data name="TransferEtaMinutesFmt" xml:space="preserve"><value>~{0}m {1}s left</value></data>
+  <data name="TransferReceivingStatus" xml:space="preserve"><value>Receiving</value></data>
+  <data name="TransferSendingStatus" xml:space="preserve"><value>Sending</value></data>
+
+  <!-- Send Radar -->
+  <data name="RadarTitle" xml:space="preserve"><value>Send with JustDrop</value></data>
+  <data name="RadarSubtitle" xml:space="preserve"><value>Broadcasting BLE wakeups and scanning nearby Apple devices…</value></data>
+  <data name="RadarScanning" xml:space="preserve"><value>Scanning for nearby devices…</value></data>
+  <data name="RadarNoDevicesHint" xml:space="preserve"><value>Make sure the target device is unlocked and AirDrop is set to "Everyone for 10 Minutes".</value></data>
+  <data name="RadarClickToSend" xml:space="preserve"><value>Click a device to send immediately</value></data>
+  <data name="RadarSendingToFmt" xml:space="preserve"><value>Starting transfer to "{0}"…</value></data>
+  <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} and {1} files · {2}</value></data>
+  <data name="RadarBtnRefresh" xml:space="preserve"><value>Rescan</value></data>
+  <data name="RadarBtnCancel" xml:space="preserve"><value>Close</value></data>
+  <data name="RadarServiceOfflineHint" xml:space="preserve"><value>Background service is offline. Enable JustDrop and try again.</value></data>
+
+  <!-- MainWindow Navigation (4 pages ONLY) -->
+  <data name="MainWindowTitle" xml:space="preserve"><value>JustDrop</value></data>
+  <data name="NavOverview.Content" xml:space="preserve"><value>Overview</value></data>
+  <data name="NavCompatibility.Content" xml:space="preserve"><value>Compatibility</value></data>
+  <data name="NavSettings.Content" xml:space="preserve"><value>Settings</value></data>
+  <data name="NavAbout.Content" xml:space="preserve"><value>About</value></data>
+
+  <!-- Overview Page -->
+  <data name="OverviewTitle.Text" xml:space="preserve"><value>Overview</value></data>
+  <data name="OverviewSubtitle.Text" xml:space="preserve"><value>Quiet, native Windows 11 control center for Apple AirDrop</value></data>
+  <data name="OverviewAirDropSwitch.Header" xml:space="preserve"><value>JustDrop AirDrop Radio</value></data>
+  <data name="OverviewRadioCardTitle.Text" xml:space="preserve"><value>Radio &amp; Device Status</value></data>
+  <data name="OverviewVisibilityCardTitle.Text" xml:space="preserve"><value>Receiving Visibility</value></data>
+  <data name="OverviewDropZoneTitle.Text" xml:space="preserve"><value>Drag files or folders here to send</value></data>
+  <data name="OverviewDropZoneSubtitle.Text" xml:space="preserve"><value>Supports photos, Live Photos, videos, and multi-file transfers</value></data>
+  <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>Choose Files to Send</value></data>
+  <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>Recent 5 Transfers</value></data>
+  <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>No transfers yet. Incoming and outgoing items will appear here.</value></data>
+  <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>Open Save Folder</value></data>
+  <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>Built-in PCIe mode borrows Wi-Fi only while active and restores your OEM Windows driver automatically on close or fault.</value></data>
+
+  <!-- Compatibility Page -->
+  <data name="CompatTitle.Text" xml:space="preserve"><value>Hardware Compatibility</value></data>
+  <data name="CompatSubtitle.Text" xml:space="preserve"><value>Inspect PCIe/USB Wi-Fi adapters and BLE advertising capabilities without administrator privileges</value></data>
+  <data name="CompatRefreshBtn.Content" xml:space="preserve"><value>Refresh Check</value></data>
+  <data name="CompatExportBtn.Content" xml:space="preserve"><value>Export Redacted Diagnostics</value></data>
+  <data name="CompatExportSuccessFmt" xml:space="preserve"><value>Redacted diagnostic bundle saved to: {0}</value></data>
+  <data name="CompatVerdictTitle.Text" xml:space="preserve"><value>Overall Verdict</value></data>
+  <data name="CompatAdaptersTitle.Text" xml:space="preserve"><value>Wireless Adapters (Tier 1 – Tier 4)</value></data>
+  <data name="CompatBleTitle.Text" xml:space="preserve"><value>Bluetooth LE Capabilities</value></data>
+  <data name="CompatGuidanceTitle.Text" xml:space="preserve"><value>Actionable Guidance</value></data>
+  <data name="CompatRecommendedUsbTitle.Text" xml:space="preserve"><value>Recommended Tier 1 USB Adapter Specs (Non-Commercial)</value></data>
+  <data name="CompatVerdictReady" xml:space="preserve"><value>Ready</value></data>
+  <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>Receive Only (Bluetooth off or BLE peripheral unsupported)</value></data>
+  <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>Compatible Wireless Adapter Required</value></data>
+  <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>Unsupported Windows Version</value></data>
+  <data name="CompatTier1Label" xml:space="preserve"><value>Tier 1 · Recommended Dedicated USB (Zero Wi-Fi Impact)</value></data>
+  <data name="CompatTier2Label" xml:space="preserve"><value>Tier 2 · Built-in On-Demand</value></data>
+  <data name="CompatTier3Label" xml:space="preserve"><value>Tier 3 · Experimental</value></data>
+  <data name="CompatTier4Label" xml:space="preserve"><value>Tier 4 · Unsupported</value></data>
+  <data name="CompatBleSupported" xml:space="preserve"><value>Supported</value></data>
+  <data name="CompatBleUnsupported" xml:space="preserve"><value>Unsupported</value></data>
+  <data name="CompatBleRadioOn" xml:space="preserve"><value>Bluetooth On</value></data>
+  <data name="CompatBleRadioOff" xml:space="preserve"><value>Bluetooth Off</value></data>
+  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>BLE Peripheral Role</value></data>
+  <data name="CompatBleOffloadLabel" xml:space="preserve"><value>Advertisement Offload</value></data>
+  <data name="CompatBleCanSend" xml:space="preserve"><value>Can broadcast BLE wakeups to nearby iPhone / iPad / Mac</value></data>
+  <data name="CompatBleReceiveOnly" xml:space="preserve"><value>Cannot broadcast BLE wakeups; receive-only mode</value></data>
+  <data name="CompatModeswitchBadge" xml:space="preserve"><value>USB Mode-Switch Needed</value></data>
+  <data name="CompatEnableUsbBtn" xml:space="preserve"><value>Enable Dedicated USB Radio (Zero Wi-Fi Drop)</value></data>
+  <data name="CompatEnablePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe (On-Demand)</value></data>
+
+  <!-- Settings Page -->
+  <data name="SettingsTitle.Text" xml:space="preserve"><value>Settings</value></data>
+  <data name="SettingsSubtitle.Text" xml:space="preserve"><value>Clean, focused controls for startup, appearance, receiving, and Apple ID</value></data>
+  <data name="SettingsGeneralHeader.Text" xml:space="preserve"><value>General &amp; Storage</value></data>
+  <data name="SettingsAutoStart.Header" xml:space="preserve"><value>Start quietly with Windows</value></data>
+  <data name="SettingsAutoStartDesc.Text" xml:space="preserve"><value>Uses DelayedAutoStart for the service while keeping idle tray memory under 35 MB.</value></data>
+  <data name="SettingsSaveDir.Header" xml:space="preserve"><value>Default Save Directory</value></data>
+  <data name="SettingsBrowseBtn.Content" xml:space="preserve"><value>Change Folder</value></data>
+  <data name="SettingsAutoOpenFolder.Header" xml:space="preserve"><value>Automatically open folder after transfer completes</value></data>
+  <data name="SettingsAutoCopyImage.Header" xml:space="preserve"><value>Offer one-click "Copy Image" on completed photo transfers</value></data>
+  <data name="SettingsCompactCapsule.Header" xml:space="preserve"><value>Collapse active transfers into compact progress capsule</value></data>
+  <data name="SettingsAppearanceHeader.Text" xml:space="preserve"><value>Appearance &amp; Language</value></data>
+  <data name="SettingsTheme.Header" xml:space="preserve"><value>App Theme</value></data>
+  <data name="SettingsThemeSystem" xml:space="preserve"><value>Follow System</value></data>
+  <data name="SettingsThemeLight" xml:space="preserve"><value>Light</value></data>
+  <data name="SettingsThemeDark" xml:space="preserve"><value>Dark</value></data>
+  <data name="SettingsAccent.Header" xml:space="preserve"><value>Accent Color</value></data>
+  <data name="SettingsAccentBrand" xml:space="preserve"><value>JustDrop Sky Blue (#0071E3 / #0A84FF)</value></data>
+  <data name="SettingsAccentSystem" xml:space="preserve"><value>Follow Windows Accent Color</value></data>
+  <data name="SettingsLanguage.Header" xml:space="preserve"><value>Display Language (Instant Switch)</value></data>
+  <data name="SettingsLangSystem" xml:space="preserve"><value>Follow Windows Language</value></data>
+  <data name="SettingsLangZhCn" xml:space="preserve"><value>简体中文</value></data>
+  <data name="SettingsLangEnUs" xml:space="preserve"><value>English</value></data>
+  <data name="SettingsCardCorner.Header" xml:space="preserve"><value>Transfer Card Corner</value></data>
+  <data name="SettingsCornerBottomRight" xml:space="preserve"><value>Bottom-Right (Default)</value></data>
+  <data name="SettingsCornerBottomLeft" xml:space="preserve"><value>Bottom-Left</value></data>
+  <data name="SettingsCornerTopRight" xml:space="preserve"><value>Top-Right</value></data>
+  <data name="SettingsCornerTopLeft" xml:space="preserve"><value>Top-Left</value></data>
+  <data name="SettingsReceivingHeader.Text" xml:space="preserve"><value>Receiving &amp; Radio Policy</value></data>
+  <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>Default Receiving Mode</value></data>
+  <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>Allow on-demand takeover of built-in Tier 2 PCIe adapters (e.g., RTL8852CE / AX210)</value></data>
+  <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>When no Tier 1 USB adapter is plugged in, built-in Wi-Fi is borrowed temporarily and automatically restored on stop.</value></data>
+  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · Contacts Only (M3)</value></data>
+  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>Not signed in. Sign in to enable "Contacts Only" and verified own-device auto-accept.</value></data>
+  <data name="SettingsAppleIdSignedInFmt" xml:space="preserve"><value>Signed in ({0}) · {1} own devices · {2} contact hashes</value></data>
+  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>Security Guarantee: JustDrop never stores plaintext passwords; short-lived sessions and certificates are protected with Windows DPAPI.</value></data>
+  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>Sign Out &amp; Wipe Local Credentials</value></data>
+  <data name="SettingsAutoAcceptOwnDevices.Header" xml:space="preserve"><value>Auto-accept from cryptographically verified own devices</value></data>
+
+  <!-- About Page -->
+  <data name="AboutTitle.Text" xml:space="preserve"><value>About JustDrop</value></data>
+  <data name="AboutSubtitle.Text" xml:space="preserve"><value>Lightweight, open-source, privacy-first native Apple AirDrop client for Windows 11</value></data>
+  <data name="AboutVersionLabel.Text" xml:space="preserve"><value>Version</value></data>
+  <data name="AboutVersionValue" xml:space="preserve"><value>0.1.0-alpha.1</value></data>
+  <data name="AboutCheckUpdatesBtn.Content" xml:space="preserve"><value>Check for Updates</value></data>
+  <data name="AboutUpdateUpToDate" xml:space="preserve"><value>You are running the latest preview release (0.1.0-alpha.1).</value></data>
+  <data name="AboutRestoreWifiTitle.Text" xml:space="preserve"><value>One-Click Restore Windows Wi-Fi</value></data>
+  <data name="AboutRestoreWifiDesc.Text" xml:space="preserve"><value>Immediately terminates any child radio process, removes awdl0 inbound firewall rules and crash markers, and returns your adapter to Windows OEM Wi-Fi.</value></data>
+  <data name="AboutRestoreWifiBtn.Content" xml:space="preserve"><value>Restore Windows Wi-Fi</value></data>
+  <data name="AboutRestoreWifiSuccess" xml:space="preserve"><value>Windows Wi-Fi recovery completed cleanly and all temporary rules were removed.</value></data>
+  <data name="AboutPrivacyTitle.Text" xml:space="preserve"><value>Privacy &amp; Security Notice</value></data>
+  <data name="AboutPrivacyBody.Text" xml:space="preserve"><value>All transfers happen peer-to-peer over local AWDL without cloud relays. Incoming files undergo strict path-traversal sanitization and receive Mark-of-the-Web (ZoneId=3) stamps; JustDrop never auto-executes received files. Inbound firewall rules are confined to awdl0 and fe80::/64.</value></data>
+  <data name="AboutLicensesTitle.Text" xml:space="preserve"><value>Open-Source Licenses &amp; Attributions</value></data>
+  <data name="AboutLicensesBody.Text" xml:space="preserve"><value>JustDrop core and this WinUI 3 desktop client are MIT-licensed. Built with gratitude to owly-awdl / owly-airdrop (MIT), Wintun (WireGuard), winawdl (MIT UMDF regproxy architecture), WirDrop (MIT DPAPI identity design), Microsoft Windows App SDK (MIT), and CommunityToolkit.Mvvm (MIT).</value></data>
+  <data name="AboutRepoLink.Content" xml:space="preserve"><value>Project Repository &amp; Documentation</value></data>
+
+  <!-- Bilingual 3-part Errors (never raw Win32 hex codes) -->
+  <data name="ErrorOfflineWhat" xml:space="preserve"><value>Could not connect to the JustDrop background service.</value></data>
+  <data name="ErrorOfflineWhy" xml:space="preserve"><value>justdrop-service is not currently running or is restarting, so the control pipe is unavailable.</value></data>
+  <data name="ErrorOfflineFix" xml:space="preserve"><value>Wait a moment for automatic reconnection, or start "JustDrop AirDrop Service" in Windows Services.</value></data>
+  <data name="ErrorPipeBrokenWhat" xml:space="preserve"><value>Connection to the JustDrop background service was interrupted.</value></data>
+  <data name="ErrorPipeBrokenWhy" xml:space="preserve"><value>The service may be restoring Wi-Fi or reloading the radio backend.</value></data>
+  <data name="ErrorPipeBrokenFix" xml:space="preserve"><value>JustDrop will reconnect automatically. If networking looks abnormal, run About → Restore Windows Wi-Fi.</value></data>
+  <data name="ErrorInvalidResponseWhat" xml:space="preserve"><value>Received an unrecognized response from the service.</value></data>
+  <data name="ErrorInvalidResponseWhy" xml:space="preserve"><value>The desktop app and background service may be running mismatched protocol versions.</value></data>
+  <data name="ErrorInvalidResponseFix" xml:space="preserve"><value>Reinstall matching versions of JustDrop.App and justdrop-service.</value></data>
+  <data name="ErrorPermissionDeniedWhat" xml:space="preserve"><value>Access to the JustDrop control channel was denied.</value></data>
+  <data name="ErrorPermissionDeniedWhy" xml:space="preserve"><value>To prevent local privilege escalation, the service pipe only permits the interactive desktop user and Administrators.</value></data>
+  <data name="ErrorPermissionDeniedFix" xml:space="preserve"><value>Run JustDrop in a standard interactive Windows desktop session rather than a restricted sandbox or remote session.</value></data>
+  <data name="ErrorFileReadWhat" xml:space="preserve"><value>Unable to read one or more selected files.</value></data>
+  <data name="ErrorFileReadWhy" xml:space="preserve"><value>The file may have been moved, deleted, or locked exclusively by another application.</value></data>
+  <data name="ErrorFileReadFix" xml:space="preserve"><value>Verify the file still exists and close any app locking it, then try sending again.</value></data>
+  <data name="ErrorLabelWhat" xml:space="preserve"><value>What happened</value></data>
+  <data name="ErrorLabelWhy" xml:space="preserve"><value>Why</value></data>
+  <data name="ErrorLabelFix" xml:space="preserve"><value>How to fix</value></data>
+</root>

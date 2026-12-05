@@ -1,0 +1,81 @@
+// Copyright (c) JustDrop Contributors. Licensed under the MIT License.
+
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Threading.Tasks;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using JustDrop.App.Models;
+using JustDrop.App.Services;
+
+namespace JustDrop.App.ViewModels;
+
+/// <summary>
+/// ViewModel for <c>OverviewPage</c>: radio status (USB / PCIe RTL8852CE / Idle),
+/// visibility controls with live 10-min countdown, drag-drop send zone, and recent 5 transfers.
+/// </summary>
+public sealed partial class OverviewViewModel : ObservableObject
+{
+    private readonly AppStateStore _store;
+    private readonly WindowLifecycleService _windows;
+
+    public AppStateStore Store => _store;
+    public LocalizationService Loc => _store.Localization;
+    public ObservableCollection<TransferHistoryItem> RecentTransfers => _store.RecentTransfers;
+
+    public bool IsAirDropEnabled => _store.IsAirDropEnabled;
+    public string RadioStatusLabel => _store.BuildRadioModeLabel();
+    public string ActiveAdapterDetail => _store.ActiveRadio is not null
+        ? $"{_store.ActiveRadio.AdapterName} · {_store.ActiveRadio.HardwareId}"
+        : _store.Settings.DeviceName;
+
+    public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
+    public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
+    public bool IsEveryoneSelected => _store.VisibilityMode == ServiceVisibilityMode.Everyone;
+    public bool IsCountdownVisible => _store.IsEveryoneCountdownVisible;
+    public string CountdownText => _store.EveryoneCountdownText;
+    public bool HasNoRecentTransfers => _store.RecentTransfers.Count == 0;
+    public bool HasError => _store.LastError is not null;
+    public UserFriendlyError? CurrentError => _store.LastError;
+
+    public OverviewViewModel(AppStateStore store, WindowLifecycleService windows)
+    {
+        _store = store;
+        _windows = windows;
+        _store.PropertyChanged += (_, _) => OnPropertyChanged(string.Empty);
+        _store.RecentTransfers.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasNoRecentTransfers));
+        _store.Localization.LanguageChanged += (_, _) => OnPropertyChanged(string.Empty);
+    }
+
+    [RelayCommand]
+    private async Task ToggleAirDropAsync(bool enabled)
+    {
+        await _store.SetAirDropEnabledAsync(enabled);
+    }
+
+    [RelayCommand]
+    private async Task SetVisibilityAsync(string modeName)
+    {
+        var mode = modeName switch
+        {
+            "ContactsOnly" => ServiceVisibilityMode.ContactsOnly,
+            "Everyone" => ServiceVisibilityMode.Everyone,
+            _ => ServiceVisibilityMode.Off,
+        };
+        await _store.SetVisibilityAsync(mode);
+    }
+
+    [RelayCommand]
+    private void OpenSaveFolder()
+    {
+        _store.OpenDownloadsFolder();
+    }
+
+    public void SendDroppedFiles(IReadOnlyList<string> paths)
+    {
+        if (paths.Count > 0)
+        {
+            _windows.ShowSendRadar(paths);
+        }
+    }
+}

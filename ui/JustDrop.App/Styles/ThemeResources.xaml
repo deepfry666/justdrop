@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Fluent 2 x Apple Minimalist Design Tokens (docs/UI_DESIGN.md §1) -->
+    <CornerRadius x:Key="JustDropCardCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="JustDropControlCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="JustDropPillCornerRadius">999</CornerRadius>
+
+    <!-- Native Windows 11 font stack (zero bundled font bloat) -->
+    <FontFamily x:Key="JustDropFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
+
+    <!-- Brand Accent & Semantic Palette -->
+    <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+            <!-- Brand Accent (#0071E3 Light) -->
+            <Color x:Key="JustDropBrandAccentColor">#FF0071E3</Color>
+            <Color x:Key="JustDropBrandAccentHoverColor">#FF005BB5</Color>
+            <SolidColorBrush x:Key="JustDropBrandAccentBrush" Color="{StaticResource JustDropBrandAccentColor}" />
+            <SolidColorBrush x:Key="JustDropBrandAccentHoverBrush" Color="{StaticResource JustDropBrandAccentHoverColor}" />
+
+            <!-- Status Semantic Colors -->
+            <SolidColorBrush x:Key="JustDropStatusReadyBrush" Color="#FF16A34A" />
+            <SolidColorBrush x:Key="JustDropStatusReadySubtleBrush" Color="#1A16A34A" />
+            <SolidColorBrush x:Key="JustDropStatusActiveBrush" Color="#FF0071E3" />
+            <SolidColorBrush x:Key="JustDropStatusActiveSubtleBrush" Color="#1A0071E3" />
+            <SolidColorBrush x:Key="JustDropStatusWarningBrush" Color="#FFD97706" />
+            <SolidColorBrush x:Key="JustDropStatusWarningSubtleBrush" Color="#1AD97706" />
+            <SolidColorBrush x:Key="JustDropStatusErrorBrush" Color="#FFE11D48" />
+            <SolidColorBrush x:Key="JustDropStatusErrorSubtleBrush" Color="#1AE11D48" />
+            <SolidColorBrush x:Key="JustDropStatusIdleBrush" Color="#FF6B7280" />
+            <SolidColorBrush x:Key="JustDropStatusIdleSubtleBrush" Color="#1A6B7280" />
+
+            <!-- Elevated Surface & 1px Highlight Stroke -->
+            <SolidColorBrush x:Key="JustDropCardBackgroundBrush" Color="#E6FFFFFF" />
+            <SolidColorBrush x:Key="JustDropCardBorderBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="JustDropHighlightStrokeBrush" Color="#66FFFFFF" />
+            <SolidColorBrush x:Key="JustDropSubtleSurfaceBrush" Color="#0D000000" />
+            <SolidColorBrush x:Key="JustDropDropZoneBorderBrush" Color="#4D0071E3" />
+            <SolidColorBrush x:Key="JustDropDropZoneBackgroundBrush" Color="#0A0071E3" />
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Dark">
+            <!-- Brand Accent (#0A84FF Dark) -->
+            <Color x:Key="JustDropBrandAccentColor">#FF0A84FF</Color>
+            <Color x:Key="JustDropBrandAccentHoverColor">#FF409CFF</Color>
+            <SolidColorBrush x:Key="JustDropBrandAccentBrush" Color="{StaticResource JustDropBrandAccentColor}" />
+            <SolidColorBrush x:Key="JustDropBrandAccentHoverBrush" Color="{StaticResource JustDropBrandAccentHoverColor}" />
+
+            <!-- Status Semantic Colors -->
+            <SolidColorBrush x:Key="JustDropStatusReadyBrush" Color="#FF30D158" />
+            <SolidColorBrush x:Key="JustDropStatusReadySubtleBrush" Color="#2630D158" />
+            <SolidColorBrush x:Key="JustDropStatusActiveBrush" Color="#FF0A84FF" />
+            <SolidColorBrush x:Key="JustDropStatusActiveSubtleBrush" Color="#260A84FF" />
+            <SolidColorBrush x:Key="JustDropStatusWarningBrush" Color="#FFFF9F0A" />
+            <SolidColorBrush x:Key="JustDropStatusWarningSubtleBrush" Color="#26FF9F0A" />
+            <SolidColorBrush x:Key="JustDropStatusErrorBrush" Color="#FFFF453A" />
+            <SolidColorBrush x:Key="JustDropStatusErrorSubtleBrush" Color="#26FF453A" />
+            <SolidColorBrush x:Key="JustDropStatusIdleBrush" Color="#FF9CA3AF" />
+            <SolidColorBrush x:Key="JustDropStatusIdleSubtleBrush" Color="#269CA3AF" />
+
+            <!-- Elevated Surface & 1px Highlight Stroke -->
+            <SolidColorBrush x:Key="JustDropCardBackgroundBrush" Color="#CC202024" />
+            <SolidColorBrush x:Key="JustDropCardBorderBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="JustDropHighlightStrokeBrush" Color="#33FFFFFF" />
+            <SolidColorBrush x:Key="JustDropSubtleSurfaceBrush" Color="#14FFFFFF" />
+            <SolidColorBrush x:Key="JustDropDropZoneBorderBrush" Color="#660A84FF" />
+            <SolidColorBrush x:Key="JustDropDropZoneBackgroundBrush" Color="#140A84FF" />
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <!-- Tabular Numerals Text Style for live rates, ETAs, countdowns, and hardware IDs -->
+    <Style x:Key="JustDropTabularTextStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
+        <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
+    </Style>
+
+    <Style x:Key="JustDropTabularCaptionStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+    </Style>
+
+    <!-- Fluent 2 Card Container -->
+    <Style x:Key="JustDropCardBorderStyle" TargetType="Border">
+        <Setter Property="CornerRadius" Value="{StaticResource JustDropCardCornerRadius}" />
+        <Setter Property="Background" Value="{ThemeResource JustDropCardBackgroundBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource JustDropCardBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="16" />
+    </Style>
+
+    <!-- Primary Accent Action Button (8px radius) -->
+    <Style x:Key="JustDropPrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
+        <Setter Property="CornerRadius" Value="{StaticResource JustDropControlCornerRadius}" />
+        <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
+        <Setter Property="Padding" Value="14,7" />
+    </Style>
+
+    <!-- Secondary Action Button (8px radius) -->
+    <Style x:Key="JustDropSecondaryButtonStyle" TargetType="Button">
+        <Setter Property="CornerRadius" Value="{StaticResource JustDropControlCornerRadius}" />
+        <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
+        <Setter Property="Padding" Value="14,7" />
+    </Style>
+
+    <!-- Segmented Visibility Pill Button -->
+    <Style x:Key="JustDropSegmentToggleStyle" TargetType="ToggleButton">
+        <Setter Property="CornerRadius" Value="{StaticResource JustDropControlCornerRadius}" />
+        <Setter Property="FontFamily" Value="{StaticResource JustDropFontFamily}" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Padding" Value="8,6" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="BorderThickness" Value="0" />
+    </Style>
+
+</ResourceDictionary>

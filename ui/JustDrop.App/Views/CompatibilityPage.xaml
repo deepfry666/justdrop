@@ -1,0 +1,270 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="JustDrop.App.Views.CompatibilityPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:JustDrop.App.Models">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="18" MaxWidth="820" HorizontalAlignment="Left">
+            <!-- Header + One-Click Refresh & Export Redacted Diagnostics -->
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Spacing="4">
+                    <TextBlock
+                        x:Name="PageTitleText"
+                        x:Uid="CompatTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="26"
+                        FontWeight="SemiBold" />
+                    <TextBlock
+                        x:Name="PageSubtitleText"
+                        x:Uid="CompatSubtitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="13"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+
+                <Button
+                    x:Name="RefreshBtn"
+                    x:Uid="CompatRefreshBtn"
+                    Grid.Column="1"
+                    VerticalAlignment="Center"
+                    Style="{StaticResource JustDropPrimaryButtonStyle}"
+                    Command="{x:Bind ViewModel.RefreshDiagnosticsCommand}"
+                    AutomationProperties.Name="Run hardware compatibility diagnostics" />
+
+                <Button
+                    x:Name="ExportBtn"
+                    x:Uid="CompatExportBtn"
+                    Grid.Column="2"
+                    VerticalAlignment="Center"
+                    Style="{StaticResource JustDropSecondaryButtonStyle}"
+                    Command="{x:Bind ViewModel.ExportRedactedDiagnosticsCommand}"
+                    AutomationProperties.Name="Export privacy-redacted diagnostic bundle" />
+            </Grid>
+
+            <ProgressBar
+                IsIndeterminate="True"
+                Visibility="{x:Bind ViewModel.IsBusy, Mode=OneWay}"
+                AutomationProperties.Name="Running diagnostics" />
+
+            <!-- Export Feedback -->
+            <Border
+                Visibility="{x:Bind ViewModel.HasExportFeedback, Mode=OneWay}"
+                CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                Background="{ThemeResource JustDropStatusReadySubtleBrush}"
+                Padding="12,10">
+                <TextBlock
+                    Text="{x:Bind ViewModel.ExportFeedbackText, Mode=OneWay}"
+                    FontFamily="{StaticResource JustDropFontFamily}"
+                    FontSize="12"
+                    Foreground="{ThemeResource JustDropStatusReadyBrush}"
+                    TextWrapping="Wrap" />
+            </Border>
+
+            <!-- Overall 3-Part Verdict Badge Card -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="6">
+                    <TextBlock
+                        x:Name="VerdictTitle"
+                        x:Uid="CompatVerdictTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="12"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock
+                        Text="{x:Bind ViewModel.VerdictBadgeText, Mode=OneWay}"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="20"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                    <TextBlock
+                        Text="{x:Bind ViewModel.OsSummaryText, Mode=OneWay}"
+                        Style="{StaticResource JustDropTabularCaptionStyle}" />
+                </StackPanel>
+            </Border>
+
+            <!-- Wireless Adapter Tier 1–4 Cards -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <TextBlock
+                        x:Name="AdaptersTitle"
+                        x:Uid="CompatAdaptersTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <ItemsRepeater ItemsSource="{x:Bind ViewModel.Adapters}">
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="models:EvaluatedAdapter">
+                                <Border
+                                    Margin="0,5"
+                                    Padding="12"
+                                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                    Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="3">
+                                            <TextBlock
+                                                Text="{x:Bind FriendlyName}"
+                                                FontFamily="{StaticResource JustDropFontFamily}"
+                                                FontSize="14"
+                                                FontWeight="SemiBold" />
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <TextBlock
+                                                    Text="{x:Bind Chipset}"
+                                                    FontFamily="{StaticResource JustDropFontFamily}"
+                                                    FontSize="12" />
+                                                <TextBlock
+                                                    Text="{x:Bind HardwareIdDisplay}"
+                                                    Typography.NumeralAlignment="Tabular"
+                                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <Border
+                                            Grid.Column="1"
+                                            VerticalAlignment="Center"
+                                            CornerRadius="{StaticResource JustDropPillCornerRadius}"
+                                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                                            Padding="10,4">
+                                            <TextBlock
+                                                Text="{x:Bind Tier}"
+                                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                                FontWeight="SemiBold" />
+                                        </Border>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                </StackPanel>
+            </Border>
+
+            <!-- BLE Capability Card -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="8">
+                    <TextBlock
+                        x:Name="BleTitle"
+                        x:Uid="CompatBleTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+                    <TextBlock
+                        Text="{x:Bind ViewModel.BleSummaryText, Mode=OneWay}"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="13"
+                        FontWeight="Medium" />
+                    <StackPanel Orientation="Horizontal" Spacing="16">
+                        <TextBlock
+                            Text="{x:Bind ViewModel.BleRadioText, Mode=OneWay}"
+                            Style="{StaticResource JustDropTabularCaptionStyle}" />
+                        <TextBlock
+                            x:Name="BlePeripheralText"
+                            Style="{StaticResource JustDropTabularCaptionStyle}" />
+                        <TextBlock
+                            x:Name="BleOffloadText"
+                            Style="{StaticResource JustDropTabularCaptionStyle}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 3-Part Actionable Guidance Cards (What Happened + Why + How to Fix) -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="10">
+                    <TextBlock
+                        x:Name="GuidanceTitle"
+                        x:Uid="CompatGuidanceTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <ItemsRepeater ItemsSource="{x:Bind ViewModel.GuidanceItems}">
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="models:GuidanceItem">
+                                <Border
+                                    Margin="0,4"
+                                    Padding="12"
+                                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                    Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock
+                                            Text="{x:Bind WhatHappened}"
+                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                            FontSize="13"
+                                            FontWeight="SemiBold"
+                                            TextWrapping="Wrap" />
+                                        <TextBlock
+                                            Text="{x:Bind Why}"
+                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                            FontSize="12"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            TextWrapping="Wrap" />
+                                        <TextBlock
+                                            Text="{x:Bind HowToFix}"
+                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                            FontSize="12"
+                                            Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                            TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                </StackPanel>
+            </Border>
+
+            <!-- Recommended Tier 1 USB Adapter Specs (shown when Tier 4 / no ready adapter) -->
+            <Border
+                Visibility="{x:Bind ViewModel.HasRecommendedUsbSpecs, Mode=OneWay}"
+                Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="10">
+                    <TextBlock
+                        x:Name="RecommendedUsbTitle"
+                        x:Uid="CompatRecommendedUsbTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <ItemsRepeater ItemsSource="{x:Bind ViewModel.RecommendedUsbSpecs}">
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="models:RecommendedUsbSpec">
+                                <Border
+                                    Margin="0,4"
+                                    Padding="12"
+                                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                    Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock
+                                            Text="{x:Bind Chipset}"
+                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                            FontSize="13"
+                                            FontWeight="SemiBold" />
+                                        <TextBlock
+                                            Text="{x:Bind ReferenceVidPid}"
+                                            Typography.NumeralAlignment="Tabular"
+                                            Style="{StaticResource JustDropTabularCaptionStyle}" />
+                                        <TextBlock
+                                            Text="{x:Bind WifiGeneration}"
+                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                            FontSize="12"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

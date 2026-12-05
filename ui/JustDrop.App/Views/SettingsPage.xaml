@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="JustDrop.App.Views.SettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="18" MaxWidth="820" HorizontalAlignment="Left">
+            <!-- Header -->
+            <StackPanel Spacing="4">
+                <TextBlock
+                    x:Name="PageTitleText"
+                    x:Uid="SettingsTitle"
+                    FontFamily="{StaticResource JustDropFontFamily}"
+                    FontSize="26"
+                    FontWeight="SemiBold" />
+                <TextBlock
+                    x:Name="PageSubtitleText"
+                    x:Uid="SettingsSubtitle"
+                    FontFamily="{StaticResource JustDropFontFamily}"
+                    FontSize="13"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+
+            <!-- General & Storage -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="14">
+                    <TextBlock
+                        x:Name="GeneralHeader"
+                        x:Uid="SettingsGeneralHeader"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch
+                            x:Name="AutoStartToggle"
+                            x:Uid="SettingsAutoStart"
+                            IsOn="{x:Bind ViewModel.AutoStart, Mode=TwoWay}"
+                            AutomationProperties.Name="Start JustDrop quietly with Windows" />
+                        <TextBlock
+                            x:Name="AutoStartDesc"
+                            x:Uid="SettingsAutoStartDesc"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox
+                            x:Name="SaveDirBox"
+                            x:Uid="SettingsSaveDir"
+                            Text="{x:Bind ViewModel.SaveDirectory, Mode=TwoWay}"
+                            IsReadOnly="True"
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                            AutomationProperties.Name="Default save directory path" />
+                        <Button
+                            x:Name="BrowseDirButton"
+                            x:Uid="SettingsBrowseBtn"
+                            Grid.Column="1"
+                            VerticalAlignment="Bottom"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Click="OnBrowseSaveDirClicked"
+                            AutomationProperties.Name="Change default save directory" />
+                    </Grid>
+
+                    <ToggleSwitch
+                        x:Name="AutoOpenToggle"
+                        x:Uid="SettingsAutoOpenFolder"
+                        IsOn="{x:Bind ViewModel.AutoOpenFolderOnComplete, Mode=TwoWay}"
+                        AutomationProperties.Name="Automatically open folder on transfer completion" />
+
+                    <ToggleSwitch
+                        x:Name="AutoCopyImageToggle"
+                        x:Uid="SettingsAutoCopyImage"
+                        IsOn="{x:Bind ViewModel.AutoCopyImageToClipboard, Mode=TwoWay}"
+                        AutomationProperties.Name="Offer Copy Image button for received photos" />
+
+                    <ToggleSwitch
+                        x:Name="CompactCapsuleToggle"
+                        x:Uid="SettingsCompactCapsule"
+                        IsOn="{x:Bind ViewModel.CompactProgressCapsule, Mode=TwoWay}"
+                        AutomationProperties.Name="Collapse active transfers into compact progress capsule" />
+                </StackPanel>
+            </Border>
+
+            <!-- Appearance & Live Language -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="14">
+                    <TextBlock
+                        x:Name="AppearanceHeader"
+                        x:Uid="SettingsAppearanceHeader"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <ComboBox
+                        x:Name="ThemeCombo"
+                        x:Uid="SettingsTheme"
+                        Width="320"
+                        SelectedIndex="{x:Bind ViewModel.ThemeIndex, Mode=TwoWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        AutomationProperties.Name="Select application theme">
+                        <ComboBoxItem x:Name="ThemeSystemItem" />
+                        <ComboBoxItem x:Name="ThemeLightItem" />
+                        <ComboBoxItem x:Name="ThemeDarkItem" />
+                    </ComboBox>
+
+                    <ComboBox
+                        x:Name="AccentCombo"
+                        x:Uid="SettingsAccent"
+                        Width="320"
+                        SelectedIndex="{x:Bind ViewModel.AccentIndex, Mode=TwoWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        AutomationProperties.Name="Select accent color source">
+                        <ComboBoxItem x:Name="AccentBrandItem" />
+                        <ComboBoxItem x:Name="AccentSystemItem" />
+                    </ComboBox>
+
+                    <ComboBox
+                        x:Name="LanguageCombo"
+                        x:Uid="SettingsLanguage"
+                        Width="320"
+                        SelectedIndex="{x:Bind ViewModel.LanguageIndex, Mode=TwoWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        AutomationProperties.Name="Select display language">
+                        <ComboBoxItem x:Name="LangSystemItem" />
+                        <ComboBoxItem x:Name="LangZhCnItem" />
+                        <ComboBoxItem x:Name="LangEnUsItem" />
+                    </ComboBox>
+
+                    <ComboBox
+                        x:Name="CardCornerCombo"
+                        x:Uid="SettingsCardCorner"
+                        Width="320"
+                        SelectedIndex="{x:Bind ViewModel.CardCornerIndex, Mode=TwoWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        AutomationProperties.Name="Select screen corner for ephemeral transfer cards">
+                        <ComboBoxItem x:Name="CornerBottomRightItem" />
+                        <ComboBoxItem x:Name="CornerBottomLeftItem" />
+                        <ComboBoxItem x:Name="CornerTopRightItem" />
+                        <ComboBoxItem x:Name="CornerTopLeftItem" />
+                    </ComboBox>
+                </StackPanel>
+            </Border>
+
+            <!-- Receiving & Radio Policy -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="14">
+                    <TextBlock
+                        x:Name="ReceivingHeader"
+                        x:Uid="SettingsReceivingHeader"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <ComboBox
+                        x:Name="DefaultVisCombo"
+                        x:Uid="SettingsDefaultVisibility"
+                        Width="320"
+                        SelectedIndex="{x:Bind ViewModel.DefaultVisibilityIndex, Mode=TwoWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        AutomationProperties.Name="Default AirDrop receiving visibility">
+                        <ComboBoxItem x:Name="DefVisOffItem" />
+                        <ComboBoxItem x:Name="DefVisContactsItem" />
+                        <ComboBoxItem x:Name="DefVisEveryoneItem" />
+                    </ComboBox>
+
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch
+                            x:Name="AllowPcieToggle"
+                            x:Uid="SettingsAllowPcie"
+                            IsOn="{x:Bind ViewModel.AllowPcieTakeover, Mode=TwoWay}"
+                            AutomationProperties.Name="Allow on-demand built-in PCIe Wi-Fi adapter takeover" />
+                        <TextBlock
+                            x:Name="AllowPcieWarning"
+                            x:Uid="SettingsAllowPcieWarning"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="12"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Apple ID Contacts Only (M3) -->
+            <Border Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="12">
+                    <TextBlock
+                        x:Name="AppleIdHeader"
+                        x:Uid="SettingsAppleIdHeader"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold" />
+
+                    <TextBlock
+                        Text="{x:Bind ViewModel.AppleIdStatusText, Mode=OneWay}"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="13"
+                        TextWrapping="Wrap" />
+
+                    <TextBlock
+                        x:Name="AppleIdPrivacyNote"
+                        x:Uid="SettingsAppleIdPrivacyNote"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="12"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextWrapping="Wrap" />
+
+                    <ToggleSwitch
+                        x:Name="AutoAcceptOwnToggle"
+                        x:Uid="SettingsAutoAcceptOwnDevices"
+                        IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
+                        IsOn="{x:Bind ViewModel.AutoAcceptOwnDevices, Mode=TwoWay}"
+                        AutomationProperties.Name="Auto-accept transfers from cryptographically verified own devices" />
+
+                    <Button
+                        x:Name="SignOutAppleIdBtn"
+                        x:Uid="SettingsAppleIdSignOutBtn"
+                        IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
+                        Style="{StaticResource JustDropSecondaryButtonStyle}"
+                        Command="{x:Bind ViewModel.SignOutAppleIdCommand}"
+                        AutomationProperties.Name="Sign out of Apple ID and wipe DPAPI credentials" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Clean vector path data for Apple device contours & JustDrop AirDrop glyph -->
+    <!-- Concentric AirDrop radio waves icon (24x24 viewbox) -->
+    <x:String x:Key="JustDropLogoPathData">M12,2 C6.48,2 2,6.48 2,12 C2,15.52 3.82,18.62 6.57,20.4 L7.75,18.78 C5.48,17.34 4,14.84 4,12 C4,7.58 7.58,4 12,4 C16.42,4 20,7.58 20,12 C20,14.84 18.52,17.34 16.25,18.78 L17.43,20.4 C20.18,18.62 22,15.52 22,12 C22,6.48 17.52,2 12,2 Z M12,6 C8.69,6 6,8.69 6,12 C6,14.12 7.1,15.98 8.76,17.05 L9.92,15.42 C8.76,14.7 8,13.44 8,12 C8,9.79 9.79,8 12,8 C14.21,8 16,9.79 16,12 C16,13.44 15.24,14.7 14.08,15.42 L15.24,17.05 C16.9,15.98 18,14.12 18,12 C18,8.69 15.31,6 12,6 Z M12,10 C10.9,10 10,10.9 10,12 C10,13.1 10.9,14 12,14 C13.1,14 14,13.1 14,12 C14,10.9 13.1,10 12,10 Z</x:String>
+
+    <!-- iPhone vector contour (24x24) -->
+    <x:String x:Key="DeviceGlyphIPhonePathData">M7,2 L17,2 C18.1,2 19,2.9 19,4 L19,20 C19,21.1 18.1,22 17,22 L7,22 C5.9,22 5,21.1 5,20 L5,4 C5,2.9 5.9,2 7,2 Z M7,4 L7,19 L17,19 L17,4 L7,4 Z M10.5,20 L13.5,20 L13.5,21 L10.5,21 Z</x:String>
+
+    <!-- iPad vector contour (24x24) -->
+    <x:String x:Key="DeviceGlyphIPadPathData">M4,2 L20,2 C21.1,2 22,2.9 22,4 L22,20 C22,21.1 21.1,22 20,22 L4,22 C2.9,22 2,21.1 2,20 L2,4 C2,2.9 2.9,2 4,2 Z M4,4 L4,19 L20,19 L20,4 L4,4 Z M11,20 L13,20 L13,21 L11,21 Z</x:String>
+
+    <!-- MacBook / Mac vector contour (24x24) -->
+    <x:String x:Key="DeviceGlyphMacPathData">M4,4 L20,4 C21.1,4 22,4.9 22,6 L22,16 C22,17.1 21.1,18 20,18 L4,18 C2.9,18 2,17.1 2,16 L2,6 C2,4.9 2.9,4 4,4 Z M4,6 L4,16 L20,16 L20,6 L4,6 Z M1,19 L23,19 L23,20.5 L1,20.5 Z</x:String>
+
+</ResourceDictionary>

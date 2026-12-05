@@ -1,0 +1,304 @@
+// Copyright (c) JustDrop Contributors. Licensed under the MIT License.
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using JustDrop.App.Models;
+using JustDrop.App.Views;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Windows.Graphics;
+using WinRT.Interop;
+
+namespace JustDrop.App.Services;
+
+/// <summary>
+/// Manages on-demand window creation, visual-tree teardown &amp; GC reclamation on close
+/// (honoring the ≤ 35 MB idle tray target in <c>docs/ARCHITECTURE.md</c> §1 &amp;
+/// <c>docs/UI_DESIGN.md</c> §4), and DPI-aware single-monitor corner placement with a 12px
+/// taskbar gap (never spanning across monitors).
+/// </summary>
+public sealed class WindowLifecycleService : IDisposable
+{
+    private const uint MonitorDefaultToNearest = 0x00000002;
+    private const int MdtEffectiveDpi = 0;
+    private const int TaskbarGapDip = 12;
+
+    private readonly AppStateStore _store;
+    private MainWindow? _mainWindow;
+    private QuickFlyoutWindow? _quickFlyoutWindow;
+    private TransferCardWindow? _transferCardWindow;
+    private SendRadarWindow? _sendRadarWindow;
+    private bool _disposed;
+
+    public WindowLifecycleService(AppStateStore store)
+    {
+        _store = store;
+        _store.TransferCardRequested += (_, transfer) => ShowOrUpdateTransferCard(transfer);
+    }
+
+    /// <summary>
+    /// Opens or focuses the on-demand <see cref="MainWindow"/> at the requested page
+    /// (<c>Overview</c>, <c>Compatibility</c>, <c>Settings</c>, or <c>About</c>).
+    /// </summary>
+    public void ShowMainWindow(string pageTag = "Overview")
+    {
+        if (_disposed) return;
+
+        if (_mainWindow is null)
+        {
+            _mainWindow = new MainWindow(_store, this);
+            _mainWindow.Closed += OnMainWindowClosed;
+        }
+
+        _mainWindow.NavigateTo(pageTag);
+        _mainWindow.Activate();
+    }
+
+    public void ToggleQuickFlyout(int anchorX, int anchorY)
+    {
+        if (_disposed) return;
+
+        if (_quickFlyoutWindow is not null)
+        {
+            CloseQuickFlyout();
+            return;
+        }
+
+        _quickFlyoutWindow = new QuickFlyoutWindow(_store, this);
+        _quickFlyoutWindow.Closed += (_, _) =>
+        {
+            _quickFlyoutWindow = null;
+            ReclaimWindowMemory();
+        };
+
+        PositionNearAnchorOrCorner(_quickFlyoutWindow, 320, 468, anchorX, anchorY, TransferCardCorner.BottomRight);
+        _quickFlyoutWindow.Activate();
+    }
+
+    public void CloseQuickFlyout()
+    {
+        if (_quickFlyoutWindow is null) return;
+        var win = _quickFlyoutWindow;
+        _quickFlyoutWindow = null;
+        win.Close();
+    }
+
+    public void ShowOrUpdateTransferCard(ActiveTransferState transfer)
+    {
+        if (_disposed) return;
+
+        if (_transferCardWindow is null)
+        {
+            _transferCardWindow = new TransferCardWindow(_store, this);
+            _transferCardWindow.Closed += (_, _) =>
+            {
+                _transferCardWindow = null;
+                ReclaimWindowMemory();
+            };
+        }
+
+        _transferCardWindow.BindTransfer(transfer);
+        var compactHeight = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule
+            ? 84
+            : 156;
+        var width = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule
+            ? 340
+            : 372;
+
+        PositionInCorner(_transferCardWindow, width, compactHeight, _store.Settings.TransferCardCorner);
+        _transferCardWindow.Activate();
+    }
+
+    public void CloseTransferCard()
+    {
+        if (_transferCardWindow is null) return;
+        var win = _transferCardWindow;
+        _transferCardWindow = null;
+        win.Close();
+    }
+
+    public void ShowSendRadar(IReadOnlyList<string> filePaths, int? anchorX = null, int? anchorY = null)
+    {
+        if (_disposed || filePaths.Count == 0) return;
+
+        CloseQuickFlyout();
+
+        if (_sendRadarWindow is not null)
+        {
+            _sendRadarWindow.LoadFiles(filePaths);
+            _sendRadarWindow.Activate();
+            return;
+        }
+
+        _sendRadarWindow = new SendRadarWindow(_store, this, filePaths);
+        _sendRadarWindow.Closed += (_, _) =>
+        {
+            _sendRadarWindow = null;
+            ReclaimWindowMemory();
+        };
+
+        if (anchorX.HasValue && anchorY.HasValue)
+        {
+            PositionNearAnchorOrCorner(_sendRadarWindow, 360, 420, anchorX.Value, anchorY.Value, _store.Settings.TransferCardCorner);
+        }
+        else
+        {
+            GetCursorPos(out var pt);
+            PositionNearAnchorOrCorner(_sendRadarWindow, 360, 420, pt.X, pt.Y, _store.Settings.TransferCardCorner);
+        }
+
+        _sendRadarWindow.Activate();
+    }
+
+    public void CloseAllWindows()
+    {
+        _quickFlyoutWindow?.Close();
+        _transferCardWindow?.Close();
+        _sendRadarWindow?.Close();
+        _mainWindow?.Close();
+    }
+
+    private void OnMainWindowClosed(object sender, WindowEventArgs args)
+    {
+        if (_mainWindow is not null)
+        {
+            _mainWindow.Closed -= OnMainWindowClosed;
+            // Dispose visual tree explicitly to honor <= 35 MB idle tray memory budget
+            _mainWindow.ReleaseVisualTree();
+            _mainWindow = null;
+        }
+        ReclaimWindowMemory();
+    }
+
+    private static void ReclaimWindowMemory()
+    {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+    }
+
+    // ========================================================================
+    // DPI-Aware Single-Monitor Corner Positioning (Never Spans Monitors)
+    // ========================================================================
+
+    public static void PositionInCorner(Window window, int widthDip, int heightDip, TransferCardCorner corner)
+    {
+        GetCursorPos(out var cursor);
+        var (workArea, scale) = GetMonitorWorkAreaAndScale(cursor.X, cursor.Y);
+
+        var widthPx = (int)Math.Round(widthDip * scale);
+        var heightPx = (int)Math.Round(heightDip * scale);
+        var gapPx = (int)Math.Round(TaskbarGapDip * scale);
+
+        int x = corner is TransferCardCorner.BottomLeft or TransferCardCorner.TopLeft
+            ? workArea.Left + gapPx
+            : workArea.Right - widthPx - gapPx;
+
+        int y = corner is TransferCardCorner.TopLeft or TransferCardCorner.TopRight
+            ? workArea.Top + gapPx
+            : workArea.Bottom - heightPx - gapPx;
+
+        ApplyClampedBounds(window, x, y, widthPx, heightPx, workArea);
+    }
+
+    public static void PositionNearAnchorOrCorner(
+        Window window,
+        int widthDip,
+        int heightDip,
+        int anchorX,
+        int anchorY,
+        TransferCardCorner fallbackCorner)
+    {
+        var (workArea, scale) = GetMonitorWorkAreaAndScale(anchorX, anchorY);
+        var widthPx = (int)Math.Round(widthDip * scale);
+        var heightPx = (int)Math.Round(heightDip * scale);
+        var gapPx = (int)Math.Round(TaskbarGapDip * scale);
+
+        int x = anchorX - (widthPx / 2);
+        int y = fallbackCorner is TransferCardCorner.TopLeft or TransferCardCorner.TopRight
+            ? workArea.Top + gapPx
+            : workArea.Bottom - heightPx - gapPx;
+
+        ApplyClampedBounds(window, x, y, widthPx, heightPx, workArea);
+    }
+
+    private static void ApplyClampedBounds(Window window, int x, int y, int widthPx, int heightPx, RectStruct workArea)
+    {
+        // Strictly clamp within the single active monitor work area so cards NEVER straddle monitors.
+        var clampedWidth = Math.Min(widthPx, Math.Max(200, workArea.Right - workArea.Left));
+        var clampedHeight = Math.Min(heightPx, Math.Max(72, workArea.Bottom - workArea.Top));
+        var clampedX = Math.Clamp(x, workArea.Left, workArea.Right - clampedWidth);
+        var clampedY = Math.Clamp(y, workArea.Top, workArea.Bottom - clampedHeight);
+
+        var hwnd = WindowNative.GetWindowHandle(window);
+        var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
+        var appWindow = AppWindow.GetFromWindowId(windowId);
+        appWindow.MoveAndResize(new RectInt32(clampedX, clampedY, clampedWidth, clampedHeight));
+    }
+
+    private static (RectStruct WorkArea, double Scale) GetMonitorWorkAreaAndScale(int x, int y)
+    {
+        var hMonitor = MonitorFromPoint(new PointStruct { X = x, Y = y }, MonitorDefaultToNearest);
+        var info = new MonitorInfoStruct { cbSize = (uint)Marshal.SizeOf<MonitorInfoStruct>() };
+
+        var workArea = GetMonitorInfoW(hMonitor, ref info)
+            ? info.rcWork
+            : new RectStruct { Left = 0, Top = 0, Right = 1920, Bottom = 1040 };
+
+        double scale = 1.0;
+        if (GetDpiForMonitor(hMonitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX >= 96)
+        {
+            scale = dpiX / 96.0;
+        }
+
+        return (workArea, scale);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CloseAllWindows();
+    }
+
+    // ========================================================================
+    // Win32 Monitor & Per-Monitor DPI P/Invoke
+    // ========================================================================
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointStruct
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RectStruct
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfoStruct
+    {
+        public uint cbSize;
+        public RectStruct rcMonitor;
+        public RectStruct rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out PointStruct lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(PointStruct pt, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfoStruct lpmi);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+}
