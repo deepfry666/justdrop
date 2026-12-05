@@ -137,9 +137,9 @@ public sealed partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void SignOutAppleId()
+    private async Task SignOutAppleIdAsync()
     {
-        _store.SignOutAppleId();
+        await _store.SignOutAppleIdAsync();
         OnPropertyChanged(nameof(IsAppleIdSignedIn));
         OnPropertyChanged(nameof(AppleIdStatusText));
         OnPropertyChanged(nameof(AutoAcceptOwnDevices));

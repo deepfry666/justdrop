@@ -1,6 +1,7 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using JustDrop.App.Models;
 
@@ -50,10 +51,15 @@ public sealed class TrayIconService : IDisposable
     private const uint CmdOpenMain = 1008;
     private const uint CmdExit = 1009;
 
-    // Stock Win32 icon fallbacks (overridden when custom .ico assets are present in Assets\)
+    // Stock Win32 icon fallbacks (used only if custom Assets\tray-*.ico files are absent)
     private static readonly IntPtr IdiApplication = new(32512);
     private static readonly IntPtr IdiShield = new(32518);
     private static readonly IntPtr IdiInformation = new(32516);
+    private const uint ImageIcon = 1;
+    private const uint LrLoadFromFile = 0x00000010;
+    private const uint LrDefaultSize = 0x00000040;
+    private const int SmCxSmIcon = 49;
+    private const int SmCySmIcon = 50;
 
     private readonly AppStateStore _store;
     private readonly WndProcDelegate _wndProcDelegate;
@@ -61,6 +67,9 @@ public sealed class TrayIconService : IDisposable
     private IntPtr _iconStopped;
     private IntPtr _iconReady;
     private IntPtr _iconActive;
+    private bool _ownsStoppedIcon;
+    private bool _ownsReadyIcon;
+    private bool _ownsActiveIcon;
     private bool _iconAdded;
     private bool _disposed;
 
@@ -111,9 +120,9 @@ public sealed class TrayIconService : IDisposable
             hInstance: hInstance,
             lpParam: IntPtr.Zero);
 
-        _iconStopped = LoadIconW(IntPtr.Zero, IdiApplication);
-        _iconReady = LoadIconW(IntPtr.Zero, IdiInformation);
-        _iconActive = LoadIconW(IntPtr.Zero, IdiShield);
+        (_iconStopped, _ownsStoppedIcon) = LoadCustomOrFallbackIcon("tray-stopped.ico", IdiApplication);
+        (_iconReady, _ownsReadyIcon) = LoadCustomOrFallbackIcon("tray-ready.ico", IdiInformation);
+        (_iconActive, _ownsActiveIcon) = LoadCustomOrFallbackIcon("tray-active.ico", IdiShield);
 
         AddOrUpdateNotifyIcon(NimAdd);
         _iconAdded = true;
@@ -261,11 +270,54 @@ public sealed class TrayIconService : IDisposable
         if (_disposed) return;
         _disposed = true;
         RemoveTrayIcon();
+        ReleaseCustomIcon(ref _iconStopped, ref _ownsStoppedIcon);
+        ReleaseCustomIcon(ref _iconReady, ref _ownsReadyIcon);
+        ReleaseCustomIcon(ref _iconActive, ref _ownsActiveIcon);
         if (_hwnd != IntPtr.Zero)
         {
             DestroyWindow(_hwnd);
             _hwnd = IntPtr.Zero;
         }
+    }
+
+    private static (IntPtr Handle, bool Owned) LoadCustomOrFallbackIcon(string fileName, IntPtr fallbackId)
+    {
+        try
+        {
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
+            if (File.Exists(iconPath))
+            {
+                var cx = GetSystemMetrics(SmCxSmIcon);
+                var cy = GetSystemMetrics(SmCySmIcon);
+                var handle = LoadImageW(
+                    IntPtr.Zero,
+                    iconPath,
+                    ImageIcon,
+                    cx > 0 ? cx : 16,
+                    cy > 0 ? cy : 16,
+                    LrLoadFromFile | LrDefaultSize);
+                if (handle != IntPtr.Zero)
+                {
+                    return (handle, true);
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to stock icon
+        }
+
+        return (LoadIconW(IntPtr.Zero, fallbackId), false);
+    }
+
+    private static void ReleaseCustomIcon(ref IntPtr handle, ref bool owned)
+    {
+        if (owned && handle != IntPtr.Zero)
+        {
+            DestroyIcon(handle);
+        }
+        handle = IntPtr.Zero;
+        owned = false;
     }
 
     // ========================================================================
@@ -362,6 +414,15 @@ public sealed class TrayIconService : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? lpModuleName);

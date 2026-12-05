@@ -52,6 +52,8 @@ public static class RpcMethods
     public const string SendFiles = "SendFiles";
     public const string RestoreWifi = "RestoreWifi";
     public const string Shutdown = "Shutdown";
+    public const string GetIdentityStatus = "GetIdentityStatus";
+    public const string SignOutIdentity = "SignOutIdentity";
 
     public static readonly IReadOnlyList<string> Allowlist = new[]
     {
@@ -68,6 +70,8 @@ public static class RpcMethods
         SendFiles,
         RestoreWifi,
         Shutdown,
+        GetIdentityStatus,
+        SignOutIdentity,
     };
 }
 
@@ -1056,6 +1060,125 @@ public sealed class ServiceEventJsonConverter : JsonConverter<ServiceEvent>
             if (prop.Name == "EventType") continue;
             prop.WriteTo(writer);
         }
+        writer.WriteEndObject();
+    }
+}
+
+public enum IdentityStatusKind
+{
+    SignedOut,
+    Active,
+    ExpiringSoon,
+    Expired,
+}
+
+/// <summary>
+/// Non-secret Apple ID / Contacts Only status matching externally-tagged
+/// <c>justdrop_identity::IdentityStatus</c>.
+/// </summary>
+[JsonConverter(typeof(IdentityStatusJsonConverter))]
+public sealed class IdentityStatusDto
+{
+    public IdentityStatusKind Kind { get; set; } = IdentityStatusKind.SignedOut;
+    public string? AccountHintRedacted { get; set; }
+    public ulong? ExpiresAtUnix { get; set; }
+    public string? CertFingerprintSha256 { get; set; }
+    public int OwnDeviceCount { get; set; }
+    public int ContactCount { get; set; }
+    public ulong? SecondsRemaining { get; set; }
+}
+
+public sealed class SignOutIdentityResult
+{
+    [JsonPropertyName("signed_out")]
+    public bool SignedOut { get; set; }
+
+    [JsonPropertyName("status")]
+    public IdentityStatusDto Status { get; set; } = new();
+}
+
+public sealed class IdentityStatusJsonConverter : JsonConverter<IdentityStatusDto>
+{
+    public override IdentityStatusDto Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var tag = reader.GetString();
+            if (string.Equals(tag, "SignedOut", StringComparison.Ordinal))
+            {
+                return new IdentityStatusDto { Kind = IdentityStatusKind.SignedOut };
+            }
+            throw new JsonException($"Unknown IdentityStatus string variant '{tag}'.");
+        }
+
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException("Expected string or object for IdentityStatus.");
+        }
+
+        using var doc = JsonDocument.ParseValue(ref reader);
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            var body = prop.Value;
+            return prop.Name switch
+            {
+                "Active" => new IdentityStatusDto
+                {
+                    Kind = IdentityStatusKind.Active,
+                    AccountHintRedacted = body.TryGetProperty("account_hint_redacted", out var h) ? h.GetString() : null,
+                    ExpiresAtUnix = body.TryGetProperty("expires_at_unix", out var e) ? e.GetUInt64() : null,
+                    CertFingerprintSha256 = body.TryGetProperty("cert_fingerprint_sha256", out var f) ? f.GetString() : null,
+                    OwnDeviceCount = body.TryGetProperty("own_device_count", out var o) ? o.GetInt32() : 0,
+                    ContactCount = body.TryGetProperty("contact_count", out var c) ? c.GetInt32() : 0,
+                },
+                "ExpiringSoon" => new IdentityStatusDto
+                {
+                    Kind = IdentityStatusKind.ExpiringSoon,
+                    AccountHintRedacted = body.TryGetProperty("account_hint_redacted", out var h) ? h.GetString() : null,
+                    ExpiresAtUnix = body.TryGetProperty("expires_at_unix", out var e) ? e.GetUInt64() : null,
+                    CertFingerprintSha256 = body.TryGetProperty("cert_fingerprint_sha256", out var f) ? f.GetString() : null,
+                    OwnDeviceCount = body.TryGetProperty("own_device_count", out var o) ? o.GetInt32() : 0,
+                    ContactCount = body.TryGetProperty("contact_count", out var c) ? c.GetInt32() : 0,
+                    SecondsRemaining = body.TryGetProperty("seconds_remaining", out var s) ? s.GetUInt64() : null,
+                },
+                "Expired" => new IdentityStatusDto
+                {
+                    Kind = IdentityStatusKind.Expired,
+                    AccountHintRedacted = body.TryGetProperty("account_hint_redacted", out var h) ? h.GetString() : null,
+                    ExpiresAtUnix = body.TryGetProperty("expires_at_unix", out var e) ? e.GetUInt64() : null,
+                    CertFingerprintSha256 = body.TryGetProperty("cert_fingerprint_sha256", out var f) ? f.GetString() : null,
+                },
+                var unknown => throw new JsonException($"Unknown IdentityStatus variant '{unknown}'."),
+            };
+        }
+
+        throw new JsonException("Empty object for IdentityStatus.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, IdentityStatusDto value, JsonSerializerOptions options)
+    {
+        if (value.Kind == IdentityStatusKind.SignedOut)
+        {
+            writer.WriteStringValue("SignedOut");
+            return;
+        }
+
+        writer.WriteStartObject();
+        writer.WritePropertyName(value.Kind.ToString());
+        writer.WriteStartObject();
+        if (value.AccountHintRedacted is not null) writer.WriteString("account_hint_redacted", value.AccountHintRedacted);
+        if (value.ExpiresAtUnix.HasValue) writer.WriteNumber("expires_at_unix", value.ExpiresAtUnix.Value);
+        if (value.CertFingerprintSha256 is not null) writer.WriteString("cert_fingerprint_sha256", value.CertFingerprintSha256);
+        if (value.Kind is IdentityStatusKind.Active or IdentityStatusKind.ExpiringSoon)
+        {
+            writer.WriteNumber("own_device_count", value.OwnDeviceCount);
+            writer.WriteNumber("contact_count", value.ContactCount);
+        }
+        if (value.Kind == IdentityStatusKind.ExpiringSoon && value.SecondsRemaining.HasValue)
+        {
+            writer.WriteNumber("seconds_remaining", value.SecondsRemaining.Value);
+        }
+        writer.WriteEndObject();
         writer.WriteEndObject();
     }
 }

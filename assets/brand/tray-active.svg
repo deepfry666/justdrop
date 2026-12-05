@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="JustDrop Tray Active Transfer">
+  <!-- Luminous active transfer state with emerald activity badge -->
+  <defs>
+    <linearGradient id="activeGrad" x1="12" y1="6" x2="52" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60D5FF"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+  </defs>
+  <path d="M 10 19 A 29 29 0 0 1 54 19"
+        fill="none" stroke="#38BDF8" stroke-width="4.8" stroke-linecap="round"/>
+  <path d="M 18 25 A 19 19 0 0 1 46 25"
+        fill="none" stroke="#0A84FF" stroke-width="4.8" stroke-linecap="round"/>
+  <path d="M 32 23 C 32 23 46.5 37.5 46.5 45 C 46.5 53 40 59.5 32 59.5 C 24 59.5 17.5 53 17.5 45 C 17.5 37.5 32 23 32 23 Z"
+        fill="url(#activeGrad)"/>
+  <!-- Active transfer status badge -->
+  <circle cx="51" cy="51" r="10.5" fill="#0B1220"/>
+  <circle cx="51" cy="51" r="7.5" fill="#22C55E"/>
+</svg>

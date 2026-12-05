@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="JustDrop — Native AirDrop for Windows">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="1280" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A1222"/>
+      <stop offset="52%" stop-color="#0F1C33"/>
+      <stop offset="100%" stop-color="#0A1528"/>
+    </linearGradient>
+    <radialGradient id="aura" cx="235" cy="170" r="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#38BDF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0A1222" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iconBg" x1="128" y1="68" x2="320" y2="272" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="48%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#0052CC"/>
+    </linearGradient>
+    <linearGradient id="dropWhite" x1="224" y1="146" x2="224" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="1280" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.28"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card Surface -->
+  <rect x="2" y="2" width="1276" height="336" rx="28" fill="url(#cardBg)" stroke="url(#borderGrad)" stroke-width="2"/>
+  <rect x="2" y="2" width="1276" height="336" rx="28" fill="url(#aura)"/>
+
+  <!-- Subtle background concentric signal lines on the right -->
+  <g fill="none" stroke="#38BDF8" stroke-opacity="0.08" stroke-width="2">
+    <circle cx="1140" cy="170" r="110"/>
+    <circle cx="1140" cy="170" r="185"/>
+    <circle cx="1140" cy="170" r="260"/>
+  </g>
+
+  <!-- App Icon Squircle (200x200 at x=124, y=70) -->
+  <rect x="124" y="70" width="200" height="200" rx="48" fill="url(#iconBg)"/>
+  <rect x="125.5" y="71.5" width="197" height="197" rx="46.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="2.5"/>
+  <!-- Outer arc -->
+  <path d="M 164 130 A 80 80 0 0 1 284 130" fill="none" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="10.5" stroke-linecap="round"/>
+  <!-- Inner arc -->
+  <path d="M 185 145 A 54 54 0 0 1 263 145" fill="none" stroke="#FFFFFF" stroke-opacity="0.94" stroke-width="10.5" stroke-linecap="round"/>
+  <!-- Drop -->
+  <path d="M 224 148 C 224 148 262 186 262 207 C 262 228 245 245 224 245 C 203 245 186 228 186 207 C 186 186 224 148 224 148 Z" fill="url(#dropWhite)"/>
+
+  <!-- Typography -->
+  <text x="372" y="154" fill="#F8FAFC" font-family="Segoe UI Variable, SF Pro Display, -apple-system, BlinkMacSystemFont, Helvetica Neue, sans-serif" font-size="76" font-weight="700" letter-spacing="-1.5">JustDrop</text>
+  <text x="374" y="202" fill="#94A3B8" font-family="Segoe UI Variable, Microsoft YaHei UI, PingFang SC, -apple-system, sans-serif" font-size="25" font-weight="400">Just drop it.  ·  Native Apple AirDrop for Windows 11</text>
+
+  <!-- Feature Pills -->
+  <g font-family="Segoe UI Variable, SF Pro Text, -apple-system, sans-serif" font-size="16" font-weight="600">
+    <rect x="374" y="232" width="198" height="36" rx="18" fill="#0A84FF" fill-opacity="0.16" stroke="#38BDF8" stroke-opacity="0.38"/>
+    <text x="473" y="255" text-anchor="middle" fill="#7DD3FC">AWDL + BLE Native</text>
+
+    <rect x="588" y="232" width="168" height="36" rx="18" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.16"/>
+    <text x="672" y="255" text-anchor="middle" fill="#E2E8F0">Rust + WinUI 3</text>
+
+    <rect x="772" y="232" width="176" height="36" rx="18" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.16"/>
+    <text x="860" y="255" text-anchor="middle" fill="#E2E8F0">USB &amp; PCIe Ready</text>
+
+    <rect x="964" y="232" width="132" height="36" rx="18" fill="#22C55E" fill-opacity="0.14" stroke="#22C55E" stroke-opacity="0.35"/>
+    <text x="1030" y="255" text-anchor="middle" fill="#86EFAC">MIT License</text>
+  </g>
+</svg>

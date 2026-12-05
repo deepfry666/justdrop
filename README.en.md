@@ -1,4 +1,6 @@
-# JustDrop
+<p align="center">
+  <img src="assets/brand/justdrop-banner.png" alt="JustDrop — Native Apple AirDrop for Windows 11" width="840"/>
+</p>
 
 <p align="center">
   <strong>Just drop it.</strong><br/>
@@ -6,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · English · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/RESEARCH.md">Research</a> · <a href="docs/LICENSING.md">Licensing</a> · <a href="docs/ROADMAP.md">Roadmap</a>
+  <a href="README.md">简体中文</a> · English · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/COMPATIBILITY_MATRIX.md">Hardware Matrix</a> · <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a> · <a href="docs/LICENSING.md">Licensing</a> · <a href="docs/ROADMAP.md">Roadmap</a>
 </p>
 
 ---

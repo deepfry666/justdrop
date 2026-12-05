@@ -51,6 +51,9 @@ OutputBaseFilename=JustDrop-Setup-{#MyAppVersion}-x64
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=assets\justdrop.ico
+WizardImageFile=assets\wizard-sidebar.bmp
+WizardSmallImageFile=assets\wizard-small.bmp
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
@@ -148,6 +151,7 @@ Source: "{#StageDir}\app\*"; DestDir: "{app}"; Components: core; Flags: ignoreve
 ; --- Windows 11 File Explorer Shell Extension & Sparse MSIX registration ---
 Source: "{#StageDir}\bin\JustDrop.ShellExt.dll"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\AppxManifest.xml"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion
+Source: "{#RepoRoot}\ui\JustDrop.ShellExt\Assets\*.png"; DestDir: "{app}\Assets"; Components: shellext; Flags: ignoreversion
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\win10-fallback.reg"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\scripts\register-sparse-package.ps1"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\scripts\unregister-sparse-package.ps1"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion

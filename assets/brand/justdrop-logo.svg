@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="JustDrop App Icon">
+  <defs>
+    <!-- Primary Fluent 2 x Apple luminous sky-to-cobalt gradient -->
+    <linearGradient id="bgGrad" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="46%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#0052CC"/>
+    </linearGradient>
+
+    <!-- Soft atmospheric radial glow behind the drop -->
+    <radialGradient id="ambientGlow" cx="256" cy="296" r="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0052CC" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Top glass rim highlight -->
+    <linearGradient id="rimGrad" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="32%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#001F54" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Crystalline teardrop fill -->
+    <linearGradient id="dropGrad" x1="256" y1="202" x2="256" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#F0F9FF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+
+    <!-- Inner specular crescent inside the drop -->
+    <linearGradient id="specularGrad" x1="226" y1="274" x2="226" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.15"/>
+    </linearGradient>
+
+    <!-- Wireless beam arc gradients -->
+    <linearGradient id="arcInnerGrad" x1="256" y1="138" x2="256" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="arcOuterGrad" x1="256" y1="84" x2="256" y2="205" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.52"/>
+    </linearGradient>
+
+    <!-- Subtle elevation shadow under foreground glyphs -->
+    <filter id="softShadow" x="-16%" y="-16%" width="132%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#002B73" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle app container -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#ambientGlow)"/>
+  <rect x="27" y="27" width="458" height="458" rx="109" fill="none" stroke="url(#rimGrad)" stroke-width="6"/>
+
+  <!-- Foreground JustDrop mark: precision wireless arcs + crystalline drop -->
+  <g filter="url(#softShadow)">
+    <!-- Outer wireless arc (centered around drop apex at 256, 286, R=186, -138° to -42°) -->
+    <path d="M 118 162 A 186 186 0 0 1 394 162"
+          fill="none" stroke="url(#arcOuterGrad)" stroke-width="24" stroke-linecap="round"/>
+
+    <!-- Inner wireless arc (centered at 256, 286, R=126, -136° to -44°) -->
+    <path d="M 165 198 A 126 126 0 0 1 347 198"
+          fill="none" stroke="url(#arcInnerGrad)" stroke-width="24" stroke-linecap="round"/>
+
+    <!-- Crystalline water drop -->
+    <path d="M 256 206 C 256 206 344 294 344 342 C 344 390.6 304.6 430 256 430 C 207.4 430 168 390.6 168 342 C 168 294 256 206 256 206 Z"
+          fill="url(#dropGrad)"/>
+
+    <!-- Subtle inner specular highlight for Fluent depth -->
+    <path d="M 218 338 C 218 315 234 290 248 271 C 231 297 228 320 229 341 C 230 359 240 374 256 382 C 231 380 218 361 218 338 Z"
+          fill="#0A84FF" fill-opacity="0.14"/>
+  </g>
+</svg>

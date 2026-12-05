@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="JustDrop Brand Mark">
+  <defs>
+    <linearGradient id="markGrad" x1="120" y1="64" x2="392" y2="456" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#0052CC"/>
+    </linearGradient>
+  </defs>
+  <path d="M 96 164 A 212 212 0 0 1 416 164"
+        fill="none" stroke="url(#markGrad)" stroke-width="28" stroke-linecap="round" opacity="0.68"/>
+  <path d="M 152 204 A 144 144 0 0 1 360 204"
+        fill="none" stroke="url(#markGrad)" stroke-width="28" stroke-linecap="round" opacity="0.90"/>
+  <path d="M 256 204 C 256 204 358 306 358 360 C 358 416.3 312.3 462 256 462 C 199.7 462 154 416.3 154 360 C 154 306 256 204 256 204 Z"
+        fill="url(#markGrad)"/>
+</svg>

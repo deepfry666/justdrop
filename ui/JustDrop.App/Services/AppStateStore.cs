@@ -202,6 +202,11 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (result.Success && result.Value is not null)
         {
             ApplyServiceStatus(result.Value);
+            var idResult = await _rpc.GetIdentityStatusAsync(ct).ConfigureAwait(false);
+            if (idResult.Success && idResult.Value is not null)
+            {
+                ApplyIdentityStatus(idResult.Value);
+            }
         }
         else if (result.Error is not null)
         {
@@ -584,6 +589,34 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             // Non-fatal persistence failure
         }
+    }
+
+    public async Task SignOutAppleIdAsync(CancellationToken ct = default)
+    {
+        // Ask justdrop-service to wipe DPAPI blobs & zeroize in-memory keys first
+        var rpcRes = await _rpc.SignOutIdentityAsync(ct).ConfigureAwait(false);
+        if (rpcRes.Success && rpcRes.Value is not null)
+        {
+            ApplyIdentityStatus(rpcRes.Value.Status);
+        }
+
+        SignOutAppleId();
+    }
+
+    private void ApplyIdentityStatus(IdentityStatusDto status)
+    {
+        DispatchToUi(() =>
+        {
+            Settings.AppleIdSignedIn = status.Kind is IdentityStatusKind.Active or IdentityStatusKind.ExpiringSoon;
+            Settings.AppleIdAccountHint = status.AccountHintRedacted;
+            Settings.AppleIdOwnDeviceCount = status.OwnDeviceCount;
+            Settings.AppleIdContactCount = status.ContactCount;
+            if (!Settings.AppleIdSignedIn)
+            {
+                Settings.AutoAcceptOwnDevices = false;
+            }
+            OnPropertyChanged(nameof(Settings));
+        });
     }
 
     public void SignOutAppleId()

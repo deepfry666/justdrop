@@ -148,6 +148,56 @@ jobs:
           echo "Deterministic THIRD_PARTY_NOTICES.md generation verified."
           rm -f /tmp/THIRD_PARTY_NOTICES.run1.md /tmp/THIRD_PARTY_NOTICES.run2.md
 
+      - name: Verify hardware compatibility matrix & WinUI 3 assets/i18n parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-compat-matrix.py --check
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_files = sorted(
+              list(Path("ui/JustDrop.App").rglob("*.xaml"))
+              + list(Path("ui/JustDrop.App").rglob("*.resw"))
+              + list(Path("ui/JustDrop.App").glob("*.csproj"))
+              + list(Path("ui/JustDrop.App").glob("*.manifest"))
+              + list(Path("ui/JustDrop.App").glob("*.appxmanifest"))
+              + [Path("ui/JustDrop.ShellExt/AppxManifest.xml")]
+          )
+          for f in xml_files:
+              ET.parse(f)
+
+          def load_keys(resw: Path) -> set[str]:
+              root = ET.parse(resw).getroot()
+              return {el.attrib["name"] for el in root.findall("data") if "name" in el.attrib}
+
+          zh = load_keys(Path("ui/JustDrop.App/Strings/zh-CN/Resources.resw"))
+          en = load_keys(Path("ui/JustDrop.App/Strings/en-US/Resources.resw"))
+          assert zh == en and len(zh) > 0, f"resw key drift: zh-en={zh-en}, en-zh={en-zh}"
+
+          required_assets = [
+              "assets/brand/justdrop-logo.svg",
+              "assets/brand/justdrop.ico",
+              "ui/JustDrop.App/Assets/justdrop.ico",
+              "ui/JustDrop.App/Assets/tray-stopped.ico",
+              "ui/JustDrop.App/Assets/tray-ready.ico",
+              "ui/JustDrop.App/Assets/tray-active.ico",
+              "ui/JustDrop.App/Assets/StoreLogo.png",
+              "ui/JustDrop.App/Assets/Square44x44Logo.png",
+              "ui/JustDrop.App/Assets/Square150x150Logo.png",
+              "ui/JustDrop.ShellExt/Assets/StoreLogo.png",
+              "ui/JustDrop.ShellExt/Assets/Square44x44Logo.png",
+              "ui/JustDrop.ShellExt/Assets/Square150x150Logo.png",
+              "installer/assets/justdrop.ico",
+              "installer/assets/wizard-sidebar.bmp",
+              "installer/assets/wizard-small.bmp",
+          ]
+          missing = [p for p in required_assets if not Path(p).is_file()]
+          assert not missing, f"Missing required brand assets: {missing}"
+          print(f"Verified {len(xml_files)} XML/XAML files, {len(zh)} bilingual keys, and {len(required_assets)} brand assets.")
+          PY
+
       - name: Verify zero binary blobs (.dll / .bin / .exe / .sys) committed to git
         shell: bash
         run: |

@@ -46,7 +46,7 @@ public sealed class ControlPipeClient : IDisposable
     }
 
     // ========================================================================
-    // All 13 Allowlisted Control Plane v1 RPC Methods
+    // All 15 Allowlisted Control Plane v1 RPC Methods
     // ========================================================================
 
     public Task<RpcCallResult<ServiceStatus>> GetStatusAsync(CancellationToken ct = default) =>
@@ -131,6 +131,12 @@ public sealed class ControlPipeClient : IDisposable
 
     public Task<RpcCallResult<ShutdownResult>> ShutdownAsync(CancellationToken ct = default) =>
         CallAsync<ShutdownResult>(RpcMethods.Shutdown, null, ct);
+
+    public Task<RpcCallResult<IdentityStatusDto>> GetIdentityStatusAsync(CancellationToken ct = default) =>
+        CallAsync<IdentityStatusDto>(RpcMethods.GetIdentityStatus, null, ct);
+
+    public Task<RpcCallResult<SignOutIdentityResult>> SignOutIdentityAsync(CancellationToken ct = default) =>
+        CallAsync<SignOutIdentityResult>(RpcMethods.SignOutIdentity, null, ct);
 
     // ========================================================================
     // Core Framed Request / Response Transport

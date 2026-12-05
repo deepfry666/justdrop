@@ -231,8 +231,13 @@ public sealed class ActivationPipeServer : IDisposable
         try
         {
             var fullTemp = Path.GetFullPath(Path.GetTempPath());
+            var fullActivationDir = Path.GetFullPath(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "JustDrop",
+                "Activation"));
             var fullPath = Path.GetFullPath(path);
-            if (fullPath.StartsWith(fullTemp, StringComparison.OrdinalIgnoreCase))
+            if (fullPath.StartsWith(fullTemp, StringComparison.OrdinalIgnoreCase)
+                || fullPath.StartsWith(fullActivationDir, StringComparison.OrdinalIgnoreCase))
             {
                 File.Delete(fullPath);
             }

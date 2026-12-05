@@ -70,7 +70,7 @@ flowchart LR
 
 ## M4：v1.0 正式版与长期低成本维护体系（软件基建完成 · 待真机压测与签名）
 - [x] 实现轻量自动更新器（`crates/justdrop-service/src/updater.rs` + `justdrop check-update`）：支持 `stable` / `preview` 通道、SemVer 版本比较、安装前强制 SHA-256 校验与**仅空闲时允许安装**保护，配合 `.github/workflows/release.yml` 自动生成 `update-manifest.json` 与 `SHA256SUMS.txt`
-- [x] 完善标准化 GitHub Issue / PR 模板、第三方合规声明自动化脚本与中英文文档体系
+- [x] 完善标准化 GitHub Issue / PR 模板、第三方合规声明自动化脚本、品牌视觉与图标体系（`assets/brand/` + 托盘三态 `.ico` + MSIX/安装包素材）、故障知识库（[`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md)）与硬件兼容矩阵自动生成脚本（[`scripts/generate-compat-matrix.py`](../scripts/generate-compat-matrix.py) → [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md)）
 - [ ] **全链路真机稳定性压测（待 Windows 物理机验证）**：连续 50 次大文件收发、睡眠/休眠唤醒恢复、多显示器不同 DPI 切换、多用户会话隔离与空载内存实测（目标 ≤ 35 MB）
 - [ ] **商业/开源代码签名落地（如 SignPath 开源免费代码签名计划）**：为安装包、核心二进制与 Sparse MSIX 接入受信任代码签名以消除 Windows SmartScreen 警告
 
