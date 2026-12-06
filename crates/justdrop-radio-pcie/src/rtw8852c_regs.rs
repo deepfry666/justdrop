@@ -962,14 +962,12 @@ pub const B_AX_A_FTM_REQ: u32 = 1 << 14;
 pub const B_AX_RX_MPDU_MAX_LEN_DEFAULT: u32 = 0x3F << 16;
 /// `R_AX_RX_FLTR_OPT`: UID filter field (`3 << 24`).
 pub const B_AX_UID_FILTER_DEFAULT: u32 = 3 << 24;
-/// Tight AWDL active RX filter value for `R_AX_RX_FLTR_OPT` (drops `B_AX_SNIFFER_MODE` so
-/// neighbor AP traffic is dropped in hardware while preserving AWDL unicast/BC/MC + CAM match).
+/// Tight AWDL active RX filter value for `R_AX_RX_FLTR_OPT`: drops `B_AX_SNIFFER_MODE` and
+/// filters foreign unicast via `B_AX_A_A1_MATCH | B_AX_A_UC_CAM_MATCH`, while leaving BC/MC
+/// CAM filter bits cleared so IPv6 mDNS (`33:33:...`) and broadcast PSF (`ff:ff:ff:ff:ff:ff`)
+/// pass to host RXQ unhindered (matching Linux `rtw89` `FIF_ALLMULTI`).
 pub const RX_FLTR_AWDL_MONITOR: u32 = B_AX_A_A1_MATCH
-    | B_AX_A_BC
-    | B_AX_A_MC
     | B_AX_A_UC_CAM_MATCH
-    | B_AX_A_BC_CAM_MATCH
-    | B_AX_A_MC_LIST_CAM_MATCH
     | B_AX_A_PWR_MGNT
     | B_AX_A_FTM_REQ
     | B_AX_RX_MPDU_MAX_LEN_DEFAULT

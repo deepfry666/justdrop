@@ -36,7 +36,7 @@ use justdrop_radio_pcie::{
 };
 use justdrop_radio_proto::rtw89_desc::{
     RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE, RTW89_PCI_TXWP_INFO_SIZE,
-    RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt, Rtw89PciRxbdInfo, Rtw89PhyStsHdr,
+    RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt, Rtw89PciRxbdInfo, Rtw89PhyStsHdr, Rtw89TxWdV1,
 };
 use justdrop_radio_proto::{
     AWDL_BSSID, BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth,
@@ -134,6 +134,14 @@ fn rx_in(mock: &Mock, meta: FrameMeta, frame: &[u8]) {
     inject_mock_rx_frame(mock, &meta, frame, true).unwrap();
 }
 
+fn rx_in_hw_rate(mock: &Mock, meta: FrameMeta, hw_rate: u16, frame: &[u8]) {
+    let mut pkt = Rtw89PcieDriver::<Mock>::build_rx_packet(&meta, frame, true);
+    let mut dw1 = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
+    dw1 = (dw1 & !(0x01FF << 16)) | ((u32::from(hw_rate) & 0x01FF) << 16);
+    pkt[8..12].copy_from_slice(&dw1.to_le_bytes());
+    inject_mock_raw_rx_packet(mock, &pkt, meta.timestamp_us).unwrap();
+}
+
 fn rpq_in(mock: &Mock, entries: &[Rtw89PciRppFmt], ts: u64) {
     inject_mock_rpq_release(mock, entries, ts).unwrap();
 }
@@ -171,13 +179,17 @@ fn addba_req(da: [u8; 6], sa: [u8; 6], tok: u8, tid: u8, win: u16, ssn: u16) -> 
     mf(da, sa, &b)
 }
 
-fn addba_resp(da: [u8; 6], sa: [u8; 6], tok: u8, st: u16, tid: u8, win: u16) -> Vec<u8> {
-    let p = 0x0003u16 | ((u16::from(tid) & 0x0F) << 2) | ((win & 0x03FF) << 6);
+fn addba_resp_param(da: [u8; 6], sa: [u8; 6], tok: u8, st: u16, param: u16) -> Vec<u8> {
     let mut b = vec![3, 1, tok];
     b.extend_from_slice(&st.to_le_bytes());
-    b.extend_from_slice(&p.to_le_bytes());
+    b.extend_from_slice(&param.to_le_bytes());
     b.extend_from_slice(&0u16.to_le_bytes());
     mf(da, sa, &b)
+}
+
+fn addba_resp(da: [u8; 6], sa: [u8; 6], tok: u8, st: u16, tid: u8, win: u16) -> Vec<u8> {
+    let p = 0x0003u16 | ((u16::from(tid) & 0x0F) << 2) | ((win & 0x03FF) << 6);
+    addba_resp_param(da, sa, tok, st, p)
 }
 
 fn delba(da: [u8; 6], sa: [u8; 6], init: bool, tid: u8) -> Vec<u8> {
@@ -1573,125 +1585,128 @@ fn p0_1_auto_peer_macid_and_vht80_2ss_adaptive_rate_ladder_and_fallback() {
 
     let data = df(PEER_A, sta, b"ADAPTIVE_LADDER_FRAME");
     let hm = ht_meta(200, data.len());
-    drv.transmit_frame(&hm, &data).unwrap();
+    let tx = |d: &mut Rtw89PcieDriver<Mock>, m: &FrameMeta, f: &[u8]| {
+        let s = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX);
+        d.transmit_frame(m, f).unwrap();
+        wd_be(&mock, s).1
+    };
+    let w0 = tx(&mut drv, &hm, &data);
     let mid = drv.peer_macid(PEER_A).unwrap();
     assert_eq!(mid, 2);
-    let w0 = wd_be(&mock, 0).1;
     assert_eq!(
-        (w0.mac_id, w0.data_rate, w0.data_bw, w0.ldpc, w0.gi_ltf),
-        (mid, 0x087, 0, false, 1)
+        (
+            w0.mac_id,
+            w0.data_rate,
+            w0.data_bw,
+            w0.ldpc,
+            w0.gi_ltf,
+            w0.use_rate
+        ),
+        (mid, 0x087, 0, false, 1, true)
     );
 
-    // 2. Peer VHT80 RX promotes immediately to VHT80 1SS MCS4 (`0x104, bw=2, ldpc=true, gi=1`).
-    let pvht = df(sta, PEER_A, b"IPHONE_VHT80_FRAME");
-    let mut vr = test_meta(300, 433, FrameFlags::VHT | FrameFlags::SHORT_GI, pvht.len());
-    vr.rssi_dbm = -55;
-    rx_in(&mock, vr, &pvht);
-    drv.receive_frames().unwrap();
-
-    drv.transmit_frame(&hm, &data).unwrap();
-    let w1 = wd_be(&mock, 1).1;
-    assert_eq!(
-        (w1.data_rate, w1.data_bw, w1.ldpc, w1.gi_ltf),
-        (0x104, 2, true, 1)
-    );
-
-    // 3. Clean RPQ climbs 1SS MCS6..9 (`0x109`) -> 2SS MCS6..9 (`0x119` 866.7 Mbps).
-    let feed = |n: usize, ok: bool, ts: u64| {
-        let e: Vec<_> = (0..n)
-            .map(|i| {
-                if ok {
-                    rpp_ok(mid, QSEL_BE, (i % 16) as u16)
-                } else {
-                    rpp_fail(mid, QSEL_BE, (i % 16) as u16)
-                }
-            })
-            .collect();
-        rpq_in(&mock, &e, ts);
-        drv.drain_rpq().unwrap();
+    let feed = |d: &mut Rtw89PcieDriver<Mock>, n: usize, ok: bool, ts: u64| {
+        let mk = |i| {
+            if ok {
+                rpp_ok(mid, QSEL_BE, (i % 16) as u16)
+            } else {
+                rpp_fail(mid, QSEL_BE, (i % 16) as u16)
+            }
+        };
+        rpq_in(&mock, &(0..n).map(mk).collect::<Vec<_>>(), ts);
+        d.drain_rpq().unwrap();
     };
-    let mut bd = 2u16;
-    for &(n, exp) in &[
-        (8, 0x106),
-        (8, 0x107),
-        (8, 0x108),
-        (8, 0x109),
-        (16, 0x116),
-        (16, 0x117),
-        (16, 0x118),
-        (16, 0x119),
-    ] {
-        feed(n, true, 1000 + u64::from(bd));
-        drv.transmit_frame(&hm, &data).unwrap();
-        let w = wd_be(&mock, bd).1;
+    let vht_ok = |w: Rtw89TxWdV1, exp| {
         assert_eq!(
             (w.data_rate, w.data_bw, w.ldpc, w.gi_ltf),
             (exp, 2, true, 1)
-        );
-        bd += 1;
+        )
+    };
+    let leg_ok = |w: Rtw89TxWdV1| {
+        assert!(
+            w.data_rate <= 0x00B
+                && w.use_rate
+                && (w.data_bw, w.ldpc, w.gi_ltf, w.agg_en) == (0, false, 0, false)
+        )
+    };
+
+    // 1b. Non-VHT peer stays <= rung 2 (HT20 MCS7) even after 32 clean RPQs.
+    feed(&mut drv, 32, true, 250);
+    let w = tx(&mut drv, &hm, &data);
+    assert_eq!((w.data_rate, w.data_bw), (0x087, 0));
+
+    // 2. 1SS VHT80 RX (`0x109`) jumps to `0x104`, climbs to `0x109`, caps at rung 7 without 2SS evidence.
+    let pvht = df(sta, PEER_A, b"IPHONE_VHT80_FRAME");
+    let mut vr = test_meta(300, 433, FrameFlags::VHT | FrameFlags::SHORT_GI, pvht.len());
+    let mut rx_r = |d: &mut Rtw89PcieDriver<Mock>, rate: u16, rssi: i8| {
+        vr.rssi_dbm = rssi;
+        rx_in_hw_rate(&mock, vr, rate, &pvht);
+        d.receive_frames().unwrap();
+    };
+    rx_r(&mut drv, 0x109, -55);
+    vht_ok(tx(&mut drv, &hm, &data), 0x104);
+    for (i, &(n, exp)) in [(8, 0x106), (8, 0x107), (8, 0x108), (8, 0x109), (32, 0x109)]
+        .iter()
+        .enumerate()
+    {
+        feed(&mut drv, n, true, 1000 + i as u64);
+        vht_ok(tx(&mut drv, &hm, &data), exp);
     }
 
-    // 4. Broadcast & management NEVER use VHT, wide BW, LDPC, SGI, or agg.
+    // 3. 2SS VHT80 RX (`0x119`) unlocks 2SS climbing (`0x116` -> `0x119`).
+    rx_r(&mut drv, 0x119, -55);
+    for (i, &(n, exp)) in [(16, 0x116), (16, 0x117), (16, 0x118), (16, 0x119)]
+        .iter()
+        .enumerate()
+    {
+        feed(&mut drv, n, true, 1100 + i as u64);
+        vht_ok(tx(&mut drv, &hm, &data), exp);
+    }
+
+    // 4. Broadcast/mgmt ALWAYS legacy OFDM (<=0x00B), bw=0, ldpc=0, sgi=0, agg=0; rate_mbps==0 sets use_rate.
     let bc = df([0xFF; 6], sta, b"BCAST_SAFE");
-    drv.transmit_frame(&ht_meta(2000, bc.len()), &bc).unwrap();
-    let wb = wd_be(&mock, bd).1;
-    assert_eq!(
-        (wb.data_bw, wb.ldpc, wb.gi_ltf, wb.agg_en),
-        (0, false, 0, false)
-    );
-    bd += 1;
-
+    leg_ok(tx(&mut drv, &ht_meta(2000, bc.len()), &bc));
     let mg = mf(PEER_A, sta, b"MGMT_SAFE");
-    drv.transmit_frame(
-        &test_meta(
-            2001,
-            24,
-            FrameFlags::AWDL_ACTION | FrameFlags::SHORT_GI,
-            mg.len(),
-        ),
-        &mg,
-    )
-    .unwrap();
-    let wm = wd_mg(&mock, 0).1;
-    assert_eq!(
-        (wm.data_bw, wm.ldpc, wm.gi_ltf, wm.agg_en),
-        (0, false, 0, false)
-    );
+    let mg_f = FrameFlags::AWDL_ACTION | FrameFlags::VHT | FrameFlags::SHORT_GI;
+    drv.transmit_frame(&test_meta(2001, 24, mg_f, mg.len()), &mg)
+        .unwrap();
+    leg_ok(wd_mg(&mock, 0).1);
+    let mut zr = ht_meta(2002, data.len());
+    zr.rate_mbps = 0;
+    assert!(tx(&mut drv, &zr, &data).use_rate);
 
-    // 5. 2-rung step-down on >=2 consec fails (11->9: `0x117`) and >15% window fail (9->7: `0x109`).
-    feed(2, false, 3000);
-    drv.transmit_frame(&hm, &data).unwrap();
-    assert_eq!(wd_be(&mock, bd).1.data_rate, 0x117);
-    bd += 1;
-
+    // 5. 2-rung step-down (11->9->7), 2SS cooldown (stays 0x109), and no ping-pong below rung 3 on VHT RX.
+    feed(&mut drv, 2, false, 3000);
+    assert_eq!(tx(&mut drv, &hm, &data).data_rate, 0x117);
     let mut mix = vec![rpp_ok(mid, QSEL_BE, 0); 6];
     mix.insert(3, rpp_fail(mid, QSEL_BE, 0));
     mix.push(rpp_fail(mid, QSEL_BE, 0));
     rpq_in(&mock, &mix, 3100);
     drv.drain_rpq().unwrap();
-    drv.transmit_frame(&hm, &data).unwrap();
-    assert_eq!(wd_be(&mock, bd).1.data_rate, 0x109);
-    bd += 1;
+    assert_eq!(tx(&mut drv, &hm, &data).data_rate, 0x109);
+    feed(&mut drv, 16, true, 3150);
+    assert_eq!(tx(&mut drv, &hm, &data).data_rate, 0x109);
+    for t in 0..3u64 {
+        feed(&mut drv, 2, false, 3160 + t);
+    }
+    rx_r(&mut drv, 0x119, -55);
+    let w = tx(&mut drv, &hm, &data);
+    assert_eq!((w.data_rate, w.data_bw), (0x084, 0));
 
     // 6. Weak RSSI (-70 < -62 dBm) blocks 2SS promotion past 1SS MCS9 (`0x109`).
-    vr.rssi_dbm = -70;
-    rx_in(&mock, vr, &pvht);
-    drv.receive_frames().unwrap();
-    feed(32, true, 3200);
-    drv.transmit_frame(&hm, &data).unwrap();
-    assert_eq!(wd_be(&mock, bd).1.data_rate, 0x109);
-    bd += 1;
+    rx_r(&mut drv, 0x119, -70);
+    for t in 0..8u64 {
+        feed(&mut drv, 8, true, 3200 + t);
+    }
+    feed(&mut drv, 32, true, 3250);
+    assert_eq!(tx(&mut drv, &hm, &data).data_rate, 0x109);
 
     // 7. Rate-mode kill-switches (`Ht20` & `Legacy`).
     drv.set_rate_mode(PcieRateMode::Ht20);
-    drv.transmit_frame(&hm, &data).unwrap();
-    let wh = wd_be(&mock, bd).1;
+    let wh = tx(&mut drv, &hm, &data);
     assert_eq!((wh.data_rate, wh.data_bw, wh.ldpc), (0x087, 0, false));
-    bd += 1;
-
     drv.set_rate_mode(PcieRateMode::Legacy);
-    drv.transmit_frame(&hm, &data).unwrap();
-    let wl = wd_be(&mock, bd).1;
+    let wl = tx(&mut drv, &hm, &data);
     assert_eq!(
         (wl.data_rate, wl.data_bw, wl.ldpc, wl.gi_ltf),
         (0x008, 0, false, 0)
@@ -1703,116 +1718,179 @@ fn p0_1_auto_peer_macid_and_vht80_2ss_adaptive_rate_ladder_and_fallback() {
 fn p0_2_bidirectional_addba_qos_upgrade_ssn_continuity_and_ampdu_disable() {
     let (mock, mut drv) = open_started_driver();
     let sta = drv.station_mac();
+    let le16 = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let rx_m = |d: &mut Rtw89PcieDriver<Mock>, ts: u64, f: &[u8]| {
+        rx_in(&mock, test_meta(ts, 24, FrameFlags::NONE, f.len()), f);
+        d.receive_frames().unwrap().len()
+    };
+    let tx_be = |d: &mut Rtw89PcieDriver<Mock>, m: &FrameMeta, f: &[u8]| {
+        let s = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX);
+        d.transmit_frame(m, f).unwrap();
+        wd_be(&mock, s)
+    };
+    let ba_h2c = |slot: u16| {
+        let p = assert_ch12_h2c_slot(&mock, slot, H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM);
+        (
+            u32::from_le_bytes(p[0..4].try_into().unwrap()),
+            u32::from_le_bytes(p[4..8].try_into().unwrap()),
+        )
+    };
+    let trigger_ba =
+        |d: &mut Rtw89PcieDriver<Mock>, peer: [u8; 6], f: &[u8], m: &FrameMeta, ts: u64| {
+            if d.peer_macid(peer).is_none() {
+                d.transmit_frame(m, f).unwrap();
+            }
+            let id = d.peer_macid(peer).unwrap();
+            rpq_in(&mock, &[rpp_ok(id, QSEL_BE, 0); 8], ts);
+            d.drain_rpq().unwrap();
+            let ch8 = mock.peek_reg16(regs::R_AX_CH8_TXBD_IDX);
+            d.transmit_frame(m, f).unwrap();
+            (id, ch8)
+        };
 
-    // 1. RX A-MPDU: peer ADDBA Req (SSN=123) + outgoing ADDBA Resp -> BA_CAM H2C.
-    let req = addba_req(sta, PEER_A, 7, 0, 64, 123);
-    rx_in(&mock, test_meta(100, 24, FrameFlags::NONE, req.len()), &req);
-    assert_eq!(drv.receive_frames().unwrap().len(), 1);
+    // 1. Multi-peer RX BA_CAM distinct slots (PEER_A->0, PEER_B->1); PEER_B DELBA clears only slot 1.
+    assert_eq!(
+        rx_m(&mut drv, 100, &addba_req(sta, PEER_A, 7, 0, 64, 123)),
+        1
+    );
     let mid = drv.peer_macid(PEER_A).unwrap();
-
-    let ch12_pre = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
-    let resp = addba_resp(PEER_A, sta, 7, 0, 0, 64);
+    let (c0, resp) = (
+        mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX),
+        addba_resp(PEER_A, sta, 7, 0, 0, 64),
+    );
     drv.transmit_frame(&test_meta(200, 24, FrameFlags::NONE, resp.len()), &resp)
         .unwrap();
-    let ba_pay = assert_ch12_h2c_slot(&mock, ch12_pre, H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM);
-    let w0 = u32::from_le_bytes(ba_pay[0..4].try_into().unwrap());
+    let (w0, w1) = ba_h2c(c0);
     assert_eq!(
         (
             w0 & 0x03,
             ((w0 >> 8) & 0xFF) as u8,
-            ((w0 >> 20) & 0x0FFF) as u16
+            ((w0 >> 20) & 0x0FFF) as u16,
+            (w1 >> 28) & 0x0F
         ),
-        (0x03, mid, 123)
+        (0x03, mid, 123, 0)
     );
 
-    // 2. TX A-MPDU: >=8 rpq_tx_done triggers 33B ADDBA Req on CH8 (TID=0, win=64, SSN=0).
-    let done8 = [rpp_ok(mid, QSEL_BE, 0); 8];
-    rpq_in(&mock, &done8, 300);
-    drv.drain_rpq().unwrap();
+    rx_m(&mut drv, 210, &addba_req(sta, PEER_B, 9, 0, 64, 55));
+    let (c1, resp_b) = (
+        mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX),
+        addba_resp(PEER_B, sta, 9, 0, 0, 64),
+    );
+    drv.transmit_frame(&test_meta(220, 24, FrameFlags::NONE, resp_b.len()), &resp_b)
+        .unwrap();
+    assert_eq!((ba_h2c(c1).1 >> 28) & 0x0F, 1);
+    let cd = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    rx_m(&mut drv, 230, &delba(sta, PEER_B, true, 0));
+    let (dw0, dw1) = ba_h2c(cd);
+    assert_eq!((dw0 & 0x01, (dw1 >> 28) & 0x0F), (0, 1));
+    rx_m(&mut drv, 240, &addba_resp(sta, PEER_A, 1, 0, 0, 64)); // unsolicited while Idle -> ignored
 
-    let ch8_pre = mock.peek_reg16(regs::R_AX_CH8_TXBD_IDX);
+    // 2. >=8 rpq_tx_done triggers 33B ADDBA Req on CH8 (12 Mbps, fallback on, non-zero seq).
     let mut d0 = df(PEER_A, sta, b"PRE_BA_DATA_0");
     d0[22..24].copy_from_slice(&(50u16 << 4).to_le_bytes());
     let dm = ht_meta(400, d0.len());
-    drv.transmit_frame(&dm, &d0).unwrap();
-
+    let (_, ch8_pre) = trigger_ba(&mut drv, PEER_A, &d0, &dm, 300);
     assert_eq!(mock.peek_reg16(regs::R_AX_CH8_TXBD_IDX), ch8_pre + 1);
     let (_, rwd, _, _, rb) = wd_mg(&mock, ch8_pre);
     assert_eq!(
-        (rwd.ch_dma, rb.len(), rb[24], rb[25]),
-        (Rtw89ChDma::Ch8Mgmt as u8, 33, 3, 0)
+        (
+            rwd.ch_dma,
+            rwd.data_rate,
+            rwd.dis_data_fb,
+            rb.len(),
+            rb[24],
+            rb[25]
+        ),
+        (Rtw89ChDma::Ch8Mgmt as u8, 0x006, false, 33, 3, 0)
     );
-    assert_eq!(u16::from_le_bytes([rb[27], rb[28]]), 0x1003);
-    assert_eq!(u16::from_le_bytes([rb[31], rb[32]]) >> 4, 0);
+    assert!(le16(&rb, 22) >> 4 != 0 && le16(&rb, 27) == 0x1003 && le16(&rb, 31) >> 4 == 0);
 
-    // 3. RX ADDBA Resp -> upgrades 0x0008 -> 0x0088 QoS Data with gap-free SSN 0,1,2 & agg_en!
-    let rx_resp = addba_resp(sta, PEER_A, rb[26], 0, 0, 64);
-    rx_in(
-        &mock,
-        test_meta(500, 24, FrameFlags::NONE, rx_resp.len()),
-        &rx_resp,
+    // 2b. Mismatched dialog_token AddbaResp must be ignored.
+    rx_m(
+        &mut drv,
+        450,
+        &addba_resp(sta, PEER_A, rb[26].wrapping_add(1), 0, 0, 64),
     );
-    drv.receive_frames().unwrap();
+    assert!(!tx_be(&mut drv, &dm, &d0).1.agg_en);
 
+    // 3. Matching RX ADDBA Resp (amsdu=false: 0x1002) upgrades 0x0008->0x0088 QoS with gap-free SSN 0,1,2.
+    rx_m(
+        &mut drv,
+        500,
+        &addba_resp_param(sta, PEER_A, rb[26], 0, 0x1002),
+    );
     for (exp_seq, up_seq) in [(0u16, 50u16), (1, 99), (2, 200)] {
         let mut f = df(PEER_A, sta, b"AMPDU_QOS_UPGRADE_PAYLOAD");
         f[22..24].copy_from_slice(&(up_seq << 4).to_le_bytes());
-        let slot = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX);
-        drv.transmit_frame(&ht_meta(600 + u64::from(exp_seq), f.len()), &f)
-            .unwrap();
-        let (_, w, _, _, s) = wd_be(&mock, slot);
+        let (_, w, _, _, s) = tx_be(&mut drv, &ht_meta(600 + u64::from(exp_seq), f.len()), &f);
         assert!(w.agg_en && s.len() == f.len() + 2);
         assert_eq!(
             (w.ampdu_num, w.ampdu_density, w.hdr_llc_len, w.sw_seq),
             (63, 5, 13, exp_seq)
         );
         assert_eq!(
-            (
-                u16::from_le_bytes([s[0], s[1]]),
-                u16::from_le_bytes([s[22], s[23]]) >> 4
-            ),
-            (0x0088, exp_seq)
+            (le16(&s, 0), le16(&s, 22) >> 4, &s[24..26], &s[26..]),
+            (0x0088, exp_seq, &[0u8, 0][..], &f[24..])
         );
-        assert_eq!((&s[24..26], &s[26..]), (&[0u8, 0][..], &f[24..]));
     }
 
-    // 4. RX DELBA (initiator=0, tid=0) disables TX BA immediately.
-    let rx_del = delba(sta, PEER_A, false, 0);
-    rx_in(
-        &mock,
-        test_meta(700, 24, FrameFlags::NONE, rx_del.len()),
-        &rx_del,
+    // 3b. P0 #3 & P1 #5: ineligible frames & failed submit must NOT aggregate, corrupt, or leak SSN (next=3).
+    let (mut fa, mut fm, mut fnm) = (
+        df(PEER_A, sta, b"FOUR_ADDR"),
+        df(PEER_A, sta, b"FRAG_MF"),
+        df(PEER_A, sta, b"FRAG_N"),
     );
-    drv.receive_frames().unwrap();
-    let slot = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX);
-    drv.transmit_frame(&dm, &d0).unwrap();
-    let (_, wp, _, _, sp) = wd_be(&mock, slot);
+    fa[1] |= 0x03;
+    fm[1] |= 0x04;
+    fnm[22] |= 0x01;
+    let mut tid5 = build_dot11_frame(0x0088, PEER_A, sta, AWDL_BSSID, b"\x05\x00TID5");
+    tid5[22..24].copy_from_slice(&(77u16 << 4).to_le_bytes());
+    let bads = [
+        build_dot11_frame(0x0048, PEER_A, sta, AWDL_BSSID, &[]),
+        build_dot11_frame(0x00C8, PEER_A, sta, AWDL_BSSID, &[0, 0]),
+        fa,
+        fm,
+        fnm,
+        tid5,
+        build_dot11_frame(0x0088, PEER_A, sta, AWDL_BSSID, b"\x80\x00AMSDU"),
+    ];
+    for bad in &bads {
+        let (_, w, _, _, s) = tx_be(&mut drv, &ht_meta(650, bad.len()), bad);
+        assert!(!w.agg_en && s == *bad, "ineligible fc0={:#04x}", bad[0]);
+    }
+    mock.set_disconnected(true);
+    assert!(drv.transmit_frame(&dm, &d0).is_err());
+    mock.set_disconnected(false);
+    let w3 = tx_be(&mut drv, &dm, &d0).1;
+    assert!(w3.agg_en && w3.sw_seq == 3);
+
+    // 4. RX DELBA disables TX BA immediately.
+    rx_m(&mut drv, 700, &delba(sta, PEER_A, false, 0));
+    let (_, wp, _, _, sp) = tx_be(&mut drv, &dm, &d0);
     assert!(!wp.agg_en && sp == d0);
 
-    // 5. 16 consecutive RPQ failures auto-disable TX BA (verified on PEER_B).
-    let db = df(PEER_B, sta, b"PEER_B_FAIL_BA");
-    let dmb = ht_meta(800, db.len());
-    drv.transmit_frame(&dmb, &db).unwrap();
-    let mb = drv.peer_macid(PEER_B).unwrap();
-    rpq_in(&mock, &[rpp_ok(mb, QSEL_BE, 0); 8], 810);
-    drv.drain_rpq().unwrap();
-    drv.transmit_frame(&dmb, &db).unwrap();
-    let rb_resp = addba_resp(sta, PEER_B, 1, 0, 0, 64);
-    rx_in(
-        &mock,
-        test_meta(820, 24, FrameFlags::NONE, rb_resp.len()),
-        &rb_resp,
+    // 5. 16 consecutive RPQ failures auto-disable TX BA (PEER_B); Delayed-BA disables TX BA (peer_c).
+    let (db, dmb) = (df(PEER_B, sta, b"PEER_B_FAIL_BA"), ht_meta(800, 38));
+    let (mb, ch8_b) = trigger_ba(&mut drv, PEER_B, &db, &dmb, 810);
+    rx_m(
+        &mut drv,
+        820,
+        &addba_resp(sta, PEER_B, wd_mg(&mock, ch8_b).4[26], 0, 0, 64),
     );
-    drv.receive_frames().unwrap();
-    let on_slot = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX);
-    drv.transmit_frame(&dmb, &db).unwrap();
-    assert!(wd_be(&mock, on_slot).1.agg_en);
-
+    assert!(tx_be(&mut drv, &dmb, &db).1.agg_en);
     rpq_in(&mock, &[rpp_fail(mb, QSEL_BE, 0); 16], 830);
     drv.drain_rpq().unwrap();
-    let off_slot = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX);
-    drv.transmit_frame(&dmb, &db).unwrap();
-    assert!(!wd_be(&mock, off_slot).1.agg_en);
+    assert!(!tx_be(&mut drv, &dmb, &db).1.agg_en);
+
+    let peer_c = [0x02, 0xCC, 0xCC, 0xCC, 0xCC, 0x03];
+    let (dc, dmc) = (df(peer_c, sta, b"PEER_C_DELAYED_BA"), ht_meta(840, 41));
+    let (_, ch8_c) = trigger_ba(&mut drv, peer_c, &dc, &dmc, 845);
+    rx_m(
+        &mut drv,
+        850,
+        &addba_resp_param(sta, peer_c, wd_mg(&mock, ch8_c).4[26], 0, 0x1001),
+    );
+    assert!(!tx_be(&mut drv, &dmc, &dc).1.agg_en);
     drv.stop().unwrap();
 }
 
@@ -1868,13 +1946,21 @@ fn p0_3_batched_tx_single_doorbell_and_partial_ring_full() {
 #[test]
 fn p0_5_tight_awdl_rx_filter_vs_sniffer_mode() {
     let (mock, mut drv) = open_started_driver();
+    let opt = mock.peek_reg32(regs::R_AX_RX_FLTR_OPT);
+    assert_eq!(opt, regs::RX_FLTR_AWDL_MONITOR);
+    // Sniffer off, unicast A1/UC CAM match ON, and MC/BC CAM filter bits OFF so mDNS (33:33:...)
+    // and broadcast PSF (ff:ff:ff:ff:ff:ff) pass to host RXQ unhindered.
     assert_eq!(
-        mock.peek_reg32(regs::R_AX_RX_FLTR_OPT),
-        regs::RX_FLTR_AWDL_MONITOR
+        opt & (r::B_AX_SNIFFER_MODE
+            | r::B_AX_A_BC
+            | r::B_AX_A_MC
+            | r::B_AX_A_BC_CAM_MATCH
+            | r::B_AX_A_MC_LIST_CAM_MATCH),
+        0
     );
     assert_eq!(
-        mock.peek_reg32(regs::R_AX_RX_FLTR_OPT) & r::B_AX_SNIFFER_MODE,
-        0
+        opt & (r::B_AX_A_A1_MATCH | r::B_AX_A_UC_CAM_MATCH),
+        r::B_AX_A_A1_MATCH | r::B_AX_A_UC_CAM_MATCH
     );
     assert_eq!(
         mock.peek_reg32(regs::R_AX_CTRL_FLTR),

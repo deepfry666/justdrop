@@ -394,6 +394,7 @@ struct MockState {
     batch_sizes: Vec<usize>,
     auto_ack_every: Option<usize>,
     tx_submitted_total: usize,
+    fail_seqs: Vec<u32>,
 }
 
 impl Default for MockState {
@@ -412,6 +413,7 @@ impl Default for MockState {
             batch_sizes: Vec::new(),
             auto_ack_every: None,
             tx_submitted_total: 0,
+            fail_seqs: Vec::new(),
         }
     }
 }
@@ -422,6 +424,9 @@ impl MockState {
             return Err(RadioError::NotRunning);
         }
         let seq = read_seq(payload);
+        if self.fail_seqs.contains(&seq) {
+            return Err(RadioError::InvalidHeader(format!("poison seq {seq}")));
+        }
         if meta.flags.contains(FrameFlags::AWDL_ACTION) {
             self.completed_action_tx
                 .push(RadioFrame::new(*meta, payload.to_vec()));
@@ -776,6 +781,25 @@ fn ipc_radio_server_batches_data_frames_and_preserves_fifo_on_partial_ring_full(
     backend.drain_hw_tx(7);
     assert_eq!(backend.completed_tx_seqs(), (0..TOTAL).collect::<Vec<_>>());
     assert!(backend.st().batch_sizes.iter().filter(|&&n| n > 1).count() >= 3);
+
+    // P2 #11: Mid-batch non-RingFull error discards only the failing frame (never poisoning
+    // `pending_data_tx[0]` or silently dropping trailing batch frames).
+    let (c2, mut s2, b2) = spawn_ipc_pair(16);
+    b2.st().fail_seqs = vec![2, 5];
+    for seq in 0..8u32 {
+        send_seq(&c2, &dm, seq, 256, 0x23).unwrap();
+    }
+    assert!(matches!(
+        s2.pump_data(64),
+        Err(RadioError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        s2.pump_data(64),
+        Err(RadioError::InvalidHeader(_))
+    ));
+    assert_eq!(s2.pump_data(64).unwrap().0, 2);
+    assert!(!s2.has_pending_tx());
+    assert_eq!(b2.completed_tx_seqs(), vec![0, 1, 3, 4, 6, 7]);
 }
 
 #[test]

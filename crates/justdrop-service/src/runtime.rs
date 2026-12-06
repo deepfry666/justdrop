@@ -1949,17 +1949,24 @@ impl ServiceRuntime {
                 flags = format_args!("0x{:x}", receiver_flags),
                 "starting outbound AirDrop file transfer"
             );
-            let send_fut = sender.send(target_addr, &payload, receiver_flags, Some(tx));
-            let cancel_poll = async {
-                while !cancel_flag.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+            let res_opt = {
+                let send_fut = sender.send(target_addr, &payload, receiver_flags, Some(tx));
+                let cancel_poll = async {
+                    while !cancel_flag.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                tokio::select! {
+                    res = send_fut => Some(res),
+                    _ = cancel_poll => None,
                 }
             };
-            let res_opt = tokio::select! {
-                res = send_fut => Some(res),
-                _ = cancel_poll => None,
-            };
-            prog_task.abort();
+            drop(sender);
+            if res_opt.is_some() {
+                let _ = prog_task.await;
+            } else {
+                prog_task.abort();
+            }
 
             let terminal_event = match res_opt {
                 None => {

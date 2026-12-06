@@ -444,8 +444,15 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         let sent = match &res {
             Ok(n) | Err((n, _)) => (*n).min(count),
         };
+        let is_ring_full = matches!(res, Err((_, RadioError::RingFull)));
+        let is_other_err = res.is_err() && !is_ring_full;
         if from_pending {
-            for _ in 0..sent {
+            let pop_n = if is_other_err && sent < count {
+                sent + 1
+            } else {
+                sent
+            };
+            for _ in 0..pop_n {
                 if let Some((_, p)) = self.pending_data_tx.pop_front() {
                     let rec = encoded_record_len(p.len());
                     self.pending_data_bytes = self.pending_data_bytes.saturating_sub(rec);
@@ -454,8 +461,9 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
             if self.pending_data_tx.is_empty() {
                 self.rings.rx.set_backpressure(false);
             }
-        } else if matches!(res, Err((_, RadioError::RingFull))) {
-            for i in sent..count {
+        } else if is_ring_full || is_other_err {
+            let start_idx = if is_ring_full { sent } else { sent + 1 };
+            for i in start_idx..count {
                 let (m, s, e) = self.tx_batch_spans[i];
                 self.push_pending_data(m, self.tx_scratch[s..e].to_vec());
             }

@@ -980,6 +980,13 @@ mod platform {
                 .chain(std::iter::once(0))
                 .collect();
 
+            // SAFETY: Manual-reset Event owned exclusively by `io_lock`-serialized IOCTLs.
+            // Created before `CreateFileW` so a failure here cannot leak the device handle.
+            let io_event = HandleGuard(
+                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                    .map_err(|e| map_win32_error("CreateEventW", e))?,
+            );
+
             // SAFETY: `wide_path` is a NUL-terminated UTF-16 device interface path.
             // `FILE_SHARE_MODE(0)` matches `regproxy`'s single-client exclusive-open security model.
             // `FILE_FLAG_OVERLAPPED` (Issue #16) enables concurrent `WAIT_IRQ` and immediate
@@ -1002,12 +1009,6 @@ mod platform {
                     "CreateFileW returned INVALID_HANDLE_VALUE for '{device_path}'"
                 )));
             }
-
-            // SAFETY: Manual-reset Event owned exclusively by `io_lock`-serialized IOCTLs.
-            let io_event = HandleGuard(
-                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-                    .map_err(|e| map_win32_error("CreateEventW", e))?,
-            );
 
             let mut transport = Self {
                 handle: raw_handle,
@@ -1092,9 +1093,22 @@ mod platform {
             match res {
                 Ok(()) => Ok(bytes_returned),
                 Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => {
-                    unsafe { GetOverlappedResult(self.handle, &ov, &mut bytes_returned, true) }
-                        .map_err(|e| map_win32_error(op_name, e))?;
-                    Ok(bytes_returned)
+                    match unsafe {
+                        GetOverlappedResult(self.handle, &ov, &mut bytes_returned, true)
+                    } {
+                        Ok(()) => Ok(bytes_returned),
+                        Err(e) => {
+                            // Defensively cancel & synchronize if IRP is still pending before `ov`
+                            // leaves the stack.
+                            if unsafe { CancelIoEx(self.handle, Some(&ov)) }.is_ok() {
+                                let mut done = 0u32;
+                                let _ = unsafe {
+                                    GetOverlappedResult(self.handle, &ov, &mut done, true)
+                                };
+                            }
+                            Err(map_win32_error(op_name, e))
+                        }
+                    }
                 }
                 Err(err) => Err(map_win32_error(op_name, err)),
             }

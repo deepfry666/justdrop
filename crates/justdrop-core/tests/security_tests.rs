@@ -523,10 +523,40 @@ fn quarantine_ingest_uses_zero_copy_same_volume_move_with_motw_and_quotas() {
         max_file_bytes: 32,
         ..ReceiveLimits::default()
     };
-    let mut strict = IsolatedStaging::new(&dest, limits, motw).unwrap();
+    let mut strict = IsolatedStaging::new(&dest, limits, motw.clone()).unwrap();
     let err = strict
         .ingest_from_quarantine(&quarantine, std::slice::from_ref(&big))
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::LimitExceeded);
     assert!(big.exists());
+
+    // Unix hardlinks in quarantine must be rejected cleanly without moving.
+    #[cfg(unix)]
+    {
+        let orig = quarantine.join("orig.txt");
+        let link = quarantine.join("link.txt");
+        fs::write(&orig, b"shared-inode").unwrap();
+        fs::hard_link(&orig, &link).unwrap();
+        let mut s = IsolatedStaging::new(&dest, ReceiveLimits::default(), motw.clone()).unwrap();
+        let e = s
+            .ingest_from_quarantine(&quarantine, std::slice::from_ref(&link))
+            .unwrap_err();
+        assert_eq!(e.code(), ErrorCode::UnsupportedEntryType);
+        assert!(link.exists());
+    }
+
+    // No-clobber: pre-staged file must never be overwritten by a case-colliding quarantined entry.
+    let mut noclob = IsolatedStaging::new(&dest, ReceiveLimits::default(), motw).unwrap();
+    noclob.write_file("Dup.txt", b"original").unwrap();
+    let col = quarantine.join("dup.txt");
+    fs::write(&col, b"clobber-attempt").unwrap();
+    let col_res = noclob.ingest_from_quarantine(&quarantine, std::slice::from_ref(&col));
+    #[cfg(any(target_os = "macos", windows))]
+    assert!(col_res.is_err());
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = col_res;
+    assert_eq!(
+        fs::read(noclob.staging_path().join("Dup.txt")).unwrap(),
+        b"original"
+    );
 }

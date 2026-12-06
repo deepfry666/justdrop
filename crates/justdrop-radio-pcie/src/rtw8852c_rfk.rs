@@ -2131,10 +2131,13 @@ fn run_dack_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
     phy_m(io, R_DRCK, B_DRCK_IDLE, 0)?;
     phy_m(io, R_DRCK, B_DRCK_VAL, drck_val)?;
 
-    // 2. ADDCK (`_addck` + backup + reload).
+    // 2. ADDCK (`_addck` + backup + reload): put BOTH paths into 0x337E1 standby first.
+    for (reg, mask, val) in [(RR_RSV1, RR_RSV1_RST, 0), (RR_MOD, RFREG_MASK, 0x337E1)] {
+        for path in 0..2u8 {
+            rf_w(io, path, reg, mask, val)?;
+        }
+    }
     for path in 0..2u8 {
-        rf_w(io, path, RR_RSV1, RR_RSV1_RST, 0)?;
-        rf_w(io, path, RR_MOD, RFREG_MASK, 0x337E1)?;
         let sh = u32::from(path) << 8;
         let (addck, res_reg, rl_reg) = (R_ADDCK0 + sh, R_ADDCKR0 + sh, R_ADDCK0_RL + sh);
         phy_m(io, addck, B_ADDCK0_RST, 1)?;

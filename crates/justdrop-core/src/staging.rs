@@ -296,44 +296,54 @@ impl IsolatedStaging {
             }
             Ok(())
         } else if meta.is_file() {
+            let pre_nlink = file_link_count(current, &meta)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() > 1 {
-                    return Err(CoreError::UnsupportedEntryType {
-                        kind: format!("hardlink (nlink={})", meta.nlink()),
-                    });
-                }
+            if pre_nlink > 1 {
+                return Err(CoreError::UnsupportedEntryType {
+                    kind: format!("hardlink (nlink={pre_nlink})"),
+                });
             }
             let safe = sanitize_relative_path(&rel_str, &self.limits)?;
             self.check_file_quotas(meta.len(), meta.len())?;
             self.record_entry(&safe)?;
 
-            // Zero-copy same-volume fast path: rename directly into the isolated staging sandbox
-            // after symlink/reparse/nlink/size validation; fall back to 64 KiB copy on EXDEV/error.
+            // Zero-copy same-volume fast path (single-link files only): atomic no-clobber move
+            // into staging + post-move symlink/reparse/nlink/quota TOCTOU check; falls back to
+            // 64 KiB copy on cross-volume moves or multi-link NTFS files.
             let full = safe.join_onto(self.staging_dir.path());
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
             }
-            if fs::rename(current, &full).is_ok() {
-                let moved = fs::symlink_metadata(&full)
-                    .map_err(|e| CoreError::io("stat moved staged file", e))?;
-                if is_symlink_or_reparse(&moved) || !moved.is_file() {
-                    let _ = fs::remove_file(&full);
-                    return Err(CoreError::UnsupportedEntryType {
-                        kind: "non-regular-moved-file".to_string(),
-                    });
-                }
-                let next_total = match self.check_file_quotas(moved.len(), moved.len()) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        let _ = fs::remove_file(&full);
-                        return Err(err);
+            if pre_nlink == 1 {
+                match move_no_clobber(current, &full) {
+                    Ok(()) => {
+                        let res = (|| -> Result<u64> {
+                            let moved = fs::symlink_metadata(&full)
+                                .map_err(|e| CoreError::io("stat moved staged file", e))?;
+                            let n = file_link_count(&full, &moved).unwrap_or(u64::MAX);
+                            if is_symlink_or_reparse(&moved) || !moved.is_file() || n > 1 {
+                                let k = if n > 1 {
+                                    format!("hardlink (nlink={n})")
+                                } else {
+                                    "non-regular-moved-file".into()
+                                };
+                                return Err(CoreError::UnsupportedEntryType { kind: k });
+                            }
+                            self.check_file_quotas(moved.len(), moved.len())
+                        })();
+                        self.total_bytes = res.inspect_err(|_| {
+                            let _ = fs::remove_file(&full);
+                        })?;
+                        self.staged_files.push(safe);
+                        return Ok(());
                     }
-                };
-                self.total_bytes = next_total;
-                self.staged_files.push(safe);
-                return Ok(());
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(CoreError::InvalidFilename {
+                            reason: format!("staged path collision: {safe}"),
+                        });
+                    }
+                    Err(_) => {}
+                }
             }
 
             let mut src =
@@ -510,6 +520,37 @@ fn move_unique_no_clobber(staged_src: &Path, dest_root: &Path, base_name: &str) 
     })
 }
 
+#[cfg(unix)]
+fn file_link_count(_: &Path, meta: &fs::Metadata) -> Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(meta))
+}
+
+#[cfg(windows)]
+fn file_link_count(path: &Path, _: &fs::Metadata) -> Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = File::open(path).map_err(|e| CoreError::io("open file for link count", e))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle and `info` is a valid out-parameter.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(
+        |e| {
+            CoreError::io(
+                "GetFileInformationByHandle",
+                io::Error::other(e.to_string()),
+            )
+        },
+    )?;
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_link_count(_: &Path, _: &fs::Metadata) -> Result<u64> {
+    Ok(1)
+}
+
 /// Windows atomic no-clobber move via `MoveFileExW` WITHOUT `MOVEFILE_REPLACE_EXISTING`.
 #[cfg(windows)]
 fn move_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
@@ -561,7 +602,10 @@ fn move_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     if meta.is_file() {
         // `link(2)` atomically fails with EEXIST if `to` exists (even if dangling symlink).
         fs::hard_link(from, to)?;
-        fs::remove_file(from)?;
+        if let Err(err) = fs::remove_file(from) {
+            let _ = fs::remove_file(to);
+            return Err(err);
+        }
         Ok(())
     } else if meta.is_dir() {
         // `mkdir(2)` atomically fails with EEXIST if anything exists at `to`.

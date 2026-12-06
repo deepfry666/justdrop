@@ -214,11 +214,15 @@ const RATE_LADDER: [(u16, u8, bool, u8); 12] = [
     (0x119, 2, true, 1),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum TxBaState {
+    #[default]
     Idle,
-    Requested { dialog_token: u8, ssn: u16 },
-    Active { win_size: u16 },
+    Requested(u8),
+    Active {
+        win_size: u16,
+        amsdu: bool,
+    },
     Disabled,
 }
 
@@ -229,12 +233,14 @@ struct PendingRxAddba {
     ssn: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct PeerLinkState {
     mac_id: u8,
     rssi_dbm: i8,
     vht_seen: bool,
     nss2_seen: bool,
+    stepped_down: bool,
+    nss2_cooldown: u16,
     tx_tid0_seq: u16,
     tx_ba: TxBaState,
     pending_rx_addba: Option<PendingRxAddba>,
@@ -254,21 +260,13 @@ impl PeerLinkState {
             mac_id,
             rssi_dbm,
             vht_seen: start_vht,
-            nss2_seen: false,
-            tx_tid0_seq: 0,
-            tx_ba: TxBaState::Idle,
-            pending_rx_addba: None,
-            total_tx_done: 0,
-            win_tx_done: 0,
-            win_tx_fail: 0,
-            consec_fail: 0,
-            ba_consec_fail: 0,
             rate_rung: if start_vht { 3 } else { 2 },
             next_dialog_token: 1,
+            ..Self::default()
         }
     }
 
-    fn on_rx(&mut self, rxd_rate: u16, rssi_dbm: i8) {
+    fn on_rx(&mut self, rxd_rate: u16, rssi_dbm: i8, mode: PcieRateMode) {
         if rssi_dbm < 0 {
             self.rssi_dbm = rssi_dbm;
             if self.rate_rung >= 8 && rssi_dbm < -66 {
@@ -277,11 +275,19 @@ impl PeerLinkState {
         }
         // Only genuine VHT (0x100..=0x13F) or HE (0x180..=0x1BF) frames prove VHT80 support.
         if rxd_rate >= 0x100 {
+            let was_vht_seen = self.vht_seen;
             self.vht_seen = true;
             if ((rxd_rate >> 4) & 0x03) >= 1 {
                 self.nss2_seen = true;
             }
-            if self.rate_rung < 3 && self.consec_fail == 0 {
+            // Fast-start jump into VHT80 1SS MCS4 ONLY on the very first VHT RX sighting when
+            // mode allows VHT80 and never after an RPQ step-down (prevents fail/snap oscillation).
+            if !was_vht_seen
+                && !self.stepped_down
+                && matches!(mode, PcieRateMode::Auto | PcieRateMode::Vht80)
+                && self.rate_rung < 3
+                && self.consec_fail == 0
+            {
                 self.rate_rung = 3;
             }
         }
@@ -293,6 +299,7 @@ impl PeerLinkState {
             self.win_tx_done = self.win_tx_done.saturating_add(1);
             self.consec_fail = 0;
             self.ba_consec_fail = 0;
+            self.nss2_cooldown = self.nss2_cooldown.saturating_sub(1);
         } else {
             self.win_tx_fail = self.win_tx_fail.saturating_add(1);
             self.consec_fail = self.consec_fail.saturating_add(1);
@@ -307,6 +314,10 @@ impl PeerLinkState {
         let win_total = u32::from(self.win_tx_done) + u32::from(self.win_tx_fail);
         let high_fail = win_total >= 8 && u32::from(self.win_tx_fail) * 100 > win_total * 15;
         if self.consec_fail >= 2 || high_fail {
+            if self.rate_rung >= 8 {
+                self.nss2_cooldown = 64;
+            }
+            self.stepped_down = true;
             self.rate_rung = self.rate_rung.saturating_sub(2);
             self.win_tx_done = 0;
             self.win_tx_fail = 0;
@@ -317,21 +328,20 @@ impl PeerLinkState {
         let max_rung = match mode {
             PcieRateMode::Legacy => 0,
             PcieRateMode::Ht20 => 2,
+            PcieRateMode::Auto if !self.vht_seen => 2,
+            PcieRateMode::Auto if !self.nss2_seen => 7,
+            PcieRateMode::Auto | PcieRateMode::Vht80 if self.nss2_cooldown > 0 => 7,
             PcieRateMode::Auto | PcieRateMode::Vht80 => (RATE_LADDER.len() - 1) as u8,
         };
         if tx_done && self.rate_rung < max_rung {
-            if self.rate_rung < 7 {
-                // Clean probe window (8+ frames, <5% fail) promotes up through VHT80 1SS MCS9.
-                if win_total >= 8 && u32::from(self.win_tx_fail) * 100 < win_total * 5 {
-                    self.rate_rung += 1;
-                    self.win_tx_done = 0;
-                    self.win_tx_fail = 0;
-                }
-            } else if self.rssi_dbm >= -62
-                && win_total >= 16
-                && u32::from(self.win_tx_fail) * 100 < win_total * 2
-            {
-                // 2SS promotion strictly requires RSSI >= -62 dBm and <2% RPQ fail rate.
+            let promote = if self.rate_rung < 7 {
+                win_total >= 8 && u32::from(self.win_tx_fail) * 100 < win_total * 5
+            } else {
+                self.rssi_dbm >= -62
+                    && win_total >= 16
+                    && u32::from(self.win_tx_fail) * 100 < win_total * 2
+            };
+            if promote {
                 self.rate_rung += 1;
                 self.win_tx_done = 0;
                 self.win_tx_fail = 0;
@@ -347,25 +357,61 @@ impl PeerLinkState {
 struct PeerTable {
     by_mac: HashMap<[u8; 6], PeerLinkState>,
     mac_by_id: [Option<[u8; 6]>; 32],
+    ba_cam_slots: [Option<(u8, u8)>; 16],
 }
 
 impl PeerTable {
     fn clear(&mut self) {
         self.by_mac.clear();
         self.mac_by_id = [None; 32];
+        self.ba_cam_slots = [None; 16];
     }
 
     fn get_by_id_mut(&mut self, mac_id: u8) -> Option<&mut PeerLinkState> {
         let mac = (*self.mac_by_id.get(mac_id as usize)?)?;
         self.by_mac.get_mut(&mac)
     }
+
+    fn alloc_ba_cam_idx(&mut self, mac_id: u8, tid: u8) -> Option<u8> {
+        let k = Some((mac_id, tid));
+        let i = self
+            .ba_cam_slots
+            .iter()
+            .position(|s| *s == k)
+            .or_else(|| self.ba_cam_slots.iter().position(Option::is_none))?;
+        self.ba_cam_slots[i] = k;
+        Some(i as u8)
+    }
+
+    fn free_ba_cam_idx(&mut self, mac_id: u8, tid: u8) -> Option<u8> {
+        let i = self
+            .ba_cam_slots
+            .iter()
+            .position(|s| *s == Some((mac_id, tid)))?;
+        self.ba_cam_slots[i] = None;
+        Some(i as u8)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum BaAction {
-    AddbaReq { tid: u8, win_size: u16, ssn: u16 },
-    AddbaResp { status: u16, tid: u8, win_size: u16 },
-    Delba { initiator: bool, tid: u8 },
+    AddbaReq {
+        tid: u8,
+        win_size: u16,
+        ssn: u16,
+    },
+    AddbaResp {
+        tok: u8,
+        st: u16,
+        tid: u8,
+        win: u16,
+        imm: bool,
+        amsdu: bool,
+    },
+    Delba {
+        initiator: bool,
+        tid: u8,
+    },
 }
 
 struct RxPeerEvent {
@@ -394,19 +440,22 @@ fn parse_ba_action(frame: &[u8]) -> Option<BaAction> {
             })
         }
         1 if frame.len() >= 33 => {
-            let status = u16::from_le_bytes([frame[27], frame[28]]);
-            let param = u16::from_le_bytes([frame[29], frame[30]]);
+            let st = u16::from_le_bytes([frame[27], frame[28]]);
+            let p = u16::from_le_bytes([frame[29], frame[30]]);
             Some(BaAction::AddbaResp {
-                status,
-                tid: ((param >> 2) & 0x0F) as u8,
-                win_size: (param >> 6) & 0x03FF,
+                tok: frame[26],
+                st,
+                tid: ((p >> 2) & 0x0F) as u8,
+                win: (p >> 6) & 0x03FF,
+                imm: (p & 0x0002) != 0,
+                amsdu: (p & 0x0001) != 0,
             })
         }
         2 => {
-            let param = u16::from_le_bytes([frame[26], frame[27]]);
+            let p = u16::from_le_bytes([frame[26], frame[27]]);
             Some(BaAction::Delba {
-                initiator: ((param >> 11) & 1) != 0,
-                tid: ((param >> 12) & 0x0F) as u8,
+                initiator: ((p >> 11) & 1) != 0,
+                tid: ((p >> 12) & 0x0F) as u8,
             })
         }
         _ => None,
@@ -416,7 +465,7 @@ fn parse_ba_action(frame: &[u8]) -> Option<BaAction> {
 fn build_addba_request_frame(
     dst: [u8; 6],
     src: [u8; 6],
-    dialog_token: u8,
+    tok: u8,
     tid: u8,
     win_size: u16,
     ssn: u16,
@@ -426,10 +475,10 @@ fn build_addba_request_frame(
     f[4..10].copy_from_slice(&dst);
     f[10..16].copy_from_slice(&src);
     f[16..22].copy_from_slice(&AWDL_BSSID);
+    f[22..24].copy_from_slice(&((u16::from(tok).max(1) & 0x0FFF) << 4).to_le_bytes());
     f[24] = 3; // Category: Block Ack
     f[25] = 0; // Action: ADDBA Request
-    f[26] = dialog_token;
-    // A-MSDU=1 (bit 0) | Immediate BA Policy=1 (bit 1) | TID (bits 2..5) | Buffer Size (bits 6..15)
+    f[26] = tok;
     let param: u16 = 0x0003 | ((u16::from(tid) & 0x0F) << 2) | ((win_size & 0x03FF) << 6);
     f[27..29].copy_from_slice(&param.to_le_bytes());
     f[31..33].copy_from_slice(&((ssn & 0x0FFF) << 4).to_le_bytes());
@@ -2278,12 +2327,32 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                 config.tid
             )));
         }
-        if self.initialized.load(Ordering::Acquire) {
-            let mac_id = self.register_peer_macid(config.peer_mac).unwrap_or(0);
-            let ba = build_h2c_ba_cam_payload(config, mac_id, config.tid & 0x0F, 0);
-            self.send_h2c_done(H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM, &ba)?;
+        if !self.initialized.load(Ordering::Acquire) {
+            return Ok(());
         }
-        Ok(())
+        let mac_id = if config.enabled {
+            self.register_peer_macid(config.peer_mac).unwrap_or(0)
+        } else {
+            self.peer_macid(config.peer_mac).unwrap_or(0)
+        };
+        let entry_idx = {
+            let mut peers = self
+                .peers
+                .lock()
+                .map_err(|_| PcieRadioError::InvalidState("peers lock poisoned".to_string()))?;
+            if config.enabled {
+                peers.alloc_ba_cam_idx(mac_id, config.tid).ok_or_else(|| {
+                    PcieRadioError::InvalidState("RX BA CAM full (16 entries)".to_string())
+                })?
+            } else {
+                let Some(i) = peers.free_ba_cam_idx(mac_id, config.tid) else {
+                    return Ok(());
+                };
+                i
+            }
+        };
+        let ba = build_h2c_ba_cam_payload(config, mac_id, entry_idx, 0);
+        self.send_h2c_done(H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM, &ba)
     }
 
     /// Allocates or returns a dedicated per-peer hardware MACID (`1..=31`) and installs its
@@ -2748,17 +2817,20 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             if is_mgmt && let Some(action) = parse_ba_action(payload) {
                 match action {
                     BaAction::AddbaResp {
-                        status: 0,
+                        st: 0,
                         tid,
-                        win_size,
+                        win,
+                        imm: true,
+                        ..
                     } => {
-                        let pending =
-                            self.peers.lock().ok().and_then(|p| {
-                                p.by_mac.get(&dst).and_then(|st| st.pending_rx_addba)
-                            });
+                        let pending = self
+                            .peers
+                            .lock()
+                            .ok()
+                            .and_then(|p| p.by_mac.get(&dst).and_then(|s| s.pending_rx_addba));
                         let ssn = pending.filter(|p| p.tid == tid).map(|p| p.ssn).unwrap_or(0);
-                        let eff_win = if win_size > 0 {
-                            win_size
+                        let eff_win = if win > 0 {
+                            win
                         } else {
                             pending.map(|p| p.win_size).unwrap_or(64)
                         }
@@ -2798,23 +2870,20 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                         let token = peer.next_dialog_token;
                         peer.next_dialog_token = token.wrapping_add(1).max(1);
                         let ssn = peer.tx_tid0_seq;
-                        peer.tx_ba = TxBaState::Requested {
-                            dialog_token: token,
-                            ssn,
-                        };
+                        peer.tx_ba = TxBaState::Requested(token);
                         Some((token, ssn))
                     } else {
                         None
                     }
                 });
-                if let Some((dialog_token, ssn)) = trigger {
-                    let req = build_addba_request_frame(dst, station_mac, dialog_token, 0, 64, ssn);
+                if let Some((tok, ssn)) = trigger {
+                    let req = build_addba_request_frame(dst, station_mac, tok, 0, 64, ssn);
                     let req_meta = FrameMeta {
                         timestamp_us: 0,
                         channel: self.channel.load(Ordering::Acquire),
                         bandwidth: ChannelBandwidth::Mhz20,
                         rssi_dbm: -50,
-                        rate_mbps: 24,
+                        rate_mbps: 12,
                         flags: FrameFlags::NONE,
                         payload_len: req.len() as u32,
                         crc32: 0,
@@ -2824,7 +2893,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                         .is_err()
                         && let Ok(mut peers) = self.peers.lock()
                         && let Some(peer) = peers.by_mac.get_mut(&dst)
-                        && matches!(peer.tx_ba, TxBaState::Requested { .. })
+                        && matches!(peer.tx_ba, TxBaState::Requested(_))
                     {
                         peer.tx_ba = TxBaState::Idle;
                     }
@@ -2965,6 +3034,8 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         let (mut be_db, mut mgmt_db) = (None, None);
         let (mut submitted, mut be_sent, mut mgmt_sent) = (0usize, 0u64, 0u64);
         let mut batch_err: Option<PcieRadioError> = None;
+        let mut ba_orig: [([u8; 6], u16); 32] = [([0; 6], 0); 32];
+        let mut ba_orig_len = 0usize;
 
         for (meta, payload) in frames {
             if payload.is_empty() || payload.len() > MAX_FRAME_PAYLOAD_LEN.min(DMA_SLOT_BYTES) {
@@ -2974,8 +3045,9 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                 )));
                 break;
             }
-            let is_mgmt =
-                (payload[0] & 0x0C) == 0x00 || meta.flags.contains(FrameFlags::AWDL_ACTION);
+            let fc0 = payload[0];
+            let fc1 = payload.get(1).copied().unwrap_or(0);
+            let is_mgmt = (fc0 & 0x0C) == 0x00 || meta.flags.contains(FrameFlags::AWDL_ACTION);
             let is_bmc = payload.len() >= 5 && (payload[4] & 0x01) != 0;
             let (ch_dma, qsel) = if is_mgmt {
                 (Rtw89ChDma::Ch8Mgmt as u8, 0x12u8)
@@ -2992,22 +3064,28 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                     }
                 };
 
-            let is_data = !is_mgmt && !is_bmc && payload.len() >= 24 && (payload[0] & 0x0C) == 0x08;
+            let is_plain_data =
+                fc0 == 0x08 && payload.len() >= 24 && payload.len() + 2 <= DMA_SLOT_BYTES;
+            let is_qos_tid0 = fc0 == 0x88 && payload.len() >= 26 && (payload[24] & 0x0F) == 0;
+            let is_ba_eligible = !is_mgmt
+                && !is_bmc
+                && (is_plain_data || is_qos_tid0)
+                && (fc1 & 0x03) != 0x03
+                && (fc1 & 0x04) == 0
+                && (payload[22] & 0x0F) == 0;
             let (mac_id, peer_rung, active_ba) = if !is_bmc && payload.len() >= 10 {
                 let dst = mac_at(payload, 4);
                 self.peers
                     .lock()
                     .ok()
-                    .and_then(|mut peers| {
-                        let peer = peers.by_mac.get_mut(&dst)?;
-                        let ba_info = if is_data
+                    .and_then(|peers| {
+                        let peer = peers.by_mac.get(&dst)?;
+                        let ba_info = if is_ba_eligible
                             && ampdu_on
-                            && let TxBaState::Active { win_size } = peer.tx_ba
-                            && ((payload[0] & 0x80) != 0 || payload.len() + 2 <= DMA_SLOT_BYTES)
+                            && let TxBaState::Active { win_size, amsdu } = peer.tx_ba
+                            && !(is_qos_tid0 && (payload[24] & 0x80) != 0 && !amsdu)
                         {
-                            let seq = peer.tx_tid0_seq;
-                            peer.tx_tid0_seq = (seq + 1) & 0x0FFF;
-                            Some((win_size, seq))
+                            Some((dst, win_size, peer.tx_tid0_seq))
                         } else {
                             None
                         };
@@ -3019,8 +3097,8 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             };
 
             let (tx_payload, hdr_llc_len, sw_seq, agg_en, ampdu_num, ampdu_density, used_fallback) =
-                if let Some((win_size, seq)) = active_ba {
-                    let tx_len = if (payload[0] & 0x80) != 0 {
+                if let Some((_, win_size, seq)) = active_ba {
+                    let tx_len = if is_qos_tid0 {
                         qos_buf[..payload.len()].copy_from_slice(payload);
                         qos_buf[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
                         payload.len()
@@ -3052,7 +3130,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                     } else {
                         (rings.sw_seq & 0x0FFF, true)
                     };
-                    let hdr_llc = if !is_mgmt && (payload[0] & 0x8C) == 0x88 {
+                    let hdr_llc = if !is_mgmt && (fc0 & 0x8C) == 0x88 {
                         13
                     } else {
                         12
@@ -3093,11 +3171,12 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                     bk: false,
                     agg_en,
                     sw_seq,
-                    use_rate: meta.rate_mbps > 0 || is_mgmt,
+                    use_rate: true,
                     data_bw: tx_data_bw,
                     gi_ltf,
                     data_rate,
-                    dis_data_fb: is_mgmt,
+                    dis_data_fb: is_mgmt
+                        && (meta.flags.contains(FrameFlags::AWDL_ACTION) || is_bmc),
                     port: 0,
                     ldpc,
                     stbc: false,
@@ -3139,6 +3218,19 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                 batch_err = Some(err);
                 break;
             }
+            if let Some((dst, _, orig_seq)) = active_ba {
+                if !ba_orig[..ba_orig_len].iter().any(|(m, _)| *m == dst)
+                    && ba_orig_len < ba_orig.len()
+                {
+                    ba_orig[ba_orig_len] = (dst, orig_seq);
+                    ba_orig_len += 1;
+                }
+                if let Ok(mut peers) = self.peers.lock()
+                    && let Some(peer) = peers.by_mac.get_mut(&dst)
+                {
+                    peer.tx_tid0_seq = (orig_seq + 1) & 0x0FFF;
+                }
+            }
             ring.host_idx = next_host;
             if is_mgmt {
                 mgmt_db = Some(next_host);
@@ -3157,6 +3249,15 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             (r::R_AX_ACH0_TXBD_IDX, be_db),
             (r::R_AX_CH8_TXBD_IDX, mgmt_db),
         ) {
+            if ba_orig_len > 0
+                && let Ok(mut peers) = self.peers.lock()
+            {
+                for &(dst, orig_seq) in &ba_orig[..ba_orig_len] {
+                    if let Some(peer) = peers.by_mac.get_mut(&dst) {
+                        peer.tx_tid0_seq = orig_seq;
+                    }
+                }
+            }
             return Err((0, err));
         }
         if submitted > 0 {
@@ -3180,6 +3281,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
 
     fn process_rx_peer_events(&self, events: &[RxPeerEvent]) {
         let station_mac = self.station_mac();
+        let mode = self.rate_mode();
         for ev in events {
             if ev.sa == station_mac || validate_unicast_mac(ev.sa).is_err() {
                 continue;
@@ -3189,20 +3291,24 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             if let Ok(mut peers) = self.peers.lock()
                 && let Some(peer) = peers.by_mac.get_mut(&ev.sa)
             {
-                peer.on_rx(ev.rxd_rate, ev.rssi_dbm);
+                peer.on_rx(ev.rxd_rate, ev.rssi_dbm, mode);
                 match ev.ba_action {
                     Some(BaAction::AddbaReq { tid, win_size, ssn }) => {
                         peer.pending_rx_addba = Some(PendingRxAddba { tid, win_size, ssn });
                     }
                     Some(BaAction::AddbaResp {
-                        status,
+                        tok,
+                        st,
                         tid: 0,
-                        win_size,
-                    }) => {
-                        peer.tx_ba = if status == 0 {
+                        win,
+                        imm,
+                        amsdu,
+                    }) if peer.tx_ba == TxBaState::Requested(tok) => {
+                        peer.tx_ba = if st == 0 && imm {
                             peer.ba_consec_fail = 0;
                             TxBaState::Active {
-                                win_size: if win_size == 0 { 64 } else { win_size.min(64) },
+                                win_size: if win == 0 { 64 } else { win.min(64) },
+                                amsdu,
                             }
                         } else {
                             TxBaState::Disabled
@@ -3228,6 +3334,18 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
     }
 }
 
+fn rate_step(rate: u16, steps: &[(u16, u16)], max: u16) -> u16 {
+    steps
+        .iter()
+        .find(|&&(m, _)| rate <= m)
+        .map_or(max, |&(_, c)| c)
+}
+
+fn encode_legacy_ofdm_rate(rate_mbps: u16) -> u16 {
+    const TABLE: [(u16, u16); 7] = [(6, 4), (9, 5), (12, 6), (18, 7), (24, 8), (36, 9), (48, 10)];
+    rate_step(rate_mbps, &TABLE, 0x00B)
+}
+
 fn resolve_tx_rate(
     meta: &FrameMeta,
     is_mgmt: bool,
@@ -3236,9 +3354,9 @@ fn resolve_tx_rate(
     mode: PcieRateMode,
     peer_rung: Option<u8>,
 ) -> (u16, u8, bool, u8) {
-    // Management (`CH8`) & broadcast/multicast NEVER use VHT, wide BW, LDPC, or SGI.
+    // Management (`CH8`) & broadcast/multicast ALWAYS use legacy OFDM (never HT/VHT/HE/wide/LDPC/SGI).
     if is_mgmt || is_bmc {
-        return (rtw89_encode_rate(meta), 0, false, 0);
+        return (encode_legacy_ofdm_rate(meta.rate_mbps), 0, false, 0);
     }
 
     // Explicit VHT/HE frames from upper layers honor requested BW unless overridden by kill-switch.
@@ -4195,46 +4313,18 @@ pub fn strip_fcs_if_present(payload: &[u8], has_fcs: bool) -> &[u8] {
 /// Maps RAL [`FrameMeta`] onto a 9-bit Realtek `rtw89` hardware rate code.
 pub fn rtw89_encode_rate(meta: &FrameMeta) -> u16 {
     if meta.flags.contains(FrameFlags::HE) {
-        let mcs = match meta.rate_mbps {
-            0..=60 => 0,
-            61..=150 => 3,
-            151..=300 => 5,
-            301..=500 => 7,
-            501..=700 => 9,
-            _ => 11,
-        };
-        0x180 | mcs
+        0x180
+            | rate_step(
+                meta.rate_mbps,
+                &[(60, 0), (150, 3), (300, 5), (500, 7), (700, 9)],
+                11,
+            )
     } else if meta.flags.contains(FrameFlags::VHT) {
-        let mcs = match meta.rate_mbps {
-            0..=50 => 0,
-            51..=150 => 4,
-            151..=320 => 7,
-            _ => 9,
-        };
-        0x100 | mcs
+        0x100 | rate_step(meta.rate_mbps, &[(50, 0), (150, 4), (320, 7)], 9)
     } else if meta.flags.contains(FrameFlags::HT) {
-        let mcs = match meta.rate_mbps {
-            0..=7 => 0,
-            8..=14 => 1,
-            15..=21 => 2,
-            22..=28 => 3,
-            29..=35 => 4,
-            36..=42 => 5,
-            43..=49 => 6,
-            _ => 7,
-        };
-        0x080 | mcs
+        0x080 | (meta.rate_mbps.saturating_sub(1) / 7).min(7)
     } else {
-        match meta.rate_mbps {
-            0..=6 => 0x004,
-            7..=9 => 0x005,
-            10..=12 => 0x006,
-            13..=18 => 0x007,
-            19..=24 => 0x008,
-            25..=36 => 0x009,
-            37..=48 => 0x00A,
-            _ => 0x00B,
-        }
+        encode_legacy_ofdm_rate(meta.rate_mbps)
     }
 }
 
