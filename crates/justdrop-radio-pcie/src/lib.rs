@@ -9,17 +9,23 @@
 //! - [`abi`]: Strict byte-for-byte `driver/regproxy` IOCTL codes, device interface GUID, and
 //!   `#[repr(C)]` request/response structures with compile-time size & offset assertions.
 //! - [`regproxy`]: Portable [`RegProxyTransport`] trait and in-memory [`MockRegProxyTransport`]
-//!   simulating PCIe BAR registers, DMA common buffers, and interrupts.
+//!   simulating PCIe BAR registers, DMA common buffers, hardware handshakes, and interrupts.
 //! - [`win_regproxy`]: Real Windows UMDF 2 `regproxy` SetupAPI enumerator and `DeviceIoControl`
 //!   transport with guaranteed `IOCTL_REGPROXY_RESET_DMA` kill-switch on `Drop`.
 //! - [`device`]: Supported Tier 2 Realtek PCIe adapter catalog (`10EC:C852`, `10EC:8922`) and
 //!   Windows PCI device path parser.
 //! - [`firmware`]: External firmware loader (`PcieFirmwareStore`) enforcing path safety,
-//!   symlink rejection, size bounds, and SHA-256 verification for `rtw89/rtw8852c_fw-1.bin`
-//!   and `rtw89/rtw8922a_fw-4.bin`.
-//! - [`rtw89_pci`]: Clean BSD-3-Clause `rtw89` PCIe driver (`Rtw89PcieDriver`) with TXBD/RXBD
-//!   DMA descriptor rings, 48-byte TXWD / 32-byte RXD framing, AWDL channel tuning, and
-//!   hardware DMA kill-switch teardown.
+//!   symlink rejection, size bounds, and verified `linux-firmware` SHA-256 allowlists for
+//!   `rtw89/rtw8852c_fw-1.bin` and `rtw89/rtw8922a_fw-4.bin`.
+//! - [`rtw8852c_regs`]: Hardware-accurate BSD-3-Clause RTL8852CE (`10EC:C852`, PCIe V1 / AX-MAC)
+//!   BAR register map, bitmasks, and BB/RF tables.
+//! - [`rtw89_fw`]: Real BSD-3-Clause `rtw89` multi-firmware (`MFW`) and V0/V1 firmware header &
+//!   section table parser.
+//! - [`rtw89_h2c`]: Real BSD-3-Clause `rtw89` CH12 FWCMD TXWD V1 and H2C command framing
+//!   (FWDL header, Role Maintain, Address/BSSID CAM, BA CAM).
+//! - [`rtw89_pci`]: Clean BSD-3-Clause `rtw89` PCIe V1 driver (`Rtw89PcieDriver`) with truncated
+//!   8-byte TXBD/RXBD DMA descriptor rings, 48-byte TXWD / 32-byte RXD framing, MAC/BB/RF AWDL
+//!   channel tuning, and hardware DMA kill-switch teardown.
 //! - [`daemon`]: [`PcieRadioAdapter`] (`RadioBackend`) and [`PcieRadioDaemon`] bridging
 //!   [`justdrop_radio_proto::IpcRadioServer`] + `#[cfg(windows)]` Named Pipe server.
 
@@ -31,6 +37,9 @@ pub mod device;
 pub mod error;
 pub mod firmware;
 pub mod regproxy;
+pub mod rtw8852c_regs;
+pub mod rtw89_fw;
+pub mod rtw89_h2c;
 pub mod rtw89_pci;
 pub mod win_regproxy;
 
@@ -39,8 +48,13 @@ pub use abi::{
     IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_FREE_DMA, IOCTL_REGPROXY_GET_DEVICE_INFO,
     IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG, IOCTL_REGPROXY_RESET_DMA,
     IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA, IOCTL_REGPROXY_WRITE_REG, METHOD_BUFFERED,
-    REGPROXY_ABI_VERSION, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, REGPROXY_MAX_DMA_BUFFERS,
-    REGPROXY_MAX_DMA_SIZE, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
+    REGPROXY_ABI_VERSION, REGPROXY_DEFAULT_DMA_ALIGNMENT, REGPROXY_DMA_FLAG_COHERENT,
+    REGPROXY_DMA_FLAG_NONE, REGPROXY_DMA_FLAG_ZERO_INIT, REGPROXY_FLAG_BAR_MAPPED,
+    REGPROXY_FLAG_DMA_64BIT, REGPROXY_FLAG_DMA_CAPABLE, REGPROXY_FLAG_DMA_KILLSWITCH,
+    REGPROXY_FLAG_IRQ_SUPPORTED, REGPROXY_IRQ_CANCELLED, REGPROXY_IRQ_SIGNALED,
+    REGPROXY_IRQ_TIMEOUT, REGPROXY_IRQ_UNSUPPORTED, REGPROXY_MAX_BAR_COUNT,
+    REGPROXY_MAX_DMA_ALIGNMENT, REGPROXY_MAX_DMA_BUFFERS, REGPROXY_MAX_DMA_SIZE,
+    REGPROXY_MAX_WAIT_IRQ_MS, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
     RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyWaitIrqReq,
     RegProxyWaitIrqResp, ctl_code,
 };
@@ -52,20 +66,39 @@ pub use device::{
 pub use error::{PcieRadioError, Result};
 pub use firmware::{
     FirmwareManifest, FirmwareProbeStatus, FirmwareSpec, MAX_FIRMWARE_BYTES, MIN_FIRMWARE_BYTES,
-    PcieFirmwareStore, REALTEK_FIRMWARE_LICENSE_FILE, RTW89_8852C_FW_PATH, RTW89_8922A_FW_PATH,
-    VerifiedPcieFirmware, compute_sha256_hex, validate_relative_firmware_path,
+    PcieFirmwareStore, REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL,
+    RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256, RTW89_8852C_FW_UPSTREAM_URL, RTW89_8922A_FW_PATH,
+    RTW89_8922A_FW_SHA256, RTW89_8922A_FW_UPSTREAM_URL, VerifiedPcieFirmware, compute_sha256_hex,
+    validate_relative_firmware_path,
 };
 pub use regproxy::{
     DEFAULT_MOCK_BAR_LENGTH, DmaAllocation, IrqStatus, MockRegProxyTransport, RegProxyEnumerator,
     RegProxyTransport, RegisterWriteEvent, validate_bar_access,
 };
+pub use rtw89_fw::{
+    ParsedRtw89Firmware, RTW89_FW_HDR_V0_SIZE, RTW89_FW_HDR_V1_SIZE, RTW89_FW_SECTION_HDR_SIZE,
+    RTW89_FW_TYPE_BBMCU0, RTW89_FW_TYPE_NORMAL, RTW89_FW_TYPE_WOWLAN,
+    RTW89_FWDL_SECTION_PER_PKT_LEN, RTW89_MFW_SIG, Rtw89FwHeader, Rtw89FwSection, Rtw89MfwEntry,
+    Rtw89MfwHeader, build_synthetic_fw_subimage_v0, build_synthetic_mfw_image,
+    parse_firmware_image, parse_fw_header, parse_mfw_header,
+};
+pub use rtw89_h2c::{
+    FWCMD_TYPE_H2C, H2C_CAT_MAC, H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FWDL,
+    H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_FWHDR_DL,
+    H2C_FUNC_MAC_FWROLE_MAINTAIN, RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN,
+    RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C, RTW89_RX_TYPE_PPDU_STAT,
+    RTW89_RX_TYPE_WIFI, Rtw89H2cHeader, build_fwdl_chunk_packet, build_h2c_addr_cam_v0_payload,
+    build_h2c_ba_cam_payload, build_h2c_fwdl_header_packet, build_h2c_packet,
+    build_h2c_role_maintain_payload, encode_fwcmd_txdesc_v1,
+};
 pub use rtw89_pci::{
     AWDL_CHANNELS, CHANNELS_2_4GHZ, CHANNELS_5GHZ, DMA_SLOT_BYTES, PcieChipInfo, PcieRadioDriver,
     RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, RX_RING_LEN,
     Rtw89ChDma, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc,
-    TX_BE_RING_LEN, TX_MGMT_RING_LEN, all_dual_band_channels, inject_mock_rx_frame,
-    read_mock_tx_slot, rtw_tx_desc_checksum, rtw89_decode_rate, rtw89_encode_rate,
-    strip_fcs_if_present, validate_channel_bandwidth,
+    Rtw8852cChannelConfig, TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN,
+    all_dual_band_channels, compute_8852c_channel_config, inject_mock_raw_rx_packet,
+    inject_mock_rx_frame, read_mock_ch12_slot, read_mock_tx_slot, rtw_tx_desc_checksum,
+    rtw89_decode_rate, rtw89_encode_rate, strip_fcs_if_present, validate_channel_bandwidth,
 };
 pub use win_regproxy::WinRegProxyEnumerator;
 #[cfg(windows)]

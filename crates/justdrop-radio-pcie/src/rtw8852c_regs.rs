@@ -1,0 +1,670 @@
+//! Hardware-accurate Realtek **RTL8852CE (`10EC:C852`, PCIe V1 / AX-MAC)** register map,
+//! bitmasks, and BB/RF tables (BSD-3-Clause lineage).
+//!
+//! All register offsets, V1 HAXI/PCIe DMA ring addresses, XTAL-SI power-on registers,
+//! DMAC/CMAC/RX-filter controls, and BB/RF channel-tuning constants follow the Realtek
+//! `rtw89` wireless driver under its **BSD-3-Clause** license option (see `NOTICE.md`).
+//!
+//! ## Critical RTL8852CE (`rtw8852ce`) PCIe V1 Register Layout Notes
+//! Unlike RTL8852AE (V0), RTL8852CE uses the **V1 HAXI** PCIe register layout:
+//! - `R_AX_HAXI_INIT_CFG1` (`0x1000`): `B_AX_TXHCI_EN_V1 = BIT(7)` (`0x80`),
+//!   `B_AX_RXHCI_EN_V1 = BIT(15)` (`0x8000`), `B_AX_STOP_AXI_MST = BIT(17)`.
+//! - TX queues `ACH0..CH9, CH12` keep V0 `NUM`/`IDX` (`ACH0_NUM=0x1024`, `ACH0_IDX=0x1058`,
+//!   `CH8_NUM=0x1034`, `CH8_IDX=0x1078`, `CH12_NUM=0x1038`, `CH12_IDX=0x1080`) with **V1**
+//!   `DESA` (`ACH0=0x1230`, `CH8=0x1270`, `CH12=0x1280`) and **V1** `BDRAM` (`0x1300..0x1328`).
+//! - RX queues `RXQ`/`RPQ` are **all V1** (`RXQ_NUM=0x1210`, `RXQ_IDX=0x1218`,
+//!   `RXQ_DESA_L=0x1220`; `RPQ_NUM=0x1212`, `RPQ_IDX=0x121C`, `RPQ_DESA_L=0x1228`).
+//! - Master PCIe IMR/ISR is `R_AX_PCIE_HIMR00_V1 = 0x30B0` / `R_AX_PCIE_HISR00_V1 = 0x30B4`
+//!   cascading `R_AX_HAXI_HIMR00 = 0x10B0` / `R_AX_HAXI_HISR00 = 0x10B4`.
+//! - Baseband (BB) registers sit at `BB_CR_BASE (0x10000) + offset`.
+
+// ---------------------------------------------------------------------------
+// 1. Power-On, System Control, AON & XTAL-SI Registers (0x0000..0x02FF)
+// ---------------------------------------------------------------------------
+
+/// System isolation control (`R_AX_SYS_ISO_CTRL`).
+pub const R_AX_SYS_ISO_CTRL: u32 = 0x0000;
+/// `R_AX_SYS_ISO_CTRL`: power-cut EV2EF bit 15.
+pub const B_AX_PWC_EV2EF_B15: u32 = 1 << 15;
+/// `R_AX_SYS_ISO_CTRL`: power-cut EV2EF bit 14.
+pub const B_AX_PWC_EV2EF_B14: u32 = 1 << 14;
+/// `R_AX_SYS_ISO_CTRL`: isolate EB to core.
+pub const B_AX_ISO_EB2CORE: u32 = 1 << 8;
+
+/// System function enable (`R_AX_SYS_FUNC_EN`, 16-bit).
+pub const R_AX_SYS_FUNC_EN: u32 = 0x0002;
+/// `R_AX_SYS_FUNC_EN`: BB global reset release (`BIT(1)`).
+pub const B_AX_FEN_BB_GLB_RSTN: u16 = 1 << 1;
+/// `R_AX_SYS_FUNC_EN`: BB reset release (`BIT(0)`).
+pub const B_AX_FEN_BBRSTB: u16 = 1 << 0;
+
+/// System power control (`R_AX_SYS_PW_CTRL`).
+pub const R_AX_SYS_PW_CTRL: u32 = 0x0004;
+/// `R_AX_SYS_PW_CTRL`: disable WL/BT PDN suspend enable on SOPC.
+pub const B_AX_DIS_WLBT_PDNSUSEN_SOPC: u32 = 1 << 18;
+/// `R_AX_SYS_PW_CTRL`: system power ready status flag (`BIT(17)`).
+pub const B_AX_RDY_SYSPWR: u32 = 1 << 17;
+/// `R_AX_SYS_PW_CTRL`: enable WLAN power-on domain (`BIT(16)`).
+pub const B_AX_EN_WLON: u32 = 1 << 16;
+/// `R_AX_SYS_PW_CTRL`: auto power-down host PDN (`BIT(15)`).
+pub const B_AX_APDM_HPDN: u32 = 1 << 15;
+/// `R_AX_SYS_PW_CTRL`: AFSM PCIe suspend enable (`BIT(12)`).
+pub const B_AX_AFSM_PCIE_SUS_EN: u32 = 1 << 12;
+/// `R_AX_SYS_PW_CTRL`: AFSM WLAN suspend enable (`BIT(11)`).
+pub const B_AX_AFSM_WLSUS_EN: u32 = 1 << 11;
+/// `R_AX_SYS_PW_CTRL`: software LPS mode bit (`BIT(10)`).
+pub const B_AX_APFM_SWLPS: u32 = 1 << 10;
+/// `R_AX_SYS_PW_CTRL`: trigger MAC power-off state machine (`BIT(9)`).
+pub const B_AX_APFM_OFFMAC: u32 = 1 << 9;
+/// `R_AX_SYS_PW_CTRL`: trigger MAC power-on state machine (`BIT(8)`, self-clearing).
+pub const B_AX_APFN_ONMAC: u32 = 1 << 8;
+
+/// System A-die pad power control (`R_AX_SYS_ADIE_PAD_PWR_CTRL`).
+pub const R_AX_SYS_ADIE_PAD_PWR_CTRL: u32 = 0x0018;
+/// `R_AX_SYS_ADIE_PAD_PWR_CTRL`: WL PTA 1.3V pad power release.
+pub const B_AX_SYM_PADPDN_WL_PTA_1P3: u32 = 1 << 6;
+/// `R_AX_SYS_ADIE_PAD_PWR_CTRL`: WL RFC 1.3V pad power release.
+pub const B_AX_SYM_PADPDN_WL_RFC_1P3: u32 = 1 << 5;
+
+/// AFE control 1 (`R_AX_AFE_CTRL1`).
+pub const R_AX_AFE_CTRL1: u32 = 0x0024;
+/// `R_AX_AFE_CTRL1`: CMAC1 power-cut bits `[4:0]`.
+pub const B_AX_WLCMAC1_PC_MASK: u32 = 0x1F;
+
+/// System SDIO/PCIe calibration control (`R_AX_SYS_SDIO_CTRL`).
+pub const R_AX_SYS_SDIO_CTRL: u32 = 0x0070;
+/// `R_AX_SYS_SDIO_CTRL`: PCIe calibration enable V1 (`BIT(12)`).
+pub const B_AX_PCIE_CALIB_EN_V1: u32 = 1 << 12;
+
+/// Extended system isolation & BB1 enable (`R_AX_SYS_ISO_CTRL_EXTEND`).
+pub const R_AX_SYS_ISO_CTRL_EXTEND: u32 = 0x0080;
+/// `R_AX_SYS_ISO_CTRL_EXTEND`: CMAC1 function enable (`BIT(30)`).
+pub const B_AX_CMAC1_FEN: u32 = 1 << 30;
+/// `R_AX_SYS_ISO_CTRL_EXTEND`: BB1 global enable (`BIT(17)`).
+pub const B_AX_R_SYM_FEN_WLBBGLB_1: u32 = 1 << 17;
+/// `R_AX_SYS_ISO_CTRL_EXTEND`: BB1 function enable (`BIT(16)`).
+pub const B_AX_R_SYM_FEN_WLBBFUN_1: u32 = 1 << 16;
+/// `R_AX_SYS_ISO_CTRL_EXTEND`: isolate CMAC1 to power plane (`BIT(5)`).
+pub const B_AX_R_SYM_ISO_CMAC12PP: u32 = 1 << 5;
+
+/// Platform / WCPU enable register (`R_AX_PLATFORM_ENABLE`, 8-bit).
+pub const R_AX_PLATFORM_ENABLE: u32 = 0x0088;
+/// `R_AX_PLATFORM_ENABLE`: AXI DMA enable (`BIT(3)`).
+pub const B_AX_AXIDMA_EN: u8 = 1 << 3;
+/// `R_AX_PLATFORM_ENABLE`: APB wrapper enable (`BIT(2)`).
+pub const B_AX_APB_WRAP_EN: u8 = 1 << 2;
+/// `R_AX_PLATFORM_ENABLE`: WCPU enable (`BIT(1)`).
+pub const B_AX_WCPU_EN: u8 = 1 << 1;
+/// `R_AX_PLATFORM_ENABLE`: platform enable (`BIT(0)`).
+pub const B_AX_PLATFORM_EN: u8 = 1 << 0;
+
+/// WLAN LPS control (`R_AX_WLLPS_CTRL`).
+pub const R_AX_WLLPS_CTRL: u32 = 0x0090;
+/// `R_AX_WLLPS_CTRL`: disable WL/BT LPS enable on LOPC (`BIT(1)`).
+pub const B_AX_DIS_WLBT_LPSEN_LOPC: u32 = 1 << 1;
+
+/// Power management controller debug control 2 (`R_AX_PMC_DBG_CTRL2`).
+pub const R_AX_PMC_DBG_CTRL2: u32 = 0x00CC;
+/// `R_AX_PMC_DBG_CTRL2`: disable PMCR AX write mask (`BIT(2)`).
+pub const B_AX_SYSON_DIS_PMCR_AX_WRMSK: u32 = 1 << 2;
+
+/// Chip configuration & cut revision (`R_AX_SYS_CFG1`).
+pub const R_AX_SYS_CFG1: u32 = 0x00F0;
+/// `R_AX_SYS_CFG1`: chip version (`cv`) mask bits `[15:12]`.
+pub const B_AX_CHIP_VER_MASK: u32 = 0x0000_F000;
+/// `R_AX_SYS_CFG1`: chip version right-shift.
+pub const B_AX_CHIP_VER_SHIFT: u32 = 12;
+
+/// System status 1 (`R_AX_SYS_STATUS1`).
+pub const R_AX_SYS_STATUS1: u32 = 0x00F4;
+/// `R_AX_SYS_STATUS1`: PAD HCI selection mask (`bits [5:3]`).
+pub const B_AX_PAD_HCI_SEL_V2_MASK: u32 = 0x0000_0038;
+/// `R_AX_SYS_STATUS1`: PCIe+USB combo pad value (`3`).
+pub const MAC_AX_HCI_SEL_PCIE_USB: u32 = 3;
+
+/// Halt H2C control register (`R_AX_HALT_H2C_CTRL`).
+pub const R_AX_HALT_H2C_CTRL: u32 = 0x0160;
+/// Halt C2H control register (`R_AX_HALT_C2H_CTRL`).
+pub const R_AX_HALT_C2H_CTRL: u32 = 0x0164;
+
+/// Host interrupt mask register 0 (`R_AX_HIMR0`).
+pub const R_AX_HIMR0: u32 = 0x01A0;
+/// Host interrupt status register 0 (`R_AX_HISR0`).
+pub const R_AX_HISR0: u32 = 0x01A4;
+/// Host interrupt mask register 1 (`R_AX_HIMR1`).
+pub const R_AX_HIMR1: u32 = 0x01A8;
+/// Host interrupt status register 1 (`R_AX_HISR1`).
+pub const R_AX_HISR1: u32 = 0x01AC;
+
+/// WCPU firmware download control & status register (`R_AX_WCPU_FW_CTRL`).
+pub const R_AX_WCPU_FW_CTRL: u32 = 0x01E0;
+/// `R_AX_WCPU_FW_CTRL`: WCPU FWDL state bits `[7:5]`.
+pub const B_AX_WCPU_FWDL_STS_MASK: u32 = 0x0000_00E0;
+/// `R_AX_WCPU_FW_CTRL`: WCPU FWDL state shift (`5`).
+pub const B_AX_WCPU_FWDL_STS_SHIFT: u32 = 5;
+/// `R_AX_WCPU_FW_CTRL`: FWDL data path ready (`BIT(2)`).
+pub const B_AX_FWDL_PATH_RDY: u32 = 1 << 2;
+/// `R_AX_WCPU_FW_CTRL`: H2C command path ready (`BIT(1)`).
+pub const B_AX_H2C_PATH_RDY: u32 = 1 << 1;
+/// `R_AX_WCPU_FW_CTRL`: enable WCPU firmware download (`BIT(0)`).
+pub const B_AX_WCPU_FWDL_EN: u32 = 1 << 0;
+/// `R_AX_WCPU_FW_CTRL`: `B_AX_WCPU_FWDL_STS_MASK` value indicating WCPU firmware init ready (`7`).
+pub const RTW89_FWDL_WCPU_FW_INIT_RDY: u8 = 7;
+/// `R_AX_WCPU_FW_CTRL`: combined expected ready value (`FWDL_EN | H2C_RDY | FWDL_RDY | INIT_RDY`).
+pub const WCPU_FW_READY: u32 = ((RTW89_FWDL_WCPU_FW_INIT_RDY as u32) << B_AX_WCPU_FWDL_STS_SHIFT)
+    | B_AX_FWDL_PATH_RDY
+    | B_AX_H2C_PATH_RDY
+    | B_AX_WCPU_FWDL_EN;
+
+/// SPS digital power-on control 0 (`R_AX_SPS_DIG_ON_CTRL0`).
+pub const R_AX_SPS_DIG_ON_CTRL0: u32 = 0x0200;
+/// `R_AX_SPS_DIG_ON_CTRL0`: OCP L1 mask (`bits [15:13]`).
+pub const B_AX_OCP_L1_MASK: u32 = 0x0000_E000;
+
+/// LDO AON control 0 (`R_AX_LDO_AON_CTRL0`).
+pub const R_AX_LDO_AON_CTRL0: u32 = 0x0218;
+/// `R_AX_LDO_AON_CTRL0`: PD regulator L (`BIT(16)`).
+pub const B_AX_PD_REGU_L: u32 = 1 << 16;
+
+/// WLAN XTAL serial interface control (`R_AX_WLAN_XTAL_SI_CTRL`).
+pub const R_AX_WLAN_XTAL_SI_CTRL: u32 = 0x0270;
+/// `R_AX_WLAN_XTAL_SI_CTRL`: command busy/poll flag (`BIT(31)`, self-clearing).
+pub const B_AX_WL_XTAL_SI_CMD_POLL: u32 = 1 << 31;
+/// `R_AX_WLAN_XTAL_SI_CTRL`: write mode (`0`).
+pub const XTAL_SI_NORMAL_WRITE: u32 = 0;
+/// `R_AX_WLAN_XTAL_SI_CTRL`: read mode (`1`).
+pub const XTAL_SI_NORMAL_READ: u32 = 1;
+
+/// XTAL-SI register: analog WLAN power parameters (`XTAL_SI_ANAPAR_WL`).
+pub const XTAL_SI_ANAPAR_WL: u8 = 0x90;
+/// `XTAL_SI_ANAPAR_WL`: SRAM to RFC isolation (`BIT(7)`).
+pub const XTAL_SI_SRAM2RFC: u8 = 1 << 7;
+/// `XTAL_SI_ANAPAR_WL`: ground shutdown WLAN (`BIT(6)`).
+pub const XTAL_SI_GND_SHDN_WL: u8 = 1 << 6;
+/// `XTAL_SI_ANAPAR_WL`: shutdown WLAN (`BIT(5)`).
+pub const XTAL_SI_SHDN_WL: u8 = 1 << 5;
+/// `XTAL_SI_ANAPAR_WL`: RFC to RF isolation (`BIT(4)`).
+pub const XTAL_SI_RFC2RF: u8 = 1 << 4;
+/// `XTAL_SI_ANAPAR_WL`: off EI (`BIT(3)`).
+pub const XTAL_SI_OFF_EI: u8 = 1 << 3;
+/// `XTAL_SI_ANAPAR_WL`: off WEI (`BIT(2)`).
+pub const XTAL_SI_OFF_WEI: u8 = 1 << 2;
+/// `XTAL_SI_ANAPAR_WL`: power-on EI (`BIT(1)`).
+pub const XTAL_SI_PON_EI: u8 = 1 << 1;
+/// `XTAL_SI_ANAPAR_WL`: power-on WEI (`BIT(0)`).
+pub const XTAL_SI_PON_WEI: u8 = 1 << 0;
+/// XTAL-SI register: XMD 2 (`XTAL_SI_XTAL_XMD_2`).
+pub const XTAL_SI_XTAL_XMD_2: u8 = 0x24;
+/// `XTAL_SI_XTAL_XMD_2`: LDO LPS bits `[6:4]`.
+pub const XTAL_SI_LDO_LPS: u8 = 0x70;
+/// XTAL-SI register: XMD 4 (`XTAL_SI_XTAL_XMD_4`).
+pub const XTAL_SI_XTAL_XMD_4: u8 = 0x26;
+/// `XTAL_SI_XTAL_XMD_4`: LPS cap bits `[3:0]`.
+pub const XTAL_SI_LPS_CAP: u8 = 0x0F;
+
+/// LED1 pinmux function select (`R_AX_LED1_FUNC_SEL`).
+pub const R_AX_LED1_FUNC_SEL: u32 = 0x02DC;
+/// `R_AX_LED1_FUNC_SEL`: EESK pinmux mask V1 (`bits [27:24]`).
+pub const B_AX_PINMUX_EESK_FUNC_SEL_V1_MASK: u32 = 0x0F00_0000;
+/// `R_AX_LED1_FUNC_SEL`: BT log function select (`1`).
+pub const PINMUX_EESK_FUNC_SEL_BT_LOG: u32 = 0x1;
+
+/// GPIO0..15 / EECS / EESK / LED1 pull-low enable (`R_AX_GPIO0_15_EECS_EESK_LED1_PULL_LOW_EN`).
+pub const R_AX_GPIO0_15_EECS_EESK_LED1_PULL_LOW_EN: u32 = 0x02E4;
+/// Pull-low enable bits for EECS (`BIT(16)`), EESK (`BIT(17)`), LED1 (`BIT(18)`).
+pub const B_AX_EECS_EESK_LED1_PULL_LOW: u32 = (1 << 16) | (1 << 17) | (1 << 18);
+
+// ---------------------------------------------------------------------------
+// 2. RTL8852CE PCIe V1 (HAXI) DMA & Interrupt Registers (0x1000..0x30FF)
+// ---------------------------------------------------------------------------
+
+/// PCIe V1 HAXI init configuration 1 (`R_AX_HAXI_INIT_CFG1`, aliased `R_AX_PCIE_INIT_CFG1`).
+pub const R_AX_HAXI_INIT_CFG1: u32 = 0x1000;
+/// `R_AX_HAXI_INIT_CFG1`: WD DMA idle interval mask (`bits [31:28]`).
+pub const B_AX_WD_ITVL_IDLE_V1_MASK: u32 = 0xF000_0000;
+/// `R_AX_HAXI_INIT_CFG1`: WD DMA active interval mask (`bits [27:24]`).
+pub const B_AX_WD_ITVL_ACT_V1_MASK: u32 = 0x0F00_0000;
+/// `R_AX_HAXI_INIT_CFG1`: stop AXI master (`BIT(17)`).
+pub const B_AX_STOP_AXI_MST: u32 = 1 << 17;
+/// `R_AX_HAXI_INIT_CFG1`: RX HCI DMA enable V1 (`BIT(15)`).
+pub const B_AX_RXHCI_EN_V1: u32 = 1 << 15;
+/// `R_AX_HAXI_INIT_CFG1`: RXBD mode V1 (`0` = packet mode, `1` = separated mode, `BIT(14)`).
+pub const B_AX_RXBD_MODE_V1: u32 = 1 << 14;
+/// `R_AX_HAXI_INIT_CFG1`: max RX DMA burst mask (`bits [9:8]`, `1` = 128B).
+pub const B_AX_HAXI_MAX_RXDMA_MASK: u32 = 0x0000_0300;
+/// `R_AX_HAXI_INIT_CFG1`: TX HCI DMA enable V1 (`BIT(7)`).
+pub const B_AX_TXHCI_EN_V1: u32 = 1 << 7;
+/// `R_AX_HAXI_INIT_CFG1`: reset BD RAM trigger (`BIT(3)`, self-clearing).
+pub const B_AX_RST_BDRAM: u32 = 1 << 3;
+/// `R_AX_HAXI_INIT_CFG1`: max TX DMA burst mask (`bits [1:0]`, `2` = 256B).
+pub const B_AX_HAXI_MAX_TXDMA_MASK: u32 = 0x0000_0003;
+/// 8852C V1 TX burst size = 256B (`MAC_AX_TX_BURST_V1_256B = 2`).
+pub const MAC_AX_TX_BURST_V1_256B: u32 = 2;
+/// 8852C V1 RX burst size = 128B (`MAC_AX_RX_BURST_V1_128B = 1`).
+pub const MAC_AX_RX_BURST_V1_128B: u32 = 1;
+/// 8852C WD DMA interval = 256 ns (`MAC_AX_WD_DMA_INTVL_256NS = 1`).
+pub const MAC_AX_WD_DMA_INTVL_256NS: u32 = 1;
+
+/// PCIe V1 HAXI DMA stop register 1 (`R_AX_HAXI_DMA_STOP1`).
+pub const R_AX_HAXI_DMA_STOP1: u32 = 0x1010;
+/// `R_AX_HAXI_DMA_STOP1`: stop PCIe I/O (`BIT(20)`).
+pub const B_AX_STOP_PCIEIO: u32 = 1 << 20;
+/// `R_AX_HAXI_DMA_STOP1`: stop WPDMA (`BIT(19)`).
+pub const B_AX_STOP_WPDMA: u32 = 1 << 19;
+/// `R_AX_HAXI_DMA_STOP1`: stop CH12 (FWDL/H2C, `BIT(18)`).
+pub const B_AX_STOP_CH12: u32 = 1 << 18;
+/// `R_AX_HAXI_DMA_STOP1`: stop CH9 (`BIT(17)`).
+pub const B_AX_STOP_CH9: u32 = 1 << 17;
+/// `R_AX_HAXI_DMA_STOP1`: stop CH8 (Mgmt, `BIT(16)`).
+pub const B_AX_STOP_CH8: u32 = 1 << 16;
+/// `R_AX_HAXI_DMA_STOP1`: stop all TX channels (`ACH0..ACH7, CH8, CH9, CH12`, bits `[18:8]`).
+pub const B_AX_TX_STOP1_ALL: u32 = 0x0007_FF00;
+/// `R_AX_HAXI_DMA_STOP1`: stop all TX + WPDMA + RXQ/RPQ channels (`0x000F_FF03`).
+pub const B_AX_DMA_STOP1_ALL: u32 = B_AX_STOP_WPDMA | B_AX_TX_STOP1_ALL | 0x03;
+
+/// TXBD RW pointer clear register 1 (`R_AX_TXBD_RWPTR_CLR1`).
+pub const R_AX_TXBD_RWPTR_CLR1: u32 = 0x1014;
+/// `R_AX_TXBD_RWPTR_CLR1`: clear ACH0..ACH7, CH8, CH9, CH12 pointers (`bits [10:0]`).
+pub const B_AX_TXBD_CLR1_ALL: u32 = 0x0000_07FF;
+
+/// PCIe V1 HAXI DMA busy status 1 (`R_AX_HAXI_DMA_BUSY1`).
+pub const R_AX_HAXI_DMA_BUSY1: u32 = 0x101C;
+/// `R_AX_HAXI_DMA_BUSY1`: TX channels busy check mask (`ACH0..ACH7, CH8, CH9, CH12`).
+pub const B_AX_DMA_BUSY1_TX_MASK: u32 = 0x0007_FF00;
+
+/// ACH0 (BE) TXBD descriptor count (16-bit, `R_AX_ACH0_TXBD_NUM`).
+pub const R_AX_ACH0_TXBD_NUM: u32 = 0x1024;
+/// CH8 (Mgmt/AWDL) TXBD descriptor count (16-bit, `R_AX_CH8_TXBD_NUM`).
+pub const R_AX_CH8_TXBD_NUM: u32 = 0x1034;
+/// CH12 (FWDL/H2C) TXBD descriptor count (16-bit, `R_AX_CH12_TXBD_NUM`).
+pub const R_AX_CH12_TXBD_NUM: u32 = 0x1038;
+
+/// ACH0 (BE) TXBD host/hw index doorbell (`R_AX_ACH0_TXBD_IDX`).
+pub const R_AX_ACH0_TXBD_IDX: u32 = 0x1058;
+/// CH8 (Mgmt/AWDL) TXBD host/hw index doorbell (`R_AX_CH8_TXBD_IDX`).
+pub const R_AX_CH8_TXBD_IDX: u32 = 0x1078;
+/// CH12 (FWDL/H2C) TXBD host/hw index doorbell (`R_AX_CH12_TXBD_IDX`).
+pub const R_AX_CH12_TXBD_IDX: u32 = 0x1080;
+
+/// HAXI Host Interrupt Mask Register 0 (`R_AX_HAXI_HIMR00`).
+pub const R_AX_HAXI_HIMR00: u32 = 0x10B0;
+/// HAXI Host Interrupt Status Register 0 (`R_AX_HAXI_HISR00`).
+pub const R_AX_HAXI_HISR00: u32 = 0x10B4;
+/// `R_AX_HAXI_HIMR00`/`HISR00`: RXQ DMA completion interrupt (`BIT(0)`).
+pub const B_AX_RXDMA_INT_EN: u32 = 1 << 0;
+/// `R_AX_HAXI_HIMR00`/`HISR00`: RPQ DMA completion interrupt (`BIT(2)`).
+pub const B_AX_RPQDMA_INT_EN: u32 = 1 << 2;
+/// `R_AX_HAXI_HIMR00`/`HISR00`: RX descriptor unavailable (`BIT(19)`).
+pub const B_AX_RDU_INT_EN: u32 = 1 << 19;
+/// `R_AX_HAXI_HIMR00`/`HISR00`: RPQBD full (`BIT(20)`).
+pub const B_AX_RPQBD_FULL_INT_EN: u32 = 1 << 20;
+
+/// PCIe V1 HAXI DMA stop register 2 (`R_AX_HAXI_DMA_STOP2`, CH10/CH11).
+pub const R_AX_HAXI_DMA_STOP2: u32 = 0x11C0;
+/// `R_AX_HAXI_DMA_STOP2`: stop CH10 + CH11 (`bits [1:0]`).
+pub const B_AX_TX_STOP2_ALL: u32 = 0x0000_0003;
+
+/// TXBD RW pointer clear register 2 V1 (`R_AX_TXBD_RWPTR_CLR2_V1`, CH10/CH11).
+pub const R_AX_TXBD_RWPTR_CLR2_V1: u32 = 0x11C4;
+/// `R_AX_TXBD_RWPTR_CLR2_V1`: clear CH10 + CH11 (`bits [1:0]`).
+pub const B_AX_TXBD_CLR2_ALL: u32 = 0x0000_0003;
+
+/// PCIe V1 HAXI DMA busy status 2 (`R_AX_HAXI_DMA_BUSY2`, CH10/CH11).
+pub const R_AX_HAXI_DMA_BUSY2: u32 = 0x11C8;
+/// HAXI Host Interrupt Mask Register 1 (`R_AX_HAXI_HIMR10`).
+pub const R_AX_HAXI_HIMR10: u32 = 0x11E0;
+
+/// RXBD RW pointer clear register V1 (`R_AX_RXBD_RWPTR_CLR_V1`).
+pub const R_AX_RXBD_RWPTR_CLR_V1: u32 = 0x1200;
+/// `R_AX_RXBD_RWPTR_CLR_V1`: clear RXQ + RPQ (`bits [1:0]`).
+pub const B_AX_RXBD_CLR_ALL: u32 = 0x0000_0003;
+
+/// HAXI expansion control (`R_AX_HAXI_EXP_CTRL`).
+pub const R_AX_HAXI_EXP_CTRL: u32 = 0x1204;
+/// `R_AX_HAXI_EXP_CTRL`: max tag number mask (`bits [2:0]`, `7` = 8 tags).
+pub const B_AX_MAX_TAG_NUM_V1_MASK: u32 = 0x0000_0007;
+/// `R_AX_HAXI_EXP_CTRL`: 8 multi-tags (`MAC_AX_TAG_NUM_8 = 7`).
+pub const MAC_AX_TAG_NUM_8: u32 = 7;
+
+/// PCIe V1 HAXI DMA busy status 3 (`R_AX_HAXI_DMA_BUSY3`, RXQ/RPQ).
+pub const R_AX_HAXI_DMA_BUSY3: u32 = 0x1208;
+/// `R_AX_HAXI_DMA_BUSY3`: RXQ + RPQ busy mask (`bits [1:0]`).
+pub const B_AX_RXDMA_BUSY_MASK: u32 = 0x0000_0003;
+
+/// RXQ RXBD descriptor count V1 (16-bit, `R_AX_RXQ_RXBD_NUM_V1`).
+pub const R_AX_RXQ_RXBD_NUM_V1: u32 = 0x1210;
+/// RPQ RXBD descriptor count V1 (16-bit, `R_AX_RPQ_RXBD_NUM_V1`).
+pub const R_AX_RPQ_RXBD_NUM_V1: u32 = 0x1212;
+/// RXQ RXBD host/hw index V1 (`R_AX_RXQ_RXBD_IDX_V1`: `[11:0]` host, `[27:16]` hw).
+pub const R_AX_RXQ_RXBD_IDX_V1: u32 = 0x1218;
+/// RPQ RXBD host/hw index V1 (`R_AX_RPQ_RXBD_IDX_V1`).
+pub const R_AX_RPQ_RXBD_IDX_V1: u32 = 0x121C;
+
+/// RXQ RXBD ring base DMA address low 32 bits V1 (`R_AX_RXQ_RXBD_DESA_L_V1`).
+pub const R_AX_RXQ_RXBD_DESA_L_V1: u32 = 0x1220;
+/// RXQ RXBD ring base DMA address high 32 bits V1 (`R_AX_RXQ_RXBD_DESA_H_V1`).
+pub const R_AX_RXQ_RXBD_DESA_H_V1: u32 = 0x1224;
+/// RPQ RXBD ring base DMA address low 32 bits V1 (`R_AX_RPQ_RXBD_DESA_L_V1`).
+pub const R_AX_RPQ_RXBD_DESA_L_V1: u32 = 0x1228;
+/// RPQ RXBD ring base DMA address high 32 bits V1 (`R_AX_RPQ_RXBD_DESA_H_V1`).
+pub const R_AX_RPQ_RXBD_DESA_H_V1: u32 = 0x122C;
+
+/// ACH0 (BE) TXBD ring base DMA address low 32 bits V1 (`R_AX_ACH0_TXBD_DESA_L_V1`).
+pub const R_AX_ACH0_TXBD_DESA_L_V1: u32 = 0x1230;
+/// ACH0 (BE) TXBD ring base DMA address high 32 bits V1 (`R_AX_ACH0_TXBD_DESA_H_V1`).
+pub const R_AX_ACH0_TXBD_DESA_H_V1: u32 = 0x1234;
+/// CH8 (Mgmt/AWDL) TXBD ring base DMA address low 32 bits V1 (`R_AX_CH8_TXBD_DESA_L_V1`).
+pub const R_AX_CH8_TXBD_DESA_L_V1: u32 = 0x1270;
+/// CH8 (Mgmt/AWDL) TXBD ring base DMA address high 32 bits V1 (`R_AX_CH8_TXBD_DESA_H_V1`).
+pub const R_AX_CH8_TXBD_DESA_H_V1: u32 = 0x1274;
+/// CH12 (FWDL/H2C) TXBD ring base DMA address low 32 bits V1 (`R_AX_CH12_TXBD_DESA_L_V1`).
+pub const R_AX_CH12_TXBD_DESA_L_V1: u32 = 0x1280;
+/// CH12 (FWDL/H2C) TXBD ring base DMA address high 32 bits V1 (`R_AX_CH12_TXBD_DESA_H_V1`).
+pub const R_AX_CH12_TXBD_DESA_H_V1: u32 = 0x1284;
+
+/// ACH0 BD RAM allocation control V1 (`R_AX_ACH0_BDRAM_CTRL_V1`).
+pub const R_AX_ACH0_BDRAM_CTRL_V1: u32 = 0x1300;
+/// CH8 BD RAM allocation control V1 (`R_AX_CH8_BDRAM_CTRL_V1`).
+pub const R_AX_CH8_BDRAM_CTRL_V1: u32 = 0x1320;
+/// CH12 BD RAM allocation control V1 (`R_AX_CH12_BDRAM_CTRL_V1`).
+pub const R_AX_CH12_BDRAM_CTRL_V1: u32 = 0x1328;
+
+/// Encodes a BD RAM allocation descriptor (`start_idx`, `max_num`, `min_num`).
+pub const fn encode_bdram(start_idx: u8, max_num: u8, min_num: u8) -> u32 {
+    (start_idx as u32) | ((max_num as u32) << 8) | ((min_num as u32) << 16)
+}
+
+/// WP high-address selector base (`R_AX_WP_ADDR_H_SEL0_3`..`SEL12_15`, 4×32-bit).
+pub const R_AX_WP_ADDR_H_SEL0_3: u32 = 0x1334;
+
+/// Master PCIe Host Interrupt Mask Register V1 (`R_AX_PCIE_HIMR00_V1`).
+pub const R_AX_PCIE_HIMR00_V1: u32 = 0x30B0;
+/// Master PCIe Host Interrupt Status Register V1 (`R_AX_PCIE_HISR00_V1`).
+pub const R_AX_PCIE_HISR00_V1: u32 = 0x30B4;
+/// `R_AX_PCIE_HIMR00_V1`: AXI DMA indicator interrupt enable (`BIT(29)`).
+pub const B_AX_HCI_AXIDMA_INT_EN: u32 = 1 << 29;
+/// `R_AX_PCIE_HIMR00_V1`: HS1ISR indicator interrupt enable (`BIT(25)`).
+pub const B_AX_HS1ISR_IND_INT_EN: u32 = 1 << 25;
+/// `R_AX_PCIE_HIMR00_V1`: HS0ISR indicator interrupt enable (`BIT(24)`).
+pub const B_AX_HS0ISR_IND_INT_EN: u32 = 1 << 24;
+
+// ---------------------------------------------------------------------------
+// 3. DMAC & CMAC Registers (0x8400..0xCEFF)
+// ---------------------------------------------------------------------------
+
+/// DMAC function enable (`R_AX_DMAC_FUNC_EN`).
+pub const R_AX_DMAC_FUNC_EN: u32 = 0x8400;
+/// Full RTL8852CE DMAC function enable mask from `rtw8852c_pwr_on_func`.
+pub const DMAC_FUNC_EN_8852C: u32 = (1 << 30) // MAC_FUNC_EN
+    | (1 << 29) // DMAC_FUNC_EN
+    | (1 << 28) // MPDU_PROC_EN
+    | (1 << 27) // WD_RLS_EN
+    | (1 << 26) // DLE_WDE_EN
+    | (1 << 25) // TXPKT_CTRL_EN
+    | (1 << 24) // STA_SCH_EN
+    | (1 << 23) // DLE_PLE_EN
+    | (1 << 22) // PKT_BUF_EN
+    | (1 << 21) // DMAC_TBL_EN
+    | (1 << 20) // PKT_IN_EN
+    | (1 << 19) // DLE_CPUIO_EN
+    | (1 << 18) // DISPATCHER_EN
+    | (1 << 17) // BBRPT_EN
+    | (1 << 16) // MAC_SEC_EN
+    | (1 << 15) // MAC_UN_EN
+    | (1 << 14); // H_AXIDMA_EN
+
+/// DMAC clock enable (`R_AX_DMAC_CLK_EN`).
+pub const R_AX_DMAC_CLK_EN: u32 = 0x8404;
+/// Standard RTL8852CE DMAC clock enable mask.
+pub const DMAC_CLK_EN_8852C: u32 = (1 << 27)
+    | (1 << 26)
+    | (1 << 25)
+    | (1 << 24)
+    | (1 << 23)
+    | (1 << 20)
+    | (1 << 19)
+    | (1 << 18)
+    | (1 << 17)
+    | (1 << 16)
+    | (1 << 9);
+
+/// TX address-info mode setting (`R_AX_TX_ADDRESS_INFO_MODE_SETTING`).
+pub const R_AX_TX_ADDRESS_INFO_MODE_SETTING: u32 = 0x8810;
+/// `R_AX_TX_ADDRESS_INFO_MODE_SETTING`: select 8-byte / truncated host addr info (`BIT(0)`).
+pub const B_AX_HOST_ADDR_INFO_8B_SEL: u32 = 1 << 0;
+
+/// Packet-in setting (`R_AX_PKTIN_SETTING`).
+pub const R_AX_PKTIN_SETTING: u32 = 0x9A00;
+/// `R_AX_PKTIN_SETTING`: WD address info length mode (`BIT(1)`, 0 for truncated mode).
+pub const B_AX_WD_ADDR_INFO_LENGTH: u32 = 1 << 1;
+
+/// CMAC band 0 function enable (`R_AX_CMAC_FUNC_EN`).
+pub const R_AX_CMAC_FUNC_EN: u32 = 0xC000;
+/// Full RTL8852CE CMAC0 function enable mask from `rtw8852c_pwr_on_func`.
+pub const CMAC_FUNC_EN_8852C: u32 = (1 << 30) // CMAC_EN
+    | (1 << 29) // CMAC_TXEN
+    | (1 << 28) // CMAC_RXEN
+    | (1 << 15) // FORCE_CMACREG_GCKEN
+    | (1 << 5)  // PHYINTF_EN
+    | (1 << 4)  // CMAC_DMA_EN
+    | (1 << 3)  // PTCLTOP_EN
+    | (1 << 2)  // SCHEDULER_EN
+    | (1 << 1)  // TMAC_EN
+    | (1 << 0); // RMAC_EN
+
+/// CMAC band 0 clock enable (`R_AX_CK_EN`).
+pub const R_AX_CK_EN: u32 = 0xC004;
+/// Standard CMAC0 clock enable mask.
+pub const CMAC_CLK_EN_ALL: u32 =
+    (1 << 30) | (1 << 5) | (1 << 4) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0);
+
+/// WMAC RF bandwidth mode (`R_AX_WMAC_RFMOD`, 8-bit).
+pub const R_AX_WMAC_RFMOD: u32 = 0xC010;
+/// `R_AX_WMAC_RFMOD` bandwidth mask (`bits [1:0]`).
+pub const B_AX_WMAC_RFMOD_MASK: u8 = 0x03;
+
+/// TX sub-carrier primary-channel encoding (`R_AX_TX_SUB_CARRIER_VALUE`).
+pub const R_AX_TX_SUB_CARRIER_VALUE: u32 = 0xC088;
+
+/// TX rate check & band mode (`R_AX_TXRATE_CHK`, 8-bit).
+pub const R_AX_TXRATE_CHK: u32 = 0xC628;
+/// `R_AX_TXRATE_CHK`: 2.4 GHz band mode (`BIT(4)`).
+pub const B_AX_BAND_MODE: u8 = 1 << 4;
+/// `R_AX_TXRATE_CHK`: limit RTS to OFDM 6 Mbps on 5/6 GHz (`BIT(1)`).
+pub const B_AX_RTS_LIMIT_IN_OFDM6: u8 = 1 << 1;
+/// `R_AX_TXRATE_CHK`: disable CCK check on 5/6 GHz (`BIT(0)`).
+pub const B_AX_CHECK_CCK_EN: u8 = 1 << 0;
+
+/// Band 0 RX filter options (`R_AX_RX_FLTR_OPT`).
+pub const R_AX_RX_FLTR_OPT: u32 = 0xCE20;
+/// `R_AX_RX_FLTR_OPT`: sniffer / promiscuous monitor mode (`BIT(0)`).
+pub const B_AX_SNIFFER_MODE: u32 = 1 << 0;
+/// `R_AX_RX_FLTR_OPT`: accept A1 unicast match (`BIT(1)`).
+pub const B_AX_A_A1_MATCH: u32 = 1 << 1;
+/// `R_AX_RX_FLTR_OPT`: accept broadcast (`BIT(2)`).
+pub const B_AX_A_BC: u32 = 1 << 2;
+/// `R_AX_RX_FLTR_OPT`: accept multicast (`BIT(3)`).
+pub const B_AX_A_MC: u32 = 1 << 3;
+/// `R_AX_RX_FLTR_OPT`: accept UC CAM match (`BIT(4)`).
+pub const B_AX_A_UC_CAM_MATCH: u32 = 1 << 4;
+/// `R_AX_RX_FLTR_OPT`: accept BC CAM match (`BIT(5)`).
+pub const B_AX_A_BC_CAM_MATCH: u32 = 1 << 5;
+/// `R_AX_RX_FLTR_OPT`: accept MC list CAM match (`BIT(6)`).
+pub const B_AX_A_MC_LIST_CAM_MATCH: u32 = 1 << 6;
+/// `R_AX_RX_FLTR_OPT`: accept power-management frames (`BIT(10)`).
+pub const B_AX_A_PWR_MGNT: u32 = 1 << 10;
+/// `R_AX_RX_FLTR_OPT`: accept FTM requests (`BIT(14)`).
+pub const B_AX_A_FTM_REQ: u32 = 1 << 14;
+/// `R_AX_RX_FLTR_OPT`: max MPDU length field (`0x3F << 16`).
+pub const B_AX_RX_MPDU_MAX_LEN_DEFAULT: u32 = 0x3F << 16;
+/// `R_AX_RX_FLTR_OPT`: UID filter field (`3 << 24`).
+pub const B_AX_UID_FILTER_DEFAULT: u32 = 3 << 24;
+/// AWDL monitor + active unicast/multicast ACK RX filter value for `R_AX_RX_FLTR_OPT`.
+pub const RX_FLTR_AWDL_MONITOR: u32 = B_AX_SNIFFER_MODE
+    | B_AX_A_A1_MATCH
+    | B_AX_A_BC
+    | B_AX_A_MC
+    | B_AX_A_UC_CAM_MATCH
+    | B_AX_A_BC_CAM_MATCH
+    | B_AX_A_MC_LIST_CAM_MATCH
+    | B_AX_A_PWR_MGNT
+    | B_AX_A_FTM_REQ
+    | B_AX_RX_MPDU_MAX_LEN_DEFAULT
+    | B_AX_UID_FILTER_DEFAULT;
+
+/// Band 0 control frame RX routing (`R_AX_CTRL_FLTR`).
+pub const R_AX_CTRL_FLTR: u32 = 0xCE24;
+/// Band 0 management frame RX routing (`R_AX_MGNT_FLTR`).
+pub const R_AX_MGNT_FLTR: u32 = 0xCE28;
+/// Band 0 data frame RX routing (`R_AX_DATA_FLTR`).
+pub const R_AX_DATA_FLTR: u32 = 0xCE2C;
+/// Route all matching subtypes to host RXQ (`0x5555_5555`).
+pub const RX_FLTR_FRAME_TO_HOST: u32 = 0x5555_5555;
+
+/// Band 0 Address CAM control (`R_AX_ADDR_CAM_CTRL`).
+pub const R_AX_ADDR_CAM_CTRL: u32 = 0xCE34;
+/// `R_AX_ADDR_CAM_CTRL`: enable Address CAM (`BIT(0)`).
+pub const B_AX_ADDR_CAM_EN: u32 = 1 << 0;
+
+/// Band 0 Responder BA CAM control (`R_AX_RESPBA_CAM_CTRL`).
+pub const R_AX_RESPBA_CAM_CTRL: u32 = 0xCE3C;
+
+/// Band 0 PPDU status report control (`R_AX_PPDU_STAT`).
+pub const R_AX_PPDU_STAT: u32 = 0xCE40;
+
+// ---------------------------------------------------------------------------
+// 4. RTL8852C Baseband (BB) & RF SWSI V1 Registers (offset from BB_CR_BASE)
+// ---------------------------------------------------------------------------
+
+/// Baseband register MMIO base offset for AX chips (`rtw89_phy_gen_ax.cr_base = 0x10000`).
+pub const BB_CR_BASE: u32 = 0x10000;
+
+/// RF SWSI V1 write data register (`R_SWSI_DATA_V1`, BB offset `0x0370`).
+pub const R_SWSI_DATA_V1: u32 = 0x0370;
+/// `R_SWSI_DATA_V1`: enable bitmask mode (`BIT(31)`).
+pub const B_SWSI_DATA_BIT_MASK_EN_V1: u32 = 1 << 31;
+/// RF SWSI V1 bitmask register (`R_SWSI_BIT_MASK_V1`, BB offset `0x0374`).
+pub const R_SWSI_BIT_MASK_V1: u32 = 0x0374;
+/// RF SWSI V1 status register (`R_SWSI_V1`, BB offset `0x174C`).
+pub const R_SWSI_V1: u32 = 0x174C;
+/// `R_SWSI_V1`: write busy flag (`BIT(24)`).
+pub const B_SWSI_W_BUSY_V1: u32 = 1 << 24;
+
+/// ADC clock & CCK enable register (`R_UPD_CLK_ADC`, BB offset `0x0700`).
+pub const R_UPD_CLK_ADC: u32 = 0x0700;
+/// `R_UPD_CLK_ADC`: enable CCK demodulator (`BIT(5)`).
+pub const B_ENABLE_CCK: u32 = 1 << 5;
+
+/// Async BB reset register (`R_RSTB_ASYNC`, BB offset `0x0704`).
+pub const R_RSTB_ASYNC: u32 = 0x0704;
+/// `R_RSTB_ASYNC`: reset all BB blocks (`BIT(1)`).
+pub const B_RSTB_ASYNC_ALL: u32 = 1 << 1;
+
+/// MAC pin select / segment 0 channel index (`R_MAC_PIN_SEL`, BB offset `0x0734`).
+pub const R_MAC_PIN_SEL: u32 = 0x0734;
+/// `R_MAC_PIN_SEL`: segment 0 channel index mask (`bits [23:16]`).
+pub const B_CH_IDX_SEG0: u32 = 0x00FF_0000;
+
+/// Packet detect arbiter disable (`R_PD_ARBITER_OFF`, BB offset `0x0C80`).
+pub const R_PD_ARBITER_OFF: u32 = 0x0C80;
+/// `R_PD_ARBITER_OFF`: bit 31.
+pub const B_PD_ARBITER_OFF: u32 = 1 << 31;
+
+/// CCK RXCCA disable V1 (`R_RXCCA_V1`, BB offset `0x2320`).
+pub const R_RXCCA_V1: u32 = 0x2320;
+/// `R_RXCCA_V1`: disable CCK RXCCA (`BIT(0)`).
+pub const B_RXCCA_DIS_V1: u32 = 1 << 0;
+
+/// Path 0 band select V1 (`R_PATH0_BAND_SEL_V1`, BB offset `0x4738`).
+pub const R_PATH0_BAND_SEL_V1: u32 = 0x4738;
+/// `R_PATH0_BAND_SEL_V1`: 2.4 GHz band select bit (`BIT(17)`).
+pub const B_PATH0_BAND_SEL_MSK_V1: u32 = 1 << 17;
+
+/// Path 1 band select V1 (`R_PATH1_BAND_SEL_V1`, BB offset `0x4AA4`).
+pub const R_PATH1_BAND_SEL_V1: u32 = 0x4AA4;
+/// `R_PATH1_BAND_SEL_V1`: 2.4 GHz band select bit (`BIT(17)`).
+pub const B_PATH1_BAND_SEL_MSK_V1: u32 = 1 << 17;
+
+/// 2.4 GHz band selector (`R_2P4G_BAND`, BB offset `0x4970`).
+pub const R_2P4G_BAND: u32 = 0x4970;
+/// `R_2P4G_BAND`: band select bit (`BIT(1)`).
+pub const B_2P4G_BAND_SEL: u32 = 1 << 1;
+
+/// SCO / BW control register (`R_FC0_BW`, BB offset `0x4974`).
+pub const R_FC0_BW: u32 = 0x4974;
+/// `R_FC0_BW`: bandwidth code (`bits [31:30]`).
+pub const B_FC0_BW_SET: u32 = 0xC000_0000;
+/// `R_FC0_BW`: inverse center frequency (`bits [6:0]`).
+pub const B_FC0_BW_INV: u32 = 0x0000_007F;
+
+/// Channel bandwidth / primary channel modulation (`R_CHBW_MOD`, BB offset `0x4978`).
+pub const R_CHBW_MOD: u32 = 0x4978;
+/// `R_CHBW_MOD`: small-BW mode (`bits [13:12]`).
+pub const B_CHBW_MOD_SBW: u32 = 0x0000_3000;
+/// `R_CHBW_MOD`: primary 20 MHz subchannel index (`bits [11:8]`).
+pub const B_CHBW_MOD_PRICH: u32 = 0x0000_0F00;
+
+/// CCK Barker SCO inverse frequency (`R_BK_FC0_INV_V1`, BB offset `0x4A1C`).
+pub const R_BK_FC0_INV_V1: u32 = 0x4A1C;
+/// CCK SCO inverse frequency (`R_CCK_FC0_INV_V1`, BB offset `0x4A20`).
+pub const R_CCK_FC0_INV_V1: u32 = 0x4A20;
+/// SCO Barker/CCK mask (`bits [18:0]`).
+pub const B_SCO_FC0_INV_MSK_V1: u32 = 0x0007_FFFF;
+
+/// Center frequency MHz register V1 (`R_FC0_V1`, BB offset `0x4E30`).
+pub const R_FC0_V1: u32 = 0x4E30;
+/// `R_FC0_V1`: center frequency mask (`bits [12:0]`).
+pub const B_FC0_MSK_V1: u32 = 0x0000_1FFF;
+
+/// Path 0 TX power reset (`R_P0_TXPW_RSTB`, BB offset `0x58DC`).
+pub const R_P0_TXPW_RSTB: u32 = 0x58DC;
+/// Path 1 TX power reset (`R_P1_TXPW_RSTB`, BB offset `0x78DC`).
+pub const R_P1_TXPW_RSTB: u32 = 0x78DC;
+/// `R_P0/P1_TXPW_RSTB`: TSSI + MANON reset mask (`bits [31:30]`).
+pub const B_TXPW_RSTB_TSSI_MANON: u32 = (1 << 31) | (1 << 30);
+
+/// Path 0 sample delay & CFCH BW0 (`R_PATH0_SAMPL_DLY_T_V1`, BB offset `0xC0D4`).
+pub const R_PATH0_SAMPL_DLY_T_V1: u32 = 0xC0D4;
+/// Path 0 BW select & CFCH BW1 (`R_PATH0_BW_SEL_V1`, BB offset `0xC0D8`).
+pub const R_PATH0_BW_SEL_V1: u32 = 0xC0D8;
+/// Path 1 sample delay (`R_PATH1_SAMPL_DLY_T_V1`, BB offset `0xC1D4`).
+pub const R_PATH1_SAMPL_DLY_T_V1: u32 = 0xC1D4;
+/// Path 1 BW select (`R_PATH1_BW_SEL_V1`, BB offset `0xC1D8`).
+pub const R_PATH1_BW_SEL_V1: u32 = 0xC1D8;
+/// `R_PATH0/1_SAMPL_DLY_T_V1` mask (`bits [27:26]`).
+pub const B_PATH_SAMPL_DLY_T_MSK_V1: u32 = 0x0C00_0000;
+/// `R_PATH0/1_BW_SEL_V1` mask (`bits [8:5]`).
+pub const B_PATH_BW_SEL_MSK_V1: u32 = 0x0000_01E0;
+
+/// 20-bit RF register mask (`RFREG_MASK`).
+pub const RFREG_MASK: u32 = 0x000F_FFFF;
+/// RF register `RR_CFGCH` (`0x18`, DAV channel/band/BW).
+pub const RR_CFGCH: u32 = 0x18;
+/// RF register `RR_LUTWA` (`0x33`, RXBB LUT address).
+pub const RR_LUTWA: u32 = 0x33;
+/// RF register `RR_LUTWD0` (`0x3F`, RXBB LUT data 0).
+pub const RR_LUTWD0: u32 = 0x3F;
+/// RF register `RR_RXBB2` (`0x8F`, TIA bandwidth).
+pub const RR_RXBB2: u32 = 0x8F;
+/// RF register `RR_LUTWE2` (`0xEE`, LUT write enable 2).
+pub const RR_LUTWE2: u32 = 0xEE;
+/// `RR_CFGCH` channel mask (`bits [7:0]`).
+pub const RR_CFGCH_CH: u32 = 0x0000_00FF;
+/// `RR_CFGCH` band0 mask (`bits [9:8]`).
+pub const RR_CFGCH_BAND0: u32 = 0x0000_0300;
+/// `RR_CFGCH` BW mask (`bits [11:10]`, `3`=20M, `2`=40M, `1`=80M, `0`=160M).
+pub const RR_CFGCH_BW: u32 = 0x0000_0C00;
+/// `RR_CFGCH` band1 mask (`bits [17:16]`).
+pub const RR_CFGCH_BAND1: u32 = 0x0003_0000;
+
+/// 2.4 GHz Barker SCO thresholds (channels 1..=14) from `rtw8852c.c`.
+pub const SCO_BARKER_THRESHOLD_2G: [u32; 14] = [
+    0x1fe4f, 0x1ff5e, 0x2006c, 0x2017b, 0x2028a, 0x20399, 0x204a8, 0x205b6, 0x206c5, 0x207d4,
+    0x208e3, 0x209f2, 0x20b00, 0x20d8a,
+];
+
+/// 2.4 GHz CCK SCO thresholds (channels 1..=14) from `rtw8852c.c`.
+pub const SCO_CCK_THRESHOLD_2G: [u32; 14] = [
+    0x2bdac, 0x2bf21, 0x2c095, 0x2c209, 0x2c37e, 0x2c4f2, 0x2c666, 0x2c7db, 0x2c94f, 0x2cac3,
+    0x2cc38, 0x2cdac, 0x2cf21, 0x2d29e,
+];

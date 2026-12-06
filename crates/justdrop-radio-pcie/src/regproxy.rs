@@ -1,11 +1,14 @@
 //! Portable UMDF 2 `regproxy` transport trait and in-memory [`MockRegProxyTransport`] for CI.
 
 use crate::abi::{
-    REGPROXY_ABI_VERSION, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, REGPROXY_MAX_DMA_BUFFERS,
-    REGPROXY_MAX_DMA_SIZE, RegProxyDeviceInfo,
+    REGPROXY_ABI_VERSION, REGPROXY_FLAG_BAR_MAPPED, REGPROXY_FLAG_DMA_64BIT,
+    REGPROXY_FLAG_DMA_CAPABLE, REGPROXY_FLAG_DMA_KILLSWITCH, REGPROXY_FLAG_IRQ_SUPPORTED,
+    REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, REGPROXY_MAX_DMA_BUFFERS, REGPROXY_MAX_DMA_SIZE,
+    RegProxyDeviceInfo,
 };
 use crate::device::{PcieChipset, PcieDeviceInfo};
 use crate::error::{PcieRadioError, Result};
+use crate::rtw8852c_regs;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -274,6 +277,7 @@ struct MockState {
     pending_isr: u32,
     irq_timestamp_us: u64,
     disconnected: bool,
+    hw_powered_on: bool,
 }
 
 /// In-memory simulated UMDF `regproxy` transport for hardware-free unit/integration tests
@@ -293,8 +297,15 @@ pub struct MockRegProxyTransport {
 }
 
 impl MockRegProxyTransport {
-    /// Creates a new [`MockRegProxyTransport`] simulating the given [`PcieChipset`].
+    /// Creates a new [`MockRegProxyTransport`] simulating the given [`PcieChipset`] with
+    /// the default 64 KiB BAR length ([`DEFAULT_MOCK_BAR_LENGTH`]).
     pub fn new_for_chipset(chipset: PcieChipset) -> Self {
+        Self::new_for_chipset_with_bar_len(chipset, DEFAULT_MOCK_BAR_LENGTH)
+    }
+
+    /// Creates a new [`MockRegProxyTransport`] simulating `chipset` with an explicit BAR length
+    /// (e.g., `0x40000` = 256 KiB to exercise RTL8852CE BB/RF registers above `0x10000`).
+    pub fn new_for_chipset_with_bar_len(chipset: PcieChipset, bar_length: usize) -> Self {
         let (vendor_id, device_id) = chipset.default_pci_id();
         let info = RegProxyDeviceInfo {
             abi_version: REGPROXY_ABI_VERSION,
@@ -305,8 +316,12 @@ impl MockRegProxyTransport {
             revision_id: 0x01,
             bar_index: 2,
             reserved: 0,
-            bar_length: DEFAULT_MOCK_BAR_LENGTH as u64,
-            flags: 0x0000_0001,
+            bar_length: bar_length as u64,
+            flags: REGPROXY_FLAG_BAR_MAPPED
+                | REGPROXY_FLAG_DMA_CAPABLE
+                | REGPROXY_FLAG_IRQ_SUPPORTED
+                | REGPROXY_FLAG_DMA_KILLSWITCH
+                | REGPROXY_FLAG_DMA_64BIT,
             max_dma_buffers: REGPROXY_MAX_DMA_BUFFERS as u32,
         };
         let device_path = format!(
@@ -330,6 +345,7 @@ impl MockRegProxyTransport {
                 pending_isr: 0,
                 irq_timestamp_us: 1_000,
                 disconnected: false,
+                hw_powered_on: false,
             }),
             reset_dma_calls: AtomicU64::new(0),
         }
@@ -356,6 +372,23 @@ impl MockRegProxyTransport {
             .lock()
             .map(|s| s.write_log.clone())
             .unwrap_or_default()
+    }
+
+    /// Reads an 8-bit BAR register directly for test assertions.
+    pub fn peek_reg8(&self, offset: u32) -> u8 {
+        let guard = self.state.lock().expect("mock lock");
+        let off = offset as usize;
+        guard.bar.get(off).copied().unwrap_or(0)
+    }
+
+    /// Reads a 16-bit BAR register directly for test assertions.
+    pub fn peek_reg16(&self, offset: u32) -> u16 {
+        let guard = self.state.lock().expect("mock lock");
+        let off = offset as usize;
+        if off + 2 > guard.bar.len() {
+            return 0;
+        }
+        u16::from_le_bytes([guard.bar[off], guard.bar[off + 1]])
     }
 
     /// Reads a 32-bit BAR register directly for test assertions.
@@ -454,6 +487,84 @@ impl MockRegProxyTransport {
         }
         Ok(guard)
     }
+
+    /// Emulates real RTL8852CE hardware self-clearing / handshake status transitions
+    /// (power-on, XTAL-SI poll, BDRAM reset, WCPU FWDL path & init ready, CH12 hw_idx)
+    /// so `Rtw89PcieDriver` runs the exact same hardware polling loops in `--mock` and CI.
+    fn emulate_hw_write(guard: &mut MockState, offset: u32, width: u32, value: u32) {
+        let write_bar32 = |bar: &mut [u8], reg: u32, val: u32| {
+            let off = reg as usize;
+            if off + 4 <= bar.len() {
+                bar[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        };
+        let read_bar32 = |bar: &[u8], reg: u32| -> u32 {
+            let off = reg as usize;
+            if off + 4 <= bar.len() {
+                u32::from_le_bytes([bar[off], bar[off + 1], bar[off + 2], bar[off + 3]])
+            } else {
+                0
+            }
+        };
+
+        match offset {
+            rtw8852c_regs::R_AX_SYS_PW_CTRL if width == 4 => {
+                if (value & rtw8852c_regs::B_AX_EN_WLON) != 0 {
+                    guard.hw_powered_on = true;
+                }
+                let updated =
+                    (value | rtw8852c_regs::B_AX_RDY_SYSPWR) & !rtw8852c_regs::B_AX_APFN_ONMAC;
+                write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_SYS_PW_CTRL, updated);
+            }
+            rtw8852c_regs::R_AX_WLAN_XTAL_SI_CTRL if width == 4 => {
+                let cleared = value & !rtw8852c_regs::B_AX_WL_XTAL_SI_CMD_POLL;
+                write_bar32(
+                    &mut guard.bar,
+                    rtw8852c_regs::R_AX_WLAN_XTAL_SI_CTRL,
+                    cleared,
+                );
+            }
+            rtw8852c_regs::R_AX_HAXI_INIT_CFG1 if width == 4 && guard.hw_powered_on => {
+                if (value & rtw8852c_regs::B_AX_RST_BDRAM) != 0 {
+                    let cleared = value & !rtw8852c_regs::B_AX_RST_BDRAM;
+                    write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_HAXI_INIT_CFG1, cleared);
+                }
+            }
+            rtw8852c_regs::R_AX_WCPU_FW_CTRL if width == 4 => {
+                if (value & rtw8852c_regs::B_AX_WCPU_FWDL_EN) != 0
+                    && (value & rtw8852c_regs::B_AX_H2C_PATH_RDY) == 0
+                {
+                    write_bar32(
+                        &mut guard.bar,
+                        rtw8852c_regs::R_AX_WCPU_FW_CTRL,
+                        value | rtw8852c_regs::B_AX_H2C_PATH_RDY,
+                    );
+                }
+            }
+            rtw8852c_regs::R_AX_CH12_TXBD_IDX if width == 2 || width == 4 => {
+                let host_idx = value & 0x0FFF;
+                let synced = (host_idx << 16) | host_idx;
+                write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_CH12_TXBD_IDX, synced);
+
+                let fw_ctrl = read_bar32(&guard.bar, rtw8852c_regs::R_AX_WCPU_FW_CTRL);
+                if (fw_ctrl & rtw8852c_regs::B_AX_WCPU_FWDL_EN) != 0 {
+                    if (fw_ctrl & rtw8852c_regs::B_AX_FWDL_PATH_RDY) == 0 {
+                        write_bar32(
+                            &mut guard.bar,
+                            rtw8852c_regs::R_AX_WCPU_FW_CTRL,
+                            fw_ctrl | rtw8852c_regs::B_AX_FWDL_PATH_RDY,
+                        );
+                    } else if (fw_ctrl & rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK) == 0 {
+                        let ready = (fw_ctrl & !rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
+                            | ((rtw8852c_regs::RTW89_FWDL_WCPU_FW_INIT_RDY as u32)
+                                << rtw8852c_regs::B_AX_WCPU_FWDL_STS_SHIFT);
+                        write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_WCPU_FW_CTRL, ready);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl RegProxyTransport for MockRegProxyTransport {
@@ -509,6 +620,7 @@ impl RegProxyTransport for MockRegProxyTransport {
             width: 2,
             value: value as u32,
         });
+        Self::emulate_hw_write(&mut guard, offset, 2, value as u32);
         Ok(())
     }
 
@@ -522,6 +634,7 @@ impl RegProxyTransport for MockRegProxyTransport {
             width: 4,
             value,
         });
+        Self::emulate_hw_write(&mut guard, offset, 4, value);
         Ok(())
     }
 

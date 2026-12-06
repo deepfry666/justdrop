@@ -14,6 +14,42 @@ pub const REGPROXY_MAX_DMA_BUFFERS: usize = 64;
 /// Maximum size in bytes of a single DMA common buffer allocation (4 MiB).
 pub const REGPROXY_MAX_DMA_SIZE: usize = 4 * 1024 * 1024;
 
+/// Default physical alignment (in bytes) used when `RegProxyDmaAllocReq::alignment == 0`.
+pub const REGPROXY_DEFAULT_DMA_ALIGNMENT: u32 = 4096;
+
+/// Maximum permitted physical alignment (in bytes) for `IOCTL_REGPROXY_ALLOC_DMA`.
+pub const REGPROXY_MAX_DMA_ALIGNMENT: u32 = 65536;
+
+/// Maximum PCIe BAR count tracked by `driver/regproxy`.
+pub const REGPROXY_MAX_BAR_COUNT: u32 = 6;
+
+/// Maximum `IOCTL_REGPROXY_WAIT_IRQ` timeout in milliseconds (clamped by `driver/regproxy`).
+pub const REGPROXY_MAX_WAIT_IRQ_MS: u32 = 60_000;
+
+/// `RegProxyDeviceInfo::flags`: primary MMIO BAR is mapped.
+pub const REGPROXY_FLAG_BAR_MAPPED: u32 = 1 << 0;
+
+/// `RegProxyDeviceInfo::flags`: DMA common-buffer pool is available.
+pub const REGPROXY_FLAG_DMA_CAPABLE: u32 = 1 << 1;
+
+/// `RegProxyDeviceInfo::flags`: hardware PCIe interrupt wait is supported.
+pub const REGPROXY_FLAG_IRQ_SUPPORTED: u32 = 1 << 2;
+
+/// `RegProxyDeviceInfo::flags`: driver enforces hardware DMA kill-switch on close/reset.
+pub const REGPROXY_FLAG_DMA_KILLSWITCH: u32 = 1 << 3;
+
+/// `RegProxyDeviceInfo::flags`: 64-bit DMA addressing is enabled.
+pub const REGPROXY_FLAG_DMA_64BIT: u32 = 1 << 4;
+
+/// `RegProxyDmaAllocReq::flags`: default allocation flags.
+pub const REGPROXY_DMA_FLAG_NONE: u32 = 0;
+
+/// `RegProxyDmaAllocReq::flags`: request coherent DMA common buffer.
+pub const REGPROXY_DMA_FLAG_COHERENT: u32 = 1 << 0;
+
+/// `RegProxyDmaAllocReq::flags`: request zero-initialized DMA buffer.
+pub const REGPROXY_DMA_FLAG_ZERO_INIT: u32 = 1 << 1;
+
 /// Canonical Windows device interface GUID string for `driver/regproxy`.
 pub const GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR: &str = "{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}";
 
@@ -270,6 +306,12 @@ pub const REGPROXY_IRQ_SIGNALED: u32 = 0;
 
 /// IRQ wait status code indicating the wait timed out without a matching interrupt.
 pub const REGPROXY_IRQ_TIMEOUT: u32 = 1;
+
+/// IRQ wait status code indicating a parked wait was cancelled (e.g. by `RESET_DMA` or close).
+pub const REGPROXY_IRQ_CANCELLED: u32 = 2;
+
+/// IRQ wait status code indicating hardware interrupts are unsupported on this binding.
+pub const REGPROXY_IRQ_UNSUPPORTED: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Compile-time ABI contract assertions (byte-for-byte parity with driver/regproxy)

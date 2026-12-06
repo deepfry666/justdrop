@@ -7,11 +7,12 @@ This crate (`justdrop-radio-pcie`) is dual-licensed under `MIT OR BSD-3-Clause` 
 
 ## 1. Realtek `rtw89` PCIe Register & Descriptor Conventions (BSD-3-Clause Lineage)
 
-The PCIe BAR register offsets, TXBD/RXBD DMA ring conventions, MAC/BB/RF initialization steps,
-and 48-byte TXWD / 32-byte long RXD descriptor layouts implemented in `src/rtw89_pci.rs` for
-**RTL8852CE (`10EC:C852`)** and **RTL8922AE (`10EC:8922`)** follow the conventions of the
-Realtek `rtw89` wireless driver in the Linux kernel, which is dual-licensed under
-`GPL-2.0 OR BSD-3-Clause`.
+The PCIe BAR register offsets, V1 HAXI TXBD/RXBD DMA ring conventions, MAC/BB/RF initialization
+steps, MFW/V0/V1 firmware container layout, H2C command framing, and 48-byte TXWD / 32-byte long
+RXD descriptor layouts implemented in `src/rtw8852c_regs.rs`, `src/rtw89_fw.rs`, `src/rtw89_h2c.rs`,
+and `src/rtw89_pci.rs` for **RTL8852CE (`10EC:C852`)** and **RTL8922AE (`10EC:8922`)** follow the
+conventions of the Realtek `rtw89` wireless driver in the Linux kernel, which is dual-licensed
+under `GPL-2.0 OR BSD-3-Clause`.
 
 JustDrop strictly elects the **BSD-3-Clause** license option for all Realtek `rtw89` register,
 DMA ring, and descriptor definitions referenced by this crate.
@@ -74,8 +75,9 @@ firmware to the PCIe adapter:
 
 Any installer, release package, or distribution that bundles or fetches Realtek binary firmware
 files MUST accompany them with the verbatim **`LICENCE.rtlwifi_firmware.txt`** license file from
-the upstream `linux-firmware` repository, preserving Realtek's binary firmware redistribution
-copyright notice, disclaimer, and prohibition on reverse-engineering or unauthorized modification.
+the upstream `linux-firmware` repository (`LICENSES/LICENCE.rtlwifi_firmware.txt`), preserving
+Realtek's binary firmware redistribution copyright notice, disclaimer, and prohibition on
+reverse-engineering or unauthorized modification.
 
 ---
 

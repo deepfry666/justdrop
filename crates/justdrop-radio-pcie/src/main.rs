@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 use justdrop_radio_pcie::{
     FirmwareManifest, FirmwareProbeStatus, MockRegProxyTransport, PcieChipset, PcieDeviceInfo,
     PcieFirmwareStore, PcieRadioDaemon, PcieRadioDriver, RegProxyEnumerator, Rtw89PcieDriver,
-    VerifiedPcieFirmware, WinRegProxyEnumerator,
+    VerifiedPcieFirmware, WinRegProxyEnumerator, build_synthetic_mfw_image,
 };
 use justdrop_radio_proto::{
     InMemoryControlChannel, IpcRadioClient, RadioBackend, control_pipe_path,
@@ -237,7 +237,14 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
 fn run_mock_daemon(cli: &Cli) -> ExitCode {
     let chipset: PcieChipset = cli.mock_chipset.into();
     let transport = MockRegProxyTransport::new_for_chipset(chipset);
-    let synthetic_fw = match VerifiedPcieFirmware::synthetic_for_mock(chipset, vec![0x5A; 4096]) {
+    let synthetic_mfw = build_synthetic_mfw_image(
+        (0, 27, 122, 0),
+        &[
+            (0x0010_0000, 2, &[0x5Au8; 2048]),
+            (0x0021_B000, 1, &[0xA5u8; 1024]),
+        ],
+    );
+    let synthetic_fw = match VerifiedPcieFirmware::synthetic_for_mock(chipset, synthetic_mfw) {
         Ok(fw) => fw,
         Err(err) => {
             tracing::error!("failed to build synthetic mock firmware: {err}");

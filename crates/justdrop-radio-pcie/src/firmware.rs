@@ -24,8 +24,27 @@ pub const RTW89_8852C_FW_PATH: &str = "rtw89/rtw8852c_fw-1.bin";
 /// Relative firmware path for Realtek RTL8922AE (`rtw89`, Wi-Fi 7).
 pub const RTW89_8922A_FW_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 
+/// Verified upstream `linux-firmware` SHA-256 digest for `rtw89/rtw8852c_fw-1.bin`
+/// (v0.27.122.0, 2,375,560 bytes).
+pub const RTW89_8852C_FW_SHA256: &str =
+    "95e4226f7a4c2a506a5ea2bb8b6247842dd12fc312639750881c5bfdec7bbec5";
+
+/// Verified upstream `linux-firmware` SHA-256 digest for `rtw89/rtw8922a_fw-4.bin`
+/// (v0.35.80.3, 1,849,226 bytes).
+pub const RTW89_8922A_FW_SHA256: &str =
+    "d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea";
+
+/// Official upstream `linux-firmware` URL for `rtw89/rtw8852c_fw-1.bin`.
+pub const RTW89_8852C_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852c_fw-1.bin";
+
+/// Official upstream `linux-firmware` URL for `rtw89/rtw8922a_fw-4.bin`.
+pub const RTW89_8922A_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8922a_fw-4.bin";
+
 /// Expected Realtek redistributable firmware license filename from `linux-firmware`.
 pub const REALTEK_FIRMWARE_LICENSE_FILE: &str = "LICENCE.rtlwifi_firmware.txt";
+
+/// Official upstream `linux-firmware` URL for `LICENCE.rtlwifi_firmware.txt`.
+pub const REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.rtlwifi_firmware.txt";
 
 /// Minimum accepted firmware image size (1 KiB).
 pub const MIN_FIRMWARE_BYTES: usize = 1024;
@@ -59,8 +78,8 @@ impl FirmwareSpec {
                 max_bytes: MAX_FIRMWARE_BYTES,
                 exact_bytes: None,
                 allowed_sha256: vec![
-                    // Upstream linux-firmware rtw89/rtw8852c_fw-1.bin releases
-                    "5d7e8d958c3b8e4f9b2c1a0d6e7f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f".to_string(),
+                    // Official upstream linux-firmware rtw89/rtw8852c_fw-1.bin (v0.27.122.0, 2,375,560 B)
+                    RTW89_8852C_FW_SHA256.to_string(),
                 ],
             },
             PcieChipset::Rtl8922ae => Self {
@@ -69,8 +88,8 @@ impl FirmwareSpec {
                 max_bytes: MAX_FIRMWARE_BYTES,
                 exact_bytes: None,
                 allowed_sha256: vec![
-                    // Upstream linux-firmware rtw89/rtw8922a_fw-4.bin releases
-                    "9e26e48d2b4e1192d0d4732946898974f419e9cc082b47c64d8974446251f9c5".to_string(),
+                    // Official upstream linux-firmware rtw89/rtw8922a_fw-4.bin (v0.35.80.3, 1,849,226 B)
+                    RTW89_8922A_FW_SHA256.to_string(),
                 ],
             },
         }
@@ -361,9 +380,18 @@ impl PcieFirmwareStore {
             }
 
             let license_file_present = root.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
+                || root
+                    .join("LICENSES")
+                    .join(REALTEK_FIRMWARE_LICENSE_FILE)
+                    .is_file()
                 || candidate
                     .parent()
-                    .map(|p| p.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file())
+                    .map(|p| {
+                        p.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
+                            || p.join("LICENSES")
+                                .join(REALTEK_FIRMWARE_LICENSE_FILE)
+                                .is_file()
+                    })
                     .unwrap_or(false);
 
             return Ok(VerifiedPcieFirmware {
