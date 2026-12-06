@@ -37,6 +37,9 @@ jobs:
   build-windows-release:
     name: Build Windows x64 Release, Installer & Update Manifest
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -377,3 +380,108 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "gh release command failed with exit code $LASTEXITCODE"
           }
+
+  sync-mirror:
+    name: Sync Release to China Mirror (download.imfourj.cn)
+    needs: [build-windows-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Push verified release archive to download.imfourj.cn/justdrop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JD_VERSION: ${{ needs.build-windows-release.outputs.version }}
+          JD_TAG: ${{ needs.build-windows-release.outputs.tag }}
+          MIRROR_HOST: ${{ secrets.JUSTDROP_MIRROR_HOST }}
+          MIRROR_SSH_KEY: ${{ secrets.JUSTDROP_MIRROR_SSH_KEY }}
+          MIRROR_KNOWN_HOSTS: ${{ secrets.JUSTDROP_MIRROR_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_HOST}" ] || [ -z "${MIRROR_SSH_KEY}" ] || [ -z "${MIRROR_KNOWN_HOSTS}" ]; then
+            if [ "${GITHUB_REPOSITORY}" = "deepfry666/justdrop" ]; then
+              echo "::error::Missing JUSTDROP_MIRROR_* secrets on primary repo; refusing silent skip."
+              exit 1
+            fi
+            echo "::notice::Fork repo without mirror secrets configured; skipping China mirror sync."
+            exit 0
+          fi
+
+          workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
+
+          exe="JustDrop-Setup-${JD_VERSION}-x64.exe"
+          zip="JustDrop-${JD_VERSION}-win-x64-portable.zip"
+          mkdir -p "$workdir/pkg"
+
+          for attempt in 1 2 3; do
+            if gh release download "$JD_TAG" --repo "$GITHUB_REPOSITORY" --dir "$workdir/pkg" --clobber \
+              --pattern "$exe" \
+              --pattern "$zip" \
+              --pattern "SHA256SUMS.txt" \
+              --pattern "update-manifest.json"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to download release assets after 3 attempts."
+              exit 1
+            fi
+            sleep 5
+          done
+
+          exe_sha=$(sha256sum "$workdir/pkg/$exe" | awk '{print $1}')
+          exe_size=$(stat -c %s "$workdir/pkg/$exe")
+          zip_sha=$(sha256sum "$workdir/pkg/$zip" | awk '{print $1}')
+          grep -Fq "${exe_sha}  ${exe}" "$workdir/pkg/SHA256SUMS.txt"
+          grep -Fq "${zip_sha}  ${zip}" "$workdir/pkg/SHA256SUMS.txt"
+
+          jq \
+            --arg url "https://download.imfourj.cn/justdrop/releases/${JD_TAG}/${exe}" \
+            '.download_url = $url' \
+            "$workdir/pkg/update-manifest.json" > "$workdir/pkg/latest.json"
+
+          tar -czf "$workdir/payload.tar.gz" -C "$workdir/pkg" \
+            latest.json "$exe" "$zip" SHA256SUMS.txt
+          tar_sha=$(sha256sum "$workdir/payload.tar.gz" | awk '{print $1}')
+
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$workdir/id_ed25519"
+          chmod 600 "$workdir/id_ed25519"
+          printf '%s\n' "$MIRROR_KNOWN_HOSTS" > "$workdir/known_hosts"
+          chmod 644 "$workdir/known_hosts"
+
+          for attempt in 1 2 3; do
+            if ssh -i "$workdir/id_ed25519" \
+              -o BatchMode=yes \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$workdir/known_hosts" \
+              -o Compression=no \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=6 \
+              -o ConnectTimeout=15 \
+              "root@${MIRROR_HOST}" "publish-release ${JD_VERSION} ${tar_sha}" < "$workdir/payload.tar.gz"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::China mirror sync failed after 3 attempts."
+              exit 1
+            fi
+            sleep 5
+          done
+
+          curl -fsSL --retry 3 --retry-delay 3 --max-time 20 "https://download.imfourj.cn/justdrop/latest.json" \
+            | jq -e \
+              --arg ver "$JD_VERSION" \
+              --arg url "https://download.imfourj.cn/justdrop/releases/${JD_TAG}/${exe}" \
+              --arg sha "$exe_sha" \
+              --argjson size "$exe_size" '
+              .schema_version == 1 and
+              .version == $ver and
+              .download_url == $url and
+              .sha256 == $sha and
+              .size_bytes == $size
+            ' >/dev/null
+          echo "Verified live China mirror at https://download.imfourj.cn/justdrop/latest.json"

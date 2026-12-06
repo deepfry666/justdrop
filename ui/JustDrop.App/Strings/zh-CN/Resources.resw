@@ -227,6 +227,7 @@
   <data name="AboutUpdateUpToDateFmt" xml:space="preserve"><value>当前已是最新版本（v{0}）。</value></data>
   <data name="AboutUpdateAvailableTitleFmt" xml:space="preserve"><value>发现新版本：v{0}</value></data>
   <data name="AboutUpdatePackageMetaFmt" xml:space="preserve"><value>{0} · SHA-256 完整性校验</value></data>
+  <data name="AboutUpdatePackageMetaMirrorFmt" xml:space="preserve"><value>国内高速镜像 · {0} · SHA-256 校验</value></data>
   <data name="AboutUpdateInstallBtn" xml:space="preserve"><value>下载并安装更新</value></data>
   <data name="AboutUpdateDownloadingBtn" xml:space="preserve"><value>正在下载更新…</value></data>
   <data name="AboutUpdateViewReleaseBtn" xml:space="preserve"><value>查看更新日志</value></data>

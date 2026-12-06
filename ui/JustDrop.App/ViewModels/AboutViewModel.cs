@@ -24,6 +24,7 @@ public sealed partial class AboutViewModel : ObservableObject
     private readonly UpdateService _updater = new();
     private UpdateManifestDto? _availableManifest;
     private string? _availableReleaseUrl;
+    private bool _availableFromMirror;
 
     [ObservableProperty]
     private bool _isRestoringWifi;
@@ -106,6 +107,7 @@ public sealed partial class AboutViewModel : ObservableObject
             {
                 _availableManifest = outcome.Manifest;
                 _availableReleaseUrl = outcome.ReleasePageUrl;
+                _availableFromMirror = outcome.IsDomesticMirror;
                 HasAvailableUpdate = true;
                 RefreshAvailableUpdateStrings();
             }
@@ -249,8 +251,11 @@ public sealed partial class AboutViewModel : ObservableObject
         AvailableVersionTitle = Loc.Format("AboutUpdateAvailableTitleFmt", _availableManifest.Version);
         var notes = Loc.IsChinese ? _availableManifest.ReleaseNotesZh : _availableManifest.ReleaseNotesEn;
         var size = LocalizationService.FormatBytes((ulong)Math.Max(0, _availableManifest.SizeBytes));
+        var meta = _availableFromMirror
+            ? Loc.Format("AboutUpdatePackageMetaMirrorFmt", size)
+            : Loc.Format("AboutUpdatePackageMetaFmt", size);
         AvailableUpdateDetail = string.IsNullOrWhiteSpace(notes)
-            ? Loc.Format("AboutUpdatePackageMetaFmt", size)
-            : $"{notes} ({Loc.Format("AboutUpdatePackageMetaFmt", size)})";
+            ? meta
+            : $"{notes} ({meta})";
     }
 }

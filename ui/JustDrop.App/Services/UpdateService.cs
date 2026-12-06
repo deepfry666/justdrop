@@ -64,6 +64,7 @@ public sealed class UpdateCheckOutcome
     public string LatestVersion { get; init; } = string.Empty;
     public UpdateManifestDto? Manifest { get; init; }
     public string? ReleasePageUrl { get; init; }
+    public bool IsDomesticMirror { get; init; }
 }
 
 public readonly record struct UpdateDownloadProgress(long BytesReceived, long TotalBytes)
@@ -215,8 +216,10 @@ public sealed class UpdateService
 {
     private const string RepoOwner = "deepfry666";
     private const string RepoName = "justdrop";
+    private const string MirrorManifestUrl = "https://download.imfourj.cn/justdrop/latest.json";
+    private const string AllowedMirrorDownloadPrefix = "https://download.imfourj.cn/justdrop/releases/";
     private const string ReleasesApiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases?per_page=15";
-    private const string AllowedReleasePrefix = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/";
+    private const string AllowedGitHubDownloadPrefix = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/";
     private const int ErrorCancelledWin32 = 1223;
 
     private static readonly HttpClient SharedHttp = CreateHttpClient();
@@ -268,6 +271,73 @@ public sealed class UpdateService
             SemVerVersion.TryParse("0.1.0-alpha.1", out currentVer);
         }
 
+        // 1. Prefer domestic accelerator mirror (download.imfourj.cn) for fast, reliable access in China.
+        try
+        {
+            var mirrorOutcome = await TryCheckMirrorAsync(currentVer, allowPre, ct).ConfigureAwait(false);
+            if (mirrorOutcome is not null)
+                return mirrorOutcome;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Mirror unreachable or temporarily unavailable; seamlessly fall back to GitHub Releases API.
+        }
+
+        // 2. Fallback to public GitHub Releases API.
+        return await CheckGitHubReleasesAsync(currentVer, allowPre, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<UpdateCheckOutcome?> TryCheckMirrorAsync(
+        SemVerVersion? currentVer,
+        bool allowPre,
+        CancellationToken ct)
+    {
+        using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        reqCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+        using var resp = await SharedHttp.GetAsync(MirrorManifestUrl, reqCts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            return null;
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(reqCts.Token).ConfigureAwait(false);
+        var manifest = await JsonSerializer.DeserializeAsync<UpdateManifestDto>(stream, cancellationToken: reqCts.Token)
+            .ConfigureAwait(false);
+        if (manifest is null)
+            return null;
+
+        var manifestVer = ValidateManifest(manifest);
+        if (!allowPre && (manifestVer.IsPrerelease || !string.Equals(manifest.Channel, "stable", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new UpdateCheckOutcome
+            {
+                IsUpdateAvailable = false,
+                CurrentVersion = CurrentAppVersion,
+                LatestVersion = CurrentAppVersion,
+                IsDomesticMirror = true,
+            };
+        }
+
+        var isNewer = currentVer is not null && manifestVer.CompareTo(currentVer) > 0;
+        return new UpdateCheckOutcome
+        {
+            IsUpdateAvailable = isNewer,
+            CurrentVersion = CurrentAppVersion,
+            LatestVersion = manifestVer.ToString(),
+            Manifest = isNewer ? manifest : null,
+            ReleasePageUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/tag/v{manifestVer}",
+            IsDomesticMirror = IsMirrorUrl(manifest.DownloadUrl),
+        };
+    }
+
+    private static async Task<UpdateCheckOutcome> CheckGitHubReleasesAsync(
+        SemVerVersion? currentVer,
+        bool allowPre,
+        CancellationToken ct)
+    {
         using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         reqCts.CancelAfter(TimeSpan.FromSeconds(20));
 
@@ -340,6 +410,7 @@ public sealed class UpdateService
             LatestVersion = manifestVer.ToString(),
             Manifest = isNewer ? manifest : null,
             ReleasePageUrl = bestRelease.HtmlUrl,
+            IsDomesticMirror = false,
         };
     }
 
@@ -357,60 +428,88 @@ public sealed class UpdateService
             "updates");
         Directory.CreateDirectory(updatesDir);
 
-        var finalPath = Path.Combine(updatesDir, $"JustDrop-Setup-{parsedVer}-x64.exe");
+        var fileName = $"JustDrop-Setup-{parsedVer}-x64.exe";
+        var finalPath = Path.Combine(updatesDir, fileName);
         if (File.Exists(finalPath) && await VerifyExistingFileAsync(finalPath, manifest.SizeBytes, expectedHashBytes, ct).ConfigureAwait(false))
         {
             progress?.Report(new UpdateDownloadProgress(manifest.SizeBytes, manifest.SizeBytes));
             return finalPath;
         }
 
-        var partPath = $"{finalPath}.part";
-        TryDeleteFile(partPath);
-
-        try
+        var candidates = new List<string> { manifest.DownloadUrl };
+        if (IsMirrorUrl(manifest.DownloadUrl))
         {
-            using var resp = await SharedHttp.GetAsync(manifest.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-
-            var totalBytes = resp.Content.Headers.ContentLength ?? manifest.SizeBytes;
-            long received = 0;
-
-            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using (var remote = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-            await using (var local = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-            {
-                var buffer = new byte[81920];
-                int read;
-                while ((read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
-                {
-                    await local.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                    hasher.AppendData(buffer, 0, read);
-                    received += read;
-                    progress?.Report(new UpdateDownloadProgress(received, totalBytes));
-                }
-                await local.FlushAsync(ct).ConfigureAwait(false);
-            }
-
-            if (manifest.SizeBytes > 0 && received != manifest.SizeBytes)
-            {
-                throw new InvalidDataException(
-                    $"Downloaded installer size mismatch: expected {manifest.SizeBytes} bytes, got {received} bytes.");
-            }
-
-            var actualHash = hasher.GetHashAndReset();
-            if (!CryptographicOperations.FixedTimeEquals(actualHash, expectedHashBytes))
-            {
-                throw new InvalidDataException("Downloaded installer SHA-256 verification failed.");
-            }
-
-            File.Move(partPath, finalPath, overwrite: true);
-            return finalPath;
+            candidates.Add($"{AllowedGitHubDownloadPrefix}v{parsedVer}/{fileName}");
         }
-        catch
+
+        Exception? lastException = null;
+        foreach (var downloadUrl in candidates)
         {
+            var partPath = $"{finalPath}.part";
             TryDeleteFile(partPath);
-            throw;
+            try
+            {
+                await DownloadAndVerifyToPathAsync(downloadUrl, partPath, manifest.SizeBytes, expectedHashBytes, progress, ct)
+                    .ConfigureAwait(false);
+                File.Move(partPath, finalPath, overwrite: true);
+                return finalPath;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                TryDeleteFile(partPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                TryDeleteFile(partPath);
+                lastException = ex;
+            }
+        }
+
+        throw lastException ?? new IOException("Failed to download update installer.");
+    }
+
+    private static async Task DownloadAndVerifyToPathAsync(
+        string downloadUrl,
+        string partPath,
+        long expectedSize,
+        byte[] expectedHashBytes,
+        IProgress<UpdateDownloadProgress>? progress,
+        CancellationToken ct)
+    {
+        using var resp = await SharedHttp.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        var totalBytes = resp.Content.Headers.ContentLength ?? expectedSize;
+        long received = 0;
+
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using (var remote = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+        await using (var local = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+        {
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+            {
+                await local.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                hasher.AppendData(buffer, 0, read);
+                received += read;
+                progress?.Report(new UpdateDownloadProgress(received, totalBytes));
+            }
+            await local.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        if (expectedSize > 0 && received != expectedSize)
+        {
+            throw new InvalidDataException(
+                $"Downloaded installer size mismatch: expected {expectedSize} bytes, got {received} bytes.");
+        }
+
+        var actualHash = hasher.GetHashAndReset();
+        if (!CryptographicOperations.FixedTimeEquals(actualHash, expectedHashBytes))
+        {
+            throw new InvalidDataException("Downloaded installer SHA-256 verification failed.");
         }
     }
 
@@ -456,11 +555,18 @@ public sealed class UpdateService
         return ver;
     }
 
+    public static bool IsMirrorUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url)
+        && url.StartsWith(AllowedMirrorDownloadPrefix, StringComparison.OrdinalIgnoreCase);
+
     private static bool IsAllowedReleaseDownloadUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url))
             return false;
-        if (!url.StartsWith(AllowedReleasePrefix, StringComparison.OrdinalIgnoreCase))
+        var matchesAllowed =
+            url.StartsWith(AllowedMirrorDownloadPrefix, StringComparison.OrdinalIgnoreCase)
+            || url.StartsWith(AllowedGitHubDownloadPrefix, StringComparison.OrdinalIgnoreCase);
+        if (!matchesAllowed)
             return false;
         return Uri.TryCreate(url, UriKind.Absolute, out var uri)
             && uri.Scheme == Uri.UriSchemeHttps;

@@ -227,6 +227,7 @@
   <data name="AboutUpdateUpToDateFmt" xml:space="preserve"><value>You are up to date (v{0}).</value></data>
   <data name="AboutUpdateAvailableTitleFmt" xml:space="preserve"><value>Update Available: v{0}</value></data>
   <data name="AboutUpdatePackageMetaFmt" xml:space="preserve"><value>{0} · SHA-256 verified</value></data>
+  <data name="AboutUpdatePackageMetaMirrorFmt" xml:space="preserve"><value>CN Mirror · {0} · SHA-256 verified</value></data>
   <data name="AboutUpdateInstallBtn" xml:space="preserve"><value>Download &amp; Install Update</value></data>
   <data name="AboutUpdateDownloadingBtn" xml:space="preserve"><value>Downloading Update…</value></data>
   <data name="AboutUpdateViewReleaseBtn" xml:space="preserve"><value>View Release Notes</value></data>
