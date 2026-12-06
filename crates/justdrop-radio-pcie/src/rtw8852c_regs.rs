@@ -165,6 +165,14 @@ pub const B_AX_FWDL_PATH_RDY: u32 = 1 << 2;
 pub const B_AX_H2C_PATH_RDY: u32 = 1 << 1;
 /// `R_AX_WCPU_FW_CTRL`: enable WCPU firmware download (`BIT(0)`).
 pub const B_AX_WCPU_FWDL_EN: u32 = 1 << 0;
+/// `R_AX_WCPU_FW_CTRL`: `B_AX_WCPU_FWDL_STS_MASK` value indicating firmware checksum failure (`2`).
+pub const RTW89_FWDL_CHECKSUM_FAIL: u8 = 2;
+/// `R_AX_WCPU_FW_CTRL`: `B_AX_WCPU_FWDL_STS_MASK` value indicating security signature failure (`3`).
+pub const RTW89_FWDL_SECURITY_FAIL: u8 = 3;
+/// `R_AX_WCPU_FW_CTRL`: `B_AX_WCPU_FWDL_STS_MASK` value indicating chip version mismatch (`4`).
+pub const RTW89_FWDL_CV_NOT_MATCH: u8 = 4;
+/// `R_AX_WCPU_FW_CTRL`: `B_AX_WCPU_FWDL_STS_MASK` value indicating FWDL verified, FreeRTOS booting (`6`).
+pub const RTW89_FWDL_WCPU_FWDL_RDY: u8 = 6;
 /// `R_AX_WCPU_FW_CTRL`: `B_AX_WCPU_FWDL_STS_MASK` value indicating WCPU firmware init ready (`7`).
 pub const RTW89_FWDL_WCPU_FW_INIT_RDY: u8 = 7;
 /// `R_AX_WCPU_FW_CTRL`: combined expected ready value (`FWDL_EN | H2C_RDY | FWDL_RDY | INIT_RDY`).
