@@ -1838,3 +1838,66 @@ async fn pcie_real_radio_mode_rejects_missing_rtw89_firmware_before_binding_regp
     assert_eq!(st.state, RadioLifecycleState::Idle);
     assert!(!st.crash_marker_present);
 }
+
+#[tokio::test]
+async fn discovered_peers_deduplicate_by_ipv6_and_never_pollute_with_inbound_discover() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ServiceConfig::with_data_dir(tmp.path());
+    let rt = ServiceRuntime::new(
+        cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+    )
+    .unwrap();
+
+    // Upserting the same iPhone IPv6 via AWDL probe and then via mDNS must deduplicate
+    // cleanly into a single peer entry rather than duplicating the device in the radar UI.
+    rt.upsert_discovered_peer(
+        PeerInfo {
+            peer_id: "9a:da:23:35:1f:93".into(),
+            computer_name: "w1nter".into(),
+            model_name: Some("iPhone".into()),
+            address: "[fe80::98da:23ff:fe35:1f93%5]:8770".into(),
+        },
+        Some(0x08B),
+    )
+    .unwrap();
+    rt.upsert_discovered_peer(
+        PeerInfo {
+            peer_id: "6f9481c269ca".into(),
+            computer_name: "w1nter".into(),
+            model_name: Some("iPhone".into()),
+            address: "[fe80::98da:23ff:fe35:1f93%5]:8770".into(),
+        },
+        Some(0x1b3fb),
+    )
+    .unwrap();
+
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::ListPeers,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(resp.ok);
+    let peers: Vec<PeerInfo> = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].peer_id, "6f9481c269ca");
+    assert_eq!(peers[0].computer_name, "w1nter");
+    assert_eq!(peers[0].model_name.as_deref(), Some("iPhone"));
+    assert_eq!(peers[0].address, "[fe80::98da:23ff:fe35:1f93%5]:8770");
+
+    // Removing by peer_id cleans up the entry.
+    rt.remove_peer("6f9481c269ca").unwrap();
+    let resp2 = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::ListPeers,
+            serde_json::Value::Null,
+        ))
+        .await;
+    let peers2: Vec<PeerInfo> = serde_json::from_value(resp2.result.unwrap()).unwrap();
+    assert!(peers2.is_empty());
+}

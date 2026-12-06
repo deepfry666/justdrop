@@ -3369,6 +3369,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         } else {
             0
         };
+        let no_ack = meta.flags.contains(FrameFlags::INJECT_NO_ACK);
         let txwd_v1 = Rtw89TxWdV1 {
             pkt_size: payload.len() as u16,
             wp_offset: 0,
@@ -3398,11 +3399,15 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             stbc: false,
             data_retry_lowest_rate: 0x004, // OFDM 6 Mbps on 5 GHz
             ampdu_num: 0,
-            tx_cnt_lmt_en: false,
-            tx_cnt_lmt: 0,
+            // Respect `owly-awdl`'s `no_ack` policy on fixed-channel AWDL so frames to a peer
+            // that has hopped off-channel do not stall the TX queue with 15+ hardware retries.
+            tx_cnt_lmt_en: no_ack && !is_bmc,
+            tx_cnt_lmt: u8::from(no_ack && !is_bmc),
             ampdu_density: 0,
-            rts_en: !is_bmc && !is_mgmt && payload.len() >= 512,
-            hw_rts_en: true,
+            // Never enable RTS/CTS on unassociated AWDL peer-to-peer frames: without a peer
+            // CCTL/BSS entry, hardware RTS drops every >= 512-byte outbound segment!
+            rts_en: false,
+            hw_rts_en: false,
             sw_define: (wp_seq & 0x0F) as u8,
         };
         let wp_info = Rtw89PciTxWpInfo::single_valid(wp_seq);

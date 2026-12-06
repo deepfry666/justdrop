@@ -314,6 +314,7 @@ struct RuntimeInner {
     airdrop_engine: Option<AirDropEngine>,
     airdrop_event_task: Option<JoinHandle<()>>,
     mdns_browse_task: Option<JoinHandle<()>>,
+    awdl_peer_probe_task: Option<JoinHandle<()>>,
     mdns_registration: Option<justdrop_core::upstream::owly_airdrop::driver::mdns::Registration>,
     awdl_node: Option<justdrop_core::AwdlNodeHandle>,
     #[cfg(windows)]
@@ -323,6 +324,7 @@ struct RuntimeInner {
     pending_offers: HashMap<u64, IncomingOffer>,
     active_outbound_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     peers: Vec<PeerInfo>,
+    peer_flags: HashMap<String, u32>,
     last_diagnostic_report: Option<DiagnosticReport>,
     startup_recovery: Option<RestoreReport>,
     shutdown_requested: bool,
@@ -343,6 +345,9 @@ impl RuntimeInner {
         if let Some(task) = self.mdns_browse_task.take() {
             task.abort();
         }
+        if let Some(task) = self.awdl_peer_probe_task.take() {
+            task.abort();
+        }
         self.mdns_registration = None;
         if let Some(node) = self.awdl_node.take() {
             node.stop();
@@ -356,6 +361,8 @@ impl RuntimeInner {
             self.high_res_timer = None;
         }
         self.pending_offers.clear();
+        self.peers.clear();
+        self.peer_flags.clear();
     }
 }
 
@@ -587,6 +594,7 @@ impl ServiceRuntime {
                 airdrop_engine: None,
                 airdrop_event_task: None,
                 mdns_browse_task: None,
+                awdl_peer_probe_task: None,
                 mdns_registration: None,
                 awdl_node: None,
                 #[cfg(windows)]
@@ -596,6 +604,7 @@ impl ServiceRuntime {
                 pending_offers: HashMap::new(),
                 active_outbound_cancels: HashMap::new(),
                 peers: Vec::new(),
+                peer_flags: HashMap::new(),
                 last_diagnostic_report: None,
                 startup_recovery,
                 shutdown_requested: false,
@@ -733,29 +742,107 @@ impl ServiceRuntime {
         })
     }
 
-    /// Registers or updates a discovered peer (used by mDNS browser integration and tests).
+    /// Registers or updates a discovered peer (used by mDNS/AWDL discovery and tests).
     pub fn upsert_peer(&self, peer: PeerInfo) -> Result<()> {
+        self.upsert_discovered_peer(peer, None)
+    }
+
+    /// Registers or updates a discovered AirDrop peer together with its optional TXT `flags`,
+    /// deduplicating by `peer_id` or IPv6 host address so the same device never appears twice.
+    pub fn upsert_discovered_peer(&self, peer: PeerInfo, flags: Option<u32>) -> Result<()> {
         let mut guard = self.lock_inner()?;
-        if let Some(existing) = guard.peers.iter_mut().find(|p| p.peer_id == peer.peer_id) {
-            *existing = peer;
+        if let Some(f) = flags
+            && f != 0
+        {
+            guard.peer_flags.insert(peer.address.clone(), f);
+        }
+        let new_ip = peer.address.parse::<SocketAddrV6>().ok().map(|a| *a.ip());
+        let existing_idx = guard.peers.iter().position(|p| {
+            p.peer_id == peer.peer_id
+                || p.address == peer.address
+                || new_ip.is_some_and(|ip| {
+                    p.address
+                        .parse::<SocketAddrV6>()
+                        .ok()
+                        .is_some_and(|a| *a.ip() == ip)
+                })
+        });
+        let changed = if let Some(idx) = existing_idx {
+            if guard.peers[idx] == peer {
+                false
+            } else {
+                guard.peers[idx] = peer;
+                true
+            }
         } else {
             guard.peers.push(peer);
+            true
+        };
+        if changed {
+            let snapshot = guard.peers.clone();
+            self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
         }
-        let snapshot = guard.peers.clone();
-        self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
         Ok(())
     }
 
-    /// Removes a peer that withdrew or expired from mDNS discovery.
+    /// Removes a peer that withdrew or expired from mDNS/AWDL discovery.
     pub fn remove_peer(&self, peer_id: &str) -> Result<()> {
         let mut guard = self.lock_inner()?;
         let before = guard.peers.len();
+        let removed_addrs: Vec<String> = guard
+            .peers
+            .iter()
+            .filter(|p| p.peer_id == peer_id)
+            .map(|p| p.address.clone())
+            .collect();
         guard.peers.retain(|p| p.peer_id != peer_id);
+        for addr in removed_addrs {
+            guard.peer_flags.remove(&addr);
+        }
         if guard.peers.len() != before {
             let snapshot = guard.peers.clone();
             self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
         }
         Ok(())
+    }
+
+    /// Removes any discovered peer matching `target_ip` (used when an AWDL peer goes offline).
+    #[cfg(windows)]
+    fn remove_peer_by_ip(&self, target_ip: Ipv6Addr) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        let before = guard.peers.len();
+        let mut removed_addrs = Vec::new();
+        guard.peers.retain(|p| {
+            let matches = p
+                .address
+                .parse::<SocketAddrV6>()
+                .ok()
+                .is_some_and(|a| *a.ip() == target_ip);
+            if matches {
+                removed_addrs.push(p.address.clone());
+            }
+            !matches
+        });
+        for addr in removed_addrs {
+            guard.peer_flags.remove(&addr);
+        }
+        if guard.peers.len() != before {
+            let snapshot = guard.peers.clone();
+            self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
+        }
+        Ok(())
+    }
+
+    /// Looks up the current socket address string for `peer_id`, if listed.
+    #[cfg(windows)]
+    fn peer_address_by_id(&self, peer_id: &str) -> Option<String> {
+        self.lock_inner().ok().and_then(|guard| {
+            guard
+                .peers
+                .iter()
+                .find(|p| p.peer_id == peer_id)
+                .map(|p| p.address.clone())
+        })
     }
 
     /// Returns the number of currently pending/active AirDrop transfers (used by the M4
@@ -1153,12 +1240,16 @@ impl ServiceRuntime {
             }
             #[cfg(windows)]
             if let Some(ble) = guard.ble_advertiser.as_ref() {
+                // Keep anonymous BLE AirDrop wake-up active while the radio is running so
+                // outbound PC -> Apple discovery wakes nearby Everyone-mode devices even when
+                // incoming receive visibility is `Off` (incoming offers are still strictly
+                // rejected by `VisibilityMode::Off`).
                 use justdrop_core::{BleAdvertiser, build_anonymous_advert};
-                if guard.visibility.mode() == ServiceVisibilityMode::Off {
-                    let _ = ble.stop();
-                } else if let Err(err) = ble.start(build_anonymous_advert([0x4A, 0x44, 0x01])) {
+                if !ble.is_advertising()
+                    && let Err(err) = ble.start(build_anonymous_advert([0x4A, 0x44, 0x01]))
+                {
                     tracing::warn!(
-                        "failed to update WinRT BLE advertiser on visibility change: {err}"
+                        "failed to keep WinRT BLE wake advertiser active on visibility change: {err}"
                     );
                 }
             }
@@ -1452,6 +1543,8 @@ impl ServiceRuntime {
         #[cfg(windows)]
         let mut live_mdns_browse_task: Option<JoinHandle<()>> = None;
         #[cfg(windows)]
+        let mut live_awdl_peer_probe_task: Option<JoinHandle<()>> = None;
+        #[cfg(windows)]
         let mut live_awdl_node: Option<justdrop_core::AwdlNodeHandle> = None;
         #[cfg(windows)]
         if self.config.enable_real_radio_dataplane {
@@ -1515,6 +1608,7 @@ impl ServiceRuntime {
                     Ok(browse) => {
                         tracing::info!(scope_id, "mDNS _airdrop._tcp browser started on awdl0");
                         let rt_browse = Arc::clone(self);
+                        let probe_device_name = self.config.device_name.clone();
                         live_mdns_browse_task = Some(tokio::spawn(async move {
                             // Keep the ENTIRE `Browse` struct alive in this task; Rust 2024
                             // disjoint field capture of `browse.events` alone would drop
@@ -1524,31 +1618,74 @@ impl ServiceRuntime {
                                 match ev {
                                     justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Found(svc) => {
                                         // Never admit non-link-local mDNS advertisements (prevents global IPv6 pivot).
-                                        if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 {
-                                            tracing::warn!(addr = %svc.addr, "ignoring non-link-local mDNS peer advertisement");
+                                        if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 || svc.port == 0 {
+                                            tracing::warn!(addr = %svc.addr, port = svc.port, "ignoring non-link-local mDNS peer advertisement");
                                             continue;
                                         }
                                         let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
-                                        tracing::info!(
+                                        tracing::debug!(
                                             peer_id = %svc.instance,
                                             host = %svc.host,
                                             addr = %addr,
                                             flags = format_args!("0x{:x}", svc.flags),
-                                            "discovered AirDrop peer via mDNS on awdl0"
+                                            "probing mDNS AirDrop peer via /Discover"
                                         );
-                                        let _ = rt_browse.upsert_peer(PeerInfo {
-                                            peer_id: svc.instance.clone(),
-                                            computer_name: svc.host.clone(),
-                                            model_name: None,
-                                            address: addr.to_string(),
+                                        // DISC-1: verify via `/Discover` so we list only active receivers
+                                        // with their real display name & model (filtering out mDNS TTL=0
+                                        // goodbye bursts and non-receiving peers).
+                                        let rt_probe = Arc::clone(&rt_browse);
+                                        let dev_name = probe_device_name.clone();
+                                        let peer_id = svc.instance.clone();
+                                        let flags = svc.flags;
+                                        tokio::spawn(async move {
+                                            if let Some(receiver) =
+                                                probe_airdrop_discover(&dev_name, addr, Duration::from_secs(4)).await
+                                            {
+                                                tracing::info!(
+                                                    peer_id = %peer_id,
+                                                    computer_name = %receiver.computer_name,
+                                                    model = ?receiver.model_name,
+                                                    addr = %addr,
+                                                    flags = format_args!("0x{:x}", flags),
+                                                    "verified AirDrop peer via mDNS + /Discover"
+                                                );
+                                                let _ = rt_probe.upsert_discovered_peer(
+                                                    PeerInfo {
+                                                        peer_id,
+                                                        computer_name: receiver.computer_name,
+                                                        model_name: receiver.model_name,
+                                                        address: addr.to_string(),
+                                                    },
+                                                    Some(flags),
+                                                );
+                                            }
                                         });
                                     }
                                     justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Lost(instance) => {
-                                        tracing::info!(
-                                            peer_id = %instance,
-                                            "AirDrop peer lost via mDNS on awdl0"
-                                        );
-                                        let _ = rt_browse.remove_peer(&instance);
+                                        // Verify before removing so brief iOS mDNS goodbye bursts do not
+                                        // flicker away a peer that is still actively listening on :8770.
+                                        if let Some(addr_str) = rt_browse.peer_address_by_id(&instance)
+                                            && let Ok(addr) = addr_str.parse::<SocketAddrV6>()
+                                        {
+                                            let rt_lost = Arc::clone(&rt_browse);
+                                            let dev_name = probe_device_name.clone();
+                                            tokio::spawn(async move {
+                                                if probe_airdrop_discover(
+                                                    &dev_name,
+                                                    addr,
+                                                    Duration::from_secs(2),
+                                                )
+                                                .await
+                                                .is_none()
+                                                {
+                                                    tracing::info!(
+                                                        peer_id = %instance,
+                                                        "AirDrop peer lost and unreachable on /Discover"
+                                                    );
+                                                    let _ = rt_lost.remove_peer(&instance);
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1559,6 +1696,22 @@ impl ServiceRuntime {
                         tracing::warn!("mDNS browse on awdl0 scope {scope_id} failed: {err}");
                     }
                 }
+            }
+            if let (Some(scope_id), Some(awdl_node)) = (live_scope_id, live_awdl_node.as_ref()) {
+                // DISC-5: Also probe active AWDL L2 peers directly on Apple AirDrop port 8770
+                // via `/Discover` (iOS often opens :8770 after BLE wake without keeping mDNS alive).
+                let awdl_peers_rx = awdl_node.peers();
+                let rt_probe = Arc::clone(self);
+                let probe_device_name = self.config.device_name.clone();
+                live_awdl_peer_probe_task = Some(tokio::spawn(async move {
+                    run_awdl_peer_discover_loop(
+                        rt_probe,
+                        awdl_peers_rx,
+                        scope_id,
+                        probe_device_name,
+                    )
+                    .await;
+                }));
             }
         }
 
@@ -1578,20 +1731,19 @@ impl ServiceRuntime {
             {
                 guard.mdns_registration = live_mdns_reg;
                 guard.mdns_browse_task = live_mdns_browse_task;
+                guard.awdl_peer_probe_task = live_awdl_peer_probe_task;
                 guard.awdl_node = live_awdl_node;
                 if self.config.enable_real_radio_dataplane {
                     guard.high_res_timer = Some(HighResTimerGuard::acquire_1ms());
                     match justdrop_core::WinRtBleAdvertiser::new() {
                         Ok(ble) => {
-                            if guard.visibility.mode() != ServiceVisibilityMode::Off {
-                                use justdrop_core::{BleAdvertiser, build_anonymous_advert};
-                                match ble.start(build_anonymous_advert([0x4A, 0x44, 0x01])) {
-                                    Ok(()) => tracing::info!(
-                                        "WinRT Apple AirDrop BLE advertising started"
-                                    ),
-                                    Err(err) => {
-                                        tracing::warn!("WinRT BLE advertising start failed: {err}")
-                                    }
+                            use justdrop_core::{BleAdvertiser, build_anonymous_advert};
+                            match ble.start(build_anonymous_advert([0x4A, 0x44, 0x01])) {
+                                Ok(()) => tracing::info!(
+                                    "WinRT Apple AirDrop BLE wake advertising started"
+                                ),
+                                Err(err) => {
+                                    tracing::warn!("WinRT BLE advertising start failed: {err}")
                                 }
                             }
                             guard.ble_advertiser = Some(ble);
@@ -1762,7 +1914,7 @@ impl ServiceRuntime {
             }
         }
 
-        let target_addr = {
+        let (target_addr, cached_receiver_flags) = {
             let guard = self.lock_inner()?;
             if !guard.state_machine.state().is_running() {
                 return Err(ServiceError::NotRunning {
@@ -1775,14 +1927,17 @@ impl ServiceRuntime {
                 .find(|p| p.peer_id == parsed.target || p.address == parsed.target)
                 .map(|p| p.address.as_str());
             let addr_str = matched.unwrap_or(parsed.target.as_str());
-            addr_str
-                .parse::<SocketAddrV6>()
-                .map_err(|_| ServiceError::InvalidParams {
-                    reason: format!(
-                        "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
-                        parsed.target
-                    ),
-                })?
+            let parsed_addr =
+                addr_str
+                    .parse::<SocketAddrV6>()
+                    .map_err(|_| ServiceError::InvalidParams {
+                        reason: format!(
+                            "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
+                            parsed.target
+                        ),
+                    })?;
+            let flags = guard.peer_flags.get(addr_str).copied();
+            (parsed_addr, flags)
         };
 
         // Issue #1: Restrict ALL outbound targets (including discovered peers) strictly to
@@ -1909,11 +2064,13 @@ impl ServiceRuntime {
                 "000000000001",
             );
             sender_cfg.model_name = "Windows".to_string();
+            sender_cfg.ask_timeout = Duration::from_secs(60);
             let sender = match justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(
                 sender_cfg,
             ) {
                 Ok(s) => s,
                 Err(e) => {
+                    tracing::warn!(transfer_id, target = %target_addr, "failed to initialize AirDrop sender: {e}");
                     finish(ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: format!("failed to initialize AirDrop sender: {e}"),
@@ -1941,7 +2098,19 @@ impl ServiceRuntime {
 
             let payload =
                 justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(staged_paths);
-            let receiver_flags = justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
+            // Use the receiver's real mDNS TXT flags when available; otherwise default to
+            // `RECEIVER_FLAGS | SUPPORTS_DVZIP` (matching upstream `owly-cli` UP-1b for Apple devices).
+            let receiver_flags = cached_receiver_flags.unwrap_or(
+                justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS
+                    | justdrop_core::upstream::owly_airdrop::proto::mdns::SUPPORTS_DVZIP,
+            );
+            tracing::info!(
+                transfer_id,
+                target = %target_addr,
+                bytes = total_staged_bytes,
+                flags = format_args!("0x{:x}", receiver_flags),
+                "starting outbound AirDrop file transfer"
+            );
             let send_fut = sender.send(target_addr, &payload, receiver_flags, Some(tx));
             let cancel_poll = async {
                 while !cancel_flag.load(Ordering::Acquire) {
@@ -1955,33 +2124,53 @@ impl ServiceRuntime {
             prog_task.abort();
 
             let terminal_event = match res_opt {
-                None => ServiceEvent::TransferFailed {
-                    transfer_id,
-                    reason: "transfer cancelled by user".to_string(),
-                },
+                None => {
+                    tracing::info!(transfer_id, target = %target_addr, "outbound AirDrop transfer cancelled by user");
+                    ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: "transfer cancelled by user".to_string(),
+                    }
+                }
                 Some(Ok(
                     justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered,
-                )) => ServiceEvent::TransferCompleted {
-                    transfer_id,
-                    committed_paths: original_display_paths,
-                    total_bytes: total_staged_bytes,
-                },
+                )) => {
+                    tracing::info!(
+                        transfer_id,
+                        target = %target_addr,
+                        bytes = total_staged_bytes,
+                        "outbound AirDrop transfer delivered"
+                    );
+                    ServiceEvent::TransferCompleted {
+                        transfer_id,
+                        committed_paths: original_display_paths,
+                        total_bytes: total_staged_bytes,
+                    }
+                }
                 Some(Ok(
                     justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined,
-                )) => ServiceEvent::TransferFailed {
-                    transfer_id,
-                    reason: "receiver declined the AirDrop offer".to_string(),
-                },
+                )) => {
+                    tracing::info!(transfer_id, target = %target_addr, "outbound AirDrop transfer declined by receiver");
+                    ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: "receiver declined the AirDrop offer".to_string(),
+                    }
+                }
                 Some(Ok(
                     justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Failed(reason),
-                )) => ServiceEvent::TransferFailed {
-                    transfer_id,
-                    reason,
-                },
-                Some(Err(err)) => ServiceEvent::TransferFailed {
-                    transfer_id,
-                    reason: format!("AirDrop send failed: {err}"),
-                },
+                )) => {
+                    tracing::warn!(transfer_id, target = %target_addr, reason = %reason, "outbound AirDrop transfer failed");
+                    ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason,
+                    }
+                }
+                Some(Err(err)) => {
+                    tracing::warn!(transfer_id, target = %target_addr, error = %err, "outbound AirDrop send error");
+                    ServiceEvent::TransferFailed {
+                        transfer_id,
+                        reason: format!("AirDrop send failed: {err}"),
+                    }
+                }
             };
             finish(terminal_event);
         });
@@ -2096,14 +2285,15 @@ impl ServiceRuntime {
                 sender_computer_name,
                 sender_model_name,
             } => {
-                let peer_info = PeerInfo {
-                    peer_id: peer.to_string(),
-                    computer_name: sender_computer_name
-                        .unwrap_or_else(|| "Apple Device".to_string()),
-                    model_name: sender_model_name,
-                    address: peer.to_string(),
-                };
-                let _ = self.upsert_peer(peer_info);
+                // Inbound `/Discover` comes from the remote sender's ephemeral client TCP
+                // source port (e.g. `:62695`), NOT its AirDrop HTTPS server listening port
+                // (`:8770`). Never insert it into `guard.peers` as an outbound send target!
+                tracing::debug!(
+                    peer = %peer,
+                    sender_computer_name = ?sender_computer_name,
+                    sender_model_name = ?sender_model_name,
+                    "received inbound AirDrop /Discover probe"
+                );
             }
             EngineEvent::IncomingOffer(offer) => {
                 // Enforce ContactsOnly cryptographic identity policy when active so unauthenticated
@@ -2765,4 +2955,166 @@ fn connect_ral_and_spawn_awdl(
 
     let awdl_cfg = justdrop_core::AwdlNodeConfig::fixed(mac, device_name, 149);
     justdrop_core::AwdlNodeHandle::spawn(awdl_cfg, radio_client, netif).map_err(Into::into)
+}
+
+/// Standard Apple iOS / macOS AirDrop HTTPS listening port over `awdl0`.
+#[cfg(windows)]
+const APPLE_AIRDROP_PORT: u16 = 8770;
+
+/// Probes a link-local AirDrop peer via `POST /Discover` with a bounded timeout (`DISC-1`).
+///
+/// Returns `Some(Receiver)` only if the peer's AirDrop HTTPS server is actively accepting
+/// requests and answered `200 OK` with a `ReceiverComputerName`.
+#[cfg(windows)]
+async fn probe_airdrop_discover(
+    device_name: &str,
+    addr: SocketAddrV6,
+    limit: Duration,
+) -> Option<justdrop_core::upstream::owly_airdrop::proto::sender::Receiver> {
+    justdrop_core::ensure_crypto_provider();
+    let mut cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
+        device_name,
+        "000000000001",
+    );
+    cfg.model_name = "Windows".to_string();
+    let sender = justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(cfg).ok()?;
+    match tokio::time::timeout(limit, sender.discover(addr)).await {
+        Ok(Ok(Some(receiver))) => Some(receiver),
+        Ok(Ok(None)) => {
+            tracing::debug!(addr = %addr, "/Discover answered without ReceiverComputerName (not discoverable)");
+            None
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(addr = %addr, error = %err, "/Discover probe did not reach an active AirDrop server");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(addr = %addr, "/Discover probe timed out");
+            None
+        }
+    }
+}
+
+/// Periodically probes active AWDL L2 peers directly on Apple AirDrop port `8770` (`DISC-5`),
+/// complementing mDNS for iOS devices that open `:8770` after BLE wake without keeping `_airdrop._tcp`
+/// mDNS records alive.
+#[cfg(windows)]
+async fn run_awdl_peer_discover_loop(
+    runtime: Arc<ServiceRuntime>,
+    mut awdl_peers_rx: tokio::sync::watch::Receiver<
+        Vec<justdrop_core::upstream::owly_awdl::PeerInfo>,
+    >,
+    scope_id: u32,
+    device_name: String,
+) {
+    use justdrop_core::upstream::owly_airdrop::proto::mdns::{RECEIVER_FLAGS, SUPPORTS_DVZIP};
+    use justdrop_core::upstream::owly_awdl::MacAddr;
+
+    struct ProbeState {
+        last_probed: Instant,
+        listed: bool,
+        consecutive_failures: u8,
+    }
+
+    const RETRY_UNANSWERED: Duration = Duration::from_secs(4);
+    const REVERIFY_LISTED: Duration = Duration::from_secs(12);
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+    let mut states: HashMap<MacAddr, ProbeState> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            changed = awdl_peers_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = tick.tick() => {}
+        }
+
+        let current_macs: Vec<MacAddr> = awdl_peers_rx.borrow().iter().map(|p| p.mac).collect();
+
+        // Remove any peer that has disappeared from the AWDL L2 peer table.
+        let gone: Vec<MacAddr> = states
+            .keys()
+            .copied()
+            .filter(|m| !current_macs.contains(m))
+            .collect();
+        for mac in gone {
+            let was_listed = states.remove(&mac).is_some_and(|s| s.listed);
+            if was_listed {
+                tracing::info!(mac = %mac, "AWDL peer left channel; removing from AirDrop peer list");
+                let _ = runtime.remove_peer_by_ip(mac.link_local());
+            }
+        }
+
+        let now = Instant::now();
+        for mac in current_macs {
+            let due = match states.get(&mac) {
+                None => true,
+                Some(st) if st.listed => {
+                    now.saturating_duration_since(st.last_probed) >= REVERIFY_LISTED
+                }
+                Some(st) => now.saturating_duration_since(st.last_probed) >= RETRY_UNANSWERED,
+            };
+            if !due {
+                continue;
+            }
+
+            let addr = SocketAddrV6::new(mac.link_local(), APPLE_AIRDROP_PORT, 0, scope_id);
+            let answered = probe_airdrop_discover(&device_name, addr, PROBE_TIMEOUT).await;
+            let entry = states.entry(mac).or_insert(ProbeState {
+                last_probed: Instant::now(),
+                listed: false,
+                consecutive_failures: 0,
+            });
+            entry.last_probed = Instant::now();
+
+            match answered {
+                Some(receiver) => {
+                    let newly_listed = !entry.listed;
+                    entry.listed = true;
+                    entry.consecutive_failures = 0;
+                    if newly_listed {
+                        tracing::info!(
+                            mac = %mac,
+                            computer_name = %receiver.computer_name,
+                            model = ?receiver.model_name,
+                            addr = %addr,
+                            "discovered AirDrop peer via direct AWDL /Discover"
+                        );
+                    }
+                    // Only supply default Apple DVZip flags if mDNS has not already cached exact TXT flags.
+                    let default_flags = if newly_listed {
+                        Some(RECEIVER_FLAGS | SUPPORTS_DVZIP)
+                    } else {
+                        None
+                    };
+                    let _ = runtime.upsert_discovered_peer(
+                        PeerInfo {
+                            peer_id: mac.to_string(),
+                            computer_name: receiver.computer_name,
+                            model_name: receiver.model_name,
+                            address: addr.to_string(),
+                        },
+                        default_flags,
+                    );
+                }
+                None => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    if entry.listed && entry.consecutive_failures >= 2 {
+                        entry.listed = false;
+                        tracing::info!(
+                            mac = %mac,
+                            addr = %addr,
+                            "AWDL peer no longer answering /Discover; removing from AirDrop peer list"
+                        );
+                        let _ = runtime.remove_peer_by_ip(mac.link_local());
+                    }
+                }
+            }
+        }
+    }
 }
