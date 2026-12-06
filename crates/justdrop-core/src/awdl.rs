@@ -196,8 +196,12 @@ pub const ENV_AWDL_RATE: &str = "JUSTDROP_AWDL_RATE";
 /// (`0|false|off|no` disables A-MSDU and reverts `max_frame` to 2304; `1|true|on|yes` enables it).
 pub const ENV_AWDL_AMSDU: &str = "JUSTDROP_AWDL_AMSDU";
 
+/// Minimum valid raw 802.11 frame length accepted by [`ENV_AWDL_MAX_FRAME`].
+pub const MIN_AWDL_MAX_FRAME: usize = 1536;
+
 /// Environment variable overriding [`AwdlNodeConfig::max_frame`] at runtime without rebuilding
-/// (bytes in `1536..=16384`).
+/// (clamped to `<= DEFAULT_AWDL_MAX_FRAME` = 3839 bytes so frames always fit inside a single
+/// 4096-byte PCIe DMA slot minus the 48-byte `rtw89` TX descriptor).
 pub const ENV_AWDL_MAX_FRAME: &str = "JUSTDROP_AWDL_MAX_FRAME";
 
 /// Configuration for spawning a JustDrop AWDL node over a [`RadioBackend`].
@@ -281,7 +285,17 @@ impl AwdlNodeConfig {
         let mut explicit_max_frame = false;
         if let Some(raw_max) = max_frame.map(str::trim).filter(|s| !s.is_empty()) {
             match raw_max.parse::<usize>() {
-                Ok(n) if (1536..=16_384).contains(&n) => {
+                Ok(n) if n > DEFAULT_AWDL_MAX_FRAME => {
+                    tracing::warn!(
+                        env = ENV_AWDL_MAX_FRAME,
+                        requested = n,
+                        clamped = DEFAULT_AWDL_MAX_FRAME,
+                        "clamping AWDL max_frame override to safe radio DMA/A-MSDU ceiling"
+                    );
+                    self.max_frame = DEFAULT_AWDL_MAX_FRAME;
+                    explicit_max_frame = true;
+                }
+                Ok(n) if n >= MIN_AWDL_MAX_FRAME => {
                     tracing::info!(
                         env = ENV_AWDL_MAX_FRAME,
                         max_frame = n,
@@ -294,7 +308,9 @@ impl AwdlNodeConfig {
                     tracing::warn!(
                         env = ENV_AWDL_MAX_FRAME,
                         value = raw_max,
-                        "ignoring invalid AWDL max_frame override (expected integer in 1536..=16384)"
+                        min = MIN_AWDL_MAX_FRAME,
+                        max = DEFAULT_AWDL_MAX_FRAME,
+                        "ignoring invalid AWDL max_frame override (expected integer >= 1536)"
                     );
                 }
             }
@@ -575,14 +591,28 @@ mod tests {
         assert!(!custom.amsdu);
         assert_eq!(custom.max_frame, 3072);
 
-        // Invalid values are ignored safely without panicking or corrupting defaults.
-        let invalid = AwdlNodeConfig::fixed(mac, "Safe", 149).apply_overrides(
-            Some("not-a-rate"),
-            Some("maybe"),
-            Some("999999"),
-        );
-        assert_eq!(invalid.rate, DEFAULT_AWDL_TX_RATE);
-        assert!(invalid.amsdu);
-        assert_eq!(invalid.max_frame, DEFAULT_AWDL_MAX_FRAME);
+        // Oversized max_frame values (> 3839) are clamped cleanly to DEFAULT_AWDL_MAX_FRAME so
+        // frames never exceed the PCIe radio's 4096-byte DMA slot payload ceiling (4048B).
+        for oversized in ["3840", "4096", "8192", "999999"] {
+            let mut base = AwdlNodeConfig::fixed(mac, "Clamp", 149);
+            base.max_frame = LEGACY_AWDL_MAX_FRAME;
+            let clamped = base.apply_overrides(None, None, Some(oversized));
+            assert_eq!(
+                clamped.max_frame, DEFAULT_AWDL_MAX_FRAME,
+                "max_frame={oversized} must clamp to {DEFAULT_AWDL_MAX_FRAME}"
+            );
+        }
+
+        // Invalid or too-small values are ignored safely without panicking or corrupting defaults.
+        for bad_max in ["not-a-num", "0", "512", "1535"] {
+            let invalid = AwdlNodeConfig::fixed(mac, "Safe", 149).apply_overrides(
+                Some("not-a-rate"),
+                Some("maybe"),
+                Some(bad_max),
+            );
+            assert_eq!(invalid.rate, DEFAULT_AWDL_TX_RATE);
+            assert!(invalid.amsdu);
+            assert_eq!(invalid.max_frame, DEFAULT_AWDL_MAX_FRAME);
+        }
     }
 }

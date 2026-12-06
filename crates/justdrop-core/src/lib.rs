@@ -37,7 +37,8 @@ pub use airdrop::{
 };
 pub use awdl::{
     AwdlNodeConfig, AwdlNodeHandle, DEFAULT_AWDL_MAX_FRAME, DEFAULT_AWDL_TX_RATE, ENV_AWDL_AMSDU,
-    ENV_AWDL_MAX_FRAME, ENV_AWDL_RATE, LEGACY_AWDL_MAX_FRAME, RadioAir, frame_to_ral_meta,
+    ENV_AWDL_MAX_FRAME, ENV_AWDL_RATE, LEGACY_AWDL_MAX_FRAME, MIN_AWDL_MAX_FRAME, RadioAir,
+    frame_to_ral_meta,
 };
 #[cfg(windows)]
 pub use ble::WinRtBleAdvertiser;
