@@ -6,8 +6,9 @@ use crate::error::{Result, ServiceError};
 use crate::firewall::{FirewallManager, REQUIRED_FIREWALL_INTERFACE};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,6 +232,11 @@ pub trait RadioProcessController: Send + Sync {
     /// Returns `true` if a managed child radio process is currently alive.
     fn is_radio_alive(&self) -> bool;
 
+    /// Returns any captured stderr diagnostic from the most recent child radio process.
+    fn last_exit_diagnostic(&self) -> Option<String> {
+        None
+    }
+
     /// Tears down the virtual adapter handle (e.g. `awdl0`) if currently held, returning `true`
     /// if a handle was present and released.
     fn teardown_virtual_adapter(&self, alias: &str) -> Result<bool>;
@@ -348,6 +354,7 @@ pub struct OsRadioProcessController {
     radio_id: String,
     pcie_radio_id: String,
     child: Mutex<Option<Child>>,
+    last_stderr: Arc<Mutex<String>>,
     virtual_adapter_open: Mutex<bool>,
     #[cfg(windows)]
     job_object: Option<WindowsJobObject>,
@@ -385,6 +392,7 @@ impl OsRadioProcessController {
             radio_id,
             pcie_radio_id: DEFAULT_PCIE_RADIO_ID.to_string(),
             child: Mutex::new(None),
+            last_stderr: Arc::new(Mutex::new(String::new())),
             virtual_adapter_open: Mutex::new(false),
             #[cfg(windows)]
             job_object,
@@ -503,7 +511,10 @@ impl RadioProcessController for OsRadioProcessController {
 
         let args = self.build_radio_args(kind)?;
         let mut cmd = Command::new(binary);
-        cmd.args(&args);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         {
@@ -512,9 +523,43 @@ impl RadioProcessController for OsRadioProcessController {
             cmd.creation_flags(CREATE_NO_WINDOW.0);
         }
 
-        let child = cmd
+        if let Ok(mut buf) = self.last_stderr.lock() {
+            buf.clear();
+        }
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| ServiceError::io(format!("spawn radio binary {}", binary.display()), e))?;
+
+        if let Some(mut stderr) = child.stderr.take() {
+            let sink = Arc::clone(&self.last_stderr);
+            let _ = std::thread::Builder::new()
+                .name("justdrop-radio-stderr".to_string())
+                .spawn(move || {
+                    const MAX_STDERR_BYTES: usize = 4096;
+                    let mut chunk = [0u8; 512];
+                    while let Ok(n) = stderr.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        let text = String::from_utf8_lossy(&chunk[..n]);
+                        if let Ok(mut buf) = sink.lock()
+                            && buf.len() < MAX_STDERR_BYTES
+                        {
+                            let remaining = MAX_STDERR_BYTES - buf.len();
+                            if text.len() <= remaining {
+                                buf.push_str(&text);
+                            } else {
+                                let mut end = remaining;
+                                while end > 0 && !text.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                buf.push_str(&text[..end]);
+                            }
+                        }
+                    }
+                });
+        }
 
         #[cfg(windows)]
         if let Some(job) = &self.job_object {
@@ -557,6 +602,16 @@ impl RadioProcessController for OsRadioProcessController {
                 *guard = None;
                 false
             }
+        }
+    }
+
+    fn last_exit_diagnostic(&self) -> Option<String> {
+        let raw = self.last_stderr.lock().ok()?.clone();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
         }
     }
 

@@ -333,6 +333,9 @@ impl ServiceError {
                 why_zh: "该传输可能已完成、超时或已被发送方取消。".into(),
                 how_to_fix_zh: "如仍需接收，请让发送方重新发起 AirDrop 传输。".into(),
             },
+            Self::Ipc { reason } | Self::Watchdog { reason } => {
+                build_radio_or_ipc_rpc_error(code, message, reason)
+            }
             _ => RpcError {
                 code,
                 message: message.clone(),
@@ -524,6 +527,100 @@ fn build_preflight_rejected_rpc_error(
     }
 }
 
+fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason: &str) -> RpcError {
+    let lower = reason.to_ascii_lowercase();
+
+    if lower.contains("bound to regproxy") || lower.contains("regproxy") {
+        return RpcError {
+            code,
+            message,
+            what_happened_en:
+                "Built-in PCIe Wi-Fi adapter is not bound to the JustDrop regproxy driver.".into(),
+            why_en: "Your built-in PCIe Wi-Fi card is authorized, but the UMDF 2 regproxy driver (justdrop_regproxy.dll) is not installed/bound on this computer. Built-in PCIe hardware takeover is still experimental in this alpha release and requires a local WDK-built regproxy driver plus verified rtw89 firmware.".into(),
+            how_to_fix_en: "For immediate working AirDrop without interrupting Windows Wi-Fi, plug in a recommended Tier 1 USB Wi-Fi adapter (RTL8812BU / RTL8912AU). Advanced developers testing experimental PCIe mode can follow driver\\regproxy\\README.md.".into(),
+            what_happened_zh:
+                "内置 PCIe 无线网卡尚未绑定 JustDrop 驱动（regproxy），无法启动隔空投送无线电。".into(),
+            why_zh: "已检测到内置 PCIe 网卡并完成接管授权，但当前电脑尚未安装或绑定 UMDF 2 regproxy 驱动（justdrop_regproxy.dll）。当前 Alpha 版本的内置 PCIe 实机接管仍为实验性功能，安装包未预置需 WDK 编译的驱动与 rtw89 固件。".into(),
+            how_to_fix_zh: "如需立即正常使用隔空投送且不中断现有 Wi-Fi，建议接入推荐的 Tier 1 独立 USB 无线网卡（RTL8812BU / RTL8912AU）；如需本地调试实验性内置 PCIe 驱动，请参考安装目录下的 driver\\regproxy\\README.md。".into(),
+        };
+    }
+
+    if lower.contains("firmware")
+        && (lower.contains("not found")
+            || lower.contains("mismatch")
+            || lower.contains("invalid")
+            || lower.contains("sha-256"))
+    {
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "Required wireless chipset firmware is missing or failed verification."
+                .into(),
+            why_en: format!("Radio backend firmware check failed: {reason}"),
+            how_to_fix_en: "Place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin or rtw88\\rtw8822b_fw.bin) and retry.".into(),
+            what_happened_zh: "缺少无线网卡固件或固件校验未通过，无线电后端未能启动。".into(),
+            why_zh: "JustDrop 出于开源许可与安全校验要求，启动无线电后端前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
+            how_to_fix_zh: "请将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
+        };
+    }
+
+    if lower.contains("winusb") || lower.contains("tier 1 usb") {
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "No Tier 1 USB wireless adapter bound to WinUSB was detected.".into(),
+            why_en: "The USB radio backend could not open a compatible RTL8812BU / RTL8912AU USB adapter via WinUSB.".into(),
+            how_to_fix_en: "Verify the Tier 1 USB adapter is plugged in and bound to WinUSB, then retry enabling AirDrop.".into(),
+            what_happened_zh: "未检测到已绑定 WinUSB 驱动的 Tier 1 USB 无线网卡。".into(),
+            why_zh: "USB 无线电后端未能通过 WinUSB 打开兼容的 RTL8812BU / RTL8912AU 网卡设备。".into(),
+            how_to_fix_zh: "请确认独立 USB 无线网卡已插稳并完成 WinUSB 驱动绑定后，再重新开启 AirDrop。".into(),
+        };
+    }
+
+    if lower.contains("radio backend binary") && lower.contains("not found") {
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "JustDrop radio backend executable is missing from the installation directory.".into(),
+            why_en: reason.to_string(),
+            how_to_fix_en: "Reinstall JustDrop using the official installer so justdrop-radio-usb.exe and justdrop-radio-pcie.exe are restored.".into(),
+            what_happened_zh: "安装目录中缺少无线电后端可执行文件。".into(),
+            why_zh: "未在服务同级目录找到 justdrop-radio-usb.exe 或 justdrop-radio-pcie.exe，可能是文件被杀毒软件误删或安装不完整。".into(),
+            how_to_fix_zh: "请重新运行 JustDrop 官方安装包修复安装，并确认安全软件未拦截相关组件。".into(),
+        };
+    }
+
+    if lower.contains("failed to connect to ral pipe")
+        || lower.contains("radio backend exited during startup")
+    {
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "The JustDrop radio backend failed to initialize.".into(),
+            why_en: reason.to_string(),
+            how_to_fix_en: "Check Hardware Compatibility and C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log, or switch to a Tier 1 USB adapter.".into(),
+            what_happened_zh: "无线电后端启动失败，未能建立内部通信通道。".into(),
+            why_zh: "后台无线电进程在初始化硬件驱动或固件阶段提前退出，未就绪接收控制指令。".into(),
+            how_to_fix_zh: "请打开「兼容性检测」确认网卡与驱动绑定状态，或查看 C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log 获取详情。".into(),
+        };
+    }
+
+    RpcError {
+        code,
+        message: message.clone(),
+        what_happened_en: "A JustDrop service operation failed.".into(),
+        why_en: message.clone(),
+        how_to_fix_en:
+            "Check service logs, try Restore Wi-Fi if networking is affected, or export a redacted diagnostic bundle."
+                .into(),
+        what_happened_zh: "JustDrop 服务操作执行失败。".into(),
+        why_zh: message,
+        how_to_fix_zh:
+            "请查看服务日志；如网络异常可执行「恢复 Wi-Fi」，或导出脱敏诊断包反馈。"
+                .into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +650,30 @@ mod tests {
         assert!(rpc.why_zh.contains("Qualcomm FastConnect 7800"));
         assert!(!rpc.why_zh.contains("NeedsCompatibleAdapter"));
         assert!(!rpc.why_zh.contains("unsupported for AWDL takeover"));
+    }
+
+    #[test]
+    fn pcie_regproxy_unbound_error_is_fully_localized_in_zh() {
+        let err = ServiceError::Watchdog {
+            reason: "radio backend exited during startup (pcie0): ERROR no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8922AE) bound to regproxy found".into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(rpc.what_happened_zh.contains("regproxy"));
+        assert!(rpc.why_zh.contains("justdrop_regproxy.dll"));
+        assert!(!rpc.why_zh.contains("exited during startup"));
+        assert!(rpc.how_to_fix_zh.contains("Tier 1"));
+    }
+
+    #[test]
+    fn ral_pipe_error_does_not_leak_raw_english_in_zh() {
+        let err = ServiceError::Ipc {
+            reason: r"failed to connect to RAL pipe '\\.\pipe\justdrop-radio-pcie0': os error 2"
+                .into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::IpcError);
+        assert!(rpc.what_happened_zh.contains("无线电后端启动失败"));
+        assert!(!rpc.why_zh.contains("failed to connect to RAL pipe"));
     }
 }

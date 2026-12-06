@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStringExt;
+use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Devices::Bluetooth::BluetoothAdapter;
 use windows::Devices::Radios::RadioState;
@@ -25,7 +26,7 @@ use windows::Win32::Devices::Properties::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
-    LUID, RPC_E_CHANGED_MODE, WIN32_ERROR,
+    LUID, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
@@ -38,7 +39,7 @@ use windows::Win32::Security::{
     GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenPrivileges,
     LUID_AND_ATTRIBUTES, SE_LOCK_MEMORY_NAME, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
     REG_SZ, REG_VALUE_TYPE,
@@ -94,18 +95,23 @@ impl Drop for ScHandleGuard {
     }
 }
 
-struct ComGuard {
-    should_uninit: bool,
-}
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
+/// Keeps a process-wide COM multi-threaded apartment alive for WinRT `FactoryCache` calls.
+///
+/// Calling `CoInitializeEx` + `CoUninitialize` around `BluetoothAdapter::GetDefaultAsync()`
+/// tears down the process MTA when no other MTA thread is active and unloads
+/// `Windows.Devices.Bluetooth.dll`, leaving `windows-core`'s static `FactoryCache` holding a
+/// dangling vtable pointer that crashes (`0xc0000005`) on the very next diagnostics probe.
+fn ensure_com_mta() -> Result<(), String> {
+    static MTA_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    MTA_INIT
+        .get_or_init(|| {
+            // SAFETY: `CoIncrementMTAUsage` initializes/increments process-wide COM MTA usage
+            // and returns an opaque cookie intentionally kept alive for the process lifetime.
+            unsafe { CoIncrementMTAUsage() }
+                .map(|_| ())
+                .map_err(|e| format!("CoIncrementMTAUsage failed: {e}"))
+        })
+        .clone()
 }
 
 /// Collect a full Windows system diagnostic snapshot using read-only, unprivileged Win32 & WinRT APIs.
@@ -664,12 +670,14 @@ fn get_devprop_string(
 fn probe_ble_capabilities() -> BleCapabilities {
     let bluetooth_service_running = query_bluetooth_service_running();
 
-    // Initialize COM MTA if needed for WinRT async calls.
-    // SAFETY: `CoInitializeEx` is thread-safe and `ComGuard` pairs uninitialization.
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let _com_guard = ComGuard {
-        should_uninit: com_hr.is_ok() && com_hr != RPC_E_CHANGED_MODE,
-    };
+    // Ensure a process-lifetime COM MTA exists before calling WinRT `FactoryCache` APIs.
+    if let Err(err) = ensure_com_mta() {
+        return BleCapabilities {
+            bluetooth_service_running,
+            probe_error: Some(format!("WinRT COM MTA unavailable: {err}")),
+            ..BleCapabilities::default()
+        };
+    }
 
     let async_op = match BluetoothAdapter::GetDefaultAsync() {
         Ok(op) => op,

@@ -106,9 +106,34 @@ fn main() -> ExitCode {
     run_live_daemon(&cli, &fw_store)
 }
 
+fn default_firmware_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            dirs.push(PathBuf::from(pd).join("JustDrop").join("firmware"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\ProgramData\JustDrop\firmware"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("firmware");
+        if !dirs.contains(&sibling) {
+            dirs.push(sibling);
+        }
+    }
+    let rel = PathBuf::from("firmware");
+    if !dirs.contains(&rel) {
+        dirs.push(rel);
+    }
+    dirs
+}
+
 fn build_firmware_store(cli: &Cli) -> justdrop_radio_usb::Result<FirmwareStore> {
     let dirs = if cli.firmware_dirs.is_empty() {
-        vec![PathBuf::from("firmware")]
+        default_firmware_search_dirs()
     } else {
         cli.firmware_dirs.clone()
     };

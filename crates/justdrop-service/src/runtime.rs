@@ -1271,12 +1271,14 @@ impl ServiceRuntime {
                 let device_name = self.config.device_name.clone();
                 let awdl_mac = live_mac;
                 let expected_radio_pid = pid;
+                let process_ctrl = Arc::clone(self.restorer.process_controller());
                 let awdl_res = tokio::task::spawn_blocking(move || {
                     connect_ral_and_spawn_awdl(
                         radio_id,
                         &device_name,
                         awdl_mac,
                         expected_radio_pid,
+                        process_ctrl,
                         netif,
                     )
                 })
@@ -2319,6 +2321,7 @@ impl NamedPipeRalClient {
     fn connect_with_retry(
         radio_id: &str,
         expected_pid: Option<u32>,
+        process_ctrl: &Arc<dyn RadioProcessController>,
         timeout: Duration,
     ) -> Result<Self> {
         use std::ffi::OsStr;
@@ -2380,6 +2383,18 @@ impl NamedPipeRalClient {
                     });
                 }
                 Ok(_) | Err(_) if Instant::now() < deadline => {
+                    if !process_ctrl.is_radio_alive() {
+                        // Allow the stderr reader thread a brief moment to flush the final error line.
+                        std::thread::sleep(Duration::from_millis(50));
+                        let detail = process_ctrl
+                            .last_exit_diagnostic()
+                            .unwrap_or_else(|| "radio process terminated immediately".to_string());
+                        return Err(ServiceError::Watchdog {
+                            reason: format!(
+                                "radio backend exited during startup ({radio_id}): {detail}"
+                            ),
+                        });
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => {
@@ -2449,6 +2464,7 @@ fn connect_ral_and_spawn_awdl(
     device_name: &str,
     mac: justdrop_core::upstream::owly_awdl::MacAddr,
     expected_radio_pid: Option<u32>,
+    process_ctrl: Arc<dyn RadioProcessController>,
     netif: justdrop_core::WintunNetif,
 ) -> Result<justdrop_core::AwdlNodeHandle> {
     use justdrop_radio_proto::{
@@ -2458,6 +2474,7 @@ fn connect_ral_and_spawn_awdl(
     let ctrl_client = NamedPipeRalClient::connect_with_retry(
         radio_id,
         expected_radio_pid,
+        &process_ctrl,
         Duration::from_secs(5),
     )?;
     let tx_name = shm_tx_name(radio_id).map_err(|e| ServiceError::Ipc {
