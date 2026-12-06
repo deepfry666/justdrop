@@ -317,3 +317,35 @@ fn wait_pop_wakes_on_producer_push() {
     assert_eq!(frame.payload, b"wakeup-signal-test");
     producer.join().unwrap();
 }
+
+#[test]
+fn producer_and_consumer_track_available_read_bytes_and_pending_frames() {
+    let (mut prod, mut cons) = ShmRegion::create_in_memory(4096).unwrap().split();
+    let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+
+    assert_eq!(prod.available_read_bytes(), 0);
+    assert_eq!(prod.pending_frames(), 0);
+    assert_eq!(cons.available_read_bytes(), 0);
+    assert_eq!(cons.pending_frames(), 0);
+
+    let payload = vec![0x5Au8; 200];
+    let rec_len = justdrop_radio_proto::encoded_record_len(payload.len());
+    assert_eq!(rec_len, FRAME_HEADER_SIZE + 200);
+
+    for i in 1..=5usize {
+        prod.try_push(&meta, &payload).unwrap();
+        assert_eq!(prod.available_read_bytes(), i * rec_len);
+        assert_eq!(prod.pending_frames(), i as u64);
+        assert_eq!(cons.available_read_bytes(), i * rec_len);
+        assert_eq!(cons.pending_frames(), i as u64);
+    }
+
+    for remaining in (0..5usize).rev() {
+        let popped = cons.try_pop().unwrap().expect("expected queued frame");
+        assert_eq!(popped.payload, payload);
+        assert_eq!(prod.available_read_bytes(), remaining * rec_len);
+        assert_eq!(prod.pending_frames(), remaining as u64);
+        assert_eq!(cons.available_read_bytes(), remaining * rec_len);
+        assert_eq!(cons.pending_frames(), remaining as u64);
+    }
+}

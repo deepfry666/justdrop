@@ -126,14 +126,15 @@ pub fn frame_to_ral_meta(
         flags |= FrameFlags::AWDL_ACTION;
     }
     let rate_mbps = match frame.rate {
-        TxRate::Legacy(half_mbps) => (half_mbps as u16 / 2).max(1),
+        TxRate::Legacy(half_mbps) => (u16::from(half_mbps) / 2).max(1),
         TxRate::Ht { mcs, sgi } => {
             flags |= FrameFlags::HT;
             if sgi {
                 flags |= FrameFlags::SHORT_GI;
             }
-            // Approximate 20 MHz HT rate in Mbps for telemetry/radio hinting.
-            (u16::from(mcs) + 1).saturating_mul(7)
+            // Exact 1:1 1SS HT MCS 0..=7 rate hint (`7, 14, 21, 28, 35, 42, 49, 56` Mbps)
+            // matching `rtw89_encode_rate` in `justdrop-radio-pcie`.
+            (u16::from(mcs.min(7)) + 1) * 7
         }
     };
 
@@ -171,6 +172,19 @@ impl<B: RadioBackend + 'static> Air for RadioAir<B> {
     }
 }
 
+/// Default preferred unicast data PHY rate for AWDL nodes (HT MCS 7 with Short GI).
+///
+/// `owly-awdl`'s [`TxRate::for_peer`] automatically caps this to the peer's advertised
+/// HT Capabilities TLV MCS/SGI support and falls back to [`TxRate::BASIC`] if the peer
+/// does not advertise HT capabilities.
+pub const DEFAULT_AWDL_TX_RATE: TxRate = TxRate::Ht { mcs: 7, sgi: true };
+
+/// Default maximum 802.11 frame length in bytes (MAC header included) for A-MSDU TX.
+///
+/// Fits two full 1500-byte IPv6 TCP segments per 802.11 A-MSDU frame inside a single
+/// 4096-byte PCIe/USB DMA slot while respecting the IEEE 802.11n 3839-byte A-MSDU limit.
+pub const DEFAULT_AWDL_MAX_FRAME: usize = 3839;
+
 /// Configuration for spawning a JustDrop AWDL node over a [`RadioBackend`].
 #[derive(Debug, Clone)]
 pub struct AwdlNodeConfig {
@@ -184,11 +198,17 @@ pub struct AwdlNodeConfig {
     pub presence: Presence,
     /// Minimum RSSI threshold in dBm for admitting peers (`None` accepts any RSSI).
     pub rssi_threshold: Option<i8>,
+    /// Preferred unicast data TX rate (capped per peer via [`TxRate::for_peer`]).
+    pub rate: TxRate,
+    /// Enables 802.11 A-MSDU aggregation for unicast data frames up to the peer's limit.
+    pub amsdu: bool,
+    /// Largest raw 802.11 frame (MAC header included) accepted by the underlying radio.
+    pub max_frame: usize,
 }
 
 impl AwdlNodeConfig {
-    /// Creates a standard fixed-channel configuration (suitable for Tier 1 USB adapters
-    /// and MockRadio CI tests).
+    /// Creates a standard fixed-channel configuration (suitable for Tier 1 USB/PCIe adapters
+    /// and MockRadio CI tests) with high-throughput HT MCS 7 + A-MSDU defaults.
     pub fn fixed(mac: MacAddr, hostname: impl Into<String>, channel: u8) -> Self {
         Self {
             mac,
@@ -196,6 +216,9 @@ impl AwdlNodeConfig {
             channel,
             presence: Presence::Fixed,
             rssi_threshold: None,
+            rate: DEFAULT_AWDL_TX_RATE,
+            amsdu: true,
+            max_frame: DEFAULT_AWDL_MAX_FRAME,
         }
     }
 
@@ -210,6 +233,9 @@ impl AwdlNodeConfig {
             },
         );
         cfg.rssi_threshold = self.rssi_threshold;
+        cfg.rate = self.rate;
+        cfg.amsdu = self.amsdu;
+        cfg.max_frame = self.max_frame;
         cfg
     }
 }
@@ -274,5 +300,128 @@ impl AwdlNodeHandle {
     /// Stops the AWDL node and joins its background driver thread.
     pub fn stop(self) {
         self.running.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use justdrop_radio_proto::ChannelBandwidth;
+
+    #[test]
+    fn awdl_node_config_fixed_defaults_and_into_owly_config() {
+        let mac = MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x42]);
+        let cfg = AwdlNodeConfig::fixed(mac, "JustDrop-Test", 149);
+
+        assert_eq!(cfg.mac, mac);
+        assert_eq!(cfg.hostname, "JustDrop-Test");
+        assert_eq!(cfg.channel, 149);
+        assert_eq!(cfg.presence, Presence::Fixed);
+        assert_eq!(cfg.rssi_threshold, None);
+        assert_eq!(cfg.rate, TxRate::Ht { mcs: 7, sgi: true });
+        assert_eq!(cfg.rate, DEFAULT_AWDL_TX_RATE);
+        assert!(cfg.amsdu);
+        assert_eq!(cfg.max_frame, 3839);
+        assert_eq!(cfg.max_frame, DEFAULT_AWDL_MAX_FRAME);
+
+        let owly = cfg.into_owly_config();
+        assert_eq!(owly.addr, mac);
+        assert_eq!(owly.name, "JustDrop-Test");
+        assert_eq!(owly.radio.channel, Channel(149));
+        assert_eq!(owly.radio.presence, Presence::Fixed);
+        assert_eq!(owly.rssi_threshold, None);
+        assert_eq!(owly.rate, TxRate::Ht { mcs: 7, sgi: true });
+        assert!(owly.amsdu);
+        assert_eq!(owly.max_frame, 3839);
+
+        // Verify custom overrides also propagate faithfully into owly_awdl::Config.
+        let mut custom = AwdlNodeConfig::fixed(mac, "Custom-Node", 44);
+        custom.rate = TxRate::Ht { mcs: 4, sgi: false };
+        custom.amsdu = false;
+        custom.max_frame = 2304;
+        custom.rssi_threshold = Some(-70);
+        let owly_custom = custom.into_owly_config();
+        assert_eq!(owly_custom.rate, TxRate::Ht { mcs: 4, sgi: false });
+        assert!(!owly_custom.amsdu);
+        assert_eq!(owly_custom.max_frame, 2304);
+        assert_eq!(owly_custom.rssi_threshold, Some(-70));
+    }
+
+    #[test]
+    fn frame_to_ral_meta_encodes_exact_ht_mcs_0_to_7_and_legacy_rates() {
+        let dst = MacAddr([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+        // QoS Data frame control (0x0088 LE)
+        let data_bytes = vec![0x88, 0x00, 0x00, 0x00, 0x01, 0x02];
+
+        // Exact 1:1 HT 1SS MCS 0..=7 Mbps table: 7, 14, 21, 28, 35, 42, 49, 56.
+        let expected_ht_mbps: [u16; 8] = [7, 14, 21, 28, 35, 42, 49, 56];
+        for (mcs, &expected_mbps) in expected_ht_mbps.iter().enumerate() {
+            for sgi in [false, true] {
+                let frame = Frame {
+                    bytes: data_bytes.clone(),
+                    to: dst,
+                    rate: TxRate::Ht {
+                        mcs: mcs as u8,
+                        sgi,
+                    },
+                    no_ack: false,
+                };
+                let meta = frame_to_ral_meta(&frame, 149, ChannelBandwidth::Mhz80);
+                assert_eq!(meta.rate_mbps, expected_mbps, "HT MCS {mcs} sgi={sgi}");
+                assert!(meta.flags.contains(FrameFlags::HT));
+                assert_eq!(meta.flags.contains(FrameFlags::SHORT_GI), sgi);
+                assert!(!meta.flags.contains(FrameFlags::AWDL_ACTION));
+                assert!(!meta.flags.contains(FrameFlags::INJECT_NO_ACK));
+                assert_eq!(meta.payload_len as usize, data_bytes.len());
+            }
+        }
+
+        // MCS > 7 clamps cleanly to 1SS MCS 7 (56 Mbps).
+        let clamped_frame = Frame {
+            bytes: data_bytes.clone(),
+            to: dst,
+            rate: TxRate::Ht { mcs: 15, sgi: true },
+            no_ack: false,
+        };
+        let clamped_meta = frame_to_ral_meta(&clamped_frame, 149, ChannelBandwidth::Mhz80);
+        assert_eq!(clamped_meta.rate_mbps, 56);
+        assert!(clamped_meta.flags.contains(FrameFlags::HT));
+        assert!(clamped_meta.flags.contains(FrameFlags::SHORT_GI));
+
+        // Exact Legacy OFDM half-Mbps -> Mbps mapping.
+        for (half_mbps, expected_mbps) in [
+            (12u8, 6u16),
+            (18, 9),
+            (24, 12),
+            (36, 18),
+            (48, 24),
+            (72, 36),
+            (96, 48),
+            (108, 54),
+        ] {
+            let frame = Frame {
+                bytes: data_bytes.clone(),
+                to: dst,
+                rate: TxRate::Legacy(half_mbps),
+                no_ack: true,
+            };
+            let meta = frame_to_ral_meta(&frame, 44, ChannelBandwidth::Mhz80);
+            assert_eq!(meta.rate_mbps, expected_mbps, "Legacy({half_mbps})");
+            assert!(!meta.flags.contains(FrameFlags::HT));
+            assert!(!meta.flags.contains(FrameFlags::SHORT_GI));
+            assert!(meta.flags.contains(FrameFlags::INJECT_NO_ACK));
+        }
+
+        // Management Action frame (0x00D0 LE) sets AWDL_ACTION flag.
+        let action_frame = Frame {
+            bytes: vec![0xD0, 0x00, 0x00, 0x00],
+            to: dst,
+            rate: TxRate::BASIC,
+            no_ack: true,
+        };
+        let action_meta = frame_to_ral_meta(&action_frame, 149, ChannelBandwidth::Mhz80);
+        assert_eq!(action_meta.rate_mbps, 12);
+        assert!(action_meta.flags.contains(FrameFlags::AWDL_ACTION));
+        assert!(action_meta.flags.contains(FrameFlags::INJECT_NO_ACK));
     }
 }

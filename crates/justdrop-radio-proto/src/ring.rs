@@ -38,6 +38,13 @@ const fn align_up_8(len: usize) -> usize {
     (len + (RECORD_ALIGN - 1)) & !(RECORD_ALIGN - 1)
 }
 
+/// Computes the exact 8-byte-aligned ring record size (32-byte header + payload + padding)
+/// occupied in the SPSC shared-memory buffer by a frame with `payload_len` bytes.
+#[inline]
+pub const fn encoded_record_len(payload_len: usize) -> usize {
+    align_up_8(FRAME_HEADER_SIZE + payload_len)
+}
+
 #[repr(C, align(64))]
 struct HeaderMetaLine {
     magic: u32,
@@ -365,8 +372,7 @@ impl ShmInner {
         let h = self.header();
         let write_pos = h.producer.write_pos.load(Ordering::Acquire);
         let read_pos = h.consumer.read_pos.load(Ordering::Acquire);
-        let used = write_pos.wrapping_sub(read_pos) as usize;
-        let used_clamped = used.min(self.capacity);
+        let used_clamped = write_pos.wrapping_sub(read_pos).min(self.capacity as u64) as usize;
         RingStats {
             pushed_frames: h.producer.pushed_frames.load(Ordering::Relaxed),
             pushed_bytes: h.producer.pushed_bytes.load(Ordering::Relaxed),
@@ -379,6 +385,28 @@ impl ShmInner {
             free_bytes: self.capacity.saturating_sub(used_clamped),
             capacity: self.capacity,
         }
+    }
+
+    #[inline]
+    fn available_read_bytes(&self) -> usize {
+        let h = self.header();
+        let write_pos = h.producer.write_pos.load(Ordering::Acquire);
+        let read_pos = h.consumer.read_pos.load(Ordering::Acquire);
+        write_pos.wrapping_sub(read_pos).min(self.capacity as u64) as usize
+    }
+
+    #[inline]
+    fn pending_frames(&self) -> u64 {
+        let h = self.header();
+        let write_pos = h.producer.write_pos.load(Ordering::Acquire);
+        let read_pos = h.consumer.read_pos.load(Ordering::Acquire);
+        if write_pos == read_pos {
+            return 0;
+        }
+        let pushed = h.producer.pushed_frames.load(Ordering::Relaxed);
+        let popped = h.consumer.popped_frames.load(Ordering::Relaxed);
+        let corrupt = h.consumer.corrupt_count.load(Ordering::Relaxed);
+        pushed.saturating_sub(popped.saturating_add(corrupt))
     }
 }
 
@@ -772,6 +800,16 @@ impl ShmRegion {
         self.inner.stats()
     }
 
+    /// Returns the number of unread encoded bytes currently queued in the ring.
+    pub fn available_read_bytes(&self) -> usize {
+        self.inner.available_read_bytes()
+    }
+
+    /// Returns the number of unread frames currently queued in the ring.
+    pub fn pending_frames(&self) -> u64 {
+        self.inner.pending_frames()
+    }
+
     /// Splits this region into an exclusive `(RingProducer, RingConsumer)` SPSC pair.
     pub fn split(self) -> (RingProducer, RingConsumer) {
         let prod = RingProducer {
@@ -809,6 +847,16 @@ impl RingProducer {
     /// Returns a snapshot of current ring utilization and counters.
     pub fn stats(&self) -> RingStats {
         self.inner.stats()
+    }
+
+    /// Returns the number of unread encoded bytes currently sitting in the ring awaiting the consumer.
+    pub fn available_read_bytes(&self) -> usize {
+        self.inner.available_read_bytes()
+    }
+
+    /// Returns the number of unread frames currently queued in the ring awaiting the consumer.
+    pub fn pending_frames(&self) -> u64 {
+        self.inner.pending_frames()
     }
 
     /// Enqueues a single frame (`meta` + contiguous `payload`) into the ring buffer without blocking.
@@ -925,6 +973,16 @@ impl RingConsumer {
     /// Returns a snapshot of current ring utilization and counters.
     pub fn stats(&self) -> RingStats {
         self.inner.stats()
+    }
+
+    /// Returns the number of unread encoded bytes currently queued in the ring.
+    pub fn available_read_bytes(&self) -> usize {
+        self.inner.available_read_bytes()
+    }
+
+    /// Returns the number of unread frames currently queued in the ring.
+    pub fn pending_frames(&self) -> u64 {
+        self.inner.pending_frames()
     }
 
     /// Returns `true` if there are unread bytes currently queued in the ring.

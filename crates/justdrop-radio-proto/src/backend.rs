@@ -5,11 +5,23 @@ use crate::control::{
     ControlEvent, ControlRequest, ControlResponse, ControlServer, RadioCapabilities, RadioStats,
 };
 use crate::error::{RadioError, Result};
-use crate::frame::{FrameMeta, RadioFrame};
-use crate::ring::{DuplexRingEndpoint, RingConsumer, RingProducer};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use crate::frame::{FrameMeta, RadioFrame, MAX_FRAME_PAYLOAD_LEN};
+use crate::ring::{encoded_record_len, DuplexRingEndpoint, RingConsumer, RingProducer};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Default soft high-water mark (in encoded ring bytes) enforced by [`IpcRadioClient::send_frame`]
+/// on the TX SPSC ring (`48 KiB` ≈ 30 full 1540-byte frames ≈ half an AWDL slot).
+///
+/// Bounding the SHM TX ring backlog ensures backpressure from a busy radio backend propagates
+/// immediately up to `owly-awdl`'s AWDL-16 slot scheduler (`Driver::transmit` / `flush_retries`)
+/// instead of buffering hundreds of stale frames into a 4 MiB ring.
+pub const DEFAULT_MAX_TX_QUEUED_BYTES: usize = 48 * 1024;
+
+/// Number of TX frames forwarded between interleaved RX servicing passes in
+/// [`IpcRadioServer::pump_data`], preventing bulk TX bursts from starving incoming TCP ACKs.
+pub const TX_RX_INTERLEAVE_STRIDE: usize = 8;
 
 /// Hardware-agnostic wireless radio interface consumed by `justdrop-core` (AWDL engine).
 ///
@@ -67,6 +79,7 @@ pub struct IpcRadioClient<C: ControlClient> {
     channel: AtomicU16,
     bandwidth: AtomicU8,
     mac: Mutex<[u8; 6]>,
+    max_tx_queued_bytes: AtomicUsize,
 }
 
 impl<C: ControlClient> IpcRadioClient<C> {
@@ -83,6 +96,7 @@ impl<C: ControlClient> IpcRadioClient<C> {
             channel: AtomicU16::new(149),
             bandwidth: AtomicU8::new(ChannelBandwidth::Mhz80.to_wire_byte()),
             mac: Mutex::new(caps.mac_address),
+            max_tx_queued_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUED_BYTES),
         })
     }
 
@@ -101,7 +115,37 @@ impl<C: ControlClient> IpcRadioClient<C> {
             channel: AtomicU16::new(149),
             bandwidth: AtomicU8::new(ChannelBandwidth::Mhz80.to_wire_byte()),
             mac: Mutex::new(initial_mac),
+            max_tx_queued_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUED_BYTES),
         }
+    }
+
+    /// Sets the soft TX queue high-water mark (in encoded ring bytes) enforced by
+    /// [`RadioBackend::send_frame`].
+    ///
+    /// When queued unread bytes in the TX SPSC ring would exceed this cap, `send_frame`
+    /// returns [`RadioError::RingFull`] so upstream flow control (e.g. `owly-awdl` AWDL-16
+    /// slot gating) engages promptly. Passing `0` disables the soft cap (falling back to the
+    /// underlying SPSC ring capacity).
+    pub fn set_max_tx_queued_bytes(&self, max_bytes: usize) {
+        self.max_tx_queued_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    /// Returns the currently configured TX queue high-water mark in encoded ring bytes.
+    pub fn max_tx_queued_bytes(&self) -> usize {
+        self.max_tx_queued_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of unread encoded bytes currently sitting in the TX SPSC ring.
+    pub fn tx_queued_bytes(&self) -> usize {
+        self.tx
+            .lock()
+            .map(|tx| tx.available_read_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of unread frames currently sitting in the TX SPSC ring.
+    pub fn tx_pending_frames(&self) -> u64 {
+        self.tx.lock().map(|tx| tx.pending_frames()).unwrap_or(0)
     }
 
     /// Sends a control-plane liveness heartbeat to the remote radio process.
@@ -172,7 +216,21 @@ impl<C: ControlClient> RadioBackend for IpcRadioClient<C> {
         if !self.is_running() {
             return Err(RadioError::NotRunning);
         }
+        if payload.len() > MAX_FRAME_PAYLOAD_LEN {
+            return Err(RadioError::FrameTooLarge {
+                len: payload.len(),
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
         let mut tx = self.tx.lock().map_err(|_| RadioError::Disconnected)?;
+        let max_queued = self.max_tx_queued_bytes.load(Ordering::Relaxed);
+        if max_queued > 0 {
+            let unread = tx.available_read_bytes();
+            let record_len = encoded_record_len(payload.len());
+            if unread > 0 && unread.saturating_add(record_len) > max_queued {
+                return Err(RadioError::RingFull);
+            }
+        }
         tx.try_push(meta, payload)
     }
 
@@ -247,12 +305,16 @@ pub fn dispatch_control_request<B: RadioBackend>(
 
 /// Server-side adapter exposing any [`RadioBackend`] over a [`ControlServer`] + duplex SPSC rings.
 ///
-/// Useful both for real backend daemons (`justdrop-radio-usb`) and end-to-end IPC loopback tests.
+/// Useful both for real backend daemons (`justdrop-radio-usb`, `justdrop-radio-pcie`) and
+/// end-to-end IPC loopback tests.
 pub struct IpcRadioServer<S: ControlServer, B: RadioBackend> {
     control: S,
     backend: B,
     rings: DuplexRingEndpoint,
     epoch: Instant,
+    /// One-frame FIFO hold slot preserving a popped TX frame whenever `backend.send_frame`
+    /// returns [`RadioError::RingFull`], so frames are never dropped under backpressure.
+    pending_tx: Option<(FrameMeta, Vec<u8>)>,
 }
 
 impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
@@ -263,12 +325,18 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
             backend,
             rings,
             epoch: Instant::now(),
+            pending_tx: None,
         }
     }
 
     /// Returns a reference to the underlying backend.
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Returns `true` if a previously popped TX frame is parked awaiting backend TX ring space.
+    pub fn has_pending_tx(&self) -> bool {
+        self.pending_tx.is_some()
     }
 
     /// Processes at most one pending control request within `timeout`.
@@ -283,21 +351,9 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         Ok(true)
     }
 
-    /// Pumps pending frames in both directions between the SPSC rings and the underlying backend.
-    ///
-    /// Returns `(tx_forwarded, rx_forwarded)`.
-    pub fn pump_data(&mut self, max_batch: usize) -> Result<(usize, usize)> {
-        let mut tx_count = 0usize;
-        while tx_count < max_batch {
-            let Some(frame) = self.rings.rx.try_pop()? else {
-                break;
-            };
-            self.backend.send_frame(&frame.meta, &frame.payload)?;
-            tx_count += 1;
-        }
-
+    fn drain_rx(&mut self, max_frames: usize) -> Result<usize> {
         let mut rx_count = 0usize;
-        while rx_count < max_batch {
+        while rx_count < max_frames {
             let Some(frame) = self.backend.try_recv_frame()? else {
                 break;
             };
@@ -306,6 +362,53 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
                 Err(RadioError::RingFull) => break,
                 Err(err) => return Err(err),
             }
+        }
+        Ok(rx_count)
+    }
+
+    /// Pumps pending frames in both directions between the SPSC rings and the underlying backend.
+    ///
+    /// - Preserves strict FIFO TX delivery with zero frame loss on [`RadioError::RingFull`]:
+    ///   if the backend's TX ring is full, the popped frame is retained in `pending_tx`, the
+    ///   TX batch stops cleanly, and `pending_tx` is retried first on the next pump.
+    /// - Interleaves RX servicing every [`TX_RX_INTERLEAVE_STRIDE`] TX frames (as well as at the
+    ///   end of the pump) so incoming peer TCP ACKs are never starved behind a full TX burst.
+    ///
+    /// Returns `(tx_forwarded, rx_forwarded)`.
+    pub fn pump_data(&mut self, max_batch: usize) -> Result<(usize, usize)> {
+        let mut tx_count = 0usize;
+        let mut rx_count = 0usize;
+        let mut tx_since_rx = 0usize;
+
+        while tx_count < max_batch {
+            let (meta, payload) = if let Some(pending) = self.pending_tx.take() {
+                pending
+            } else {
+                let Some(frame) = self.rings.rx.try_pop()? else {
+                    break;
+                };
+                (frame.meta, frame.payload)
+            };
+
+            match self.backend.send_frame(&meta, &payload) {
+                Ok(()) => {
+                    tx_count += 1;
+                    tx_since_rx += 1;
+                    if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
+                        rx_count += self.drain_rx(max_batch - rx_count)?;
+                        tx_since_rx = 0;
+                    }
+                }
+                Err(RadioError::RingFull) => {
+                    self.pending_tx = Some((meta, payload));
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if rx_count < max_batch {
+            rx_count += self.drain_rx(max_batch - rx_count)?;
         }
 
         Ok((tx_count, rx_count))

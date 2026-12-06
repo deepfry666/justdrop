@@ -59,8 +59,8 @@ pub use ipc::{
     WaitEventsResult, read_rpc_frame, serve_rpc_stream, write_rpc_frame,
 };
 pub use runtime::{
-    DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult, ServiceConfig,
-    ServiceRuntime, ServiceStatus, SetReceiveDirectoryResult, SharedSecretStore,
+    ActiveOutboundTransferGuard, DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult,
+    ServiceConfig, ServiceRuntime, ServiceStatus, SetReceiveDirectoryResult, SharedSecretStore,
     SignOutIdentityResult, TransferActionResult, VisibilityStatusResult,
     resolve_confined_export_dir,
 };

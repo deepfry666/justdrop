@@ -323,6 +323,7 @@ struct RuntimeInner {
     high_res_timer: Option<HighResTimerGuard>,
     pending_offers: HashMap<u64, IncomingOffer>,
     active_outbound_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    active_outbound_ips: HashMap<Ipv6Addr, usize>,
     peers: Vec<PeerInfo>,
     peer_flags: HashMap<String, u32>,
     last_diagnostic_report: Option<DiagnosticReport>,
@@ -603,6 +604,7 @@ impl ServiceRuntime {
                 high_res_timer: None,
                 pending_offers: HashMap::new(),
                 active_outbound_cancels: HashMap::new(),
+                active_outbound_ips: HashMap::new(),
                 peers: Vec::new(),
                 peer_flags: HashMap::new(),
                 last_diagnostic_report: None,
@@ -806,10 +808,20 @@ impl ServiceRuntime {
         Ok(())
     }
 
-    /// Removes any discovered peer matching `target_ip` (used when an AWDL peer goes offline).
+    /// Removes any discovered peer matching `target_ip` (used when an AWDL peer goes offline),
+    /// refusing to delist if an outbound transfer to `target_ip` is currently active.
     #[cfg(windows)]
     fn remove_peer_by_ip(&self, target_ip: Ipv6Addr) -> Result<()> {
         let mut guard = self.lock_inner()?;
+        if guard
+            .active_outbound_ips
+            .get(&target_ip)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return Ok(());
+        }
         let before = guard.peers.len();
         let mut removed_addrs = Vec::new();
         guard.peers.retain(|p| {
@@ -831,6 +843,71 @@ impl ServiceRuntime {
             self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
         }
         Ok(())
+    }
+
+    /// Atomically removes `peer_id` only if no outbound transfer to `target_ip` is active.
+    #[cfg(windows)]
+    fn remove_peer_if_no_active_outbound(&self, peer_id: &str, target_ip: Ipv6Addr) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        if guard
+            .active_outbound_ips
+            .get(&target_ip)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return Ok(());
+        }
+        let before = guard.peers.len();
+        let removed_addrs: Vec<String> = guard
+            .peers
+            .iter()
+            .filter(|p| p.peer_id == peer_id)
+            .map(|p| p.address.clone())
+            .collect();
+        guard.peers.retain(|p| p.peer_id != peer_id);
+        for addr in removed_addrs {
+            guard.peer_flags.remove(&addr);
+        }
+        if guard.peers.len() != before {
+            let snapshot = guard.peers.clone();
+            self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
+        }
+        Ok(())
+    }
+
+    /// Acquires a refcounted RAII guard marking an outbound AirDrop transfer to `ip` as active.
+    ///
+    /// While at least one guard is held for `ip`, background `/Discover` TLS re-probes and
+    /// peer-loss delistings for that peer are skipped so active uploads are never disrupted.
+    pub fn track_active_outbound_ip(
+        self: &Arc<Self>,
+        ip: Ipv6Addr,
+    ) -> Result<ActiveOutboundTransferGuard> {
+        let mut guard = self.lock_inner()?;
+        let count = guard.active_outbound_ips.entry(ip).or_insert(0);
+        *count = count.saturating_add(1);
+        Ok(ActiveOutboundTransferGuard {
+            runtime: Arc::clone(self),
+            ip,
+        })
+    }
+
+    /// Returns `true` if at least one outbound AirDrop transfer to `ip` is currently active.
+    pub fn is_outbound_transfer_active(&self, ip: Ipv6Addr) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.active_outbound_ips.get(&ip).copied().unwrap_or(0) > 0)
+    }
+
+    /// Returns the number of currently active outbound transfers targeting `ip`.
+    pub fn active_outbound_transfer_count(&self, ip: Ipv6Addr) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_outbound_ips.get(&ip).copied())
+            .unwrap_or(0)
     }
 
     /// Looks up the current socket address string for `peer_id`, if listed.
@@ -1622,6 +1699,14 @@ impl ServiceRuntime {
                                             tracing::warn!(addr = %svc.addr, port = svc.port, "ignoring non-link-local mDNS peer advertisement");
                                             continue;
                                         }
+                                        if rt_browse.is_outbound_transfer_active(svc.addr) {
+                                            tracing::debug!(
+                                                peer_id = %svc.instance,
+                                                ip = %svc.addr,
+                                                "skipping mDNS /Discover probe while outbound transfer is active"
+                                            );
+                                            continue;
+                                        }
                                         let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
                                         tracing::debug!(
                                             peer_id = %svc.instance,
@@ -1638,6 +1723,9 @@ impl ServiceRuntime {
                                         let peer_id = svc.instance.clone();
                                         let flags = svc.flags;
                                         tokio::spawn(async move {
+                                            if rt_probe.is_outbound_transfer_active(*addr.ip()) {
+                                                return;
+                                            }
                                             if let Some(receiver) =
                                                 probe_airdrop_discover(&dev_name, addr, Duration::from_secs(4)).await
                                             {
@@ -1667,9 +1755,21 @@ impl ServiceRuntime {
                                         if let Some(addr_str) = rt_browse.peer_address_by_id(&instance)
                                             && let Ok(addr) = addr_str.parse::<SocketAddrV6>()
                                         {
+                                            let peer_ip = *addr.ip();
+                                            if rt_browse.is_outbound_transfer_active(peer_ip) {
+                                                tracing::debug!(
+                                                    peer_id = %instance,
+                                                    addr = %addr,
+                                                    "skipping mDNS BrowseEvent::Lost /Discover probe and delist while outbound transfer is active"
+                                                );
+                                                continue;
+                                            }
                                             let rt_lost = Arc::clone(&rt_browse);
                                             let dev_name = probe_device_name.clone();
                                             tokio::spawn(async move {
+                                                if rt_lost.is_outbound_transfer_active(peer_ip) {
+                                                    return;
+                                                }
                                                 if probe_airdrop_discover(
                                                     &dev_name,
                                                     addr,
@@ -1678,11 +1778,19 @@ impl ServiceRuntime {
                                                 .await
                                                 .is_none()
                                                 {
+                                                    if rt_lost.is_outbound_transfer_active(peer_ip) {
+                                                        tracing::debug!(
+                                                            peer_id = %instance,
+                                                            addr = %addr,
+                                                            "skipping peer delist after /Discover miss because an outbound transfer became active"
+                                                        );
+                                                        return;
+                                                    }
                                                     tracing::info!(
                                                         peer_id = %instance,
                                                         "AirDrop peer lost and unreachable on /Discover"
                                                     );
-                                                    let _ = rt_lost.remove_peer(&instance);
+                                                    let _ = rt_lost.remove_peer_if_no_active_outbound(&instance, peer_ip);
                                                 }
                                             });
                                         }
@@ -1990,6 +2098,7 @@ impl ServiceRuntime {
 
         let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outbound_ip_guard = self.track_active_outbound_ip(ip)?;
         {
             let mut guard = self.lock_inner()?;
             guard
@@ -2016,6 +2125,10 @@ impl ServiceRuntime {
         let target_str = target_addr.to_string();
 
         tokio::spawn(async move {
+            // Keep `_outbound_ip_guard` alive until the outbound transfer task exits (normal
+            // completion, cancellation, error, or panic) so `/Discover` probes and peer-loss
+            // delistings never disrupt an in-flight upload.
+            let _outbound_ip_guard = outbound_ip_guard;
             let finish = |event: ServiceEvent| {
                 if let Ok(mut guard) = runtime.lock_inner() {
                     guard.active_outbound_cancels.remove(&transfer_id);
@@ -2664,6 +2777,44 @@ pub(crate) fn is_restricted_system_path(path: &Path) -> bool {
     })
 }
 
+/// RAII guard marking an outbound AirDrop transfer to a peer IPv6 address as active.
+///
+/// Dropping this guard decrements the reference count in [`ServiceRuntime`] and removes the
+/// IP entry once the final concurrent outbound transfer to that peer completes.
+pub struct ActiveOutboundTransferGuard {
+    runtime: Arc<ServiceRuntime>,
+    ip: Ipv6Addr,
+}
+
+impl ActiveOutboundTransferGuard {
+    /// Returns the peer IPv6 address protected by this guard.
+    pub fn ip(&self) -> Ipv6Addr {
+        self.ip
+    }
+}
+
+impl std::fmt::Debug for ActiveOutboundTransferGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveOutboundTransferGuard")
+            .field("ip", &self.ip)
+            .finish()
+    }
+}
+
+impl Drop for ActiveOutboundTransferGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.runtime.inner.lock()
+            && let Some(count) = guard.active_outbound_ips.get_mut(&self.ip)
+        {
+            if *count <= 1 {
+                guard.active_outbound_ips.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// RAII cleanup guard deleting a private outbound send staging directory on drop.
 struct OutboundStagingGuard(PathBuf);
 
@@ -3036,22 +3187,42 @@ async fn run_awdl_peer_discover_loop(
 
         let current_macs: Vec<MacAddr> = awdl_peers_rx.borrow().iter().map(|p| p.mac).collect();
 
-        // Remove any peer that has disappeared from the AWDL L2 peer table.
+        // Remove any peer that has disappeared from the AWDL L2 peer table, unless an
+        // outbound transfer to it is actively in flight.
         let gone: Vec<MacAddr> = states
             .keys()
             .copied()
             .filter(|m| !current_macs.contains(m))
             .collect();
         for mac in gone {
+            let peer_ip = mac.link_local();
+            if runtime.is_outbound_transfer_active(peer_ip) {
+                tracing::debug!(
+                    mac = %mac,
+                    ip = %peer_ip,
+                    "deferring AWDL peer delist while outbound transfer is active"
+                );
+                continue;
+            }
             let was_listed = states.remove(&mac).is_some_and(|s| s.listed);
             if was_listed {
                 tracing::info!(mac = %mac, "AWDL peer left channel; removing from AirDrop peer list");
-                let _ = runtime.remove_peer_by_ip(mac.link_local());
+                let _ = runtime.remove_peer_by_ip(peer_ip);
             }
         }
 
         let now = Instant::now();
         for mac in current_macs {
+            let peer_ip = mac.link_local();
+            if runtime.is_outbound_transfer_active(peer_ip) {
+                // Never open competing `/Discover` TLS probes or delist a peer mid-upload.
+                if let Some(st) = states.get_mut(&mac) {
+                    st.last_probed = now;
+                    st.consecutive_failures = 0;
+                }
+                continue;
+            }
+
             let due = match states.get(&mac) {
                 None => true,
                 Some(st) if st.listed => {
@@ -3063,7 +3234,7 @@ async fn run_awdl_peer_discover_loop(
                 continue;
             }
 
-            let addr = SocketAddrV6::new(mac.link_local(), APPLE_AIRDROP_PORT, 0, scope_id);
+            let addr = SocketAddrV6::new(peer_ip, APPLE_AIRDROP_PORT, 0, scope_id);
             let answered = probe_airdrop_discover(&device_name, addr, PROBE_TIMEOUT).await;
             let entry = states.entry(mac).or_insert(ProbeState {
                 last_probed: Instant::now(),
@@ -3103,15 +3274,24 @@ async fn run_awdl_peer_discover_loop(
                     );
                 }
                 None => {
-                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                    if entry.listed && entry.consecutive_failures >= 2 {
-                        entry.listed = false;
-                        tracing::info!(
+                    if runtime.is_outbound_transfer_active(peer_ip) {
+                        entry.consecutive_failures = 0;
+                        tracing::debug!(
                             mac = %mac,
                             addr = %addr,
-                            "AWDL peer no longer answering /Discover; removing from AirDrop peer list"
+                            "ignoring /Discover probe miss because an outbound transfer became active"
                         );
-                        let _ = runtime.remove_peer_by_ip(mac.link_local());
+                    } else {
+                        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                        if entry.listed && entry.consecutive_failures >= 2 {
+                            entry.listed = false;
+                            tracing::info!(
+                                mac = %mac,
+                                addr = %addr,
+                                "AWDL peer no longer answering /Discover; removing from AirDrop peer list"
+                            );
+                            let _ = runtime.remove_peer_by_ip(peer_ip);
+                        }
                     }
                 }
             }

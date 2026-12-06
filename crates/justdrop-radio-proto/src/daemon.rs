@@ -149,7 +149,13 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
                 && rx_forwarded == 0
                 && !control_timeout.is_zero()
             {
-                std::thread::sleep(control_timeout.min(Duration::from_millis(1)));
+                let idle_sleep = if self.server.has_pending_tx() {
+                    // Backend TX ring is momentarily full; re-poll promptly to drain completions.
+                    control_timeout.min(Duration::from_micros(250))
+                } else {
+                    control_timeout.min(Duration::from_millis(1))
+                };
+                std::thread::sleep(idle_sleep);
             }
         }
 

@@ -1901,3 +1901,133 @@ async fn discovered_peers_deduplicate_by_ipv6_and_never_pollute_with_inbound_dis
     let peers2: Vec<PeerInfo> = serde_json::from_value(resp2.result.unwrap()).unwrap();
     assert!(peers2.is_empty());
 }
+
+#[tokio::test]
+async fn active_outbound_transfer_ip_tracking_refcounts_and_cleans_up_on_drop_and_send() {
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = true;
+        cfg.allow_loopback_send_target = true;
+    });
+
+    let ip_a: Ipv6Addr = "fe80::98da:23ff:fe35:1f93".parse().unwrap();
+    let ip_b: Ipv6Addr = "fe80::1122:33ff:fe44:5566".parse().unwrap();
+
+    // 1. Direct RAII refcount guard tracking across overlapping transfers and distinct peers.
+    assert!(!rt.is_outbound_transfer_active(ip_a));
+    assert_eq!(rt.active_outbound_transfer_count(ip_a), 0);
+    assert!(!rt.is_outbound_transfer_active(ip_b));
+
+    let guard_a1 = rt.track_active_outbound_ip(ip_a).unwrap();
+    assert_eq!(guard_a1.ip(), ip_a);
+    assert!(rt.is_outbound_transfer_active(ip_a));
+    assert_eq!(rt.active_outbound_transfer_count(ip_a), 1);
+    assert!(!rt.is_outbound_transfer_active(ip_b));
+
+    let guard_a2 = rt.track_active_outbound_ip(ip_a).unwrap();
+    let guard_b1 = rt.track_active_outbound_ip(ip_b).unwrap();
+    assert_eq!(rt.active_outbound_transfer_count(ip_a), 2);
+    assert_eq!(rt.active_outbound_transfer_count(ip_b), 1);
+
+    // Dropping one guard for ip_a must keep ip_a active until the last transfer finishes.
+    drop(guard_a1);
+    assert!(rt.is_outbound_transfer_active(ip_a));
+    assert_eq!(rt.active_outbound_transfer_count(ip_a), 1);
+    assert!(rt.is_outbound_transfer_active(ip_b));
+
+    drop(guard_a2);
+    assert!(!rt.is_outbound_transfer_active(ip_a));
+    assert_eq!(rt.active_outbound_transfer_count(ip_a), 0);
+    assert!(rt.is_outbound_transfer_active(ip_b));
+
+    drop(guard_b1);
+    assert!(!rt.is_outbound_transfer_active(ip_b));
+    assert_eq!(rt.active_outbound_transfer_count(ip_b), 0);
+
+    // 2. End-to-end SendFiles RPC holds active_outbound_ips while in flight and releases it on finish.
+    let enable_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(
+        enable_resp.ok,
+        "EnableAirDrop failed: {:?}",
+        enable_resp.error
+    );
+    let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
+    let target_addr = status
+        .airdrop_local_addr
+        .expect("airdrop_local_addr must be bound");
+
+    // Set visibility to Everyone so our own local receiver accepts the /Ask and holds an IncomingOffer
+    // pending while we assert `is_outbound_transfer_active(Ipv6Addr::LOCALHOST) == true`.
+    let vis_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::SetVisibility,
+            serde_json::json!({ "mode": "everyone" }),
+        ))
+        .await;
+    assert!(vis_resp.ok);
+
+    let sample = tmp.path().join("outbound-guard-test.bin");
+    std::fs::write(&sample, vec![0x42u8; 4096]).unwrap();
+
+    let mut events = rt.subscribe_events();
+    let send_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            3,
+            RpcMethod::SendFiles,
+            serde_json::json!({
+                "target": target_addr,
+                "paths": [sample]
+            }),
+        ))
+        .await;
+    assert!(send_resp.ok, "SendFiles failed: {:?}", send_resp.error);
+    let send_res: justdrop_service::SendFilesResult =
+        serde_json::from_value(send_resp.result.unwrap()).unwrap();
+    let outbound_tid = send_res.transfer_id.expect("expected transfer_id");
+
+    // Immediately after SendFiles queues the upload, Ipv6Addr::LOCALHOST must be tracked active!
+    assert!(
+        rt.is_outbound_transfer_active(Ipv6Addr::LOCALHOST),
+        "active_outbound_ips must track target IP while outbound transfer is in flight"
+    );
+    assert_eq!(rt.active_outbound_transfer_count(Ipv6Addr::LOCALHOST), 1);
+
+    // Cancel the outbound transfer and wait for the terminal TransferFailed event.
+    let cancel_resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            4,
+            RpcMethod::CancelTransfer,
+            serde_json::json!({ "transfer_id": outbound_tid }),
+        ))
+        .await;
+    assert!(cancel_resp.ok);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(ServiceEvent::TransferFailed { transfer_id, .. }) = events.recv().await
+                && transfer_id == outbound_tid
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("expected TransferFailed event after CancelTransfer");
+
+    // Wait briefly for the spawned task's RAII guard drop right after `finish(...)`.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while rt.is_outbound_transfer_active(Ipv6Addr::LOCALHOST) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("active_outbound_ips entry must be cleaned up once SendFiles finishes");
+    assert_eq!(rt.active_outbound_transfer_count(Ipv6Addr::LOCALHOST), 0);
+}

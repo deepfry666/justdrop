@@ -35,7 +35,10 @@ pub use airdrop::{
     EngineEvent, IncomingOffer, OfferedFile, ReceivedTransfer, SendOutcome, TransferProgress,
     VisibilityMode, ensure_crypto_provider, validate_ask_offer,
 };
-pub use awdl::{AwdlNodeConfig, AwdlNodeHandle, RadioAir, frame_to_ral_meta};
+pub use awdl::{
+    AwdlNodeConfig, AwdlNodeHandle, DEFAULT_AWDL_MAX_FRAME, DEFAULT_AWDL_TX_RATE, RadioAir,
+    frame_to_ral_meta,
+};
 #[cfg(windows)]
 pub use ble::WinRtBleAdvertiser;
 pub use ble::{

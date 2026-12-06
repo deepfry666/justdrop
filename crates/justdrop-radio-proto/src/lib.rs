@@ -28,7 +28,10 @@ pub mod ring;
 #[doc(hidden)]
 pub mod rtw89_desc;
 
-pub use backend::{dispatch_control_request, IpcRadioClient, IpcRadioServer, RadioBackend};
+pub use backend::{
+    dispatch_control_request, IpcRadioClient, IpcRadioServer, RadioBackend,
+    DEFAULT_MAX_TX_QUEUED_BYTES, TX_RX_INTERLEAVE_STRIDE,
+};
 pub use control::{
     control_pipe_path, decode_control_packet, encode_control_packet, read_framed_packet,
     shm_event_name_for, shm_rx_event_name, shm_rx_name, shm_tx_event_name, shm_tx_name,
@@ -52,7 +55,7 @@ pub use mock::{
     MOCK_SUPPORTED_CHANNELS,
 };
 pub use ring::{
-    create_default_duplex_rings, create_duplex_rings, DuplexRingEndpoint, RingConsumer,
-    RingProducer, RingStats, ShmRegion, DEFAULT_RING_CAPACITY, MAX_RING_CAPACITY,
+    create_default_duplex_rings, create_duplex_rings, encoded_record_len, DuplexRingEndpoint,
+    RingConsumer, RingProducer, RingStats, ShmRegion, DEFAULT_RING_CAPACITY, MAX_RING_CAPACITY,
     MIN_RING_CAPACITY, RING_HEADER_SIZE, RING_SHM_MAGIC, RING_SHM_VERSION,
 };

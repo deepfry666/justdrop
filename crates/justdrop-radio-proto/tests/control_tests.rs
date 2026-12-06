@@ -1,17 +1,18 @@
 use justdrop_radio_proto::{
     control_pipe_path, create_default_duplex_rings, decode_control_packet, encode_control_packet,
-    read_framed_packet, shm_event_name_for, shm_rx_event_name, shm_rx_name, shm_tx_event_name,
-    shm_tx_name, validate_radio_id, write_framed_packet, BackendKind, Band, BlockAckConfig,
-    BlockAckDirection, ChannelBandwidth, ControlClient, ControlEvent, ControlPacket,
-    ControlRequest, ControlResponse, ControlServer, ErrorCode, FrameFlags, FrameMeta,
-    FramedControlStream, InMemoryControlChannel, IpcRadioClient, IpcRadioServer, MockAirConfig,
-    MockAirMedium, RadioBackend, RadioCapabilities, RadioError, RadioState, RadioStats,
-    RingDirection, CONTROL_FRAME_HEADER_SIZE, DEFAULT_RING_CAPACITY, MAX_CONTROL_MESSAGE_BYTES,
-    PROTOCOL_VERSION,
+    encoded_record_len, read_framed_packet, shm_event_name_for, shm_rx_event_name, shm_rx_name,
+    shm_tx_event_name, shm_tx_name, validate_radio_id, write_framed_packet, BackendKind, Band,
+    BlockAckConfig, BlockAckDirection, ChannelBandwidth, ControlClient, ControlEvent,
+    ControlPacket, ControlRequest, ControlResponse, ControlServer, ErrorCode, FrameFlags,
+    FrameMeta, FramedControlStream, InMemoryControlChannel, IpcRadioClient, IpcRadioServer,
+    MockAirConfig, MockAirMedium, RadioBackend, RadioCapabilities, RadioError, RadioFrame,
+    RadioState, RadioStats, RingDirection, CONTROL_FRAME_HEADER_SIZE, DEFAULT_MAX_TX_QUEUED_BYTES,
+    DEFAULT_RING_CAPACITY, MAX_CONTROL_MESSAGE_BYTES, PROTOCOL_VERSION, TX_RX_INTERLEAVE_STRIDE,
 };
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -373,4 +374,443 @@ fn ipc_radio_client_and_server_end_to_end_with_4mib_rings() {
     stop_flag.store(true, Ordering::Release);
     drop(client);
     bg.join().unwrap();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoEvent {
+    Tx(u32),
+    Rx(u32),
+}
+
+struct BackpressureMockBackendState {
+    running: bool,
+    channel: u16,
+    bandwidth: ChannelBandwidth,
+    mac: [u8; 6],
+    tx_capacity: usize,
+    in_flight_tx: VecDeque<RadioFrame>,
+    completed_tx: Vec<RadioFrame>,
+    rx_queue: VecDeque<RadioFrame>,
+    events: Vec<IoEvent>,
+    auto_ack_every: Option<usize>,
+    tx_submitted_total: usize,
+}
+
+#[derive(Clone)]
+struct BackpressureMockBackend {
+    state: Arc<Mutex<BackpressureMockBackendState>>,
+}
+
+impl BackpressureMockBackend {
+    fn new(tx_capacity: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(BackpressureMockBackendState {
+                running: false,
+                channel: 149,
+                bandwidth: ChannelBandwidth::Mhz80,
+                mac: [0x02, 0x4A, 0x44, 0x00, 0x00, 0x99],
+                tx_capacity,
+                in_flight_tx: VecDeque::new(),
+                completed_tx: Vec::new(),
+                rx_queue: VecDeque::new(),
+                events: Vec::new(),
+                auto_ack_every: None,
+                tx_submitted_total: 0,
+            })),
+        }
+    }
+
+    fn set_auto_ack_every(&self, stride: usize) {
+        self.state.lock().unwrap().auto_ack_every = Some(stride);
+    }
+
+    fn drain_hw_tx(&self, count: usize) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let mut drained = 0usize;
+        while drained < count {
+            let Some(frame) = st.in_flight_tx.pop_front() else {
+                break;
+            };
+            st.completed_tx.push(frame);
+            drained += 1;
+        }
+        drained
+    }
+
+    fn push_rx(&self, seq: u32) {
+        let mut st = self.state.lock().unwrap();
+        let meta = FrameMeta::new(st.channel, st.bandwidth);
+        st.rx_queue
+            .push_back(RadioFrame::new(meta, seq.to_le_bytes().to_vec()));
+    }
+
+    fn completed_tx_seqs(&self) -> Vec<u32> {
+        let st = self.state.lock().unwrap();
+        st.completed_tx
+            .iter()
+            .chain(st.in_flight_tx.iter())
+            .map(|f| u32::from_le_bytes(f.payload[0..4].try_into().unwrap()))
+            .collect()
+    }
+
+    fn events(&self) -> Vec<IoEvent> {
+        self.state.lock().unwrap().events.clone()
+    }
+}
+
+impl RadioBackend for BackpressureMockBackend {
+    fn capabilities(&self) -> justdrop_radio_proto::Result<RadioCapabilities> {
+        let st = self.state.lock().unwrap();
+        Ok(RadioCapabilities {
+            chip_name: "BackpressureMock".to_string(),
+            backend_kind: BackendKind::Mock,
+            driver_version: "0.1.0".to_string(),
+            supported_bands: vec![Band::Band5Ghz],
+            supported_channels: vec![149],
+            supported_bandwidths: vec![ChannelBandwidth::Mhz80],
+            supports_ht: true,
+            supports_vht: true,
+            supports_he: false,
+            max_ampdu_len: 65_535,
+            max_frame_size: 4096,
+            tx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
+            rx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
+            mac_address: st.mac,
+        })
+    }
+
+    fn start(&self) -> justdrop_radio_proto::Result<()> {
+        self.state.lock().unwrap().running = true;
+        Ok(())
+    }
+
+    fn stop(&self) -> justdrop_radio_proto::Result<()> {
+        self.state.lock().unwrap().running = false;
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        self.state.lock().unwrap().running
+    }
+
+    fn set_channel(
+        &self,
+        channel: u16,
+        bandwidth: ChannelBandwidth,
+    ) -> justdrop_radio_proto::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.channel = channel;
+        st.bandwidth = bandwidth;
+        Ok(())
+    }
+
+    fn current_channel(&self) -> (u16, ChannelBandwidth) {
+        let st = self.state.lock().unwrap();
+        (st.channel, st.bandwidth)
+    }
+
+    fn set_mac_address(&self, mac: [u8; 6]) -> justdrop_radio_proto::Result<()> {
+        self.state.lock().unwrap().mac = mac;
+        Ok(())
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        self.state.lock().unwrap().mac
+    }
+
+    fn configure_block_ack(&self, _config: BlockAckConfig) -> justdrop_radio_proto::Result<()> {
+        Ok(())
+    }
+
+    fn send_frame(&self, meta: &FrameMeta, payload: &[u8]) -> justdrop_radio_proto::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.running {
+            return Err(RadioError::NotRunning);
+        }
+        if st.in_flight_tx.len() >= st.tx_capacity {
+            return Err(RadioError::RingFull);
+        }
+        let seq = if payload.len() >= 4 {
+            u32::from_le_bytes(payload[0..4].try_into().unwrap())
+        } else {
+            0
+        };
+        st.in_flight_tx
+            .push_back(RadioFrame::new(*meta, payload.to_vec()));
+        st.events.push(IoEvent::Tx(seq));
+        st.tx_submitted_total += 1;
+        if let Some(stride) = st.auto_ack_every {
+            if st.tx_submitted_total % stride == 0 {
+                let ack_seq = (st.tx_submitted_total / stride) as u32;
+                let rx_meta = FrameMeta::new(st.channel, st.bandwidth);
+                st.rx_queue
+                    .push_back(RadioFrame::new(rx_meta, ack_seq.to_le_bytes().to_vec()));
+            }
+        }
+        Ok(())
+    }
+
+    fn try_recv_frame(&self) -> justdrop_radio_proto::Result<Option<RadioFrame>> {
+        let mut st = self.state.lock().unwrap();
+        let frame = st.rx_queue.pop_front();
+        if let Some(ref f) = frame {
+            let seq = if f.payload.len() >= 4 {
+                u32::from_le_bytes(f.payload[0..4].try_into().unwrap())
+            } else {
+                0
+            };
+            st.events.push(IoEvent::Rx(seq));
+        }
+        Ok(frame)
+    }
+
+    fn recv_frame_timeout(
+        &self,
+        _timeout: Duration,
+    ) -> justdrop_radio_proto::Result<Option<RadioFrame>> {
+        self.try_recv_frame()
+    }
+
+    fn stats(&self) -> justdrop_radio_proto::Result<RadioStats> {
+        let st = self.state.lock().unwrap();
+        Ok(RadioStats {
+            tx_frames: (st.completed_tx.len() + st.in_flight_tx.len()) as u64,
+            ..RadioStats::default()
+        })
+    }
+}
+
+#[test]
+fn ipc_radio_server_preserves_fifo_with_zero_drops_on_backend_ring_full() {
+    const TOTAL_FRAMES: u32 = 200;
+    const HW_RING_DEPTH: usize = 8;
+
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (svc_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let backend = BackpressureMockBackend::new(HW_RING_DEPTH);
+    let mut server = IpcRadioServer::new(ctrl_server, radio_rings, backend.clone());
+
+    let client = IpcRadioClient::from_parts(
+        ctrl_client,
+        svc_rings.tx,
+        svc_rings.rx,
+        [0x02, 0x4A, 0x44, 0x00, 0x00, 0x99],
+    );
+    // Start directly via control channel.
+    let start_thread = thread::spawn(move || {
+        client.start().unwrap();
+        client
+    });
+    assert!(server.poll_control(Duration::from_secs(1)).unwrap());
+    let client = start_thread.join().unwrap();
+
+    let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    let mut next_to_send = 0u32;
+    let mut saw_client_ring_full = false;
+    let mut saw_server_pending_tx = false;
+
+    // Drive 200 frames through the full IPC client -> SHM ring -> IpcRadioServer -> bounded backend
+    // pipeline, releasing only 5 hardware TX slots per cycle to exercise both server `pending_tx`
+    // and client soft high-water backpressure simultaneously.
+    for _tick in 0..500 {
+        while next_to_send < TOTAL_FRAMES {
+            let mut payload = vec![0u8; 1540];
+            payload[0..4].copy_from_slice(&next_to_send.to_le_bytes());
+            payload[4] = (next_to_send & 0xFF) as u8;
+            match client.send_frame(&meta, &payload) {
+                Ok(()) => next_to_send += 1,
+                Err(RadioError::RingFull) => {
+                    saw_client_ring_full = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected send_frame error: {err}"),
+            }
+        }
+
+        let (_tx, _rx) = server.pump_data(64).unwrap();
+        if server.has_pending_tx() {
+            saw_server_pending_tx = true;
+        }
+        backend.drain_hw_tx(5);
+
+        if next_to_send == TOTAL_FRAMES
+            && !server.has_pending_tx()
+            && client.tx_pending_frames() == 0
+        {
+            break;
+        }
+    }
+
+    // Drain any remaining in-flight frames in the mock hardware ring.
+    backend.drain_hw_tx(HW_RING_DEPTH);
+
+    assert!(
+        saw_server_pending_tx,
+        "expected IpcRadioServer pending_tx slot to engage when backend returned RingFull"
+    );
+    assert!(
+        saw_client_ring_full,
+        "expected IpcRadioClient high-water mark to propagate RingFull backpressure"
+    );
+
+    let delivered = backend.completed_tx_seqs();
+    let expected: Vec<u32> = (0..TOTAL_FRAMES).collect();
+    assert_eq!(
+        delivered, expected,
+        "all 200 frames must arrive in strict FIFO order with zero drops"
+    );
+}
+
+#[test]
+fn ipc_radio_client_high_water_mark_returns_ring_full_and_resumes_after_pump() {
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (svc_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let backend = BackpressureMockBackend::new(1024);
+    let mut server = IpcRadioServer::new(ctrl_server, radio_rings, backend.clone());
+
+    let client = IpcRadioClient::from_parts(
+        ctrl_client,
+        svc_rings.tx,
+        svc_rings.rx,
+        [0x02, 0x4A, 0x44, 0x00, 0x00, 0x99],
+    );
+    assert_eq!(client.max_tx_queued_bytes(), DEFAULT_MAX_TX_QUEUED_BYTES);
+
+    let start_thread = thread::spawn(move || {
+        client.start().unwrap();
+        client
+    });
+    assert!(server.poll_control(Duration::from_secs(1)).unwrap());
+    let client = start_thread.join().unwrap();
+
+    // 1. Verify default 48 KiB high-water mark caps a 4 MiB SHM ring to ~30 full 1540B frames.
+    let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    let frame_payload = vec![0xA5u8; 1540];
+    let rec_len = encoded_record_len(frame_payload.len());
+    let expected_cap_frames = DEFAULT_MAX_TX_QUEUED_BYTES / rec_len;
+    assert!((28..=32).contains(&expected_cap_frames));
+
+    for i in 0..expected_cap_frames {
+        let mut p = frame_payload.clone();
+        p[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        client
+            .send_frame(&meta, &p)
+            .expect("frame under high-water mark must succeed");
+    }
+    assert_eq!(client.tx_pending_frames(), expected_cap_frames as u64);
+    assert!(client.tx_queued_bytes() <= DEFAULT_MAX_TX_QUEUED_BYTES);
+
+    // Next frame exceeds DEFAULT_MAX_TX_QUEUED_BYTES -> RingFull even though SHM ring is 4 MiB!
+    let mut overflow = frame_payload.clone();
+    overflow[0..4].copy_from_slice(&(expected_cap_frames as u32).to_le_bytes());
+    assert!(matches!(
+        client.send_frame(&meta, &overflow),
+        Err(RadioError::RingFull)
+    ));
+
+    // As soon as the server pumps a batch, client resumes cleanly with no dropped frames.
+    let (pumped_tx, _) = server.pump_data(4).unwrap();
+    assert_eq!(pumped_tx, 4);
+    client
+        .send_frame(&meta, &overflow)
+        .expect("send_frame must resume immediately after server drains TX ring");
+
+    // Drain remaining frames and verify strict FIFO count.
+    let (pumped_rest, _) = server.pump_data(64).unwrap();
+    assert_eq!(pumped_tx + pumped_rest, expected_cap_frames + 1);
+    assert_eq!(client.tx_pending_frames(), 0);
+    assert_eq!(client.tx_queued_bytes(), 0);
+
+    // 2. Verify configurable setter works as well.
+    client.set_max_tx_queued_bytes(4 * 1024);
+    assert_eq!(client.max_tx_queued_bytes(), 4 * 1024);
+    let mut accepted = 0usize;
+    for i in 0..10u32 {
+        let mut p = vec![0x55u8; 1000];
+        p[0..4].copy_from_slice(&i.to_le_bytes());
+        match client.send_frame(&meta, &p) {
+            Ok(()) => accepted += 1,
+            Err(RadioError::RingFull) => break,
+            Err(err) => panic!("unexpected error: {err}"),
+        }
+    }
+    assert_eq!(accepted, 3, "3 * 1032B <= 4096B < 4 * 1032B");
+    assert_eq!(server.pump_data(64).unwrap().0, 3);
+}
+
+#[test]
+fn ipc_radio_server_interleaves_rx_acks_during_continuous_tx_burst() {
+    const BURST_TX: u32 = 40;
+
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (svc_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let backend = BackpressureMockBackend::new(256);
+    // Emit one simulated iPhone TCP ACK every 4 TX frames, plus pre-seed an initial ACK.
+    backend.set_auto_ack_every(4);
+    backend.push_rx(0);
+    let mut server = IpcRadioServer::new(ctrl_server, radio_rings, backend.clone());
+
+    let client = IpcRadioClient::from_parts(
+        ctrl_client,
+        svc_rings.tx,
+        svc_rings.rx,
+        [0x02, 0x4A, 0x44, 0x00, 0x00, 0x99],
+    );
+    // Raise high-water mark so all 40 burst frames sit queued in the TX ring before a single pump.
+    client.set_max_tx_queued_bytes(256 * 1024);
+
+    let start_thread = thread::spawn(move || {
+        client.start().unwrap();
+        client
+    });
+    assert!(server.poll_control(Duration::from_secs(1)).unwrap());
+    let client = start_thread.join().unwrap();
+
+    let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    for seq in 0..BURST_TX {
+        let mut payload = vec![0x11u8; 512];
+        payload[0..4].copy_from_slice(&seq.to_le_bytes());
+        client.send_frame(&meta, &payload).unwrap();
+    }
+
+    // One single pump_data(64) processes all 40 TX frames AND interleaves RX drains every 8 TX!
+    let (tx_done, rx_done) = server.pump_data(64).unwrap();
+    assert_eq!(tx_done, BURST_TX as usize);
+    assert_eq!(
+        rx_done,
+        1 + (BURST_TX as usize / 4),
+        "all initial + mid-burst RX ACKs must be delivered"
+    );
+
+    // Verify RX servicing occurred mid-burst (immediately after the first TX_RX_INTERLEAVE_STRIDE
+    // TX frames), NOT starved until after all 40 TX frames completed.
+    let events = backend.events();
+    let first_rx_pos = events
+        .iter()
+        .position(|e| matches!(e, IoEvent::Rx(_)))
+        .expect("expected RX events during pump_data");
+    assert_eq!(
+        first_rx_pos, TX_RX_INTERLEAVE_STRIDE,
+        "first RX drain must occur after {TX_RX_INTERLEAVE_STRIDE} TX frames, got event log: {events:?}"
+    );
+    let last_tx_pos = events
+        .iter()
+        .rposition(|e| matches!(e, IoEvent::Tx(_)))
+        .unwrap();
+    let rx_before_last_tx = events[..last_tx_pos]
+        .iter()
+        .filter(|e| matches!(e, IoEvent::Rx(_)))
+        .count();
+    assert!(
+        rx_before_last_tx >= 9,
+        "expected interleaved RX frames throughout TX burst, only saw {rx_before_last_tx} before last TX"
+    );
+
+    // Confirm client receives every interleaved RX ACK in strict FIFO order.
+    let mut received_acks = Vec::new();
+    while let Some(frame) = client.try_recv_frame().unwrap() {
+        received_acks.push(u32::from_le_bytes(frame.payload[0..4].try_into().unwrap()));
+    }
+    let expected_acks: Vec<u32> = (0..=(BURST_TX / 4)).collect();
+    assert_eq!(received_acks, expected_acks);
 }
