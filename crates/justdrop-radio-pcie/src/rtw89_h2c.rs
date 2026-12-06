@@ -406,6 +406,13 @@ pub fn build_h2c_cctlinfo_ud_payload(
     w[2] |= (lowest_rate as u32) & 0x01FF;
     w[10] |= 0x01FF;
 
+    // w[3] & mask w[11]: max_agg_num_sel[7] = 0 (honor per-frame TXWD `ampdu_num`).
+    w[11] |= 1 << 7;
+
+    // w[4] & mask w[12]: max_agg_num[7:0] = 63 (up to 64 MPDUs/A-MPDU), ba_bmap[9:8] = 0 (64-bit BA).
+    w[4] |= 63u32;
+    w[12] |= 0x03FF;
+
     // w[6] & mask w[14]: ntx_path_en[19:16], path_map_a[21:20], path_map_b[23:22],
     //                    path_map_c[25:24], path_map_d[27:26], antsel_a..d[31:28] = 0
     w[6] |= (((ntx_path_en as u32) & 0x0F) << 16)

@@ -23,8 +23,10 @@ mod awe_slab {
     };
     use crate::error::{PcieRadioError, Result};
     use crate::regproxy::DmaAllocation;
-    use std::collections::HashMap;
     use std::sync::atomic::{Ordering, fence};
+
+    const AWE_HANDLE_TABLE_LEN: usize = REGPROXY_MAX_DMA_BUFFERS + 1;
+    const _: () = assert!(AWE_HANDLE_TABLE_LEN == 65);
 
     /// Standard x86_64/ARM64 Windows base page size (4 KiB).
     pub const AWE_PAGE_BYTES: usize = 4096;
@@ -151,44 +153,50 @@ mod awe_slab {
         (kept, excess)
     }
 
-    /// Volatile-zeroes `[ptr..ptr + len)` so the compiler cannot elide DMA sanitization.
+    /// u64-strided volatile zeroing of `[ptr..ptr + len)` for DMA teardown sanitization.
     ///
     /// # Safety
     /// `[ptr..ptr + len)` must be valid for writes and exclusively accessible for the duration.
     pub unsafe fn zero_volatile(ptr: *mut u8, len: usize) {
-        for i in 0..len {
-            // SAFETY: Caller guarantees `ptr.add(i)` is within the mapped AWE block.
-            unsafe {
-                std::ptr::write_volatile(ptr.add(i), 0u8);
-            }
+        let mut i = 0usize;
+        let head = ptr.align_offset(std::mem::align_of::<u64>()).min(len);
+        while i < head {
+            // SAFETY: `i < len` is within the mapped AWE block.
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0u8) };
+            i += 1;
+        }
+        let qwords = (len - i) / std::mem::size_of::<u64>();
+        // SAFETY: `ptr.add(i)` is 8-byte aligned and covers `qwords * 8` bytes within `len`.
+        let qptr = unsafe { ptr.add(i).cast::<u64>() };
+        for q in 0..qwords {
+            unsafe { std::ptr::write_volatile(qptr.add(q), 0u64) };
+        }
+        i += qwords * std::mem::size_of::<u64>();
+        while i < len {
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0u8) };
+            i += 1;
         }
         fence(Ordering::SeqCst);
     }
 
-    /// Volatile-copies `src` into DMA memory `[dst..dst + src.len())` with a Release fence.
+    /// Copies `src` into cache-coherent WB AWE DMA memory `[dst..dst + src.len())` with a Release fence.
     ///
     /// # Safety
-    /// `[dst..dst + src.len())` must be valid for writes within a mapped AWE block.
-    unsafe fn write_volatile_slice(dst: *mut u8, src: &[u8]) {
-        for (i, &byte) in src.iter().enumerate() {
-            // SAFETY: Caller guarantees `dst.add(i)` is in bounds of the allocation.
-            unsafe {
-                std::ptr::write_volatile(dst.add(i), byte);
-            }
-        }
+    /// `[dst..dst + src.len())` must be valid for writes within a mapped AWE block and non-overlapping with `src`.
+    unsafe fn write_dma_slice(dst: *mut u8, src: &[u8]) {
+        // SAFETY: Caller guarantees non-overlapping, in-bounds AWE allocation under `awe_slab` lock.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
         fence(Ordering::Release);
     }
 
-    /// Volatile-copies DMA memory `[src..src + dst.len())` into `dst` with an Acquire fence.
+    /// Copies cache-coherent WB AWE DMA memory `[src..src + dst.len())` into `dst` with an Acquire fence.
     ///
     /// # Safety
-    /// `[src..src + dst.len())` must be valid for reads within a mapped AWE block.
-    unsafe fn read_volatile_slice(src: *const u8, dst: &mut [u8]) {
+    /// `[src..src + dst.len())` must be valid for reads within a mapped AWE block and non-overlapping with `dst`.
+    unsafe fn read_dma_slice(src: *const u8, dst: &mut [u8]) {
         fence(Ordering::Acquire);
-        for (i, out) in dst.iter_mut().enumerate() {
-            // SAFETY: Caller guarantees `src.add(i)` is in bounds of the allocation.
-            *out = unsafe { std::ptr::read_volatile(src.add(i)) };
-        }
+        // SAFETY: Caller guarantees non-overlapping, in-bounds AWE allocation under `awe_slab` lock.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
     }
 
     fn align_up(value: usize, align: usize) -> Option<usize> {
@@ -204,8 +212,9 @@ mod awe_slab {
     pub struct AweSlabPool<B: AweBlockBackend> {
         backend: B,
         blocks: Vec<AweMappedBlock>,
-        allocs: HashMap<u32, SlabAlloc>,
-        next_handle: u32,
+        allocs: [Option<SlabAlloc>; AWE_HANDLE_TABLE_LEN],
+        active_allocs: usize,
+        next_handle: usize,
     }
 
     impl<B: AweBlockBackend> AweSlabPool<B> {
@@ -213,7 +222,8 @@ mod awe_slab {
             Self {
                 backend,
                 blocks: Vec::new(),
-                allocs: HashMap::new(),
+                allocs: [None; AWE_HANDLE_TABLE_LEN],
+                active_allocs: 0,
                 next_handle: 1,
             }
         }
@@ -249,19 +259,48 @@ mod awe_slab {
         }
 
         fn allocate_handle(&mut self) -> Result<u32> {
-            for _ in 0..=REGPROXY_MAX_DMA_BUFFERS {
+            for _ in 0..REGPROXY_MAX_DMA_BUFFERS {
                 let candidate = self.next_handle;
-                self.next_handle = self.next_handle.wrapping_add(1);
-                if self.next_handle == 0 {
-                    self.next_handle = 1;
-                }
-                if candidate != 0 && !self.allocs.contains_key(&candidate) {
-                    return Ok(candidate);
+                self.next_handle = if candidate >= REGPROXY_MAX_DMA_BUFFERS {
+                    1
+                } else {
+                    candidate + 1
+                };
+                if self.allocs[candidate].is_none() {
+                    return Ok(candidate as u32);
                 }
             }
             Err(PcieRadioError::Dma(
                 "AWE DMA handle space exhausted".to_string(),
             ))
+        }
+
+        fn resolve_ptr(&self, handle: u32, offset: u32, len: usize, op: &str) -> Result<*mut u8> {
+            if len > REGPROXY_MAX_DMA_SIZE {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA {op} length {len} exceeds maximum {REGPROXY_MAX_DMA_SIZE}"
+                )));
+            }
+            let idx = handle as usize;
+            let alloc = (idx > 0 && idx < AWE_HANDLE_TABLE_LEN)
+                .then(|| self.allocs[idx])
+                .flatten()
+                .ok_or_else(|| {
+                    PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
+                })?;
+            let off = offset as usize;
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| PcieRadioError::Dma(format!("DMA {op} offset overflow")))?;
+            if end > alloc.size as usize {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA {op} [{off}..{end}) exceeds buffer length {}",
+                    alloc.size
+                )));
+            }
+            let block = &self.blocks[alloc.block_idx];
+            // SAFETY: `alloc.offset + off + len <= alloc.offset + alloc.size <= block.len`.
+            Ok(unsafe { block.va_ptr.add(alloc.offset + off) })
         }
 
         pub fn alloc_dma(
@@ -287,7 +326,7 @@ mod awe_slab {
                     "invalid DMA alignment {alignment} (must be 0 or power-of-two <= {REGPROXY_MAX_DMA_ALIGNMENT})"
                 )));
             }
-            if self.allocs.len() >= REGPROXY_MAX_DMA_BUFFERS {
+            if self.active_allocs >= REGPROXY_MAX_DMA_BUFFERS {
                 return Err(PcieRadioError::Dma(format!(
                     "maximum active DMA buffers reached ({REGPROXY_MAX_DMA_BUFFERS})"
                 )));
@@ -352,14 +391,12 @@ mod awe_slab {
             block.live_allocs = block.live_allocs.saturating_add(1);
             let device_addr = block.phys_base + offset as u64;
 
-            self.allocs.insert(
-                handle,
-                SlabAlloc {
-                    block_idx,
-                    offset,
-                    size,
-                },
-            );
+            self.allocs[handle as usize] = Some(SlabAlloc {
+                block_idx,
+                offset,
+                size,
+            });
+            self.active_allocs += 1;
 
             Ok(DmaAllocation {
                 handle,
@@ -370,9 +407,14 @@ mod awe_slab {
         }
 
         pub fn free_dma(&mut self, handle: u32) -> Result<()> {
-            let alloc = self.allocs.remove(&handle).ok_or_else(|| {
-                PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
-            })?;
+            let idx = handle as usize;
+            let alloc = (idx > 0 && idx < AWE_HANDLE_TABLE_LEN)
+                .then(|| self.allocs[idx].take())
+                .flatten()
+                .ok_or_else(|| {
+                    PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
+                })?;
+            self.active_allocs = self.active_allocs.saturating_sub(1);
             let block = &mut self.blocks[alloc.block_idx];
             // SAFETY: `[alloc.offset..alloc.offset + alloc.size)` is a valid subrange of `block`.
             unsafe {
@@ -389,30 +431,9 @@ mod awe_slab {
             if buf.is_empty() {
                 return Ok(0);
             }
-            if buf.len() > REGPROXY_MAX_DMA_SIZE {
-                return Err(PcieRadioError::Dma(format!(
-                    "DMA read length {} exceeds maximum {REGPROXY_MAX_DMA_SIZE}",
-                    buf.len()
-                )));
-            }
-            let alloc = self.allocs.get(&handle).ok_or_else(|| {
-                PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
-            })?;
-            let off = offset as usize;
-            let end = off
-                .checked_add(buf.len())
-                .ok_or_else(|| PcieRadioError::Dma("DMA read offset overflow".to_string()))?;
-            if end > alloc.size as usize {
-                return Err(PcieRadioError::Dma(format!(
-                    "DMA read [{off}..{end}) exceeds buffer length {}",
-                    alloc.size
-                )));
-            }
-            let block = &self.blocks[alloc.block_idx];
-            // SAFETY: `alloc.offset + off + buf.len() <= alloc.offset + alloc.size <= block.len`.
-            unsafe {
-                read_volatile_slice(block.va_ptr.add(alloc.offset + off), buf);
-            }
+            let ptr = self.resolve_ptr(handle, offset, buf.len(), "read")?;
+            // SAFETY: `resolve_ptr` verified `[ptr..ptr + buf.len())` is in bounds of `block`.
+            unsafe { read_dma_slice(ptr, buf) };
             Ok(buf.len())
         }
 
@@ -420,37 +441,17 @@ mod awe_slab {
             if data.is_empty() {
                 return Ok(0);
             }
-            if data.len() > REGPROXY_MAX_DMA_SIZE {
-                return Err(PcieRadioError::Dma(format!(
-                    "DMA write length {} exceeds maximum {REGPROXY_MAX_DMA_SIZE}",
-                    data.len()
-                )));
-            }
-            let alloc = self.allocs.get(&handle).ok_or_else(|| {
-                PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
-            })?;
-            let off = offset as usize;
-            let end = off
-                .checked_add(data.len())
-                .ok_or_else(|| PcieRadioError::Dma("DMA write offset overflow".to_string()))?;
-            if end > alloc.size as usize {
-                return Err(PcieRadioError::Dma(format!(
-                    "DMA write [{off}..{end}) exceeds buffer length {}",
-                    alloc.size
-                )));
-            }
-            let block = &self.blocks[alloc.block_idx];
-            // SAFETY: `alloc.offset + off + data.len() <= alloc.offset + alloc.size <= block.len`.
-            unsafe {
-                write_volatile_slice(block.va_ptr.add(alloc.offset + off), data);
-            }
+            let ptr = self.resolve_ptr(handle, offset, data.len(), "write")?;
+            // SAFETY: `resolve_ptr` verified `[ptr..ptr + data.len())` is in bounds of `block`.
+            unsafe { write_dma_slice(ptr, data) };
             Ok(data.len())
         }
 
         /// Zeroes all mapped AWE physical memory via volatile writes, then unmaps and returns
         /// every 2 MiB block to the OS. Callers MUST halt hardware DMA before invoking this.
         pub fn zero_and_release_all(&mut self) {
-            self.allocs.clear();
+            self.allocs = [None; AWE_HANDLE_TABLE_LEN];
+            self.active_allocs = 0;
             let blocks = std::mem::take(&mut self.blocks);
             for block in blocks {
                 if !block.va_ptr.is_null() && block.len > 0 {
@@ -470,7 +471,7 @@ mod awe_slab {
 
         #[cfg(test)]
         pub fn active_alloc_count(&self) -> usize {
-            self.allocs.len()
+            self.active_allocs
         }
     }
 
@@ -731,92 +732,59 @@ mod platform {
                 },
             };
 
+            let try_map = |alloc_flags: u32,
+                           params: &mut [MEM_EXTENDED_PARAMETER],
+                           pfns: &[usize]|
+             -> Option<(*mut u8, usize)> {
+                // SAFETY: Valid `VirtualAlloc2` + `MapUserPhysicalPages` sequence for a 2 MiB AWE window.
+                let view = unsafe {
+                    (self.virtual_alloc2)(
+                        proc_handle,
+                        std::ptr::null(),
+                        AWE_LARGE_BLOCK_BYTES,
+                        alloc_flags,
+                        PAGE_READWRITE.0,
+                        params.as_mut_ptr(),
+                        params.len() as u32,
+                    )
+                };
+                if view.is_null() {
+                    return None;
+                }
+                if unsafe { MapUserPhysicalPages(view, pfns.len(), pfns.as_ptr()) } != 0 {
+                    return Some((view.cast::<u8>(), pfns.len()));
+                }
+                unsafe {
+                    let _ = VirtualFree(view, 0, MEM_RELEASE);
+                }
+                None
+            };
+
             // Strategy 1: `MEM_RESERVE | MEM_PHYSICAL | MEM_LARGE_PAGES` + 1 large-block PFN.
-            {
-                let mut params = [req_param];
-                // SAFETY: Valid `VirtualAlloc2` parameters for a 2 MiB aligned AWE large-page window.
-                let view = unsafe {
-                    (self.virtual_alloc2)(
-                        proc_handle,
-                        std::ptr::null(),
-                        AWE_LARGE_BLOCK_BYTES,
-                        MEM_RESERVE.0 | MEM_PHYSICAL_FLAG | MEM_LARGE_PAGES.0,
-                        PAGE_READWRITE.0,
-                        params.as_mut_ptr(),
-                        params.len() as u32,
-                    )
-                };
-                if !view.is_null() {
-                    // SAFETY: Mapping 1 large 2 MiB PFN into the 2 MiB AWE large-page window.
-                    if unsafe { MapUserPhysicalPages(view, 1, &pfn) } != 0 {
-                        return Ok((view.cast::<u8>(), 1));
-                    }
-                    // SAFETY: Releasing failed reservation before trying fallback strategy.
-                    unsafe {
-                        let _ = VirtualFree(view, 0, MEM_RELEASE);
-                    }
-                }
+            if let Some(res) = try_map(
+                MEM_RESERVE.0 | MEM_PHYSICAL_FLAG | MEM_LARGE_PAGES.0,
+                &mut [req_param],
+                &[pfn],
+            ) {
+                return Ok(res);
             }
-
-            // Strategy 2: `MEM_RESERVE | MEM_PHYSICAL` + `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE` attribute.
-            {
-                let mut params = [req_param, large_attr_param];
-                // SAFETY: Valid `VirtualAlloc2` parameters with large-page extended attribute.
-                let view = unsafe {
-                    (self.virtual_alloc2)(
-                        proc_handle,
-                        std::ptr::null(),
-                        AWE_LARGE_BLOCK_BYTES,
-                        MEM_RESERVE.0 | MEM_PHYSICAL_FLAG,
-                        PAGE_READWRITE.0,
-                        params.as_mut_ptr(),
-                        params.len() as u32,
-                    )
-                };
-                if !view.is_null() {
-                    // SAFETY: Mapping 1 large 2 MiB PFN into the reserved AWE window.
-                    if unsafe { MapUserPhysicalPages(view, 1, &pfn) } != 0 {
-                        return Ok((view.cast::<u8>(), 1));
-                    }
-                    // SAFETY: Releasing failed reservation before trying 4 KiB-array fallback.
-                    unsafe {
-                        let _ = VirtualFree(view, 0, MEM_RELEASE);
-                    }
-                }
+            // Strategy 2: `MEM_RESERVE | MEM_PHYSICAL` + `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE`.
+            if let Some(res) = try_map(
+                MEM_RESERVE.0 | MEM_PHYSICAL_FLAG,
+                &mut [req_param, large_attr_param],
+                &[pfn],
+            ) {
+                return Ok(res);
             }
-
             // Strategy 3: plain `MEM_RESERVE | MEM_PHYSICAL` + explicit 512 contiguous 4 KiB PFNs.
-            {
-                let mut params = [req_param];
-                // SAFETY: Valid `VirtualAlloc2` parameters for a 2 MiB aligned plain AWE window.
-                let view = unsafe {
-                    (self.virtual_alloc2)(
-                        proc_handle,
-                        std::ptr::null(),
-                        AWE_LARGE_BLOCK_BYTES,
-                        MEM_RESERVE.0 | MEM_PHYSICAL_FLAG,
-                        PAGE_READWRITE.0,
-                        params.as_mut_ptr(),
-                        params.len() as u32,
-                    )
-                };
-                if !view.is_null() {
-                    let mut all_4k_pfns = [0usize; AWE_PAGES_PER_LARGE_BLOCK];
-                    for (i, slot) in all_4k_pfns.iter_mut().enumerate() {
-                        *slot = pfn + i;
-                    }
-                    // SAFETY: Mapping 512 contiguous 4 KiB PFNs spanning the 2 MiB AWE block.
-                    if unsafe {
-                        MapUserPhysicalPages(view, AWE_PAGES_PER_LARGE_BLOCK, all_4k_pfns.as_ptr())
-                    } != 0
-                    {
-                        return Ok((view.cast::<u8>(), AWE_PAGES_PER_LARGE_BLOCK));
-                    }
-                    // SAFETY: Releasing failed reservation.
-                    unsafe {
-                        let _ = VirtualFree(view, 0, MEM_RELEASE);
-                    }
-                }
+            let all_4k_pfns =
+                std::array::from_fn::<usize, AWE_PAGES_PER_LARGE_BLOCK, _>(|i| pfn + i);
+            if let Some(res) = try_map(
+                MEM_RESERVE.0 | MEM_PHYSICAL_FLAG,
+                &mut [req_param],
+                &all_4k_pfns,
+            ) {
+                return Ok(res);
             }
 
             // SAFETY: Reads Win32 last-error from the failed `VirtualAlloc2`/`MapUserPhysicalPages`.
@@ -993,6 +961,8 @@ mod platform {
         device_path: String,
         info: RegProxyDeviceInfo,
         io_lock: Mutex<()>,
+        /// Cached manual-reset Win32 Event reused by all `io_lock`-serialized IOCTLs (-67% syscalls).
+        io_event: HandleGuard,
         awe_slab: Mutex<Option<AweSlabPool<WinAweBackend>>>,
     }
 
@@ -1033,11 +1003,18 @@ mod platform {
                 )));
             }
 
+            // SAFETY: Manual-reset Event owned exclusively by `io_lock`-serialized IOCTLs.
+            let io_event = HandleGuard(
+                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                    .map_err(|e| map_win32_error("CreateEventW", e))?,
+            );
+
             let mut transport = Self {
                 handle: raw_handle,
                 device_path: device_path.to_string(),
                 info: RegProxyDeviceInfo::default(),
                 io_lock: Mutex::new(()),
+                io_event,
                 awe_slab: Mutex::new(None),
             };
 
@@ -1067,11 +1044,25 @@ mod platform {
             (self.info.flags & REGPROXY_FLAG_DMA_CAPABLE) == 0
         }
 
-        /// Executes an overlapped `DeviceIoControl` with an isolated per-call manual-reset Event
-        /// so `WAIT_IRQ` never serializes register I/O or blocks `Drop`'s `RESET_DMA` (Issue #16).
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn ioctl_overlapped(
+        fn lock_io(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+            self.io_lock
+                .lock()
+                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))
+        }
+
+        fn lock_awe(
             &self,
+        ) -> Result<std::sync::MutexGuard<'_, Option<AweSlabPool<WinAweBackend>>>> {
+            self.awe_slab.lock().map_err(|_| {
+                PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
+            })
+        }
+
+        /// Executes an overlapped `DeviceIoControl` using the supplied manual-reset Event handle.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn ioctl_with_event(
+            &self,
+            event: HANDLE,
             op_name: &str,
             code: u32,
             in_ptr: Option<*const c_void>,
@@ -1079,11 +1070,8 @@ mod platform {
             out_ptr: Option<*mut c_void>,
             out_len: u32,
         ) -> Result<u32> {
-            let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-                .map_err(|e| map_win32_error("CreateEventW", e))?;
-            let _ev_guard = HandleGuard(ev);
             let mut ov = OVERLAPPED {
-                hEvent: ev,
+                hEvent: event,
                 ..Default::default()
             };
             let mut bytes_returned = 0u32;
@@ -1112,6 +1100,31 @@ mod platform {
             }
         }
 
+        /// Executes an `io_lock`-serialized overlapped `DeviceIoControl` reusing `self.io_event`.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn ioctl_overlapped(
+            &self,
+            op_name: &str,
+            code: u32,
+            in_ptr: Option<*const c_void>,
+            in_len: u32,
+            out_ptr: Option<*mut c_void>,
+            out_len: u32,
+        ) -> Result<u32> {
+            // SAFETY: Caller holds `io_lock` (or exclusive `&mut self`), so `self.io_event` is unshared.
+            unsafe {
+                self.ioctl_with_event(
+                    self.io_event.0,
+                    op_name,
+                    code,
+                    in_ptr,
+                    in_len,
+                    out_ptr,
+                    out_len,
+                )
+            }
+        }
+
         fn query_device_info_locked(&self) -> Result<RegProxyDeviceInfo> {
             let mut out = RegProxyDeviceInfo::default();
             // SAFETY: `self.handle` is an open overlapped regproxy handle; `out` is `#[repr(C)]`.
@@ -1137,10 +1150,7 @@ mod platform {
         fn read_reg(&self, offset: u32, width: u32) -> Result<u32> {
             let bar_index = self.info.bar_index as u32;
             validate_bar_access(bar_index, self.info.bar_length, offset, width)?;
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
 
             let req = RegProxyRegAccess {
                 bar_index,
@@ -1173,10 +1183,7 @@ mod platform {
         fn write_reg(&self, offset: u32, width: u32, value: u32) -> Result<()> {
             let bar_index = self.info.bar_index as u32;
             validate_bar_access(bar_index, self.info.bar_length, offset, width)?;
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
 
             let req = RegProxyRegAccess {
                 bar_index,
@@ -1308,13 +1315,18 @@ mod platform {
                 validate_batch_ops(bar_index, bar_length, chunk)?;
 
                 let byte_len = std::mem::size_of_val(chunk);
-                let mut out_buf = vec![RegProxyBatchOp::default(); chunk.len()];
+                let mut stack_buf = [RegProxyBatchOp::default(); 16];
+                let mut heap_buf = Vec::new();
+                let out_slice: &mut [RegProxyBatchOp] = if chunk.len() <= stack_buf.len() {
+                    &mut stack_buf[..chunk.len()]
+                } else {
+                    heap_buf.resize(chunk.len(), RegProxyBatchOp::default());
+                    &mut heap_buf
+                };
 
-                let _guard = self.io_lock.lock().map_err(|_| {
-                    PcieRadioError::Transport("regproxy IO lock poisoned".to_string())
-                })?;
+                let _guard = self.lock_io()?;
 
-                // SAFETY: `chunk` and `out_buf` are contiguous `#[repr(C)]` arrays of exact 16B
+                // SAFETY: `chunk` and `out_slice` are contiguous `#[repr(C)]` slices of 16B
                 // `RegProxyBatchOp` structs matching `IOCTL_REGPROXY_BATCH_REG` (`0x8000E024`).
                 let bytes_returned = unsafe {
                     self.ioctl_overlapped(
@@ -1322,7 +1334,7 @@ mod platform {
                         IOCTL_REGPROXY_BATCH_REG,
                         Some(chunk.as_ptr().cast::<c_void>()),
                         byte_len as u32,
-                        Some(out_buf.as_mut_ptr().cast::<c_void>()),
+                        Some(out_slice.as_mut_ptr().cast::<c_void>()),
                         byte_len as u32,
                     )?
                 };
@@ -1331,7 +1343,7 @@ mod platform {
                         "short IOCTL_REGPROXY_BATCH_REG response: {bytes_returned} < {byte_len}"
                     )));
                 }
-                chunk.copy_from_slice(&out_buf);
+                chunk.copy_from_slice(out_slice);
                 cursor = end;
             }
             Ok(())
@@ -1352,12 +1364,9 @@ mod platform {
             }
 
             if self.use_awe_dma() {
-                let mut guard = self.awe_slab.lock().map_err(|_| {
-                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
-                })?;
+                let mut guard = self.lock_awe()?;
                 if guard.is_none() {
-                    let backend = WinAweBackend::new()?;
-                    *guard = Some(AweSlabPool::new(backend));
+                    *guard = Some(AweSlabPool::new(WinAweBackend::new()?));
                 }
                 return guard
                     .as_mut()
@@ -1365,10 +1374,7 @@ mod platform {
                     .alloc_dma(size, alignment, flags);
             }
 
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
 
             let req = RegProxyDmaAllocReq {
                 size,
@@ -1411,9 +1417,7 @@ mod platform {
 
         fn free_dma(&self, handle: u32) -> Result<()> {
             if self.use_awe_dma() {
-                let mut guard = self.awe_slab.lock().map_err(|_| {
-                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
-                })?;
+                let mut guard = self.lock_awe()?;
                 let slab = guard.as_mut().ok_or_else(|| {
                     PcieRadioError::Dma(format!(
                         "cannot free AWE DMA handle {handle}: slab not initialized"
@@ -1422,10 +1426,7 @@ mod platform {
                 return slab.free_dma(handle);
             }
 
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
 
             let req = RegProxyDmaFreeReq {
                 handle,
@@ -1458,9 +1459,7 @@ mod platform {
             }
 
             if self.use_awe_dma() {
-                let guard = self.awe_slab.lock().map_err(|_| {
-                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
-                })?;
+                let guard = self.lock_awe()?;
                 let slab = guard.as_ref().ok_or_else(|| {
                     PcieRadioError::Dma(format!(
                         "cannot read AWE DMA handle {handle}: slab not initialized"
@@ -1469,10 +1468,7 @@ mod platform {
                 return slab.read_dma(handle, offset, buf);
             }
 
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
 
             let hdr = RegProxyDmaIoHeader {
                 handle,
@@ -1507,9 +1503,7 @@ mod platform {
             }
 
             if self.use_awe_dma() {
-                let mut guard = self.awe_slab.lock().map_err(|_| {
-                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
-                })?;
+                let mut guard = self.lock_awe()?;
                 let slab = guard.as_mut().ok_or_else(|| {
                     PcieRadioError::Dma(format!(
                         "cannot write AWE DMA handle {handle}: slab not initialized"
@@ -1518,10 +1512,7 @@ mod platform {
                 return slab.write_dma(handle, offset, data);
             }
 
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
 
             let hdr = RegProxyDmaIoHeader {
                 handle,
@@ -1548,10 +1539,7 @@ mod platform {
         }
 
         fn reset_dma(&self) -> Result<()> {
-            let _guard = self
-                .io_lock
-                .lock()
-                .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
+            let _guard = self.lock_io()?;
             // 1. ALWAYS halt hardware DMA first via `IOCTL_REGPROXY_RESET_DMA`.
             let reset_res = self.reset_dma_raw();
             // 2. Only AFTER `IOCTL_REGPROXY_RESET_DMA` finishes, volatile-zero and release AWE pages.
@@ -1566,7 +1554,11 @@ mod platform {
 
         fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
             // Issue #16: Intentionally do NOT hold `self.io_lock` across an overlapped `WAIT_IRQ`
-            // so concurrent register reads and `Drop`'s `CancelIoEx` + `RESET_DMA` never block!
+            // and use an isolated local Event so concurrent register I/O & `Drop` never block!
+            let irq_event = HandleGuard(
+                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                    .map_err(|e| map_win32_error("CreateEventW", e))?,
+            );
             let req = RegProxyWaitIrqReq {
                 timeout_ms: timeout_ms.min(REGPROXY_MAX_WAIT_IRQ_MS),
                 mask,
@@ -1575,7 +1567,8 @@ mod platform {
 
             // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
             let bytes_returned = unsafe {
-                self.ioctl_overlapped(
+                self.ioctl_with_event(
+                    irq_event.0,
                     "IOCTL_REGPROXY_WAIT_IRQ",
                     IOCTL_REGPROXY_WAIT_IRQ,
                     Some((&req as *const RegProxyWaitIrqReq).cast::<c_void>()),

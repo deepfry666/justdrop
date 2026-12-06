@@ -9,6 +9,10 @@
 //! under the **BSD-3-Clause** license option (`GPL-2.0 OR BSD-3-Clause`).
 
 use crate::error::{PcieRadioError, Result};
+use crate::rtw8852c_regs::{
+    B_AX_ISO_EB2CORE, B_AX_PWC_EV2EF_B14, B_AX_PWC_EV2EF_B15, B_AX_SYSON_DIS_PMCR_AX_WRMSK,
+    R_AX_PMC_DBG_CTRL2, R_AX_SYS_ISO_CTRL,
+};
 use crate::rtw8852c_rfk::Rtw89Mmio;
 
 // ---------------------------------------------------------------------------
@@ -31,15 +35,6 @@ pub const RTW8852C_RF_PATH_NUM: usize = 2;
 /// Number of RX gain offset bands parsed from eFuse (`2G CCK/OFDM`, `5G L/M/H`, `6G L0..UH1`).
 pub const RTW8852C_GAIN_OFFSET_BANDS: usize = 13;
 
-/// System isolation control (`R_AX_SYS_ISO_CTRL`, 16-bit).
-const R_AX_SYS_ISO_CTRL: u32 = 0x0000;
-/// `R_AX_SYS_ISO_CTRL`: isolate EB to core (`BIT(8)`).
-const B_AX_ISO_EB2CORE: u16 = 1 << 8;
-/// `R_AX_SYS_ISO_CTRL`: power-cut EV2EF bit 14 (`BIT(14)`).
-const B_AX_PWC_EV2EF_B14: u16 = 1 << 14;
-/// `R_AX_SYS_ISO_CTRL`: power-cut EV2EF bit 15 (`BIT(15)`).
-const B_AX_PWC_EV2EF_B15: u16 = 1 << 15;
-
 /// System WLAN eFuse autoload status (`R_AX_SYS_WL_EFUSE_CTRL`, 16-bit).
 const R_AX_SYS_WL_EFUSE_CTRL: u32 = 0x000A;
 /// `R_AX_SYS_WL_EFUSE_CTRL`: autoload succeeded (`BIT(5)`).
@@ -53,11 +48,6 @@ const B_AX_EF_RDY: u32 = 1 << 29;
 const B_AX_EF_ADDR_SHIFT: u32 = 16;
 /// `R_AX_EFUSE_CTRL`: address field mask (`bits [26:16]`).
 const B_AX_EF_ADDR_MASK: u32 = 0x07FF_0000;
-
-/// PMC debug control 2 (`R_AX_PMC_DBG_CTRL2`, 8-bit).
-const R_AX_PMC_DBG_CTRL2: u32 = 0x00CC;
-/// `R_AX_PMC_DBG_CTRL2`: disable PMCR AX write mask (`BIT(2)`).
-const B_AX_SYSON_DIS_PMCR_AX_WRMSK: u8 = 1 << 2;
 
 // Exact byte offsets inside packed `struct rtw8852c_efuse` (`rtw8852c.h`).
 const OFF_PATH_A_TSSI_CCK: usize = 0x210;
@@ -236,37 +226,31 @@ fn decode_tssi_byte(b: u8) -> i8 {
     if b == 0xFF { 0 } else { b as i8 }
 }
 
-/// Enables DDV eFuse power-cut and releases EB-to-core isolation (`rtw89_enable_efuse_pwr_cut_ddv`).
-fn enable_efuse_pwr_cut_ddv<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
-    let pmc = io.read8(R_AX_PMC_DBG_CTRL2)?;
-    io.write8(R_AX_PMC_DBG_CTRL2, pmc | B_AX_SYSON_DIS_PMCR_AX_WRMSK)?;
-
-    let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-    io.write16(R_AX_SYS_ISO_CTRL, iso | B_AX_PWC_EV2EF_B14)?;
-    io.delay_us(1000);
-
-    let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-    io.write16(
-        R_AX_SYS_ISO_CTRL,
-        (iso | B_AX_PWC_EV2EF_B15) & !B_AX_ISO_EB2CORE,
-    )?;
-    Ok(())
-}
-
-/// Restores DDV eFuse isolation and power-cut (`rtw89_disable_efuse_pwr_cut_ddv`).
-fn disable_efuse_pwr_cut_ddv<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
-    let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-    io.write16(
-        R_AX_SYS_ISO_CTRL,
-        (iso | B_AX_ISO_EB2CORE) & !B_AX_PWC_EV2EF_B15,
-    )?;
-    io.delay_us(1000);
-
-    let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-    io.write16(R_AX_SYS_ISO_CTRL, iso & !B_AX_PWC_EV2EF_B14)?;
-
-    let pmc = io.read8(R_AX_PMC_DBG_CTRL2)?;
-    io.write8(R_AX_PMC_DBG_CTRL2, pmc & !B_AX_SYSON_DIS_PMCR_AX_WRMSK)?;
+/// Enables or disables DDV eFuse power-cut and EB-to-core isolation (`rtw89_*_efuse_pwr_cut_ddv`).
+fn set_efuse_pwr_cut_ddv<M: Rtw89Mmio + ?Sized>(io: &M, enable: bool) -> Result<()> {
+    let wrmsk = B_AX_SYSON_DIS_PMCR_AX_WRMSK as u8;
+    let (eb2core, b14, b15) = (
+        B_AX_ISO_EB2CORE as u16,
+        B_AX_PWC_EV2EF_B14 as u16,
+        B_AX_PWC_EV2EF_B15 as u16,
+    );
+    if enable {
+        let pmc = io.read8(R_AX_PMC_DBG_CTRL2)?;
+        io.write8(R_AX_PMC_DBG_CTRL2, pmc | wrmsk)?;
+        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
+        io.write16(R_AX_SYS_ISO_CTRL, iso | b14)?;
+        io.delay_us(1000);
+        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
+        io.write16(R_AX_SYS_ISO_CTRL, (iso | b15) & !eb2core)?;
+    } else {
+        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
+        io.write16(R_AX_SYS_ISO_CTRL, (iso | eb2core) & !b15)?;
+        io.delay_us(1000);
+        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
+        io.write16(R_AX_SYS_ISO_CTRL, iso & !b14)?;
+        let pmc = io.read8(R_AX_PMC_DBG_CTRL2)?;
+        io.write8(R_AX_PMC_DBG_CTRL2, pmc & !wrmsk)?;
+    }
     Ok(())
 }
 
@@ -277,7 +261,7 @@ pub fn dump_physical_efuse_ddv<M: Rtw89Mmio + ?Sized>(
     dump_addr: u32,
     dump_size: usize,
 ) -> Result<Vec<u8>> {
-    enable_efuse_pwr_cut_ddv(io)?;
+    set_efuse_pwr_cut_ddv(io, true)?;
 
     let res = (|| -> Result<Vec<u8>> {
         let mut map = vec![0xFFu8; dump_size];
@@ -308,7 +292,7 @@ pub fn dump_physical_efuse_ddv<M: Rtw89Mmio + ?Sized>(
         Ok(map)
     })();
 
-    let _ = disable_efuse_pwr_cut_ddv(io);
+    let _ = set_efuse_pwr_cut_ddv(io, false);
     res
 }
 

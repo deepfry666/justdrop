@@ -121,22 +121,8 @@ struct SniffReport {
     rfe_type: u8,
     tx_beacon_requested: bool,
     tx_beacon_sent: bool,
-    rxq_hw_idx: u16,
-    rpq_hw_idx: u16,
-    rx_packets: u64,
-    awdl_action_frames: u64,
-    c2h_packets: u64,
-    ppdu_stat_packets: u64,
-    crc_err_packets: u64,
-    tx_ok: u64,
-    tx_mgmt_ok: u64,
-    tx_be_ok: u64,
-    tx_ring_full: u64,
-    tx_wp_stale_reclaimed: u64,
-    rpq_reclaimed: u64,
-    rpq_tx_done: u64,
-    rpq_tx_fail: u64,
-    last_rssi_dbm: i8,
+    #[serde(flatten)]
+    counters: PcieRadioCounters,
 }
 
 fn main() -> ExitCode {
@@ -289,9 +275,14 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
     }
 }
 
-fn run_mock_daemon(cli: &Cli) -> ExitCode {
-    let chipset: PcieChipset = cli.mock_chipset.into();
-    let transport = MockRegProxyTransport::new_for_chipset(chipset);
+fn open_mock_driver(
+    chipset: PcieChipset,
+    bar_len: Option<usize>,
+) -> Result<(Rtw89PcieDriver<MockRegProxyTransport>, VerifiedPcieFirmware), String> {
+    let transport = match bar_len {
+        Some(len) => MockRegProxyTransport::new_for_chipset_with_bar_len(chipset, len),
+        None => MockRegProxyTransport::new_for_chipset(chipset),
+    };
     let synthetic_mfw = build_synthetic_mfw_image(
         (0, 27, 122, 0),
         &[
@@ -299,18 +290,18 @@ fn run_mock_daemon(cli: &Cli) -> ExitCode {
             (0x0021_B000, 1, &[0xA5u8; 1024]),
         ],
     );
-    let synthetic_fw = match VerifiedPcieFirmware::synthetic_for_mock(chipset, synthetic_mfw) {
-        Ok(fw) => fw,
-        Err(err) => {
-            tracing::error!("failed to build synthetic mock firmware: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(chipset, synthetic_mfw)
+        .map_err(|e| format!("failed to build synthetic mock firmware: {e}"))?;
+    let driver = Rtw89PcieDriver::open(transport)
+        .map_err(|e| format!("mock PCIe driver open failed: {e}"))?;
+    Ok((driver, fw))
+}
 
-    let mut driver = match Rtw89PcieDriver::open(transport) {
-        Ok(drv) => drv,
-        Err(err) => {
-            tracing::error!("mock PCIe driver open failed: {err}");
+fn run_mock_daemon(cli: &Cli) -> ExitCode {
+    let (mut driver, synthetic_fw) = match open_mock_driver(cli.mock_chipset.into(), None) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            tracing::error!("{msg}");
             return ExitCode::FAILURE;
         }
     };
@@ -405,58 +396,57 @@ impl Drop for HighResTimerGuard {
 }
 
 #[cfg(windows)]
+fn open_live_driver(
+    cli: &Cli,
+    fw_store: &PcieFirmwareStore,
+) -> Result<
+    (
+        Rtw89PcieDriver<justdrop_radio_pcie::WinRegProxyTransport>,
+        VerifiedPcieFirmware,
+    ),
+    String,
+> {
+    let device_path = if let Some(ref explicit) = cli.device_path {
+        explicit.clone()
+    } else {
+        let devices = WinRegProxyEnumerator::new()
+            .enumerate()
+            .map_err(|e| format!("regproxy PCIe enumeration failed: {e}"))?;
+        devices
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8922AE) bound to regproxy found"
+                    .to_string()
+            })?
+            .device_path
+    };
+    let transport = justdrop_radio_pcie::WinRegProxyTransport::open(&device_path)
+        .map_err(|e| format!("failed to open regproxy device '{device_path}': {e}"))?;
+    let driver = Rtw89PcieDriver::open(transport)
+        .map_err(|e| format!("failed to initialize rtw89 PCIe driver: {e}"))?;
+    let chipset = driver.chipset();
+    let fw = fw_store
+        .load_verified(chipset)
+        .map_err(|e| format!("firmware verification failed for {chipset}: {e}"))?;
+    Ok((driver, fw))
+}
+
+#[cfg(windows)]
 fn run_live_daemon(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
-    use justdrop_radio_pcie::WinRegProxyTransport;
     use justdrop_radio_pcie::daemon::windows_pipe::NamedPipeControlServer;
     use justdrop_radio_proto::{DEFAULT_RING_CAPACITY, DuplexRingEndpoint, ShmRegion};
 
     let _high_res_timer = HighResTimerGuard::acquire();
 
-    let device_path = if let Some(ref explicit) = cli.device_path {
-        explicit.clone()
-    } else {
-        let enumerator = WinRegProxyEnumerator::new();
-        let devices = match enumerator.enumerate() {
-            Ok(devs) => devs,
-            Err(err) => {
-                tracing::error!("regproxy PCIe enumeration failed: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let Some(target) = devices.into_iter().next() else {
-            tracing::error!(
-                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8922AE) bound to regproxy found"
-            );
-            return ExitCode::FAILURE;
-        };
-        target.device_path
-    };
-
-    let transport = match WinRegProxyTransport::open(&device_path) {
-        Ok(t) => t,
-        Err(err) => {
-            tracing::error!("failed to open regproxy device '{device_path}': {err}");
+    let (mut driver, fw) = match open_live_driver(cli, fw_store) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            tracing::error!("{msg}");
             return ExitCode::FAILURE;
         }
     };
-
-    let mut driver = match Rtw89PcieDriver::open(transport) {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::error!("failed to initialize rtw89 PCIe driver: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let chipset = driver.chipset();
-    let fw = match fw_store.load_verified(chipset) {
-        Ok(fw) => fw,
-        Err(err) => {
-            tracing::error!("firmware verification failed for {chipset}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     if let Err(err) = driver.init_and_load_firmware(&fw) {
         tracing::error!("{chipset} PCIe firmware upload failed: {err}");
         return ExitCode::FAILURE;
@@ -567,6 +557,7 @@ fn execute_sniff<T: RegProxyTransport>(
         return ExitCode::FAILURE;
     }
 
+    driver.set_sniffer_mode(true);
     if let Err(err) = driver.start() {
         tracing::error!("sniff start failed: {err}");
         return ExitCode::FAILURE;
@@ -685,32 +676,17 @@ fn execute_sniff<T: RegProxyTransport>(
         rfe_type,
         tx_beacon_requested: cli.tx_beacon,
         tx_beacon_sent,
-        rxq_hw_idx: counters.rxq_hw_idx,
-        rpq_hw_idx: counters.rpq_hw_idx,
-        rx_packets: counters.rx_packets,
-        awdl_action_frames: counters.awdl_action_frames,
-        c2h_packets: counters.c2h_packets,
-        ppdu_stat_packets: counters.ppdu_stat_packets,
-        crc_err_packets: counters.crc_err_packets,
-        tx_ok: counters.tx_ok,
-        tx_mgmt_ok: counters.tx_mgmt_ok,
-        tx_be_ok: counters.tx_be_ok,
-        tx_ring_full: counters.tx_ring_full,
-        tx_wp_stale_reclaimed: counters.tx_wp_stale_reclaimed,
-        rpq_reclaimed: counters.rpq_reclaimed,
-        rpq_tx_done: counters.rpq_tx_done,
-        rpq_tx_fail: counters.rpq_tx_fail,
-        last_rssi_dbm: counters.last_rssi_dbm,
+        counters,
     };
 
     tracing::info!(
-        rxq_hw_idx = report.rxq_hw_idx,
-        rpq_hw_idx = report.rpq_hw_idx,
-        rx_packets = report.rx_packets,
-        awdl_action_frames = report.awdl_action_frames,
-        tx_ok = report.tx_ok,
-        rpq_reclaimed = report.rpq_reclaimed,
-        last_rssi_dbm = report.last_rssi_dbm,
+        rxq_hw_idx = report.counters.rxq_hw_idx,
+        rpq_hw_idx = report.counters.rpq_hw_idx,
+        rx_packets = report.counters.rx_packets,
+        awdl_action_frames = report.counters.awdl_action_frames,
+        tx_ok = report.counters.tx_ok,
+        rpq_reclaimed = report.counters.rpq_reclaimed,
+        last_rssi_dbm = report.counters.last_rssi_dbm,
         "RF sniff complete"
     );
 
@@ -736,29 +712,14 @@ fn run_sniff_mode(cli: &Cli, fw_store: &PcieFirmwareStore, duration_secs: u64) -
     };
 
     if cli.mock {
-        let chipset: PcieChipset = cli.mock_chipset.into();
-        let transport = MockRegProxyTransport::new_for_chipset_with_bar_len(chipset, 0x10_0000);
-        let synthetic_mfw = build_synthetic_mfw_image(
-            (0, 27, 122, 0),
-            &[
-                (0x0010_0000, 2, &[0x5Au8; 2048]),
-                (0x0021_B000, 1, &[0xA5u8; 1024]),
-            ],
-        );
-        let synthetic_fw = match VerifiedPcieFirmware::synthetic_for_mock(chipset, synthetic_mfw) {
-            Ok(fw) => fw,
-            Err(err) => {
-                tracing::error!("failed to build synthetic mock firmware: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let mut driver = match Rtw89PcieDriver::open(transport) {
-            Ok(drv) => drv,
-            Err(err) => {
-                tracing::error!("mock PCIe driver open failed: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let (mut driver, synthetic_fw) =
+            match open_mock_driver(cli.mock_chipset.into(), Some(0x10_0000)) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    tracing::error!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
         return execute_sniff(&mut driver, &synthetic_fw, cli, duration_secs, bw, true);
     }
 
@@ -772,53 +733,13 @@ fn run_live_sniff(
     duration_secs: u64,
     bw: ChannelBandwidth,
 ) -> ExitCode {
-    use justdrop_radio_pcie::WinRegProxyTransport;
-
-    let device_path = if let Some(ref explicit) = cli.device_path {
-        explicit.clone()
-    } else {
-        let enumerator = WinRegProxyEnumerator::new();
-        let devices = match enumerator.enumerate() {
-            Ok(devs) => devs,
-            Err(err) => {
-                tracing::error!("regproxy PCIe enumeration failed: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let Some(target) = devices.into_iter().next() else {
-            tracing::error!(
-                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8922AE) bound to regproxy found"
-            );
-            return ExitCode::FAILURE;
-        };
-        target.device_path
-    };
-
-    let transport = match WinRegProxyTransport::open(&device_path) {
-        Ok(t) => t,
-        Err(err) => {
-            tracing::error!("failed to open regproxy device '{device_path}': {err}");
+    let (mut driver, fw) = match open_live_driver(cli, fw_store) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            tracing::error!("{msg}");
             return ExitCode::FAILURE;
         }
     };
-
-    let mut driver = match Rtw89PcieDriver::open(transport) {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::error!("failed to initialize rtw89 PCIe driver: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let chipset = driver.chipset();
-    let fw = match fw_store.load_verified(chipset) {
-        Ok(fw) => fw,
-        Err(err) => {
-            tracing::error!("firmware verification failed for {chipset}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     execute_sniff(&mut driver, &fw, cli, duration_secs, bw, false)
 }
 

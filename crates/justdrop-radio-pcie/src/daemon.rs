@@ -68,13 +68,55 @@ impl<D: PcieRadioDriver> PcieRadioAdapter<D> {
         }
     }
 
+    fn lock_driver(&self) -> ProtoResult<std::sync::MutexGuard<'_, D>> {
+        self.driver.lock().map_err(|_| RadioError::Disconnected)
+    }
+
     /// Executes a closure with immutable access to the underlying [`PcieRadioDriver`].
     pub fn with_driver<F, R>(&self, f: F) -> ProtoResult<R>
     where
         F: FnOnce(&D) -> R,
     {
-        let guard = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        Ok(f(&guard))
+        Ok(f(&*self.lock_driver()?))
+    }
+
+    /// Submits a batch of raw 802.11 frames to the underlying [`PcieRadioDriver`] in a single
+    /// driver lock + single hardware TX doorbell, updating stats for all frames accepted.
+    pub fn send_frames_batch(
+        &self,
+        frames: &[(FrameMeta, &[u8])],
+    ) -> std::result::Result<usize, (usize, RadioError)> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        if !self.is_running() {
+            self.tx_drops.fetch_add(1, Ordering::Relaxed);
+            return Err((0, RadioError::NotRunning));
+        }
+        let driver = self.lock_driver().map_err(|e| (0, e))?;
+        let record_sent = |count: usize| {
+            if count > 0 {
+                let bytes: u64 = frames[..count].iter().map(|(_, p)| p.len() as u64).sum();
+                self.tx_frames.fetch_add(count as u64, Ordering::Relaxed);
+                self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+        };
+        match driver.transmit_frames_batch(frames) {
+            Ok(sent) => {
+                record_sent(sent);
+                Ok(sent)
+            }
+            Err((sent, PcieRadioError::RingFull)) => {
+                record_sent(sent);
+                self.tx_ring_overruns.fetch_add(1, Ordering::Relaxed);
+                Err((sent, RadioError::RingFull))
+            }
+            Err((sent, err)) => {
+                record_sent(sent);
+                self.tx_drops.fetch_add(1, Ordering::Relaxed);
+                Err((sent, RadioError::from(err)))
+            }
+        }
     }
 
     /// Returns a snapshot of the driver's telemetry counters.
@@ -103,12 +145,11 @@ impl<D: PcieRadioDriver> PcieRadioAdapter<D> {
 
 impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
     fn capabilities(&self) -> ProtoResult<RadioCapabilities> {
-        let driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        Ok(driver.capabilities())
+        Ok(self.lock_driver()?.capabilities())
     }
 
     fn start(&self) -> ProtoResult<()> {
-        let mut driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
+        let mut driver = self.lock_driver()?;
         if self.running.load(Ordering::Acquire) {
             return Err(RadioError::AlreadyRunning);
         }
@@ -121,7 +162,7 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
     }
 
     fn stop(&self) -> ProtoResult<()> {
-        let mut driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
+        let mut driver = self.lock_driver()?;
         let was_running = self.running.swap(false, Ordering::AcqRel);
         if let Ok(mut started) = self.started_at.lock() {
             *started = None;
@@ -140,8 +181,7 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
     }
 
     fn set_channel(&self, channel: u16, bandwidth: ChannelBandwidth) -> ProtoResult<()> {
-        let mut driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        driver
+        self.lock_driver()?
             .set_channel(channel, bandwidth)
             .map_err(RadioError::from)?;
         self.channel.store(channel, Ordering::Release);
@@ -160,8 +200,9 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
 
     fn set_mac_address(&self, mac: [u8; 6]) -> ProtoResult<()> {
         validate_unicast_mac(mac)?;
-        let mut driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        driver.set_mac_address(mac).map_err(RadioError::from)?;
+        self.lock_driver()?
+            .set_mac_address(mac)
+            .map_err(RadioError::from)?;
         if let Ok(mut guard) = self.mac_address.lock() {
             *guard = mac;
         }
@@ -173,32 +214,15 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
     }
 
     fn configure_block_ack(&self, config: BlockAckConfig) -> ProtoResult<()> {
-        let mut driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        driver.configure_block_ack(config).map_err(RadioError::from)
+        self.lock_driver()?
+            .configure_block_ack(config)
+            .map_err(RadioError::from)
     }
 
     fn send_frame(&self, meta: &FrameMeta, payload: &[u8]) -> ProtoResult<()> {
-        if !self.is_running() {
-            self.tx_drops.fetch_add(1, Ordering::Relaxed);
-            return Err(RadioError::NotRunning);
-        }
-        let driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        match driver.transmit_frame(meta, payload) {
-            Ok(()) => {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                self.tx_bytes
-                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(PcieRadioError::RingFull) => {
-                self.tx_ring_overruns.fetch_add(1, Ordering::Relaxed);
-                Err(RadioError::RingFull)
-            }
-            Err(err) => {
-                self.tx_drops.fetch_add(1, Ordering::Relaxed);
-                Err(RadioError::from(err))
-            }
-        }
+        self.send_frames_batch(&[(*meta, payload)])
+            .map(|_| ())
+            .map_err(|(_, e)| e)
     }
 
     fn try_recv_frame(&self) -> ProtoResult<Option<RadioFrame>> {
@@ -208,13 +232,11 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
                 return Ok(Some(frame));
             }
         }
-
         if !self.is_running() {
             return Ok(None);
         }
 
-        let driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        let frames = match driver.receive_frames() {
+        let frames = match self.lock_driver()?.receive_frames() {
             Ok(frames) => frames,
             Err(PcieRadioError::Descriptor(msg)) => {
                 tracing::warn!("dropped malformed PCIe RX descriptor: {msg}");
@@ -226,8 +248,6 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
                 return Err(RadioError::from(err));
             }
         };
-        drop(driver);
-
         if frames.is_empty() {
             return Ok(None);
         }

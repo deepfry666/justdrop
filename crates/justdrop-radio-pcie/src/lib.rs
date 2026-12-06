@@ -113,7 +113,7 @@ pub use rtw89_h2c::{
 };
 pub use rtw89_pci::{
     AWDL_CHANNELS, CHANNELS_2_4GHZ, CHANNELS_5GHZ, DEFAULT_TX_WP_STALE_TIMEOUT, DMA_SLOT_BYTES,
-    MockTxWdFrame, PcieChipInfo, PcieRadioCounters, PcieRadioDriver, RPQ_RING_LEN,
+    MockTxWdFrame, PcieChipInfo, PcieRadioCounters, PcieRadioDriver, PcieRateMode, RPQ_RING_LEN,
     RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, RX_RING_LEN,
     Rtw89ChDma, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc,
     Rtw8852cChannelConfig, TX_BE_INFLIGHT_CAP, TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN,

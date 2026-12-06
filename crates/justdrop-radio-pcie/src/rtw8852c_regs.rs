@@ -962,9 +962,9 @@ pub const B_AX_A_FTM_REQ: u32 = 1 << 14;
 pub const B_AX_RX_MPDU_MAX_LEN_DEFAULT: u32 = 0x3F << 16;
 /// `R_AX_RX_FLTR_OPT`: UID filter field (`3 << 24`).
 pub const B_AX_UID_FILTER_DEFAULT: u32 = 3 << 24;
-/// AWDL monitor + active unicast/multicast ACK RX filter value for `R_AX_RX_FLTR_OPT`.
-pub const RX_FLTR_AWDL_MONITOR: u32 = B_AX_SNIFFER_MODE
-    | B_AX_A_A1_MATCH
+/// Tight AWDL active RX filter value for `R_AX_RX_FLTR_OPT` (drops `B_AX_SNIFFER_MODE` so
+/// neighbor AP traffic is dropped in hardware while preserving AWDL unicast/BC/MC + CAM match).
+pub const RX_FLTR_AWDL_MONITOR: u32 = B_AX_A_A1_MATCH
     | B_AX_A_BC
     | B_AX_A_MC
     | B_AX_A_UC_CAM_MATCH
@@ -974,6 +974,8 @@ pub const RX_FLTR_AWDL_MONITOR: u32 = B_AX_SNIFFER_MODE
     | B_AX_A_FTM_REQ
     | B_AX_RX_MPDU_MAX_LEN_DEFAULT
     | B_AX_UID_FILTER_DEFAULT;
+/// Promiscuous sniffer RX filter value for `--sniff` diagnostics (`RX_FLTR_AWDL_MONITOR | B_AX_SNIFFER_MODE`).
+pub const RX_FLTR_AWDL_SNIFFER: u32 = RX_FLTR_AWDL_MONITOR | B_AX_SNIFFER_MODE;
 
 /// Band 0 control frame RX routing (`R_AX_CTRL_FLTR`).
 pub const R_AX_CTRL_FLTR: u32 = 0xCE24;
@@ -981,8 +983,14 @@ pub const R_AX_CTRL_FLTR: u32 = 0xCE24;
 pub const R_AX_MGNT_FLTR: u32 = 0xCE28;
 /// Band 0 data frame RX routing (`R_AX_DATA_FLTR`).
 pub const R_AX_DATA_FLTR: u32 = 0xCE2C;
-/// Route all matching subtypes to host RXQ (`0x5555_5555`).
+/// Route all matching subtypes to host RXQ (`0x5555_5555`, `--sniff` mode only).
 pub const RX_FLTR_FRAME_TO_HOST: u32 = 0x5555_5555;
+/// Drop all Control frames to host RXQ (`0x0000_0000`; hardware still handles ACK/BA).
+pub const RX_FLTR_CTRL_NONE: u32 = 0x0000_0000;
+/// Route only Action frames (subtype 13: PSF/MIF/ADDBA/DELBA) to host RXQ (`0x0400_0000`).
+pub const RX_FLTR_MGNT_ACTION_ONLY: u32 = 0x0400_0000;
+/// Route only Data (subtype 0) + QoS Data (subtype 8) frames to host RXQ (`0x0001_0001`).
+pub const RX_FLTR_DATA_ONLY: u32 = 0x0001_0001;
 
 /// Band 0 Address CAM control (`R_AX_ADDR_CAM_CTRL`).
 pub const R_AX_ADDR_CAM_CTRL: u32 = 0xCE34;
