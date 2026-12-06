@@ -17,6 +17,12 @@
 //! - [`firmware`]: External firmware loader (`PcieFirmwareStore`) enforcing path safety,
 //!   symlink rejection, size bounds, and verified `linux-firmware` SHA-256 allowlists for
 //!   `rtw89/rtw8852c_fw-1.bin` and `rtw89/rtw8922a_fw-4.bin`.
+//! - [`rtw8852c_efuse`]: Real BSD-3-Clause RTL8852CE DDV physical/logical eFuse reader & parser
+//!   (extracting hardware MAC address, `rfe_type`, `xtal_k`, thermal/TSSI & RX gain offsets).
+//! - [`rtw8852c_tables`]: Authoritative BSD-3-Clause RTL8852CE BB, BB-gain, RF Path A/B, NCTL,
+//!   TX power-by-rate, thermal tracking, and RFK register initialization tables.
+//! - [`rtw8852c_rfk`]: Real BSD-3-Clause RTL8852CE BB/RF/NCTL init, 5 GHz Minimal BTC/PTA
+//!   coexistence, bounded RFK (RCK / DACK / RX DCK / IQK / TSSI), and MAC/BB/RF channel tuning.
 //! - [`rtw8852c_regs`]: Hardware-accurate BSD-3-Clause RTL8852CE (`10EC:C852`, PCIe V1 / AX-MAC)
 //!   BAR register map, bitmasks, and BB/RF tables.
 //! - [`rtw89_fw`]: Real BSD-3-Clause `rtw89` multi-firmware (`MFW`) and V0/V1 firmware header &
@@ -37,7 +43,10 @@ pub mod device;
 pub mod error;
 pub mod firmware;
 pub mod regproxy;
+pub mod rtw8852c_efuse;
 pub mod rtw8852c_regs;
+pub mod rtw8852c_rfk;
+pub mod rtw8852c_tables;
 pub mod rtw89_fw;
 pub mod rtw89_h2c;
 pub mod rtw89_pci;
@@ -112,6 +121,11 @@ pub use rtw89_pci::{
     inject_mock_rx_frame, is_awdl_action_frame, read_mock_ch12_slot, read_mock_tx_slot,
     read_mock_tx_wd_frame, rtw_tx_desc_checksum, rtw89_decode_rate, rtw89_encode_rate,
     strip_fcs_if_present, validate_channel_bandwidth,
+};
+pub use rtw8852c_efuse::{Rtl8852cEfuse, read_efuse_8852c};
+pub use rtw8852c_rfk::{
+    Rtl8852cRfkSummary, Rtw89Mmio, init_5g_min_btc_8852c, init_bb_and_rf_8852c,
+    run_essential_rfk_8852c, tune_channel_8852c,
 };
 pub use win_regproxy::WinRegProxyEnumerator;
 #[cfg(windows)]

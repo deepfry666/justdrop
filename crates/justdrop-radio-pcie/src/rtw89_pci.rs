@@ -229,9 +229,19 @@ impl<'a, T: RegProxyTransport + ?Sized> TransportMmioAdapter<'a, T> {
         self.transport.batch_reg(&mut batch)
     }
 
-    /// Delays for `us` microseconds (no-op in mock mode).
+    /// Delays for `us` microseconds (QPC spin-wait for `<= 2 ms` so Windows timer tick granularity
+    /// never inflates 1-10 us SWSI/RFK delays into 15 ms stalls; no-op in mock mode).
     pub fn delay_us(&self, us: u32) {
-        if us > 0 && !self.transport.is_mock() {
+        if us == 0 || self.transport.is_mock() {
+            return;
+        }
+        if us <= 2_000 {
+            let start = Instant::now();
+            let target = Duration::from_micros(us as u64);
+            while start.elapsed() < target {
+                std::hint::spin_loop();
+            }
+        } else {
             std::thread::sleep(Duration::from_micros(us as u64));
         }
     }
@@ -244,6 +254,52 @@ impl<'a, T: RegProxyTransport + ?Sized> TransportMmioAdapter<'a, T> {
     /// Returns `true` when backed by [`MockRegProxyTransport`].
     pub fn is_mock(&self) -> bool {
         self.transport.is_mock()
+    }
+}
+
+impl<T: RegProxyTransport + ?Sized> crate::rtw8852c_rfk::Rtw89Mmio for TransportMmioAdapter<'_, T> {
+    fn read32(&self, off: u32) -> Result<u32> {
+        TransportMmioAdapter::read32(self, off)
+    }
+
+    fn write32(&self, off: u32, val: u32) -> Result<()> {
+        TransportMmioAdapter::write32(self, off, val)
+    }
+
+    fn write16(&self, off: u32, val: u16) -> Result<()> {
+        TransportMmioAdapter::write16(self, off, val)
+    }
+
+    fn write8(&self, off: u32, val: u8) -> Result<()> {
+        TransportMmioAdapter::write8(self, off, val)
+    }
+
+    fn read8(&self, off: u32) -> Result<u8> {
+        TransportMmioAdapter::read8(self, off)
+    }
+
+    fn read16(&self, off: u32) -> Result<u16> {
+        TransportMmioAdapter::read16(self, off)
+    }
+
+    fn write32_mask(&self, off: u32, mask: u32, val: u32) -> Result<()> {
+        TransportMmioAdapter::write32_mask(self, off, mask, val)
+    }
+
+    fn batch_write32(&self, ops: &[(u32, u32)]) -> Result<()> {
+        TransportMmioAdapter::batch_write32(self, ops)
+    }
+
+    fn delay_us(&self, us: u32) {
+        TransportMmioAdapter::delay_us(self, us)
+    }
+
+    fn bar_length(&self) -> u64 {
+        TransportMmioAdapter::bar_length(self)
+    }
+
+    fn is_mock(&self) -> bool {
+        TransportMmioAdapter::is_mock(self)
     }
 }
 
@@ -731,6 +787,7 @@ pub struct Rtw89PcieDriver<T: RegProxyTransport> {
     bandwidth: AtomicU8,
     mac_address: Mutex<[u8; 6]>,
     efuse_mac: Mutex<Option<[u8; 6]>>,
+    efuse: Mutex<crate::rtw8852c_efuse::Rtl8852cEfuse>,
     rfe_type: AtomicU8,
     peer_macids: Mutex<HashMap<[u8; 6], u8>>,
     rings: Mutex<PcieRings>,
@@ -790,6 +847,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             bandwidth: AtomicU8::new(ChannelBandwidth::Mhz80.to_wire_byte()),
             mac_address: Mutex::new(default_mac),
             efuse_mac: Mutex::new(None),
+            efuse: Mutex::new(crate::rtw8852c_efuse::Rtl8852cEfuse::default()),
             rfe_type: AtomicU8::new(0x05),
             peer_macids: Mutex::new(HashMap::new()),
             rings: Mutex::new(PcieRings::default()),
@@ -1004,53 +1062,6 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             |v| (v & rtw8852c_regs::B_AX_WL_XTAL_SI_CMD_POLL) == 0,
         )?;
         Ok(())
-    }
-
-    fn has_bb_bar_space(&self, bb_offset: u32) -> bool {
-        let addr = (rtw8852c_regs::BB_CR_BASE as u64).saturating_add(bb_offset as u64);
-        addr.saturating_add(4) <= self.bar_length
-    }
-
-    fn phy_write32_mask(&self, bb_offset: u32, mask: u32, value: u32) -> Result<()> {
-        if !self.has_bb_bar_space(bb_offset) {
-            return Ok(());
-        }
-        let addr = rtw8852c_regs::BB_CR_BASE + bb_offset;
-        if mask == u32::MAX {
-            self.transport.write32(addr, value)
-        } else {
-            self.write32_mask(addr, mask, value)
-        }
-    }
-
-    fn phy_write_rf_v1(&self, rf_path: u8, rf_addr: u32, mask: u32, data: u32) -> Result<()> {
-        if !self.has_bb_bar_space(rtw8852c_regs::R_SWSI_V1) {
-            return Ok(());
-        }
-        let status_addr = rtw8852c_regs::BB_CR_BASE + rtw8852c_regs::R_SWSI_V1;
-        let _ = self.poll_reg32(status_addr, 5, "R_SWSI_W_BUSY_V1", |v| {
-            (v & rtw8852c_regs::B_SWSI_W_BUSY_V1) == 0
-        })?;
-
-        let eff_mask = mask & rtw8852c_regs::RFREG_MASK;
-        let mut eff_data = data & rtw8852c_regs::RFREG_MASK;
-        let mut mask_en = false;
-        if eff_mask != rtw8852c_regs::RFREG_MASK {
-            mask_en = true;
-            self.phy_write32_mask(
-                rtw8852c_regs::R_SWSI_BIT_MASK_V1,
-                rtw8852c_regs::RFREG_MASK,
-                eff_mask,
-            )?;
-            let shift = eff_mask.trailing_zeros();
-            eff_data = (eff_data << shift) & rtw8852c_regs::RFREG_MASK;
-        }
-
-        let cmd: u32 = ((mask_en as u32) << 31)
-            | (((rf_path as u32) & 0x07) << 28)
-            | ((rf_addr & 0xFF) << 20)
-            | eff_data;
-        self.phy_write32_mask(rtw8852c_regs::R_SWSI_DATA_V1, u32::MAX, cmd)
     }
 
     // -----------------------------------------------------------------------
@@ -2008,201 +2019,6 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                     "WCPU rejected firmware image: {detail} (R_AX_WCPU_FW_CTRL=0x{status_reg:08X})"
                 ),
             });
-        }
-        Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // RTL8852CE MAC / BB / RF Channel Tuning
-    // -----------------------------------------------------------------------
-
-    fn set_channel_mac_8852c(&self, ch_cfg: &Rtw8852cChannelConfig) -> Result<()> {
-        let rf_mod: u8 = match ch_cfg.bw {
-            ChannelBandwidth::Mhz20 => 0,
-            ChannelBandwidth::Mhz40 => 1,
-            ChannelBandwidth::Mhz80 => 2,
-        };
-        let txsc: u32 = ((ch_cfg.txsc20 as u32) & 0x0F) | (((ch_cfg.txsc40 as u32) & 0x0F) << 4);
-
-        self.write8_mask(
-            rtw8852c_regs::R_AX_WMAC_RFMOD,
-            rtw8852c_regs::B_AX_WMAC_RFMOD_MASK,
-            rf_mod,
-        )?;
-        self.transport
-            .write32(rtw8852c_regs::R_AX_TX_SUB_CARRIER_VALUE, txsc)?;
-
-        self.write8_clr(
-            rtw8852c_regs::R_AX_TXRATE_CHK,
-            rtw8852c_regs::B_AX_BAND_MODE
-                | rtw8852c_regs::B_AX_CHECK_CCK_EN
-                | rtw8852c_regs::B_AX_RTS_LIMIT_IN_OFDM6,
-        )?;
-        let rate_chk = if ch_cfg.is_2g {
-            rtw8852c_regs::B_AX_BAND_MODE
-        } else {
-            rtw8852c_regs::B_AX_CHECK_CCK_EN | rtw8852c_regs::B_AX_RTS_LIMIT_IN_OFDM6
-        };
-        self.write8_set(rtw8852c_regs::R_AX_TXRATE_CHK, rate_chk)?;
-        Ok(())
-    }
-
-    fn set_channel_bb_8852c(&self, ch_cfg: &Rtw8852cChannelConfig) -> Result<()> {
-        if !self.has_bb_bar_space(rtw8852c_regs::R_PATH1_BW_SEL_V1) {
-            return Ok(());
-        }
-
-        // 1. 2.4 GHz SCO Barker/CCK coefficients.
-        if ch_cfg.is_2g {
-            let idx = (ch_cfg.center_ch.saturating_sub(1) as usize)
-                .min(rtw8852c_regs::SCO_BARKER_THRESHOLD_2G.len() - 1);
-            self.phy_write32_mask(
-                rtw8852c_regs::R_BK_FC0_INV_V1,
-                rtw8852c_regs::B_SCO_FC0_INV_MSK_V1,
-                rtw8852c_regs::SCO_BARKER_THRESHOLD_2G[idx],
-            )?;
-            self.phy_write32_mask(
-                rtw8852c_regs::R_CCK_FC0_INV_V1,
-                rtw8852c_regs::B_SCO_FC0_INV_MSK_V1,
-                rtw8852c_regs::SCO_CCK_THRESHOLD_2G[idx],
-            )?;
-        }
-
-        // 2. Band select & SCO FC0 center frequency.
-        let band_sel = u32::from(ch_cfg.is_2g);
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PATH0_BAND_SEL_V1,
-            rtw8852c_regs::B_PATH0_BAND_SEL_MSK_V1,
-            band_sel,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PATH1_BAND_SEL_V1,
-            rtw8852c_regs::B_PATH1_BAND_SEL_MSK_V1,
-            band_sel,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_2P4G_BAND,
-            rtw8852c_regs::B_2P4G_BAND_SEL,
-            0,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_FC0_V1,
-            rtw8852c_regs::B_FC0_MSK_V1,
-            ch_cfg.center_freq_mhz as u32,
-        )?;
-        let sco =
-            ((1u32 << 18) + (ch_cfg.center_freq_mhz as u32 / 2)) / (ch_cfg.center_freq_mhz as u32);
-        self.phy_write32_mask(rtw8852c_regs::R_FC0_BW, rtw8852c_regs::B_FC0_BW_INV, sco)?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_MAC_PIN_SEL,
-            rtw8852c_regs::B_CH_IDX_SEG0,
-            ch_cfg.chan_idx as u32,
-        )?;
-
-        // 3. Bandwidth & sample delay / path filter settings (`rtw8852c_ctrl_bw`).
-        let (fc0_bw, pri_ch, sampl_dly, bw_sel) = match ch_cfg.bw {
-            ChannelBandwidth::Mhz20 => (0u32, 0u32, 0x3u32, 0xFu32),
-            ChannelBandwidth::Mhz40 => (1u32, ch_cfg.pri_ch_idx as u32, 0x3u32, 0xFu32),
-            ChannelBandwidth::Mhz80 => (2u32, ch_cfg.pri_ch_idx as u32, 0x2u32, 0xDu32),
-        };
-        self.phy_write32_mask(rtw8852c_regs::R_FC0_BW, rtw8852c_regs::B_FC0_BW_SET, fc0_bw)?;
-        self.phy_write32_mask(rtw8852c_regs::R_CHBW_MOD, rtw8852c_regs::B_CHBW_MOD_SBW, 0)?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_CHBW_MOD,
-            rtw8852c_regs::B_CHBW_MOD_PRICH,
-            pri_ch,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PATH0_SAMPL_DLY_T_V1,
-            rtw8852c_regs::B_PATH_SAMPL_DLY_T_MSK_V1,
-            sampl_dly,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PATH1_SAMPL_DLY_T_V1,
-            rtw8852c_regs::B_PATH_SAMPL_DLY_T_MSK_V1,
-            sampl_dly,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PATH0_BW_SEL_V1,
-            rtw8852c_regs::B_PATH_BW_SEL_MSK_V1,
-            bw_sel,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PATH1_BW_SEL_V1,
-            rtw8852c_regs::B_PATH_BW_SEL_MSK_V1,
-            bw_sel,
-        )?;
-
-        // 4. CCK demodulator / RXCCA / PD arbiter gate.
-        self.phy_write32_mask(
-            rtw8852c_regs::R_UPD_CLK_ADC,
-            rtw8852c_regs::B_ENABLE_CCK,
-            u32::from(ch_cfg.is_2g),
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_RXCCA_V1,
-            rtw8852c_regs::B_RXCCA_DIS_V1,
-            u32::from(!ch_cfg.is_2g),
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_PD_ARBITER_OFF,
-            rtw8852c_regs::B_PD_ARBITER_OFF,
-            u32::from(!ch_cfg.is_2g),
-        )?;
-
-        // 5. TX power reset toggle (Path 0 & Path 1) + BB async reset pulse.
-        for reg in [rtw8852c_regs::R_P0_TXPW_RSTB, rtw8852c_regs::R_P1_TXPW_RSTB] {
-            self.phy_write32_mask(reg, rtw8852c_regs::B_TXPW_RSTB_TSSI_MANON, 0x1)?;
-            self.phy_write32_mask(reg, rtw8852c_regs::B_TXPW_RSTB_TSSI_MANON, 0x3)?;
-        }
-        self.phy_write32_mask(
-            rtw8852c_regs::R_RSTB_ASYNC,
-            rtw8852c_regs::B_RSTB_ASYNC_ALL,
-            0,
-        )?;
-        self.phy_write32_mask(
-            rtw8852c_regs::R_RSTB_ASYNC,
-            rtw8852c_regs::B_RSTB_ASYNC_ALL,
-            1,
-        )?;
-        Ok(())
-    }
-
-    fn set_channel_rf_8852c(&self, ch_cfg: &Rtw8852cChannelConfig) -> Result<()> {
-        if !self.has_bb_bar_space(rtw8852c_regs::R_SWSI_V1) {
-            return Ok(());
-        }
-
-        let (band0, band1) = if ch_cfg.is_2g {
-            (0u32, 0u32)
-        } else {
-            (1u32, 1u32)
-        };
-        let rf_bw = match ch_cfg.bw {
-            ChannelBandwidth::Mhz20 => 3u32,
-            ChannelBandwidth::Mhz40 => 2u32,
-            ChannelBandwidth::Mhz80 => 1u32,
-        };
-        let rxbb_val = match ch_cfg.bw {
-            ChannelBandwidth::Mhz20 => 0x1Bu32,
-            ChannelBandwidth::Mhz40 => 0x13u32,
-            ChannelBandwidth::Mhz80 => 0x0Bu32,
-        };
-        let cfgch_val: u32 =
-            (ch_cfg.center_ch as u32 & 0xFF) | (band0 << 8) | (rf_bw << 10) | (band1 << 16);
-        let cfgch_mask: u32 = rtw8852c_regs::RR_CFGCH_CH
-            | rtw8852c_regs::RR_CFGCH_BAND0
-            | rtw8852c_regs::RR_CFGCH_BW
-            | rtw8852c_regs::RR_CFGCH_BAND1;
-
-        for rf_path in 0u8..2u8 {
-            self.phy_write_rf_v1(rf_path, rtw8852c_regs::RR_CFGCH, cfgch_mask, cfgch_val)?;
-            // RXBB BW LUT update (`_set_rxbb_bw` & `_set_tia_bw`).
-            self.phy_write_rf_v1(rf_path, rtw8852c_regs::RR_LUTWE2, 1 << 2, 0x1)?;
-            self.phy_write_rf_v1(rf_path, rtw8852c_regs::RR_LUTWA, 0x1F, 0xA)?;
-            self.phy_write_rf_v1(rf_path, rtw8852c_regs::RR_LUTWD0, 0x3F, rxbb_val)?;
-            self.phy_write_rf_v1(rf_path, rtw8852c_regs::RR_LUTWE2, 1 << 2, 0x0)?;
-            self.phy_write_rf_v1(rf_path, rtw8852c_regs::RR_RXBB2, 0x60, 0x2)?;
         }
         Ok(())
     }
@@ -3180,19 +2996,24 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         self.upload_firmware_ch12(fw)?;
 
         // 5. Post-FWDL bring-up (`rtw8852c_mac_enable_bb_rf` + full `dmac_init_8852c` +
-        //    full `cmac_init_8852c` + `pci_mac_post_init_v1` + Port0/DMAC-CMAC tables/CCTL/EDCA).
-        //
-        // PHY_TABLES_WIRE_POINT: once `rtw8852c_efuse`, `rtw8852c_tables`, and `rtw8852c_rfk`
-        // are merged into this crate, call:
-        //   let mmio = self.mmio_adapter();
-        //   let efuse = rtw8852c_efuse::read_efuse_8852c(&mmio)?;
-        //   self.apply_efuse_identity(efuse.valid.then_some(efuse.mac_addr), efuse.rfe_type);
-        //   rtw8852c_rfk::init_bb_and_rf_8852c(&mmio, &efuse)?;
-        //   rtw8852c_rfk::init_5g_min_btc_8852c(&mmio, &efuse)?;
+        //    full `cmac_init_8852c` + `pci_mac_post_init_v1` + eFuse + BB/RF/NCTL/TXPWR +
+        //    5 GHz Minimal BTC + Port0/DMAC-CMAC tables/CCTL/EDCA).
         self.mac_enable_bb_rf_8852c()?;
         self.dmac_init_8852c()?;
         self.cmac_init_8852c()?;
         self.pci_mac_post_init_v1()?;
+
+        let efuse = {
+            let mmio = self.mmio_adapter();
+            let efuse = crate::rtw8852c_efuse::read_efuse_8852c(&mmio)?;
+            self.apply_efuse_identity(efuse.valid.then_some(efuse.mac_addr), efuse.rfe_type);
+            if let Ok(mut g) = self.efuse.lock() {
+                *g = efuse.clone();
+            }
+            crate::rtw8852c_rfk::init_bb_and_rf_8852c(&mmio, &efuse)?;
+            crate::rtw8852c_rfk::init_5g_min_btc_8852c(&mmio, &efuse)?;
+            efuse
+        };
 
         let initial_mac = self
             .mac_address
@@ -3203,23 +3024,43 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
 
         self.initialized.store(true, Ordering::Release);
 
-        // 6. Program initial AWDL rendezvous channel (149 @ 80 MHz) + RFK hook.
+        // 6. Program initial AWDL rendezvous channel (149 @ 80 MHz) + essential RFK.
         let ch = self.channel.load(Ordering::Acquire);
         let bw = ChannelBandwidth::from_wire_byte(self.bandwidth.load(Ordering::Acquire))
             .unwrap_or(ChannelBandwidth::Mhz80);
         self.set_channel(ch, bw)?;
+        let rfk = {
+            let mmio = self.mmio_adapter();
+            crate::rtw8852c_rfk::run_essential_rfk_8852c(&mmio, &efuse, ch, bw)?
+        };
+        tracing::info!(
+            efuse_valid = efuse.valid,
+            rfe_type = format_args!("0x{:02X}", efuse.rfe_type),
+            xtal_k = format_args!("0x{:02X}", efuse.xtal_k),
+            mac = format_args!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                initial_mac[0],
+                initial_mac[1],
+                initial_mac[2],
+                initial_mac[3],
+                initial_mac[4],
+                initial_mac[5]
+            ),
+            rfk_rck = rfk.rck_done,
+            rfk_dack = rfk.dack_done,
+            rfk_rxdck = rfk.rxdck_done,
+            rfk_iqk = rfk.iqk_done,
+            rfk_tssi = rfk.tssi_done,
+            rfk_skipped_mock = rfk.skipped_mock,
+            "RTL8852CE PHY/eFuse/BTC/RFK bring-up complete"
+        );
         Ok(())
     }
 
     fn set_channel(&mut self, channel: u16, bw: ChannelBandwidth) -> Result<()> {
         validate_channel_bandwidth(channel, bw)?;
-        let ch_cfg = compute_8852c_channel_config(channel, bw)?;
-        self.set_channel_mac_8852c(&ch_cfg)?;
-        self.set_channel_bb_8852c(&ch_cfg)?;
-        self.set_channel_rf_8852c(&ch_cfg)?;
-        // PHY_TABLES_WIRE_POINT: once `rtw8852c_rfk` is merged, also invoke
-        // `rtw8852c_rfk::tune_channel_8852c(&self.mmio_adapter(), channel as u8, bw, &efuse)`
-        // and `rtw8852c_rfk::run_essential_rfk_8852c(...)` for full 8852C BB/RF/RFK tuning.
+        let efuse = self.efuse.lock().map(|g| g.clone()).unwrap_or_default();
+        crate::rtw8852c_rfk::tune_channel_8852c(&self.mmio_adapter(), &efuse, channel, bw)?;
 
         self.channel.store(channel, Ordering::Release);
         self.bandwidth.store(bw.to_wire_byte(), Ordering::Release);
