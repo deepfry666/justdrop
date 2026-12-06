@@ -60,6 +60,13 @@ pub const RTW89_PCI_RXBD_SIZE: usize = 8;
 /// rings fit comfortably inside the first `< 4 GiB` 2 MiB AWE slab block (`<= 4 MiB` regproxy max).
 pub const TX_BE_RING_LEN: u16 = 128;
 
+/// Maximum outstanding in-flight Best-Effort (`ACH0`) WP slots permitted simultaneously before
+/// returning [`PcieRadioError::RingFull`].
+///
+/// Keeps hardware queue depth bounded to ~10–15 ms of air (~32 frames) so `owly-awdl`'s AWDL-16
+/// slot gating holds excess frames rather than spilling 128 queued frames into an off-channel slot.
+pub const TX_BE_INFLIGHT_CAP: u16 = 32;
+
 /// Number of descriptors in the Management / AWDL Action (`CH8`) PCIe TXBD ring.
 pub const TX_MGMT_RING_LEN: u16 = 32;
 
@@ -719,6 +726,8 @@ struct TxWdRing {
     wd_pool: DmaAllocation,
     data_pool: DmaAllocation,
     ring_len: u16,
+    inflight_cap: u16,
+    inflight_count: u16,
     host_idx: u16,
     next_wp_seq: u16,
     wp_in_use: Vec<bool>,
@@ -726,11 +735,15 @@ struct TxWdRing {
 
 impl TxWdRing {
     fn alloc_wp_seq(&mut self) -> Option<u16> {
+        if self.inflight_count >= self.inflight_cap {
+            return None;
+        }
         let n = self.ring_len as usize;
         for step in 0..n {
             let candidate = ((self.next_wp_seq as usize) + step) % n;
             if !self.wp_in_use[candidate] {
                 self.wp_in_use[candidate] = true;
+                self.inflight_count = self.inflight_count.saturating_add(1);
                 self.next_wp_seq = ((candidate + 1) % n) as u16;
                 return Some(candidate as u16);
             }
@@ -742,7 +755,10 @@ impl TxWdRing {
         let idx = seq as usize;
         if idx < self.wp_in_use.len() {
             let was_used = self.wp_in_use[idx];
-            self.wp_in_use[idx] = false;
+            if was_used {
+                self.wp_in_use[idx] = false;
+                self.inflight_count = self.inflight_count.saturating_sub(1);
+            }
             was_used
         } else {
             false
@@ -2721,8 +2737,8 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         // Free any previously allocated rings first.
         self.free_rings_locked(&mut rings);
 
-        let tx_be = self.alloc_tx_wd_ring(TX_BE_RING_LEN)?;
-        let tx_mgmt = self.alloc_tx_wd_ring(TX_MGMT_RING_LEN)?;
+        let tx_be = self.alloc_tx_wd_ring(TX_BE_RING_LEN, TX_BE_INFLIGHT_CAP)?;
+        let tx_mgmt = self.alloc_tx_wd_ring(TX_MGMT_RING_LEN, TX_MGMT_RING_LEN)?;
         let tx_fw = self.alloc_ring_pair(TX_FW_RING_LEN, RTW89_PCI_TXBD_SIZE)?;
         let rx = self.alloc_ring_pair(RX_RING_LEN, RTW89_PCI_RXBD_SIZE)?;
         let rpq = self.alloc_ring_pair(RPQ_RING_LEN, RTW89_PCI_RXBD_SIZE)?;
@@ -2814,7 +2830,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         Ok(())
     }
 
-    fn alloc_tx_wd_ring(&self, ring_len: u16) -> Result<TxWdRing> {
+    fn alloc_tx_wd_ring(&self, ring_len: u16, inflight_cap: u16) -> Result<TxWdRing> {
         let bd_bytes = ((ring_len as usize) * RTW89_PCI_TXBD_SIZE) as u32;
         let wd_bytes = ((ring_len as usize) * RTW89_PCI_TXWD_PAGE_SIZE) as u32;
         let data_bytes = ((ring_len as usize) * DMA_SLOT_BYTES) as u32;
@@ -2839,6 +2855,8 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             wd_pool,
             data_pool,
             ring_len,
+            inflight_cap: inflight_cap.min(ring_len).max(1),
+            inflight_count: 0,
             host_idx: 0,
             next_wp_seq: 0,
             wp_in_use: vec![false; ring_len as usize],
@@ -3403,6 +3421,15 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
                 0
             };
             let bounded_unicast_data = !is_bmc && !is_mgmt;
+            let data_rate = rtw89_encode_rate(meta);
+            // Keep unicast HT/VHT/HE and >=24M retries at >=24 Mbps (OFDM 0x008) so a 3.8 KB
+            // A-MSDU retry never stalls the channel for ~5 ms at 6 Mbps; preserve 6 Mbps (0x004)
+            // for management, broadcast, and low-rate (<24M) legacy fallback frames.
+            let retry_lowest_rate = if bounded_unicast_data && data_rate >= 0x008 {
+                0x008
+            } else {
+                0x004
+            };
             let txwd_v1 = Rtw89TxWdV1 {
                 pkt_size: payload.len() as u16,
                 wp_offset: 0,
@@ -3425,12 +3452,12 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
                 } else {
                     u8::from(meta.flags.contains(FrameFlags::SHORT_GI))
                 },
-                data_rate: rtw89_encode_rate(meta),
+                data_rate,
                 dis_data_fb: is_mgmt,
                 port: 0,
                 ldpc: false,
                 stbc: false,
-                data_retry_lowest_rate: 0x004, // OFDM 6 Mbps on 5 GHz
+                data_retry_lowest_rate: retry_lowest_rate,
                 ampdu_num: 0,
                 // Bounded hardware retry (4 attempts with rate fallback) for unicast data frames
                 // recovers transient RF collisions/fades without stalling the TX queue for 15+

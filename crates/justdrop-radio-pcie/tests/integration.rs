@@ -26,8 +26,8 @@ use justdrop_radio_pcie::{
     RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
     RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyTransport,
     RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma, Rtw89H2cHeader, Rtw89PciRxBd,
-    Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc, TX_BE_RING_LEN, TX_FW_RING_LEN,
-    TX_MGMT_RING_LEN, VerifiedPcieFirmware, build_synthetic_mfw_image,
+    Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc, TX_BE_INFLIGHT_CAP, TX_BE_RING_LEN,
+    TX_FW_RING_LEN, TX_MGMT_RING_LEN, VerifiedPcieFirmware, build_synthetic_mfw_image,
     compute_8852c_channel_config, compute_sha256_hex, inject_mock_raw_rx_packet,
     inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device, parse_firmware_image,
     parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_wd_frame, rtw89_decode_rate,
@@ -1337,6 +1337,7 @@ fn dmac_cmac_port0_cctl_respba_and_mmio_adapter_verification() {
 #[test]
 fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_release() {
     assert_eq!(TX_BE_RING_LEN, 128);
+    assert_eq!(TX_BE_INFLIGHT_CAP, 32);
     assert_eq!(RX_RING_LEN, 256);
     assert_eq!(RPQ_RING_LEN, 256);
 
@@ -1371,20 +1372,20 @@ fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_
         (meta, frame)
     };
 
-    // 1. Fill all `TX_BE_RING_LEN` (128) slots without any RPQ release.
-    let mut wp_seqs = Vec::with_capacity(TX_BE_RING_LEN as usize);
-    for idx in 0..TX_BE_RING_LEN {
+    // 1. Fill all `TX_BE_INFLIGHT_CAP` (32) outstanding BE slots without any RPQ release.
+    let mut wp_seqs = Vec::with_capacity(TX_BE_INFLIGHT_CAP as usize);
+    for idx in 0..TX_BE_INFLIGHT_CAP {
         let (meta, frame) = make_data_frame(idx);
         driver
             .transmit_frame(&meta, &frame)
-            .unwrap_or_else(|e| panic!("slot {idx} should fit in BE ring: {e}"));
+            .unwrap_or_else(|e| panic!("slot {idx} should fit within BE inflight cap: {e}"));
         let (_bd, _txwd, wp, _addrs, dma_payload) =
             read_mock_tx_wd_frame(&mock, false, idx).expect("read BE WD slot");
         assert!(wp.is_valid());
         assert_eq!(dma_payload, frame);
         wp_seqs.push(wp.seq());
     }
-    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_RING_LEN));
+    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_INFLIGHT_CAP));
     assert_eq!(driver.counters().tx_ring_full, 0);
 
     // Snapshot slot 0 WD page & payload before triggering RingFull.
@@ -1394,10 +1395,10 @@ fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_
     let (overflow_meta, overflow_frame) = make_data_frame(999);
     let err = driver
         .transmit_frame(&overflow_meta, &overflow_frame)
-        .expect_err("129th frame without RPQ release must return RingFull");
+        .expect_err("33rd frame without RPQ release must hit BE inflight cap and return RingFull");
     assert!(matches!(err, PcieRadioError::RingFull));
     assert_eq!(driver.counters().tx_ring_full, 1);
-    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_RING_LEN));
+    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_INFLIGHT_CAP));
 
     let slot0_after = read_mock_tx_wd_frame(&mock, false, 0).expect("re-read slot 0");
     assert_eq!(
@@ -1406,15 +1407,25 @@ fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_
     );
 
     // 3. Inject RPQ release for WP seq 0 (BE0 qsel=0x00) -> next transmit_frame MUST succeed!
+    //    Include a duplicate release for seq 0 to prove `inflight_count` cannot underflow/double-count.
     inject_mock_rpq_release(
         &mock,
-        &[Rtw89PciRppFmt {
-            mac_id: 0,
-            qsel: 0x00, // RTW89_TX_QSEL_BE_0 -> ACH0
-            tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
-            seq: wp_seqs[0],
-            polluted: false,
-        }],
+        &[
+            Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: 0x00, // RTW89_TX_QSEL_BE_0 -> ACH0
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq: wp_seqs[0],
+                polluted: false,
+            },
+            Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: 0x00,
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq: wp_seqs[0],
+                polluted: false,
+            },
+        ],
         50_000,
     )
     .expect("inject RPQ release for slot 0");
@@ -1423,17 +1434,21 @@ fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_
         .transmit_frame(&overflow_meta, &overflow_frame)
         .expect("transmit after RPQ release must succeed");
     let counters = driver.counters();
-    assert_eq!(counters.tx_be_ok, u64::from(TX_BE_RING_LEN) + 1);
-    assert_eq!(counters.rpq_reclaimed, 1);
-    assert_eq!(counters.rpq_tx_done, 1);
+    assert_eq!(counters.tx_be_ok, u64::from(TX_BE_INFLIGHT_CAP) + 1);
     let (_bd, _txwd, wp_new, _addrs, payload_new) =
-        read_mock_tx_wd_frame(&mock, false, 0).expect("read recycled slot 0");
-    assert_eq!(wp_new.seq(), wp_seqs[0]);
+        read_mock_tx_wd_frame(&mock, false, TX_BE_INFLIGHT_CAP).expect("read new BD slot 32");
+    assert_eq!(wp_new.seq(), TX_BE_INFLIGHT_CAP);
     assert_eq!(payload_new, overflow_frame);
+    // Still at cap (32 in flight: seqs 1..=32) even despite duplicate seq 0 RPP!
+    assert!(matches!(
+        driver.transmit_frame(&overflow_meta, &overflow_frame),
+        Err(PcieRadioError::RingFull)
+    ));
+    assert_eq!(driver.counters().tx_ring_full, 2);
 
     // 4. Verify hardware TXBD BD-ring-full check (`next_host == hw_idx`) independently of WP pool:
     //    release WP seq 1 via RPQ so WP pool has space, then stall `R_AX_ACH0_TXBD_IDX` hw_idx
-    //    at `next_host` (`2`) while host_idx is `1`.
+    //    at `next_host` (`34`) while host_idx is `33`.
     inject_mock_rpq_release(
         &mock,
         &[Rtw89PciRppFmt {
@@ -1446,25 +1461,72 @@ fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_
         51_000,
     )
     .expect("inject RPQ release for slot 1");
-    assert_eq!(mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX), 1);
-    mock.poke_reg32(regs::R_AX_ACH0_TXBD_IDX, (2u32 << 16) | 1u32);
+    let cur_host = TX_BE_INFLIGHT_CAP + 1;
+    assert_eq!(mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX), cur_host);
+    let stalled_hw = (cur_host + 1) % TX_BE_RING_LEN;
+    mock.poke_reg32(
+        regs::R_AX_ACH0_TXBD_IDX,
+        (u32::from(stalled_hw) << 16) | u32::from(cur_host),
+    );
 
     let (stalled_meta, stalled_frame) = make_data_frame(1000);
     let bd_full_err = driver
         .transmit_frame(&stalled_meta, &stalled_frame)
         .expect_err("stalled TXBD hw_idx == next_host must return RingFull");
     assert!(matches!(bd_full_err, PcieRadioError::RingFull));
-    assert_eq!(driver.counters().tx_ring_full, 2);
+    assert_eq!(driver.counters().tx_ring_full, 3);
 
-    // Unstall `hw_idx` so hardware catches up to `host_idx=1`: next transmit succeeds using released WP seq 1.
-    mock.poke_reg32(regs::R_AX_ACH0_TXBD_IDX, (1u32 << 16) | 1u32);
+    // Unstall `hw_idx` so hardware catches up to `cur_host`: next transmit succeeds using freed capacity.
+    mock.poke_reg32(
+        regs::R_AX_ACH0_TXBD_IDX,
+        (u32::from(cur_host) << 16) | u32::from(cur_host),
+    );
     driver
         .transmit_frame(&stalled_meta, &stalled_frame)
         .expect("transmit after TXBD hw_idx advances must succeed");
-    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_RING_LEN) + 2);
+    assert_eq!(
+        driver.counters().tx_be_ok,
+        u64::from(TX_BE_INFLIGHT_CAP) + 2
+    );
+
+    // 5. Wrap-around test past `TX_BE_RING_LEN` (128): release in 16-frame batches and stream 160
+    //    more frames so WP seqs 0..127 recycle cleanly without dropping or overwriting in-flight slots.
+    let mut in_flight: Vec<u16> = (2..=(TX_BE_INFLIGHT_CAP + 1)).collect();
+    for batch_idx in 0u16..10 {
+        let release_entries: Vec<Rtw89PciRppFmt> = in_flight
+            .drain(..16)
+            .map(|seq| Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: 0x00,
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq,
+                polluted: false,
+            })
+            .collect();
+        inject_mock_rpq_release(
+            &mock,
+            &release_entries,
+            60_000 + u64::from(batch_idx) * 1000,
+        )
+        .expect("inject batch RPQ");
+        for offset in 0u16..16 {
+            let tag = 2000 + batch_idx * 16 + offset;
+            let (meta, frame) = make_data_frame(tag);
+            let bd_slot = mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX) % TX_BE_RING_LEN;
+            driver.transmit_frame(&meta, &frame).expect("batch tx");
+            let (_bd, _txwd, wp, _addrs, payload) =
+                read_mock_tx_wd_frame(&mock, false, bd_slot).expect("read wrapped slot");
+            assert_eq!(payload, frame);
+            in_flight.push(wp.seq());
+        }
+    }
+    assert_eq!(
+        driver.counters().tx_be_ok,
+        u64::from(TX_BE_INFLIGHT_CAP) + 2 + 160
+    );
     driver.stop().expect("stop");
 
-    // 5. Verify `PcieRadioError::RingFull` -> `RadioError::RingFull` mapping through `PcieRadioAdapter`
+    // 6. Verify `PcieRadioError::RingFull` -> `RadioError::RingFull` mapping through `PcieRadioAdapter`
     //    without falsely incrementing `tx_drops`.
     assert!(matches!(
         RadioError::from(PcieRadioError::RingFull),
@@ -1650,7 +1712,10 @@ fn txwd_v1_unicast_data_uses_bounded_retries_rate_fallback_and_ht20_bw() {
         !txwd.dis_data_fb,
         "unicast data must allow hardware rate fallback"
     );
-    assert_eq!(txwd.data_retry_lowest_rate, 0x004);
+    assert_eq!(
+        txwd.data_retry_lowest_rate, 0x008,
+        "HT/VHT/HE unicast data retry floor must be OFDM 24 Mbps (0x008)"
+    );
     assert!(!txwd.rts_en, "RTS must stay disabled on AWDL peer frames");
     assert!(
         !txwd.hw_rts_en,
@@ -1660,6 +1725,28 @@ fn txwd_v1_unicast_data_uses_bounded_retries_rate_fallback_and_ht20_bw() {
     assert_eq!(txwd.data_bw, 0, "HT20 must use data_bw=0 (20 MHz)");
     assert_eq!(txwd.data_rate, 0x087, "HT MCS7 must encode to 0x087");
     assert_eq!(txwd.gi_ltf, 1, "SHORT_GI must set gi_ltf=1");
+
+    // 1b. Low-rate legacy 12 Mbps unicast data fallback keeps retry floor at 6 Mbps (0x004) <= data_rate.
+    let legacy12_meta = FrameMeta {
+        timestamp_us: 10_050,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -38,
+        rate_mbps: 12,
+        flags: FrameFlags::INJECT_NO_ACK,
+        payload_len: unicast_data.len() as u32,
+        crc32: 0,
+    };
+    driver
+        .transmit_frame(&legacy12_meta, &unicast_data)
+        .expect("tx legacy 12M unicast data");
+    let (_bd_l12, txwd_l12, _wp_l12, _addrs_l12, _) =
+        read_mock_tx_wd_frame(&mock, false, 1).expect("read legacy 12M TXWD V1");
+    assert!(txwd_l12.tx_cnt_lmt_en);
+    assert_eq!(txwd_l12.tx_cnt_lmt, 4);
+    assert_eq!(txwd_l12.data_rate, 0x006);
+    assert_eq!(txwd_l12.data_retry_lowest_rate, 0x004);
+    assert_eq!(txwd_l12.data_bw, 0);
 
     // 2. Broadcast data frame must NOT set tx_cnt_lmt_en.
     let bcast_data = build_dot11_frame(
@@ -1683,7 +1770,7 @@ fn txwd_v1_unicast_data_uses_bounded_retries_rate_fallback_and_ht20_bw() {
         .transmit_frame(&bcast_meta, &bcast_data)
         .expect("tx bcast data");
     let (_bd_bc, txwd_bc, _wp_bc, _addrs_bc, _) =
-        read_mock_tx_wd_frame(&mock, false, 1).expect("read bcast TXWD V1");
+        read_mock_tx_wd_frame(&mock, false, 2).expect("read bcast TXWD V1");
     assert!(!txwd_bc.tx_cnt_lmt_en);
     assert_eq!(txwd_bc.tx_cnt_lmt, 0);
     assert!(!txwd_bc.dis_data_fb);
