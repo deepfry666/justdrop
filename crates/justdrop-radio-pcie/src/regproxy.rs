@@ -762,6 +762,17 @@ impl MockRegProxyTransport {
                     );
                 }
             }
+            rtw8852c_regs::R_AX_ACH0_TXBD_IDX | rtw8852c_regs::R_AX_CH8_TXBD_IDX
+                if width == 2 || width == 4 =>
+            {
+                // Emulate HAXI PCIe DMA fetching the submitted TXBD/WD page into WDE SRAM
+                // (advancing upper-16 hw_idx to match host_idx while WP payload slots stay
+                // in-flight until released via RPQ). Tests can still inject arbitrary stalled
+                // hw_idx values via `poke_reg32`, which bypasses `emulate_hw_write`.
+                let host_idx = value & 0x0FFF;
+                let synced = (host_idx << 16) | host_idx;
+                write_bar32(&mut guard.bar, offset, synced);
+            }
             rtw8852c_regs::R_AX_CH12_TXBD_IDX if width == 2 || width == 4 => {
                 let host_idx = value & 0x0FFF;
                 let synced = (host_idx << 16) | host_idx;

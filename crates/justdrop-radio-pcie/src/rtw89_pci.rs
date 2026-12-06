@@ -55,7 +55,10 @@ pub const RTW89_PCI_TXBD_SIZE: usize = 8;
 pub const RTW89_PCI_RXBD_SIZE: usize = 8;
 
 /// Number of descriptors in the Best-Effort (BE / `ACH0`) PCIe TXBD ring.
-pub const TX_BE_RING_LEN: u16 = 64;
+///
+/// Sized at 128 slots (512 KiB payload pool + 16 KiB WD pool + 1 KiB BD ring) so all three TX
+/// rings fit comfortably inside the first `< 4 GiB` 2 MiB AWE slab block (`<= 4 MiB` regproxy max).
+pub const TX_BE_RING_LEN: u16 = 128;
 
 /// Number of descriptors in the Management / AWDL Action (`CH8`) PCIe TXBD ring.
 pub const TX_MGMT_RING_LEN: u16 = 32;
@@ -63,11 +66,11 @@ pub const TX_MGMT_RING_LEN: u16 = 32;
 /// Number of descriptors in the Firmware Download & H2C (`CH12`) PCIe TXBD ring.
 pub const TX_FW_RING_LEN: u16 = 32;
 
-/// Number of descriptors in the PCIe `RXQ` RXBD ring.
-pub const RX_RING_LEN: u16 = 64;
+/// Number of descriptors in the PCIe `RXQ` RXBD ring (1 MiB payload pool, `<= 2 MiB` AWE block).
+pub const RX_RING_LEN: u16 = 256;
 
-/// Number of descriptors in the PCIe `RPQ` (TX Release Packet Queue) RXBD ring.
-pub const RPQ_RING_LEN: u16 = 64;
+/// Number of descriptors in the PCIe `RPQ` (TX Release Packet Queue) RXBD ring (1 MiB payload pool).
+pub const RPQ_RING_LEN: u16 = 256;
 
 /// Per-slot DMA buffer size in bytes (4 KiB, accommodates descriptors + max 802.11 / FWDL packet).
 pub const DMA_SLOT_BYTES: usize = 4096;
@@ -145,6 +148,9 @@ pub struct PcieRadioCounters {
     pub tx_mgmt_ok: u64,
     /// Best-effort data frames submitted to `ACH0`.
     pub tx_be_ok: u64,
+    /// TX submissions rejected with [`PcieRadioError::RingFull`] because either the hardware
+    /// TXBD ring or the WP sequence pool had no free slots.
+    pub tx_ring_full: u64,
     /// TX WP sequences reclaimed from `RPQ` release reports.
     pub rpq_reclaimed: u64,
     /// RPQ release reports with `TX_STATUS_DONE` (`0`).
@@ -367,6 +373,11 @@ pub trait PcieRadioDriver: Send + Sync {
 
     /// Drains any completed RXBD slots from the PCIe RX ring and decodes received 802.11 frames.
     fn receive_frames(&self) -> Result<Vec<RadioFrame>>;
+
+    /// Returns a live snapshot of hardware ring indices and TX/RX/RPQ telemetry counters.
+    fn counters(&self) -> PcieRadioCounters {
+        PcieRadioCounters::default()
+    }
 }
 
 /// `rtw89` TX DMA channel / queue identifiers (`ch_dma`).
@@ -714,22 +725,17 @@ struct TxWdRing {
 }
 
 impl TxWdRing {
-    fn alloc_wp_seq(&mut self) -> u16 {
+    fn alloc_wp_seq(&mut self) -> Option<u16> {
         let n = self.ring_len as usize;
         for step in 0..n {
             let candidate = ((self.next_wp_seq as usize) + step) % n;
             if !self.wp_in_use[candidate] {
                 self.wp_in_use[candidate] = true;
                 self.next_wp_seq = ((candidate + 1) % n) as u16;
-                return candidate as u16;
+                return Some(candidate as u16);
             }
         }
-        // Fallback when ring is saturated without RPQ feedback (e.g. mock without RPQ injection):
-        // reuse next_wp_seq cleanly so TX never deadlocks.
-        let seq = self.next_wp_seq % self.ring_len;
-        self.wp_in_use[seq as usize] = true;
-        self.next_wp_seq = (seq + 1) % self.ring_len;
-        seq
+        None
     }
 
     fn release_wp_seq(&mut self, seq: u16) -> bool {
@@ -765,6 +771,7 @@ struct AtomicRadioCounters {
     tx_ok: AtomicU64,
     tx_mgmt_ok: AtomicU64,
     tx_be_ok: AtomicU64,
+    tx_ring_full: AtomicU64,
     rpq_reclaimed: AtomicU64,
     rpq_tx_done: AtomicU64,
     rpq_tx_fail: AtomicU64,
@@ -947,6 +954,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             tx_ok: self.counters.tx_ok.load(Ordering::Relaxed),
             tx_mgmt_ok: self.counters.tx_mgmt_ok.load(Ordering::Relaxed),
             tx_be_ok: self.counters.tx_be_ok.load(Ordering::Relaxed),
+            tx_ring_full: self.counters.tx_ring_full.load(Ordering::Relaxed),
             rpq_reclaimed: self.counters.rpq_reclaimed.load(Ordering::Relaxed),
             rpq_tx_done: self.counters.rpq_tx_done.load(Ordering::Relaxed),
             rpq_tx_fail: self.counters.rpq_tx_fail.load(Ordering::Relaxed),
@@ -2632,21 +2640,31 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
 
         let rpq_handle = rpq_ring.data_pool.handle;
         let mut cur_host = rpq_ring.host_idx;
-        let mut slot_buf = vec![0u8; DMA_SLOT_BYTES];
+        let mut slot_buf = [0u8; DMA_SLOT_BYTES];
         let mut drained_bds = 0u16;
         let mut reclaimed_total = 0u64;
+        // Most RPQ packets carry <= 30 RPP entries (`4 + 32 + 30*4 = 156 B`); read 256 B first
+        // and only extend up to `hw_size` if a larger burst arrives.
+        const RPQ_INITIAL_READ: usize = 256;
 
         while cur_host != target_hw && drained_bds < ring_len {
             let slot = cur_host % ring_len;
             let data_offset = (slot as u32) * (DMA_SLOT_BYTES as u32);
             self.transport
-                .read_dma(rpq_handle, data_offset, &mut slot_buf)?;
+                .read_dma(rpq_handle, data_offset, &mut slot_buf[..RPQ_INITIAL_READ])?;
 
             if let Ok(rxbd_info) = Rtw89PciRxbdInfo::decode(&slot_buf)
                 && rxbd_info.fs
                 && rxbd_info.ls
             {
                 let hw_end = (rxbd_info.hw_size as usize).min(DMA_SLOT_BYTES);
+                if hw_end > RPQ_INITIAL_READ {
+                    self.transport.read_dma(
+                        rpq_handle,
+                        data_offset + (RPQ_INITIAL_READ as u32),
+                        &mut slot_buf[RPQ_INITIAL_READ..hw_end],
+                    )?;
+                }
                 if hw_end >= RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SHORT_SIZE
                     && let Ok(rxd) = Rtw89RxDescV1::decode(&slot_buf[RTW89_PCI_RXBD_INFO_SIZE..])
                 {
@@ -3296,23 +3314,11 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             0
         };
 
-        let mut rings = self
+        let mut rings_guard = self
             .rings
             .lock()
             .map_err(|_| PcieRadioError::InvalidState("DMA rings lock poisoned".to_string()))?;
-
-        let hdr_seq = if payload.len() >= 24 {
-            (u16::from_le_bytes([payload[22], payload[23]]) >> 4) & 0x0FFF
-        } else {
-            0
-        };
-        let sw_seq = if hdr_seq != 0 {
-            hdr_seq
-        } else {
-            let s = rings.sw_seq & 0x0FFF;
-            rings.sw_seq = rings.sw_seq.wrapping_add(1) & 0x0FFF;
-            s
-        };
+        let rings = &mut *rings_guard;
 
         let (ring, doorbell_reg, ch_dma, qsel) = if is_mgmt {
             (
@@ -3334,110 +3340,149 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             )
         };
 
+        // Flow-control check (a): verify hardware TXBD ring has at least one free BD slot
+        // (`next_host != hw_idx`) before touching any descriptor or DMA buffer.
         let bd_slot = ring.host_idx % ring.ring_len;
-        let wp_seq = ring.alloc_wp_seq();
+        let next_host = (bd_slot + 1) % ring.ring_len;
+        let idx_reg = self.transport.read32(doorbell_reg)?;
+        let hw_idx = ((idx_reg >> 16) & 0x0FFF) as u16 % ring.ring_len;
+        if next_host == hw_idx {
+            self.counters.tx_ring_full.fetch_add(1, Ordering::Relaxed);
+            return Err(PcieRadioError::RingFull);
+        }
 
-        // 1. Copy raw 802.11 payload into its separate DMA data slot (`data_pool`).
-        let data_offset = (wp_seq as u32) * (DMA_SLOT_BYTES as u32);
-        let payload_dma_addr = ring
-            .data_pool
-            .device_addr
-            .saturating_add(data_offset as u64);
-        self.transport
-            .write_dma(ring.data_pool.handle, data_offset, payload)?;
-
-        // 2. Encode 6-byte `rtw89_pci_tx_addr_info_32_v1` segment(s) pointing to `payload_dma_addr`.
-        let (addr_info_bytes, addr_info_nr) =
-            encode_txaddr_info_v1_list(payload_dma_addr, payload.len())
-                .map_err(PcieRadioError::Descriptor)?;
-
-        // 3. Build 128-byte RTL8852CE WD page:
-        //    `[32B TXWD body v1][24B TXWD info][8B tx_wp_info][6B*N tx_addr_info_32_v1]`
-        let hdr_llc_len = if !is_mgmt && (payload[0] & 0x8C) == 0x88 {
-            13 // 26B QoS Data header / 2
-        } else {
-            12 // 24B 802.11 header / 2
+        // Flow-control check (b): allocate a free WP sequence slot (WD page + payload DMA slot).
+        // Never silently overwrite an in-flight WP slot!
+        let Some(wp_seq) = ring.alloc_wp_seq() else {
+            self.counters.tx_ring_full.fetch_add(1, Ordering::Relaxed);
+            return Err(PcieRadioError::RingFull);
         };
-        // Legacy OFDM (802.11a) and `owly-awdl`'s 20 MHz HT frames MUST use `data_bw = 0`
-        // (20 MHz); sending a legacy OFDM rate with `data_bw = 2` (80 MHz) corrupts/stalls
-        // hardware TX on RTL8852CE. Also never force A-MPDU (`agg_en = true`) without a
-        // negotiated 802.11 ADDBA Block Ack session.
-        let is_wide_vht_he = !is_mgmt
-            && (meta.flags.contains(FrameFlags::VHT) || meta.flags.contains(FrameFlags::HE));
-        let tx_data_bw = if is_wide_vht_he {
-            meta.bandwidth.to_wire_byte()
+
+        let hdr_seq = if payload.len() >= 24 {
+            (u16::from_le_bytes([payload[22], payload[23]]) >> 4) & 0x0FFF
         } else {
             0
         };
-        let no_ack = meta.flags.contains(FrameFlags::INJECT_NO_ACK);
-        let txwd_v1 = Rtw89TxWdV1 {
-            pkt_size: payload.len() as u16,
-            wp_offset: 0,
-            en_wd_info: true,
-            ch_dma,
-            hdr_llc_len,
-            wd_page: true,
-            fw_dl: false,
-            addr_info_nr,
-            mac_id,
-            tid_indicate: false,
-            qsel,
-            bk: false,
-            agg_en: false,
-            sw_seq,
-            use_rate: meta.rate_mbps > 0 || is_mgmt,
-            data_bw: tx_data_bw,
-            gi_ltf: if is_mgmt {
-                0
+        let sw_seq = if hdr_seq != 0 {
+            hdr_seq
+        } else {
+            rings.sw_seq & 0x0FFF
+        };
+
+        let submit_res = (|| -> Result<()> {
+            // 1. Copy raw 802.11 payload into its separate DMA data slot (`data_pool`).
+            let data_offset = (wp_seq as u32) * (DMA_SLOT_BYTES as u32);
+            let payload_dma_addr = ring
+                .data_pool
+                .device_addr
+                .saturating_add(data_offset as u64);
+            self.transport
+                .write_dma(ring.data_pool.handle, data_offset, payload)?;
+
+            // 2. Encode 6-byte `rtw89_pci_tx_addr_info_32_v1` segment(s) pointing to `payload_dma_addr`.
+            let (addr_info_bytes, addr_info_nr) =
+                encode_txaddr_info_v1_list(payload_dma_addr, payload.len())
+                    .map_err(PcieRadioError::Descriptor)?;
+
+            // 3. Build 128-byte RTL8852CE WD page:
+            //    `[32B TXWD body v1][24B TXWD info][8B tx_wp_info][6B*N tx_addr_info_32_v1]`
+            let hdr_llc_len = if !is_mgmt && (payload[0] & 0x8C) == 0x88 {
+                13 // 26B QoS Data header / 2
             } else {
-                u8::from(meta.flags.contains(FrameFlags::SHORT_GI))
-            },
-            data_rate: rtw89_encode_rate(meta),
-            dis_data_fb: is_mgmt,
-            port: 0,
-            ldpc: false,
-            stbc: false,
-            data_retry_lowest_rate: 0x004, // OFDM 6 Mbps on 5 GHz
-            ampdu_num: 0,
-            // Respect `owly-awdl`'s `no_ack` policy on fixed-channel AWDL so frames to a peer
-            // that has hopped off-channel do not stall the TX queue with 15+ hardware retries.
-            tx_cnt_lmt_en: no_ack && !is_bmc,
-            tx_cnt_lmt: u8::from(no_ack && !is_bmc),
-            ampdu_density: 0,
-            // Never enable RTS/CTS on unassociated AWDL peer-to-peer frames: without a peer
-            // CCTL/BSS entry, hardware RTS drops every >= 512-byte outbound segment!
-            rts_en: false,
-            hw_rts_en: false,
-            sw_define: (wp_seq & 0x0F) as u8,
-        };
-        let wp_info = Rtw89PciTxWpInfo::single_valid(wp_seq);
-        let wd_len = RTW89_TXWD_V1_FULL_SIZE + RTW89_PCI_TXWP_INFO_SIZE + addr_info_bytes.len();
-        debug_assert!(wd_len <= RTW89_PCI_TXWD_PAGE_SIZE);
+                12 // 24B 802.11 header / 2
+            };
+            // Legacy OFDM (802.11a) and `owly-awdl`'s 20 MHz HT frames MUST use `data_bw = 0`
+            // (20 MHz); sending a legacy OFDM rate with `data_bw = 2` (80 MHz) corrupts/stalls
+            // hardware TX on RTL8852CE. Also never force A-MPDU (`agg_en = true`) without a
+            // negotiated 802.11 ADDBA Block Ack session.
+            let is_wide_vht_he = !is_mgmt
+                && (meta.flags.contains(FrameFlags::VHT) || meta.flags.contains(FrameFlags::HE));
+            let tx_data_bw = if is_wide_vht_he {
+                meta.bandwidth.to_wire_byte()
+            } else {
+                0
+            };
+            let bounded_unicast_data = !is_bmc && !is_mgmt;
+            let txwd_v1 = Rtw89TxWdV1 {
+                pkt_size: payload.len() as u16,
+                wp_offset: 0,
+                en_wd_info: true,
+                ch_dma,
+                hdr_llc_len,
+                wd_page: true,
+                fw_dl: false,
+                addr_info_nr,
+                mac_id,
+                tid_indicate: false,
+                qsel,
+                bk: false,
+                agg_en: false,
+                sw_seq,
+                use_rate: meta.rate_mbps > 0 || is_mgmt,
+                data_bw: tx_data_bw,
+                gi_ltf: if is_mgmt {
+                    0
+                } else {
+                    u8::from(meta.flags.contains(FrameFlags::SHORT_GI))
+                },
+                data_rate: rtw89_encode_rate(meta),
+                dis_data_fb: is_mgmt,
+                port: 0,
+                ldpc: false,
+                stbc: false,
+                data_retry_lowest_rate: 0x004, // OFDM 6 Mbps on 5 GHz
+                ampdu_num: 0,
+                // Bounded hardware retry (4 attempts with rate fallback) for unicast data frames
+                // recovers transient RF collisions/fades without stalling the TX queue for 15+
+                // retries when an AWDL peer hops off-channel.
+                tx_cnt_lmt_en: bounded_unicast_data,
+                tx_cnt_lmt: if bounded_unicast_data { 4 } else { 0 },
+                ampdu_density: 0,
+                // Never enable RTS/CTS on unassociated AWDL peer-to-peer frames: without a peer
+                // CCTL/BSS entry, hardware RTS drops every >= 512-byte outbound segment!
+                rts_en: false,
+                hw_rts_en: false,
+                sw_define: (wp_seq & 0x0F) as u8,
+            };
+            let wp_info = Rtw89PciTxWpInfo::single_valid(wp_seq);
+            let wd_len = RTW89_TXWD_V1_FULL_SIZE + RTW89_PCI_TXWP_INFO_SIZE + addr_info_bytes.len();
+            debug_assert!(wd_len <= RTW89_PCI_TXWD_PAGE_SIZE);
 
-        let mut wd_page = Vec::with_capacity(wd_len);
-        wd_page.extend_from_slice(&txwd_v1.encode());
-        wd_page.extend_from_slice(&wp_info.encode());
-        wd_page.extend_from_slice(&addr_info_bytes);
+            let mut wd_page = Vec::with_capacity(wd_len);
+            wd_page.extend_from_slice(&txwd_v1.encode());
+            wd_page.extend_from_slice(&wp_info.encode());
+            wd_page.extend_from_slice(&addr_info_bytes);
 
-        let wd_offset = (wp_seq as u32) * (RTW89_PCI_TXWD_PAGE_SIZE as u32);
-        let wd_dma_addr = ring.wd_pool.device_addr.saturating_add(wd_offset as u64);
-        self.transport
-            .write_dma(ring.wd_pool.handle, wd_offset, &wd_page)?;
+            let wd_offset = (wp_seq as u32) * (RTW89_PCI_TXWD_PAGE_SIZE as u32);
+            let wd_dma_addr = ring.wd_pool.device_addr.saturating_add(wd_offset as u64);
+            self.transport
+                .write_dma(ring.wd_pool.handle, wd_offset, &wd_page)?;
 
-        // 4. Write 8-byte `rtw89_pci_tx_bd_32` pointing to the WD page (`length = wd_len`).
-        let bd_offset = (bd_slot as u32) * (RTW89_PCI_TXBD_SIZE as u32);
-        let txbd = Rtw89PciTxBd {
-            length: wd_len as u16,
-            option: Rtw89PciTxBd::OPT_LAST_SEGMENT,
-            dma_addr: wd_dma_addr,
-            reserved: 0,
-        };
-        self.transport
-            .write_dma(ring.bd_ring.handle, bd_offset, &txbd.encode())?;
+            // 4. Write 8-byte `rtw89_pci_tx_bd_32` pointing to the WD page (`length = wd_len`).
+            let bd_offset = (bd_slot as u32) * (RTW89_PCI_TXBD_SIZE as u32);
+            let txbd = Rtw89PciTxBd {
+                length: wd_len as u16,
+                option: Rtw89PciTxBd::OPT_LAST_SEGMENT,
+                dma_addr: wd_dma_addr,
+                reserved: 0,
+            };
+            self.transport
+                .write_dma(ring.bd_ring.handle, bd_offset, &txbd.encode())?;
 
-        // 5. Advance host index and ring the RTL8852CE PCIe TX doorbell register (16-bit write).
-        ring.host_idx = (bd_slot + 1) % ring.ring_len;
-        self.transport.write16(doorbell_reg, ring.host_idx)?;
+            // 5. Ring the RTL8852CE PCIe TX doorbell register (16-bit write).
+            self.transport.write16(doorbell_reg, next_host)?;
+            Ok(())
+        })();
+
+        if let Err(err) = submit_res {
+            ring.release_wp_seq(wp_seq);
+            return Err(err);
+        }
+
+        ring.host_idx = next_host;
+        if hdr_seq == 0 {
+            rings.sw_seq = rings.sw_seq.wrapping_add(1) & 0x0FFF;
+        }
 
         self.counters.tx_ok.fetch_add(1, Ordering::Relaxed);
         if is_mgmt {
@@ -3468,8 +3513,12 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         };
 
         let target_hw = hw_idx % rx_ring.ring_len;
+        if rx_ring.host_idx == target_hw {
+            return Ok(Vec::new());
+        }
+
         let mut all_frames = Vec::new();
-        let mut slot_buf = vec![0u8; DMA_SLOT_BYTES];
+        let mut slot_buf = [0u8; DMA_SLOT_BYTES];
         let mut drained = 0u16;
 
         while rx_ring.host_idx != target_hw && drained < rx_ring.ring_len {
@@ -3496,6 +3545,10 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         }
 
         Ok(all_frames)
+    }
+
+    fn counters(&self) -> PcieRadioCounters {
+        Rtw89PcieDriver::counters(self)
     }
 }
 
@@ -4057,17 +4110,26 @@ pub fn rtw89_encode_rate(meta: &FrameMeta) -> u16 {
         };
         0x100 | mcs
     } else if meta.flags.contains(FrameFlags::HT) {
+        // Exact 1:1 mapping for HT20 1SS MCS 0..=7 matching `justdrop-core`'s `(mcs + 1) * 7` Mbps.
         let mcs = match meta.rate_mbps {
-            0..=20 => 0,
-            21..=50 => 4,
+            0..=7 => 0,
+            8..=14 => 1,
+            15..=21 => 2,
+            22..=28 => 3,
+            29..=35 => 4,
+            36..=42 => 5,
+            43..=49 => 6,
             _ => 7,
         };
         0x080 | mcs
     } else {
+        // Exact 5 GHz Legacy OFDM rate codes (`0x004` = 6M .. `0x00B` = 54M).
         match meta.rate_mbps {
             0..=6 => 0x004,
-            7..=12 => 0x006,
-            13..=24 => 0x008,
+            7..=9 => 0x005,
+            10..=12 => 0x006,
+            13..=18 => 0x007,
+            19..=24 => 0x008,
             25..=36 => 0x009,
             37..=48 => 0x00A,
             _ => 0x00B,
@@ -4102,7 +4164,7 @@ pub fn rtw89_decode_rate(hw_rate: u16, bw: ChannelBandwidth) -> (u16, FrameFlags
         }
         0x080..=0x09F => {
             let mcs = hw_rate & 0x1F;
-            let base = 7 + (mcs * 8);
+            let base = (mcs + 1) * 7;
             (base * bw_mult.min(2), FrameFlags::HT)
         }
         0x100..=0x11F => {

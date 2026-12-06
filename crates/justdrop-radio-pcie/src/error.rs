@@ -103,6 +103,10 @@ pub enum PcieRadioError {
     #[error("PCIe frame descriptor error: {0}")]
     Descriptor(String),
 
+    /// Hardware TXBD ring or TX WP sequence pool has no free slots (backpressure).
+    #[error("PCIe TX ring full (backpressure)")]
+    RingFull,
+
     /// Underlying `justdrop-radio-proto` RAL protocol error.
     #[error("RAL protocol error: {0}")]
     Proto(#[from] RadioError),
@@ -123,6 +127,7 @@ impl From<PcieRadioError> for RadioError {
             }
             PcieRadioError::InvalidMacAddress => RadioError::InvalidMacAddress,
             PcieRadioError::Disconnected(_) => RadioError::Disconnected,
+            PcieRadioError::RingFull => RadioError::RingFull,
             PcieRadioError::Proto(e) => e,
             PcieRadioError::Io(e) => RadioError::Io(e),
             other => RadioError::Backend(other.to_string()),

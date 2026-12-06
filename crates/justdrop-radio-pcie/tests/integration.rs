@@ -16,21 +16,22 @@ use justdrop_radio_pcie::{
     IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
     IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
     IOCTL_REGPROXY_WRITE_REG, MockRegProxyTransport, PcieChipset, PcieFirmwareStore,
-    PcieRadioDaemon, PcieRadioDriver, PcieRadioError, REALTEK_FIRMWARE_LICENSE_FILE,
-    REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED,
-    REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID,
-    RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
-    RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN, RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE,
-    RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C,
-    RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE, RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo,
-    RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader,
-    RegProxyRegAccess, RegProxyTransport, RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma,
-    Rtw89H2cHeader, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc,
-    TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN, VerifiedPcieFirmware,
-    build_synthetic_mfw_image, compute_8852c_channel_config, compute_sha256_hex,
-    inject_mock_raw_rx_packet, inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device,
-    parse_firmware_image, parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_wd_frame,
-    validate_relative_firmware_path,
+    PcieRadioAdapter, PcieRadioDaemon, PcieRadioDriver, PcieRadioError,
+    REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION,
+    REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN,
+    RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256,
+    RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256, RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN,
+    RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H,
+    RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C, RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE,
+    RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
+    RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyTransport,
+    RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma, Rtw89H2cHeader, Rtw89PciRxBd,
+    Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc, TX_BE_RING_LEN, TX_FW_RING_LEN,
+    TX_MGMT_RING_LEN, VerifiedPcieFirmware, build_synthetic_mfw_image,
+    compute_8852c_channel_config, compute_sha256_hex, inject_mock_raw_rx_packet,
+    inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device, parse_firmware_image,
+    parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_wd_frame, rtw89_decode_rate,
+    rtw89_encode_rate, validate_relative_firmware_path,
 };
 use justdrop_radio_proto::rtw89_desc::{
     RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE, RTW89_PCI_TXWP_INFO_SIZE,
@@ -38,7 +39,7 @@ use justdrop_radio_proto::rtw89_desc::{
 };
 use justdrop_radio_proto::{
     AWDL_BSSID, BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth, FrameFlags,
-    FrameMeta, InMemoryControlChannel, IpcRadioClient, RadioBackend, build_dot11_frame,
+    FrameMeta, InMemoryControlChannel, IpcRadioClient, RadioBackend, RadioError, build_dot11_frame,
     create_default_duplex_rings,
 };
 use std::fs;
@@ -1329,6 +1330,392 @@ fn dmac_cmac_port0_cctl_respba_and_mmio_adapter_verification() {
         .expect("batch_write32");
     assert_eq!(mmio.read32(0x02_1004).expect("r1"), 0x1122_3344);
     assert_eq!(mmio.read32(0x02_1008).expect("r2"), 0x5566_7788);
+
+    driver.stop().expect("stop");
+}
+
+#[test]
+fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_release() {
+    assert_eq!(TX_BE_RING_LEN, 128);
+    assert_eq!(RX_RING_LEN, 256);
+    assert_eq!(RPQ_RING_LEN, 256);
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver = Rtw89PcieDriver::open(Arc::clone(&mock)).expect("open");
+    let mfw_blob = build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 2, &[0x5Au8; 1024])]);
+    let fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, mfw_blob).expect("fw");
+    driver.init_and_load_firmware(&fw).expect("init+fw");
+    driver.start().expect("start");
+
+    let station_mac = driver.station_mac();
+    let peer_mac = [0x02, 0x10, 0x20, 0x30, 0x40, 0x50];
+
+    let make_data_frame = |seq_tag: u16| -> (FrameMeta, Vec<u8>) {
+        let mut body = b"BE_TX_RING_FLOW_CONTROL_PAYLOAD_".to_vec();
+        body.extend_from_slice(&seq_tag.to_le_bytes());
+        let frame = build_dot11_frame(0x0008, peer_mac, station_mac, AWDL_BSSID, &body);
+        let meta = FrameMeta {
+            timestamp_us: 1000 + u64::from(seq_tag),
+            channel: 149,
+            bandwidth: ChannelBandwidth::Mhz80,
+            rssi_dbm: -40,
+            rate_mbps: 56, // HT20 MCS7
+            flags: FrameFlags::HT | FrameFlags::SHORT_GI | FrameFlags::INJECT_NO_ACK,
+            payload_len: frame.len() as u32,
+            crc32: 0,
+        };
+        (meta, frame)
+    };
+
+    // 1. Fill all `TX_BE_RING_LEN` (128) slots without any RPQ release.
+    let mut wp_seqs = Vec::with_capacity(TX_BE_RING_LEN as usize);
+    for idx in 0..TX_BE_RING_LEN {
+        let (meta, frame) = make_data_frame(idx);
+        driver
+            .transmit_frame(&meta, &frame)
+            .unwrap_or_else(|e| panic!("slot {idx} should fit in BE ring: {e}"));
+        let (_bd, _txwd, wp, _addrs, dma_payload) =
+            read_mock_tx_wd_frame(&mock, false, idx).expect("read BE WD slot");
+        assert!(wp.is_valid());
+        assert_eq!(dma_payload, frame);
+        wp_seqs.push(wp.seq());
+    }
+    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_RING_LEN));
+    assert_eq!(driver.counters().tx_ring_full, 0);
+
+    // Snapshot slot 0 WD page & payload before triggering RingFull.
+    let slot0_before = read_mock_tx_wd_frame(&mock, false, 0).expect("snapshot slot 0");
+
+    // 2. Next submission MUST fail with `PcieRadioError::RingFull` (and NEVER overwrite slot 0!).
+    let (overflow_meta, overflow_frame) = make_data_frame(999);
+    let err = driver
+        .transmit_frame(&overflow_meta, &overflow_frame)
+        .expect_err("129th frame without RPQ release must return RingFull");
+    assert!(matches!(err, PcieRadioError::RingFull));
+    assert_eq!(driver.counters().tx_ring_full, 1);
+    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_RING_LEN));
+
+    let slot0_after = read_mock_tx_wd_frame(&mock, false, 0).expect("re-read slot 0");
+    assert_eq!(
+        slot0_after, slot0_before,
+        "RingFull MUST leave in-flight slot 0 WD page and DMA payload completely intact"
+    );
+
+    // 3. Inject RPQ release for WP seq 0 (BE0 qsel=0x00) -> next transmit_frame MUST succeed!
+    inject_mock_rpq_release(
+        &mock,
+        &[Rtw89PciRppFmt {
+            mac_id: 0,
+            qsel: 0x00, // RTW89_TX_QSEL_BE_0 -> ACH0
+            tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+            seq: wp_seqs[0],
+            polluted: false,
+        }],
+        50_000,
+    )
+    .expect("inject RPQ release for slot 0");
+
+    driver
+        .transmit_frame(&overflow_meta, &overflow_frame)
+        .expect("transmit after RPQ release must succeed");
+    let counters = driver.counters();
+    assert_eq!(counters.tx_be_ok, u64::from(TX_BE_RING_LEN) + 1);
+    assert_eq!(counters.rpq_reclaimed, 1);
+    assert_eq!(counters.rpq_tx_done, 1);
+    let (_bd, _txwd, wp_new, _addrs, payload_new) =
+        read_mock_tx_wd_frame(&mock, false, 0).expect("read recycled slot 0");
+    assert_eq!(wp_new.seq(), wp_seqs[0]);
+    assert_eq!(payload_new, overflow_frame);
+
+    // 4. Verify hardware TXBD BD-ring-full check (`next_host == hw_idx`) independently of WP pool:
+    //    release WP seq 1 via RPQ so WP pool has space, then stall `R_AX_ACH0_TXBD_IDX` hw_idx
+    //    at `next_host` (`2`) while host_idx is `1`.
+    inject_mock_rpq_release(
+        &mock,
+        &[Rtw89PciRppFmt {
+            mac_id: 0,
+            qsel: 0x00,
+            tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+            seq: wp_seqs[1],
+            polluted: false,
+        }],
+        51_000,
+    )
+    .expect("inject RPQ release for slot 1");
+    assert_eq!(mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX), 1);
+    mock.poke_reg32(regs::R_AX_ACH0_TXBD_IDX, (2u32 << 16) | 1u32);
+
+    let (stalled_meta, stalled_frame) = make_data_frame(1000);
+    let bd_full_err = driver
+        .transmit_frame(&stalled_meta, &stalled_frame)
+        .expect_err("stalled TXBD hw_idx == next_host must return RingFull");
+    assert!(matches!(bd_full_err, PcieRadioError::RingFull));
+    assert_eq!(driver.counters().tx_ring_full, 2);
+
+    // Unstall `hw_idx` so hardware catches up to `host_idx=1`: next transmit succeeds using released WP seq 1.
+    mock.poke_reg32(regs::R_AX_ACH0_TXBD_IDX, (1u32 << 16) | 1u32);
+    driver
+        .transmit_frame(&stalled_meta, &stalled_frame)
+        .expect("transmit after TXBD hw_idx advances must succeed");
+    assert_eq!(driver.counters().tx_be_ok, u64::from(TX_BE_RING_LEN) + 2);
+    driver.stop().expect("stop");
+
+    // 5. Verify `PcieRadioError::RingFull` -> `RadioError::RingFull` mapping through `PcieRadioAdapter`
+    //    without falsely incrementing `tx_drops`.
+    assert!(matches!(
+        RadioError::from(PcieRadioError::RingFull),
+        RadioError::RingFull
+    ));
+    let mock2 = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver2 = Rtw89PcieDriver::open(Arc::clone(&mock2)).expect("open2");
+    driver2.init_and_load_firmware(&fw).expect("init2");
+    let adapter2 = PcieRadioAdapter::new(driver2);
+    adapter2.start().expect("adapter2 start");
+    // Stall ACH0 TXBD ring at slot 0 (`host_idx=0, hw_idx=1 == next_host`).
+    mock2.poke_reg32(regs::R_AX_ACH0_TXBD_IDX, 1u32 << 16);
+    let err2 = adapter2
+        .send_frame(&stalled_meta, &stalled_frame)
+        .expect_err("adapter2 send_frame must surface RadioError::RingFull");
+    assert!(matches!(err2, RadioError::RingFull));
+    let stats2 = adapter2.snapshot_stats();
+    assert_eq!(stats2.tx_drops, 0, "RingFull backpressure is not a drop");
+    assert_eq!(stats2.tx_ring_overruns, 1);
+    // Unstall hw_idx -> send_frame succeeds!
+    mock2.poke_reg32(regs::R_AX_ACH0_TXBD_IDX, 0);
+    adapter2
+        .send_frame(&stalled_meta, &stalled_frame)
+        .expect("send_frame after hw_idx advances must succeed");
+    assert_eq!(adapter2.snapshot_stats().tx_frames, 1);
+    adapter2.stop().expect("adapter2 stop");
+}
+
+#[test]
+fn rtw89_encode_and_decode_rate_exact_ht_mcs_and_legacy_ofdm() {
+    let make_meta = |rate_mbps: u16, flags: FrameFlags| FrameMeta {
+        timestamp_us: 0,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz20,
+        rssi_dbm: -40,
+        rate_mbps,
+        flags,
+        payload_len: 100,
+        crc32: 0,
+    };
+
+    // Exact 1:1 HT20 1SS MCS 0..=7 encoding (`(mcs + 1) * 7` Mbps from `justdrop-core/src/awdl.rs`)
+    // and round-trip through `rtw89_decode_rate`.
+    for mcs in 0u16..=7 {
+        let hinted_mbps = (mcs + 1) * 7;
+        let expected_hw = 0x080 | mcs;
+        let encoded = rtw89_encode_rate(&make_meta(hinted_mbps, FrameFlags::HT));
+        assert_eq!(
+            encoded, expected_hw,
+            "HT MCS{mcs} ({hinted_mbps} Mbps) must encode to 0x{expected_hw:03X}"
+        );
+        let (decoded_mbps, decoded_flags) = rtw89_decode_rate(encoded, ChannelBandwidth::Mhz20);
+        assert_eq!(decoded_mbps, hinted_mbps);
+        assert_eq!(decoded_flags, FrameFlags::HT);
+        assert_eq!(
+            rtw89_encode_rate(&make_meta(decoded_mbps, decoded_flags)),
+            expected_hw,
+            "HT MCS{mcs} round-trip mismatch"
+        );
+    }
+
+    // Boundary checks for HT MCS buckets.
+    let ht_boundaries: &[(u16, u16)] = &[
+        (0, 0x080),
+        (7, 0x080),
+        (8, 0x081),
+        (14, 0x081),
+        (15, 0x082),
+        (21, 0x082),
+        (22, 0x083),
+        (28, 0x083),
+        (29, 0x084),
+        (35, 0x084),
+        (36, 0x085),
+        (42, 0x085),
+        (43, 0x086),
+        (49, 0x086),
+        (50, 0x087),
+        (65, 0x087),
+        (72, 0x087),
+    ];
+    for &(mbps, expected) in ht_boundaries {
+        assert_eq!(
+            rtw89_encode_rate(&make_meta(mbps, FrameFlags::HT | FrameFlags::SHORT_GI)),
+            expected,
+            "HT boundary {mbps} Mbps"
+        );
+    }
+
+    // Exact Legacy 5 GHz OFDM encoding for 6/9/12/18/24/36/48/54 Mbps and round-trip.
+    let legacy_rates: &[(u16, u16)] = &[
+        (6, 0x004),
+        (9, 0x005),
+        (12, 0x006),
+        (18, 0x007),
+        (24, 0x008),
+        (36, 0x009),
+        (48, 0x00A),
+        (54, 0x00B),
+    ];
+    for &(mbps, expected_hw) in legacy_rates {
+        let encoded = rtw89_encode_rate(&make_meta(mbps, FrameFlags::NONE));
+        assert_eq!(
+            encoded, expected_hw,
+            "Legacy {mbps} Mbps must encode to 0x{expected_hw:03X}"
+        );
+        let (decoded_mbps, decoded_flags) = rtw89_decode_rate(encoded, ChannelBandwidth::Mhz20);
+        assert_eq!(decoded_mbps, mbps);
+        assert_eq!(decoded_flags, FrameFlags::NONE);
+    }
+
+    // Legacy boundary checks.
+    let legacy_boundaries: &[(u16, u16)] = &[
+        (1, 0x004),
+        (7, 0x005),
+        (10, 0x006),
+        (13, 0x007),
+        (19, 0x008),
+        (25, 0x009),
+        (37, 0x00A),
+        (49, 0x00B),
+        (100, 0x00B),
+    ];
+    for &(mbps, expected) in legacy_boundaries {
+        assert_eq!(
+            rtw89_encode_rate(&make_meta(mbps, FrameFlags::NONE)),
+            expected,
+            "Legacy boundary {mbps} Mbps"
+        );
+    }
+}
+
+#[test]
+fn txwd_v1_unicast_data_uses_bounded_retries_rate_fallback_and_ht20_bw() {
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver = Rtw89PcieDriver::open(Arc::clone(&mock)).expect("open");
+    let mfw_blob = build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 2, &[0x5Au8; 1024])]);
+    let fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, mfw_blob).expect("fw");
+    driver.init_and_load_firmware(&fw).expect("init+fw");
+    driver.start().expect("start");
+
+    let station_mac = driver.station_mac();
+    let peer_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+
+    // 1. Unicast HT20 data frame (even with `INJECT_NO_ACK` and 80 MHz radio bandwidth metadata).
+    let unicast_data = build_dot11_frame(
+        0x0008,
+        peer_mac,
+        station_mac,
+        AWDL_BSSID,
+        b"UNICAST_HT20_DATA_BOUNDED_RETRY",
+    );
+    let unicast_meta = FrameMeta {
+        timestamp_us: 10_000,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -38,
+        rate_mbps: 56, // HT20 MCS7
+        flags: FrameFlags::HT | FrameFlags::SHORT_GI | FrameFlags::INJECT_NO_ACK,
+        payload_len: unicast_data.len() as u32,
+        crc32: 0,
+    };
+    driver
+        .transmit_frame(&unicast_meta, &unicast_data)
+        .expect("tx unicast data");
+
+    let (_bd, txwd, _wp, _addrs, payload) =
+        read_mock_tx_wd_frame(&mock, false, 0).expect("read unicast TXWD V1");
+    assert_eq!(payload, unicast_data);
+    assert!(
+        txwd.tx_cnt_lmt_en,
+        "unicast data must enable bounded retry limit"
+    );
+    assert_eq!(txwd.tx_cnt_lmt, 4, "unicast data retry limit must be 4");
+    assert!(
+        !txwd.dis_data_fb,
+        "unicast data must allow hardware rate fallback"
+    );
+    assert_eq!(txwd.data_retry_lowest_rate, 0x004);
+    assert!(!txwd.rts_en, "RTS must stay disabled on AWDL peer frames");
+    assert!(
+        !txwd.hw_rts_en,
+        "HW RTS must stay disabled on AWDL peer frames"
+    );
+    assert!(!txwd.agg_en, "agg_en must stay false without negotiated BA");
+    assert_eq!(txwd.data_bw, 0, "HT20 must use data_bw=0 (20 MHz)");
+    assert_eq!(txwd.data_rate, 0x087, "HT MCS7 must encode to 0x087");
+    assert_eq!(txwd.gi_ltf, 1, "SHORT_GI must set gi_ltf=1");
+
+    // 2. Broadcast data frame must NOT set tx_cnt_lmt_en.
+    let bcast_data = build_dot11_frame(
+        0x0008,
+        [0xFF; 6],
+        station_mac,
+        AWDL_BSSID,
+        b"BROADCAST_DATA_NO_RETRY",
+    );
+    let bcast_meta = FrameMeta {
+        timestamp_us: 10_100,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -38,
+        rate_mbps: 12,
+        flags: FrameFlags::INJECT_NO_ACK,
+        payload_len: bcast_data.len() as u32,
+        crc32: 0,
+    };
+    driver
+        .transmit_frame(&bcast_meta, &bcast_data)
+        .expect("tx bcast data");
+    let (_bd_bc, txwd_bc, _wp_bc, _addrs_bc, _) =
+        read_mock_tx_wd_frame(&mock, false, 1).expect("read bcast TXWD V1");
+    assert!(!txwd_bc.tx_cnt_lmt_en);
+    assert_eq!(txwd_bc.tx_cnt_lmt, 0);
+    assert!(!txwd_bc.dis_data_fb);
+    assert_eq!(txwd_bc.data_bw, 0);
+
+    // 3. Management / AWDL Action frame must disable data fallback and not set tx_cnt_lmt_en.
+    let mgmt_frame = build_dot11_frame(
+        0x00D0,
+        peer_mac,
+        station_mac,
+        AWDL_BSSID,
+        b"AWDL_ACTION_MGMT",
+    );
+    let mgmt_meta = FrameMeta {
+        timestamp_us: 10_200,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -38,
+        rate_mbps: 12,
+        flags: FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK,
+        payload_len: mgmt_frame.len() as u32,
+        crc32: 0,
+    };
+    driver
+        .transmit_frame(&mgmt_meta, &mgmt_frame)
+        .expect("tx mgmt");
+    let (_bd_mg, txwd_mg, _wp_mg, _addrs_mg, _) =
+        read_mock_tx_wd_frame(&mock, true, 0).expect("read mgmt TXWD V1");
+    assert!(!txwd_mg.tx_cnt_lmt_en);
+    assert_eq!(txwd_mg.tx_cnt_lmt, 0);
+    assert!(txwd_mg.dis_data_fb);
+    assert_eq!(txwd_mg.data_bw, 0);
 
     driver.stop().expect("stop");
 }

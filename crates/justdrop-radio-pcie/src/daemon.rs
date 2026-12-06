@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 /// Maximum buffered RX frames kept inside [`PcieRadioAdapter`] between ring pumps.
 const MAX_LOCAL_RX_QUEUE: usize = 512;
 
+/// Interval at which [`PcieRadioDaemon::run`] emits live hardware TX/RX/RPQ telemetry logs.
+const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Adapter exposing any [`PcieRadioDriver`] as a [`justdrop_radio_proto::RadioBackend`].
 pub struct PcieRadioAdapter<D: PcieRadioDriver> {
     driver: Mutex<D>,
@@ -38,6 +41,7 @@ pub struct PcieRadioAdapter<D: PcieRadioDriver> {
     rx_bytes: AtomicU64,
     tx_drops: AtomicU64,
     rx_drops: AtomicU64,
+    tx_ring_overruns: AtomicU64,
     channel_switches: AtomicU64,
 }
 
@@ -59,6 +63,7 @@ impl<D: PcieRadioDriver> PcieRadioAdapter<D> {
             rx_bytes: AtomicU64::new(0),
             tx_drops: AtomicU64::new(0),
             rx_drops: AtomicU64::new(0),
+            tx_ring_overruns: AtomicU64::new(0),
             channel_switches: AtomicU64::new(0),
         }
     }
@@ -88,7 +93,7 @@ impl<D: PcieRadioDriver> PcieRadioAdapter<D> {
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             tx_drops: self.tx_drops.load(Ordering::Relaxed),
             rx_drops: self.rx_drops.load(Ordering::Relaxed),
-            tx_ring_overruns: 0,
+            tx_ring_overruns: self.tx_ring_overruns.load(Ordering::Relaxed),
             rx_ring_overruns: 0,
             channel_switches: self.channel_switches.load(Ordering::Relaxed),
             uptime_ms,
@@ -184,6 +189,10 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
                 self.tx_bytes
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 Ok(())
+            }
+            Err(PcieRadioError::RingFull) => {
+                self.tx_ring_overruns.fetch_add(1, Ordering::Relaxed);
+                Err(RadioError::RingFull)
             }
             Err(err) => {
                 self.tx_drops.fetch_add(1, Ordering::Relaxed);
@@ -319,8 +328,43 @@ impl<S: ControlServer, D: PcieRadioDriver> PcieRadioDaemon<S, D> {
 
     /// Runs the control + data-plane loop until shutdown is requested or the peer disconnects.
     ///
-    /// Guarantees [`RadioBackend::stop`] (and hardware PCIe DMA reset) is called before returning.
+    /// Emits live hardware TX/RX/RPQ telemetry counters every 10 seconds while running and
+    /// guarantees [`RadioBackend::stop`] (and hardware PCIe DMA reset) is called before returning.
     pub fn run(&mut self, poll_timeout: Duration, max_batch: usize) -> DaemonSummary {
-        self.inner.run(poll_timeout, max_batch)
+        let shutdown = self.inner.shutdown_handle();
+        let mut last_telemetry = Instant::now();
+
+        while !shutdown.load(Ordering::Acquire) {
+            match self.inner.pump_once(poll_timeout, max_batch) {
+                Ok(_) => {}
+                Err(RadioError::Disconnected) => {
+                    PcieDaemonLog.on_peer_disconnected();
+                    break;
+                }
+                Err(err) => {
+                    PcieDaemonLog.on_tick_error(&err);
+                }
+            }
+
+            if last_telemetry.elapsed() >= TELEMETRY_LOG_INTERVAL {
+                last_telemetry = Instant::now();
+                if self.adapter().is_running()
+                    && let Ok(counters) = self.adapter().with_driver(|drv| drv.counters())
+                {
+                    tracing::info!(
+                        tx_be_ok = counters.tx_be_ok,
+                        tx_mgmt_ok = counters.tx_mgmt_ok,
+                        tx_ring_full = counters.tx_ring_full,
+                        rpq_tx_done = counters.rpq_tx_done,
+                        rpq_tx_fail = counters.rpq_tx_fail,
+                        rx_ok = counters.rx_packets,
+                        "PCIe radio telemetry"
+                    );
+                }
+            }
+        }
+
+        let _ = self.inner.backend().stop();
+        self.inner.summary()
     }
 }
