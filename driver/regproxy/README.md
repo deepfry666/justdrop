@@ -71,8 +71,9 @@ Mirrored byte-for-byte in `crates/justdrop-radio-pcie/src/abi.rs`:
 | `IOCTL_REGPROXY_WRITE_DMA` | `0x8000E018` | `RegProxyDmaIoHeader` (16 B) + `length` bytes | — |
 | `IOCTL_REGPROXY_RESET_DMA` | `0x8000E01C` | — | — |
 | `IOCTL_REGPROXY_WAIT_IRQ` | `0x8000E020` | `RegProxyWaitIrqReq` (8 B) | `RegProxyWaitIrqResp` (16 B) |
+| `IOCTL_REGPROXY_BATCH_REG` | `0x8000E024` | `N * RegProxyBatchOp` (`1..1024` × 16 B) | `N * RegProxyBatchOp` (`READ` results in `value`) |
 
-- **Bounds**: `REGPROXY_MAX_DMA_BUFFERS = 64`, `REGPROXY_MAX_DMA_SIZE = 4 MiB`.
+- **Bounds**: `REGPROXY_MAX_DMA_BUFFERS = 64`, `REGPROXY_MAX_DMA_SIZE = 4 MiB`, `REGPROXY_MAX_BATCH_OPS = 1024`, `REGPROXY_MAX_BATCH_DELAY_US = 5000`, `REGPROXY_MAX_BATCH_TOTAL_DELAY_US = 50000`.
 
 ## Building & Testing
 

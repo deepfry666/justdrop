@@ -4,11 +4,12 @@
  * Copyright (c) 2026 deepfry666 (JustDrop Contributors)
  *
  * Portable C++17 unit test verifying:
- *   1. Exact ABI contract parity (GUID, 9 IOCTLs, 8 struct sizes & field offsets)
+ *   1. Exact ABI contract parity (GUID, 10 IOCTLs, 9 struct sizes & field offsets)
  *   2. PCIe Hardware ID parsing & chipset classification (RTL8852CE primary)
- *   3. Strict BAR MMIO alignment & overflow-safe bounds checks
- *   4. DMA pool allocation, handle generation anti-aliasing, & I/O bounds checks
- *   5. Mandatory EvtFileClose hardware DMA kill-switch ordering & MMIO sequence
+ *   3. Strict BAR MMIO alignment & overflow-safe bounds checks (up to full 1 MiB BAR2)
+ *   4. Batch MMIO atomic validation & READ/WRITE/MASK_WRITE/DELAY_US execution
+ *   5. DMA pool allocation, handle generation anti-aliasing, & I/O bounds checks
+ *   6. Mandatory EvtFileClose hardware DMA kill-switch ordering & MMIO sequence
  */
 
 #include "regproxy_ioctl.h"
@@ -71,10 +72,26 @@ void test_guid_and_ioctls() {
     EXPECT_EQ(IOCTL_REGPROXY_WRITE_DMA,       0x8000E018u);
     EXPECT_EQ(IOCTL_REGPROXY_RESET_DMA,       0x8000E01Cu);
     EXPECT_EQ(IOCTL_REGPROXY_WAIT_IRQ,        0x8000E020u);
+    EXPECT_EQ(IOCTL_REGPROXY_BATCH_REG,       0x8000E024u);
 
     EXPECT_EQ(REGPROXY_ABI_VERSION, 1u);
     EXPECT_EQ(REGPROXY_MAX_DMA_BUFFERS, 64u);
     EXPECT_EQ(REGPROXY_MAX_DMA_SIZE, 4u * 1024u * 1024u);
+    EXPECT_EQ(REGPROXY_MAX_BATCH_OPS, 1024u);
+    EXPECT_EQ(REGPROXY_MAX_BATCH_DELAY_US, 5000u);
+    EXPECT_EQ(REGPROXY_MAX_BATCH_TOTAL_DELAY_US, 50000u);
+
+    EXPECT_EQ(REGPROXY_FLAG_BAR_MAPPED,     (1u << 0));
+    EXPECT_EQ(REGPROXY_FLAG_DMA_CAPABLE,    (1u << 1));
+    EXPECT_EQ(REGPROXY_FLAG_IRQ_SUPPORTED,  (1u << 2));
+    EXPECT_EQ(REGPROXY_FLAG_DMA_KILLSWITCH, (1u << 3));
+    EXPECT_EQ(REGPROXY_FLAG_DMA_64BIT,      (1u << 4));
+    EXPECT_EQ(REGPROXY_FLAG_BATCH_IOCTL,    (1u << 5));
+
+    EXPECT_EQ(REGPROXY_BATCH_OP_READ,       0u);
+    EXPECT_EQ(REGPROXY_BATCH_OP_WRITE,      1u);
+    EXPECT_EQ(REGPROXY_BATCH_OP_MASK_WRITE, 2u);
+    EXPECT_EQ(REGPROXY_BATCH_OP_DELAY_US,   3u);
 }
 
 void test_struct_layouts() {
@@ -86,6 +103,8 @@ void test_struct_layouts() {
     EXPECT_EQ(sizeof(RegProxyDmaIoHeader),  16u);
     EXPECT_EQ(sizeof(RegProxyWaitIrqReq),   8u);
     EXPECT_EQ(sizeof(RegProxyWaitIrqResp),  16u);
+    EXPECT_EQ(sizeof(RegProxyBatchOp),      16u);
+    EXPECT_EQ(alignof(RegProxyBatchOp),     4u);
 
     EXPECT_EQ(offsetof(RegProxyDeviceInfo, abi_version),         0u);
     EXPECT_EQ(offsetof(RegProxyDeviceInfo, vendor_id),           4u);
@@ -128,6 +147,13 @@ void test_struct_layouts() {
     EXPECT_EQ(offsetof(RegProxyWaitIrqResp, status),       0u);
     EXPECT_EQ(offsetof(RegProxyWaitIrqResp, isr_value),    4u);
     EXPECT_EQ(offsetof(RegProxyWaitIrqResp, timestamp_us), 8u);
+
+    EXPECT_EQ(offsetof(RegProxyBatchOp, op),       0u);
+    EXPECT_EQ(offsetof(RegProxyBatchOp, width),    1u);
+    EXPECT_EQ(offsetof(RegProxyBatchOp, reserved), 2u);
+    EXPECT_EQ(offsetof(RegProxyBatchOp, offset),   4u);
+    EXPECT_EQ(offsetof(RegProxyBatchOp, value),    8u);
+    EXPECT_EQ(offsetof(RegProxyBatchOp, mask),     12u);
 }
 
 void test_pci_id_parsing_and_classification() {
@@ -209,6 +235,209 @@ void test_bar_bounds_and_alignment() {
     EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, barLen, 0xFFFEu, 4u), ValidationStatus::UnalignedOffset);
     EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, barLen, 0x10000u, 4u), ValidationStatus::OutOfBounds);
     EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, barLen, 0xFFFFFFFCu, 4u), ValidationStatus::OutOfBounds);
+
+    /* Full RTL8852CE 1 MiB BAR2 (0x100000 bytes) covers BB/RF/MAC/efuse windows >= 0x10000 */
+    const uint64_t fullBar2Len = 0x100000u;
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0x10000u, 4u), ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0x1FFFCu, 4u), ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0x20000u, 4u), ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0xFFFFCu, 4u), ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0xFFFFEu, 2u), ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0xFFFFFu, 1u), ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0x100000u, 1u), ValidationStatus::OutOfBounds);
+    EXPECT_EQ(regproxy::validate_reg_access(0u, 0u, fullBar2Len, 0x100000u, 4u), ValidationStatus::OutOfBounds);
+}
+
+void test_batch_validation_and_execution() {
+    using regproxy::PciChipFamily;
+    using regproxy::ValidationStatus;
+
+    const uint64_t barLen1M = 0x100000u; /* Real RTL8852CE 1 MiB BAR2 */
+
+    auto make_op = [](uint8_t op, uint8_t width, uint32_t offset, uint32_t value, uint32_t mask = 0u, uint16_t reserved = 0u) {
+        RegProxyBatchOp b{};
+        b.op       = op;
+        b.width    = width;
+        b.reserved = reserved;
+        b.offset   = offset;
+        b.value    = value;
+        b.mask     = mask;
+        return b;
+    };
+
+    /* Batch-level count and BAR length checks */
+    const RegProxyBatchOp singleRead = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x0000u, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, 0u, &singleRead, 1u),
+              ValidationStatus::InvalidBarIndex);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, nullptr, 1u),
+              ValidationStatus::InvalidSize);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &singleRead, 0u),
+              ValidationStatus::InvalidSize);
+
+    std::vector<RegProxyBatchOp> maxBatch(REGPROXY_MAX_BATCH_OPS, singleRead);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, maxBatch.data(), maxBatch.size()),
+              ValidationStatus::Ok);
+
+    std::vector<RegProxyBatchOp> overBatch(REGPROXY_MAX_BATCH_OPS + 1u, singleRead);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, overBatch.data(), overBatch.size()),
+              ValidationStatus::InvalidSize);
+
+    /* Invalid op code & non-zero reserved */
+    const RegProxyBatchOp badOp = make_op(4u, 4u, 0x0000u, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &badOp, 1u),
+              ValidationStatus::InvalidBatchOp);
+
+    const RegProxyBatchOp badReserved = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x0000u, 1u, 0u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &badReserved, 1u),
+              ValidationStatus::InvalidReserved);
+
+    /* Non-zero mask rejected on READ / WRITE / DELAY_US, allowed on MASK_WRITE */
+    const RegProxyBatchOp badMaskRead = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x0000u, 0u, 0xFFu);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &badMaskRead, 1u),
+              ValidationStatus::InvalidMask);
+    const RegProxyBatchOp badMaskWrite = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x0000u, 1u, 0xFFu);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &badMaskWrite, 1u),
+              ValidationStatus::InvalidMask);
+    const RegProxyBatchOp badMaskDelay = make_op(REGPROXY_BATCH_OP_DELAY_US, 0u, 0u, 10u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &badMaskDelay, 1u),
+              ValidationStatus::InvalidMask);
+    const RegProxyBatchOp okMaskWrite = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x10000u, 0xA5u, 0xFFu);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &okMaskWrite, 1u),
+              ValidationStatus::Ok);
+
+    /* Width, alignment, and bounds checks */
+    const RegProxyBatchOp badWidth = make_op(REGPROXY_BATCH_OP_WRITE, 3u, 0x0000u, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &badWidth, 1u),
+              ValidationStatus::InvalidWidth);
+    const RegProxyBatchOp unaligned2 = make_op(REGPROXY_BATCH_OP_READ, 2u, 0x10001u, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &unaligned2, 1u),
+              ValidationStatus::UnalignedOffset);
+    const RegProxyBatchOp unaligned4 = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x10002u, 0u, 0x1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &unaligned4, 1u),
+              ValidationStatus::UnalignedOffset);
+    const RegProxyBatchOp oob = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x100000u, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &oob, 1u),
+              ValidationStatus::OutOfBounds);
+    const RegProxyBatchOp wrapOob = make_op(REGPROXY_BATCH_OP_READ, 4u, 0xFFFFFFFCu, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &wrapOob, 1u),
+              ValidationStatus::OutOfBounds);
+
+    /* DELAY_US ignores width & offset, enforces per-op (5000 us) & total (50000 us) caps */
+    const RegProxyBatchOp delayIgnoredFields = make_op(REGPROXY_BATCH_OP_DELAY_US, 99u, 0xFFFFFFFFu, 0u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &delayIgnoredFields, 1u),
+              ValidationStatus::Ok);
+    const RegProxyBatchOp delayMaxSingle = make_op(REGPROXY_BATCH_OP_DELAY_US, 0u, 0u, REGPROXY_MAX_BATCH_DELAY_US);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &delayMaxSingle, 1u),
+              ValidationStatus::Ok);
+    const RegProxyBatchOp delayOverSingle = make_op(REGPROXY_BATCH_OP_DELAY_US, 0u, 0u, REGPROXY_MAX_BATCH_DELAY_US + 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, &delayOverSingle, 1u),
+              ValidationStatus::DelayOutOfRange);
+
+    std::vector<RegProxyBatchOp> delayTotalOk(10u, delayMaxSingle); /* 10 * 5000 = 50000 us */
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, delayTotalOk.data(), delayTotalOk.size()),
+              ValidationStatus::Ok);
+
+    std::vector<RegProxyBatchOp> delayTotalOver = delayTotalOk;
+    delayTotalOver.push_back(make_op(REGPROXY_BATCH_OP_DELAY_US, 0u, 0u, 1u)); /* 50001 us */
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, delayTotalOver.data(), delayTotalOver.size()),
+              ValidationStatus::DelayOutOfRange);
+
+    /* Access policy checks across chip families */
+    const RegProxyBatchOp rtw8922ReadDeniedReg = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x3000u, 0u);
+    const RegProxyBatchOp rtw8922WriteDeniedReg = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x3000u, 0u);
+    const RegProxyBatchOp rtw8922MaskDeniedReg = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x3100u, 1u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922ReadDeniedReg, 1u),
+              ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922WriteDeniedReg, 1u),
+              ValidationStatus::AccessDenied);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922MaskDeniedReg, 1u),
+              ValidationStatus::AccessDenied);
+
+    const RegProxyBatchOp unknownRead = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x0080u, 0u);
+    const RegProxyBatchOp unknownWrite = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x0080u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::Unknown, barLen1M, &unknownRead, 1u),
+              ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::Unknown, barLen1M, &unknownWrite, 1u),
+              ValidationStatus::AccessDenied);
+
+    /* Atomic validation: valid ops followed by one bad op must fail before executing any op */
+    std::vector<uint8_t> mockBar(static_cast<size_t>(barLen1M), 0u);
+    std::vector<uint32_t> recordedDelays;
+    size_t writeCount = 0u;
+
+    auto mockRead = [&](uint32_t offset, uint8_t width) -> uint32_t {
+        uint32_t v = 0u;
+        for (uint8_t b = 0; b < width; ++b) {
+            v |= static_cast<uint32_t>(mockBar[offset + b]) << (b * 8u);
+        }
+        return v;
+    };
+    auto mockWrite = [&](uint32_t offset, uint8_t width, uint32_t value) {
+        ++writeCount;
+        for (uint8_t b = 0; b < width; ++b) {
+            mockBar[offset + b] = static_cast<uint8_t>((value >> (b * 8u)) & 0xFFu);
+        }
+    };
+    auto mockDelay = [&](uint32_t us) {
+        recordedDelays.push_back(us);
+    };
+
+    std::vector<RegProxyBatchOp> badBatch = {
+        make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x10000u, 0xDEADBEEFu),
+        make_op(REGPROXY_BATCH_OP_DELAY_US, 0u, 0u, 50u),
+        make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x100000u, 0x12345678u), /* OOB */
+    };
+    const ValidationStatus atomicStatus = regproxy::validate_batch_ops(
+        PciChipFamily::RealtekRtw8852ce, barLen1M, badBatch.data(), badBatch.size()
+    );
+    EXPECT_EQ(atomicStatus, ValidationStatus::OutOfBounds);
+    if (atomicStatus == ValidationStatus::Ok) {
+        regproxy::execute_batch_ops(badBatch.data(), badBatch.size(), mockRead, mockWrite, mockDelay);
+    }
+    EXPECT_EQ(writeCount, 0u);
+    EXPECT_EQ(recordedDelays.size(), 0u);
+    EXPECT_EQ(mockRead(0x10000u, 4u), 0u);
+
+    /* Full end-to-end execution across 8/16/32-bit READ, WRITE, MASK_WRITE, and DELAY_US */
+    std::vector<RegProxyBatchOp> batch = {
+        /* 32-bit WRITE + MASK_WRITE + READ at BB/RF offset 0x10000 */
+        make_op(REGPROXY_BATCH_OP_WRITE,      4u, 0x10000u, 0x12345678u),
+        make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x10000u, 0x00AB00CDu, 0x00FF000Fu),
+        make_op(REGPROXY_BATCH_OP_READ,       4u, 0x10000u, 0u),
+        make_op(REGPROXY_BATCH_OP_DELAY_US,   0u, 0u,       25u),
+
+        /* 16-bit WRITE + MASK_WRITE + READ at high offset 0x20002 (must not disturb 0x20000) */
+        make_op(REGPROXY_BATCH_OP_WRITE,      4u, 0x20000u, 0xCAFEBEEFu),
+        make_op(REGPROXY_BATCH_OP_MASK_WRITE, 2u, 0x20002u, 0x005Au,     0x00FFu),
+        make_op(REGPROXY_BATCH_OP_READ,       2u, 0x20002u, 0u),
+        make_op(REGPROXY_BATCH_OP_READ,       4u, 0x20000u, 0u),
+        make_op(REGPROXY_BATCH_OP_DELAY_US,   0u, 0u,       100u),
+
+        /* 8-bit WRITE + MASK_WRITE + READ at top of 1 MiB BAR2 (0xFFFFF) */
+        make_op(REGPROXY_BATCH_OP_WRITE,      1u, 0xFFFFFu, 0xA5u),
+        make_op(REGPROXY_BATCH_OP_MASK_WRITE, 1u, 0xFFFFFu, 0xFFu,       0x0Fu),
+        make_op(REGPROXY_BATCH_OP_READ,       1u, 0xFFFFFu, 0u),
+    };
+
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, batch.data(), batch.size()),
+              ValidationStatus::Ok);
+    regproxy::execute_batch_ops(batch.data(), batch.size(), mockRead, mockWrite, mockDelay);
+
+    /* Verify READ results populated in-place in output batch */
+    EXPECT_EQ(batch[2].value,  0x12AB567Du); /* (0x12345678 & ~0x00FF000F) | (0x00AB00CD & 0x00FF000F) */
+    EXPECT_EQ(batch[6].value,  0xCA5Au);     /* (0xCAFE & ~0x00FF) | (0x005A & 0x00FF) */
+    EXPECT_EQ(batch[7].value,  0xCA5ABEEFu); /* lower 16 bits 0xBEEF untouched */
+    EXPECT_EQ(batch[11].value, 0xAFu);       /* (0xA5 & ~0x0F) | (0xFF & 0x0F) */
+
+    /* Verify non-READ ops retain original values */
+    EXPECT_EQ(batch[0].value, 0x12345678u);
+    EXPECT_EQ(batch[3].value, 25u);
+    EXPECT_EQ(batch[8].value, 100u);
+
+    /* Verify recorded delays in exact order */
+    EXPECT_EQ(recordedDelays.size(), 2u);
+    EXPECT_EQ(recordedDelays[0], 25u);
+    EXPECT_EQ(recordedDelays[1], 100u);
 }
 
 void test_dma_bounds_and_validation() {
@@ -400,6 +629,7 @@ int main() {
     test_struct_layouts();
     test_pci_id_parsing_and_classification();
     test_bar_bounds_and_alignment();
+    test_batch_validation_and_execution();
     test_dma_bounds_and_validation();
     test_dma_kill_switch_and_lifecycle();
 

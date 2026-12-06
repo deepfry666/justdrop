@@ -6,9 +6,9 @@
  * Modeled on the MIT-licensed UMDF 2 PCIe register/DMA proxy architecture of
  * raph559/winawdl (https://github.com/raph559/winawdl).
  *
- * IOCTL dispatch queue (`IOCTL_REGPROXY_GET_DEVICE_INFO` .. `WAIT_IRQ`),
- * strict BAR bounds/alignment validation, DMA pool dispatch, and race-free
- * manual IRQ wait queue with WDF timeout timer.
+ * IOCTL dispatch queue (`IOCTL_REGPROXY_GET_DEVICE_INFO` .. `BATCH_REG`),
+ * strict BAR bounds/alignment validation, batch MMIO execution, DMA pool
+ * dispatch, and race-free manual IRQ wait queue with WDF timeout timer.
  */
 
 #include "regproxy_internal.h"
@@ -210,7 +210,7 @@ HandleGetDeviceInfo(
     }
 
     const REGPROXY_BAR_MAPPING& primaryBar = ctx->Bars[ctx->PrimaryBarIndex];
-    UINT32 flags = REGPROXY_FLAG_DMA_KILLSWITCH;
+    UINT32 flags = REGPROXY_FLAG_DMA_KILLSWITCH | REGPROXY_FLAG_BATCH_IOCTL;
     if (primaryBar.IsMapped) {
         flags |= REGPROXY_FLAG_BAR_MAPPED;
     }
@@ -388,6 +388,168 @@ HandleWriteReg(
         return STATUS_INVALID_PARAMETER;
     }
 
+    return STATUS_SUCCESS;
+}
+
+static VOID
+RegProxyDelayUs(
+    _In_ const REGPROXY_DEVICE_CONTEXT* ctx,
+    _In_ UINT32                         delayUs
+)
+{
+    if (delayUs == 0u) {
+        return;
+    }
+    if (ctx == nullptr || ctx->QpcFrequency.QuadPart <= 0) {
+        Sleep((delayUs + 999u) / 1000u);
+        return;
+    }
+
+    LARGE_INTEGER start{};
+    QueryPerformanceCounter(&start);
+    const LONGLONG freq = ctx->QpcFrequency.QuadPart;
+    /* delayUs <= REGPROXY_MAX_BATCH_DELAY_US (5000), so delayUs * freq never overflows INT64. */
+    const LONGLONG waitTicks =
+        (static_cast<LONGLONG>(delayUs) * freq + 999999LL) / 1000000LL;
+    const LONGLONG target = start.QuadPart + waitTicks;
+
+    LARGE_INTEGER now{};
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= target) {
+            break;
+        }
+        YieldProcessor();
+    }
+}
+
+static NTSTATUS
+HandleBatchReg(
+    _In_  PREGPROXY_DEVICE_CONTEXT ctx,
+    _In_  WDFREQUEST               Request,
+    _Out_ SIZE_T*                  bytesReturned
+)
+{
+    *bytesReturned = 0u;
+
+    if (ctx->PrimaryBarIndex >= REGPROXY_MAX_BAR_COUNT ||
+        !ctx->Bars[ctx->PrimaryBarIndex].IsMapped ||
+        ctx->Bars[ctx->PrimaryBarIndex].MappedAddress == nullptr) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    const REGPROXY_BAR_MAPPING& bar = ctx->Bars[ctx->PrimaryBarIndex];
+
+    PVOID inBuf = nullptr;
+    SIZE_T inLen = 0;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(
+        Request,
+        sizeof(RegProxyBatchOp),
+        &inBuf,
+        &inLen
+    );
+    if (!NT_SUCCESS(status) || inBuf == nullptr || inLen < sizeof(RegProxyBatchOp)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    if ((inLen % sizeof(RegProxyBatchOp)) != 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const SIZE_T opCount = inLen / sizeof(RegProxyBatchOp);
+    if (opCount == 0u || opCount > REGPROXY_MAX_BATCH_OPS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const SIZE_T requiredBytes = opCount * sizeof(RegProxyBatchOp);
+
+    PVOID outBuf = nullptr;
+    SIZE_T outLen = 0;
+    status = WdfRequestRetrieveOutputBuffer(
+        Request,
+        requiredBytes,
+        &outBuf,
+        &outLen
+    );
+    if (!NT_SUCCESS(status) || outBuf == nullptr || outLen < requiredBytes) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    const RegProxyBatchOp* inOps = static_cast<const RegProxyBatchOp*>(inBuf);
+
+    /* Atomic fail-closed validation of EVERY op BEFORE executing any op. */
+    const auto vs = regproxy::validate_batch_ops(
+        ctx->ChipFamily,
+        bar.Length,
+        inOps,
+        opCount
+    );
+    if (vs != regproxy::ValidationStatus::Ok) {
+        return RegProxyValidationToNtStatus(vs);
+    }
+
+    RegProxyBatchOp* outOps = static_cast<RegProxyBatchOp*>(outBuf);
+    if (outOps != inOps) {
+        RtlMoveMemory(outOps, inOps, requiredBytes);
+    }
+
+    UINT8* const barBase = static_cast<UINT8*>(bar.MappedAddress);
+
+    auto mmioRead = [&](uint32_t offset, uint8_t width) -> uint32_t {
+        UINT8* addr = barBase + offset;
+        switch (width) {
+        case 1u:
+            return static_cast<uint32_t>(
+                WDF_READ_REGISTER_UCHAR(ctx->Device, reinterpret_cast<PUCHAR>(addr))
+            );
+        case 2u:
+            return static_cast<uint32_t>(
+                WDF_READ_REGISTER_USHORT(ctx->Device, reinterpret_cast<PUSHORT>(addr))
+            );
+        case 4u:
+            return static_cast<uint32_t>(
+                WDF_READ_REGISTER_ULONG(ctx->Device, reinterpret_cast<PULONG>(addr))
+            );
+        default:
+            return 0u;
+        }
+    };
+
+    auto mmioWrite = [&](uint32_t offset, uint8_t width, uint32_t value) {
+        UINT8* addr = barBase + offset;
+        switch (width) {
+        case 1u:
+            WDF_WRITE_REGISTER_UCHAR(
+                ctx->Device,
+                reinterpret_cast<PUCHAR>(addr),
+                static_cast<UCHAR>(value & 0xFFu)
+            );
+            break;
+        case 2u:
+            WDF_WRITE_REGISTER_USHORT(
+                ctx->Device,
+                reinterpret_cast<PUSHORT>(addr),
+                static_cast<USHORT>(value & 0xFFFFu)
+            );
+            break;
+        case 4u:
+            WDF_WRITE_REGISTER_ULONG(
+                ctx->Device,
+                reinterpret_cast<PULONG>(addr),
+                static_cast<ULONG>(value)
+            );
+            break;
+        default:
+            break;
+        }
+    };
+
+    auto delayUs = [&](uint32_t us) {
+        RegProxyDelayUs(ctx, us);
+    };
+
+    regproxy::execute_batch_ops(outOps, opCount, mmioRead, mmioWrite, delayUs);
+
+    *bytesReturned = requiredBytes;
     return STATUS_SUCCESS;
 }
 
@@ -682,6 +844,10 @@ RegProxyEvtIoDeviceControl(
 
         case IOCTL_REGPROXY_WAIT_IRQ:
             status = HandleWaitIrqLocked(ctx, Request, &parked, &bytesReturned);
+            break;
+
+        case IOCTL_REGPROXY_BATCH_REG:
+            status = HandleBatchReg(ctx, Request, &bytesReturned);
             break;
 
         default:

@@ -209,6 +209,11 @@ enum class ValidationStatus : uint8_t {
     PoolExhausted,
     ClientAlreadyOpen,
     NoActiveClient,
+    InvalidBatchOp,
+    InvalidReserved,
+    InvalidMask,
+    DelayOutOfRange,
+    AccessDenied,
 };
 
 inline bool is_power_of_two(uint32_t v) noexcept {
@@ -436,6 +441,137 @@ inline bool is_usermode_write_denied(
     default:
         /* Fail closed: unknown chip families cannot accept user-mode MMIO writes. */
         return true;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Batch MMIO Validation & Execution (IOCTL_REGPROXY_BATCH_REG)
+ *
+ * Atomically validates every operation in a batch before executing any MMIO
+ * read/write or microsecond delay so partial execution can never occur on
+ * malformed or policy-denied requests.
+ * ------------------------------------------------------------------------- */
+inline ValidationStatus validate_batch_op(
+    PciChipFamily family,
+    uint64_t bar_length,
+    const RegProxyBatchOp& op,
+    uint64_t& total_delay_us
+) noexcept {
+    if (op.reserved != 0u) {
+        return ValidationStatus::InvalidReserved;
+    }
+
+    switch (op.op) {
+    case REGPROXY_BATCH_OP_READ:
+        if (op.mask != 0u) {
+            return ValidationStatus::InvalidMask;
+        }
+        return validate_reg_access(0u, 0u, bar_length, op.offset, op.width);
+
+    case REGPROXY_BATCH_OP_WRITE: {
+        if (op.mask != 0u) {
+            return ValidationStatus::InvalidMask;
+        }
+        const ValidationStatus vs =
+            validate_reg_access(0u, 0u, bar_length, op.offset, op.width);
+        if (vs != ValidationStatus::Ok) {
+            return vs;
+        }
+        if (is_usermode_write_denied(family, op.offset, op.width)) {
+            return ValidationStatus::AccessDenied;
+        }
+        return ValidationStatus::Ok;
+    }
+
+    case REGPROXY_BATCH_OP_MASK_WRITE: {
+        const ValidationStatus vs =
+            validate_reg_access(0u, 0u, bar_length, op.offset, op.width);
+        if (vs != ValidationStatus::Ok) {
+            return vs;
+        }
+        if (is_usermode_write_denied(family, op.offset, op.width)) {
+            return ValidationStatus::AccessDenied;
+        }
+        return ValidationStatus::Ok;
+    }
+
+    case REGPROXY_BATCH_OP_DELAY_US: {
+        if (op.mask != 0u) {
+            return ValidationStatus::InvalidMask;
+        }
+        if (op.value > REGPROXY_MAX_BATCH_DELAY_US) {
+            return ValidationStatus::DelayOutOfRange;
+        }
+        const uint64_t next_total = total_delay_us + static_cast<uint64_t>(op.value);
+        if (next_total > REGPROXY_MAX_BATCH_TOTAL_DELAY_US) {
+            return ValidationStatus::DelayOutOfRange;
+        }
+        total_delay_us = next_total;
+        return ValidationStatus::Ok;
+    }
+
+    default:
+        return ValidationStatus::InvalidBatchOp;
+    }
+}
+
+inline ValidationStatus validate_batch_ops(
+    PciChipFamily family,
+    uint64_t bar_length,
+    const RegProxyBatchOp* ops,
+    size_t count
+) noexcept {
+    if (bar_length == 0u) {
+        return ValidationStatus::InvalidBarIndex;
+    }
+    if (ops == nullptr || count == 0u || count > REGPROXY_MAX_BATCH_OPS) {
+        return ValidationStatus::InvalidSize;
+    }
+
+    uint64_t total_delay_us = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const ValidationStatus vs =
+            validate_batch_op(family, bar_length, ops[i], total_delay_us);
+        if (vs != ValidationStatus::Ok) {
+            return vs;
+        }
+    }
+    return ValidationStatus::Ok;
+}
+
+template <typename MmioReadFn, typename MmioWriteFn, typename DelayUsFn>
+inline void execute_batch_ops(
+    RegProxyBatchOp* ops,
+    size_t count,
+    MmioReadFn&& mmio_read,
+    MmioWriteFn&& mmio_write,
+    DelayUsFn&& delay_us
+) {
+    for (size_t i = 0; i < count; ++i) {
+        const RegProxyBatchOp op = ops[i];
+        switch (op.op) {
+        case REGPROXY_BATCH_OP_READ:
+            ops[i].value = mmio_read(op.offset, op.width);
+            break;
+
+        case REGPROXY_BATCH_OP_WRITE:
+            mmio_write(op.offset, op.width, op.value);
+            break;
+
+        case REGPROXY_BATCH_OP_MASK_WRITE: {
+            const uint32_t cur  = mmio_read(op.offset, op.width);
+            const uint32_t next = (cur & ~op.mask) | (op.value & op.mask);
+            mmio_write(op.offset, op.width, next);
+            break;
+        }
+
+        case REGPROXY_BATCH_OP_DELAY_US:
+            delay_us(op.value);
+            break;
+
+        default:
+            break;
+        }
     }
 }
 

@@ -116,6 +116,8 @@ static const RegProxyGuid GUID_DEVINTERFACE_JUSTDROP_REGPROXY = {
     REGPROXY_CTL_CODE(FILE_DEVICE_JUSTDROP_REGPROXY, 0x807u, REGPROXY_METHOD_BUFFERED, REGPROXY_FILE_RW_ACCESS)
 #define IOCTL_REGPROXY_WAIT_IRQ \
     REGPROXY_CTL_CODE(FILE_DEVICE_JUSTDROP_REGPROXY, 0x808u, REGPROXY_METHOD_BUFFERED, REGPROXY_FILE_RW_ACCESS)
+#define IOCTL_REGPROXY_BATCH_REG \
+    REGPROXY_CTL_CODE(FILE_DEVICE_JUSTDROP_REGPROXY, 0x809u, REGPROXY_METHOD_BUFFERED, REGPROXY_FILE_RW_ACCESS)
 
 REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_GET_DEVICE_INFO == 0x8000E000u, "IOCTL_REGPROXY_GET_DEVICE_INFO mismatch");
 REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_READ_REG        == 0x8000E004u, "IOCTL_REGPROXY_READ_REG mismatch");
@@ -126,6 +128,7 @@ REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_READ_DMA        == 0x8000E014u, "IOCTL_REG
 REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_WRITE_DMA       == 0x8000E018u, "IOCTL_REGPROXY_WRITE_DMA mismatch");
 REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_RESET_DMA       == 0x8000E01Cu, "IOCTL_REGPROXY_RESET_DMA mismatch");
 REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_WAIT_IRQ        == 0x8000E020u, "IOCTL_REGPROXY_WAIT_IRQ mismatch");
+REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_BATCH_REG       == 0x8000E024u, "IOCTL_REGPROXY_BATCH_REG mismatch");
 
 /* -------------------------------------------------------------------------
  * ABI Version, Bounds & Capability Flags
@@ -135,8 +138,11 @@ REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_WAIT_IRQ        == 0x8000E020u, "IOCTL_REG
 #define REGPROXY_MAX_DMA_SIZE          (4u * 1024u * 1024u) /* 4 MiB */
 #define REGPROXY_DEFAULT_DMA_ALIGNMENT 4096u
 #define REGPROXY_MAX_DMA_ALIGNMENT     65536u
-#define REGPROXY_MAX_BAR_COUNT         6u
-#define REGPROXY_MAX_WAIT_IRQ_MS       60000u
+#define REGPROXY_MAX_BAR_COUNT            6u
+#define REGPROXY_MAX_WAIT_IRQ_MS          60000u
+#define REGPROXY_MAX_BATCH_OPS            1024u
+#define REGPROXY_MAX_BATCH_DELAY_US       5000u
+#define REGPROXY_MAX_BATCH_TOTAL_DELAY_US 50000u
 
 /* RegProxyDeviceInfo.flags bitmask */
 #define REGPROXY_FLAG_BAR_MAPPED       (1u << 0)
@@ -144,6 +150,13 @@ REGPROXY_STATIC_ASSERT(IOCTL_REGPROXY_WAIT_IRQ        == 0x8000E020u, "IOCTL_REG
 #define REGPROXY_FLAG_IRQ_SUPPORTED    (1u << 2)
 #define REGPROXY_FLAG_DMA_KILLSWITCH   (1u << 3)
 #define REGPROXY_FLAG_DMA_64BIT        (1u << 4)
+#define REGPROXY_FLAG_BATCH_IOCTL      (1u << 5)
+
+/* RegProxyBatchOp.op values */
+#define REGPROXY_BATCH_OP_READ         0u
+#define REGPROXY_BATCH_OP_WRITE        1u
+#define REGPROXY_BATCH_OP_MASK_WRITE   2u
+#define REGPROXY_BATCH_OP_DELAY_US     3u
 
 /* RegProxyDmaAllocReq.flags bitmask */
 #define REGPROXY_DMA_FLAG_NONE         0u
@@ -248,6 +261,25 @@ typedef struct RegProxyWaitIrqResp {
     uint64_t timestamp_us; /* Monotonic QPC timestamp in microseconds */
 } RegProxyWaitIrqResp;
 
+/**
+ * Element of IOCTL_REGPROXY_BATCH_REG input/output buffer (16 bytes).
+ *
+ * Input buffer:  N * sizeof(RegProxyBatchOp) where 1 <= N <= REGPROXY_MAX_BATCH_OPS (1024).
+ * Output buffer: N * sizeof(RegProxyBatchOp); copies all ops back with READ results
+ *                populated in each READ op's `value` field.
+ *
+ * Operates on the device's primary mapped MMIO BAR (`RegProxyDeviceInfo.bar_index`).
+ * Every op is validated atomically before any MMIO access or delay executes.
+ */
+typedef struct RegProxyBatchOp {
+    uint8_t  op;       /* REGPROXY_BATCH_OP_* (0=READ, 1=WRITE, 2=MASK_WRITE, 3=DELAY_US) */
+    uint8_t  width;    /* 1, 2, or 4 for READ/WRITE/MASK_WRITE; ignored for DELAY_US */
+    uint16_t reserved; /* Must be 0 */
+    uint32_t offset;   /* Primary BAR byte offset for MMIO ops; ignored for DELAY_US */
+    uint32_t value;    /* Write value / masked bits / delay us; READ writes result here */
+    uint32_t mask;     /* Bitmask for MASK_WRITE; must be 0 otherwise */
+} RegProxyBatchOp;
+
 /* -------------------------------------------------------------------------
  * Strict Compile-Time ABI Layout Assertions
  * ------------------------------------------------------------------------- */
@@ -259,6 +291,7 @@ REGPROXY_STATIC_ASSERT(sizeof(RegProxyDmaFreeReq)   == 8u,  "RegProxyDmaFreeReq 
 REGPROXY_STATIC_ASSERT(sizeof(RegProxyDmaIoHeader)  == 16u, "RegProxyDmaIoHeader must be 16 bytes");
 REGPROXY_STATIC_ASSERT(sizeof(RegProxyWaitIrqReq)   == 8u,  "RegProxyWaitIrqReq must be 8 bytes");
 REGPROXY_STATIC_ASSERT(sizeof(RegProxyWaitIrqResp)  == 16u, "RegProxyWaitIrqResp must be 16 bytes");
+REGPROXY_STATIC_ASSERT(sizeof(RegProxyBatchOp)      == 16u, "RegProxyBatchOp must be 16 bytes");
 
 /* Field offset assertions for RegProxyDeviceInfo */
 REGPROXY_STATIC_ASSERT(offsetof(RegProxyDeviceInfo, abi_version)         == 0u,  "abi_version offset");
@@ -309,6 +342,14 @@ REGPROXY_STATIC_ASSERT(offsetof(RegProxyWaitIrqReq, mask)       == 4u, "mask off
 REGPROXY_STATIC_ASSERT(offsetof(RegProxyWaitIrqResp, status)       == 0u, "status offset");
 REGPROXY_STATIC_ASSERT(offsetof(RegProxyWaitIrqResp, isr_value)    == 4u, "isr_value offset");
 REGPROXY_STATIC_ASSERT(offsetof(RegProxyWaitIrqResp, timestamp_us) == 8u, "timestamp_us offset");
+
+/* Field offset assertions for RegProxyBatchOp */
+REGPROXY_STATIC_ASSERT(offsetof(RegProxyBatchOp, op)       == 0u,  "op offset");
+REGPROXY_STATIC_ASSERT(offsetof(RegProxyBatchOp, width)    == 1u,  "width offset");
+REGPROXY_STATIC_ASSERT(offsetof(RegProxyBatchOp, reserved) == 2u,  "reserved offset");
+REGPROXY_STATIC_ASSERT(offsetof(RegProxyBatchOp, offset)   == 4u,  "offset offset");
+REGPROXY_STATIC_ASSERT(offsetof(RegProxyBatchOp, value)    == 8u,  "value offset");
+REGPROXY_STATIC_ASSERT(offsetof(RegProxyBatchOp, mask)     == 12u, "mask offset");
 
 #ifdef __cplusplus
 }

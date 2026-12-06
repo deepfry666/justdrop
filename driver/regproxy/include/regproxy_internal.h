@@ -198,6 +198,7 @@ inline NTSTATUS RegProxyValidationToNtStatus(regproxy::ValidationStatus status) 
     case regproxy::ValidationStatus::ClientAlreadyOpen:
         return STATUS_SHARING_VIOLATION;
     case regproxy::ValidationStatus::NoActiveClient:
+    case regproxy::ValidationStatus::AccessDenied:
         return STATUS_ACCESS_DENIED;
     case regproxy::ValidationStatus::InvalidHandle:
         return STATUS_INVALID_HANDLE;
@@ -207,6 +208,10 @@ inline NTSTATUS RegProxyValidationToNtStatus(regproxy::ValidationStatus status) 
     case regproxy::ValidationStatus::OutOfBounds:
     case regproxy::ValidationStatus::InvalidSize:
     case regproxy::ValidationStatus::InvalidAlignment:
+    case regproxy::ValidationStatus::InvalidBatchOp:
+    case regproxy::ValidationStatus::InvalidReserved:
+    case regproxy::ValidationStatus::InvalidMask:
+    case regproxy::ValidationStatus::DelayOutOfRange:
     default:
         return STATUS_INVALID_PARAMETER;
     }

@@ -20,6 +20,23 @@
 /* -------------------------------------------------------------------------
  * Helpers: Monotonic Microsecond Clock, BAR Length Decode & PCIe HWID Parse
  * ------------------------------------------------------------------------- */
+static PHYSICAL_ADDRESS
+RegProxyDecodeMemoryBarStart(_In_ const CM_PARTIAL_RESOURCE_DESCRIPTOR* desc)
+{
+    if (desc->Type == CmResourceTypeMemoryLarge) {
+        if ((desc->Flags & CM_RESOURCE_MEMORY_LARGE_40) != 0) {
+            return desc->u.Memory40.Start;
+        }
+        if ((desc->Flags & CM_RESOURCE_MEMORY_LARGE_48) != 0) {
+            return desc->u.Memory48.Start;
+        }
+        if ((desc->Flags & CM_RESOURCE_MEMORY_LARGE_64) != 0) {
+            return desc->u.Memory64.Start;
+        }
+    }
+    return desc->u.Memory.Start;
+}
+
 static UINT64
 RegProxyDecodeMemoryBarLength(_In_ const CM_PARTIAL_RESOURCE_DESCRIPTOR* desc)
 {
@@ -245,17 +262,20 @@ RegProxyEvtDevicePrepareHardware(
 
         if ((desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) &&
             barSlot < REGPROXY_MAX_BAR_COUNT) {
-            const UINT64 barLen = RegProxyDecodeMemoryBarLength(desc);
+            const PHYSICAL_ADDRESS barStart = RegProxyDecodeMemoryBarStart(desc);
+            const UINT64 barLen             = RegProxyDecodeMemoryBarLength(desc);
 
             if (barLen == 0u) {
                 ++barSlot;
                 continue;
             }
 
+            /* Map the FULL PCIe BAR memory length without truncation (e.g. full 1 MiB
+             * BAR2 on Realtek RTL8852CE so MAC/BB/RF/efuse windows are all reachable). */
             PVOID mapped = nullptr;
             NTSTATUS mapStatus = WdfDeviceMapIoSpace(
                 Device,
-                desc->u.Memory.Start,
+                barStart,
                 static_cast<SIZE_T>(barLen),
                 MmNonCached,
                 &mapped
@@ -278,7 +298,7 @@ RegProxyEvtDevicePrepareHardware(
             }
 
             ctx->Bars[barSlot].MappedAddress   = mapped;
-            ctx->Bars[barSlot].PhysicalAddress = desc->u.Memory.Start;
+            ctx->Bars[barSlot].PhysicalAddress = barStart;
             ctx->Bars[barSlot].Length          = barLen;
             ctx->Bars[barSlot].IsMapped        = TRUE;
 
