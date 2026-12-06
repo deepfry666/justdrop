@@ -1,45 +1,219 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
+using Microsoft.UI.Xaml;
 
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for <c>AboutPage</c>: version (<c>0.1.0-alpha.1</c>), update check,
-/// open-source license notices, privacy statement, and one-click <c>RestoreWifi</c>.
+/// ViewModel for <c>AboutPage</c>: dynamic build version, live GitHub Releases update check
+/// with SHA-256 verified one-click upgrade, open-source license notices, privacy statement,
+/// and one-click <c>RestoreWifi</c>.
 /// </summary>
 public sealed partial class AboutViewModel : ObservableObject
 {
     private readonly AppStateStore _store;
+    private readonly UpdateService _updater = new();
+    private UpdateManifestDto? _availableManifest;
+    private string? _availableReleaseUrl;
 
     [ObservableProperty]
     private bool _isRestoringWifi;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUpdateBusy))]
+    [NotifyPropertyChangedFor(nameof(CanCheckUpdates))]
+    private bool _isCheckingUpdates;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUpdateBusy))]
+    [NotifyPropertyChangedFor(nameof(CanCheckUpdates))]
+    [NotifyPropertyChangedFor(nameof(CanInstallUpdate))]
+    [NotifyPropertyChangedFor(nameof(InstallButtonText))]
+    private bool _isDownloadingUpdate;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanInstallUpdate))]
+    private bool _hasAvailableUpdate;
+
+    [ObservableProperty]
+    private string _availableVersionTitle = string.Empty;
+
+    [ObservableProperty]
+    private string _availableUpdateDetail = string.Empty;
+
+    [ObservableProperty]
+    private double _downloadProgressPercent;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasDownloadStatus))]
+    private string _downloadStatusText = string.Empty;
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasActionFeedback))]
     private string? _actionFeedbackMessage;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUpdateError))]
+    private string? _updateErrorMessage;
+
+    public bool IsUpdateBusy => IsCheckingUpdates || IsDownloadingUpdate;
+    public bool CanCheckUpdates => !IsUpdateBusy;
+    public bool CanInstallUpdate => HasAvailableUpdate && !IsDownloadingUpdate;
+    public bool HasDownloadStatus => !string.IsNullOrWhiteSpace(DownloadStatusText);
     public bool HasActionFeedback => !string.IsNullOrWhiteSpace(ActionFeedbackMessage);
+    public bool HasUpdateError => !string.IsNullOrWhiteSpace(UpdateErrorMessage);
+    public string InstallButtonText => IsDownloadingUpdate
+        ? Loc.Get("AboutUpdateDownloadingBtn")
+        : Loc.Get("AboutUpdateInstallBtn");
 
     public LocalizationService Loc => _store.Localization;
-    public string VersionText => Loc.Get("AboutVersionValue");
+    public string VersionText => UpdateService.CurrentAppVersion;
     public UserFriendlyError? LastError => _store.LastError;
     public bool HasError => _store.LastError is not null;
 
     public AboutViewModel(AppStateStore store)
     {
         _store = store;
-        _store.Localization.LanguageChanged += (_, _) => OnPropertyChanged(string.Empty);
+        _store.Localization.LanguageChanged += (_, _) =>
+        {
+            RefreshAvailableUpdateStrings();
+            OnPropertyChanged(string.Empty);
+        };
     }
 
     [RelayCommand]
-    private void CheckForUpdates()
+    private async Task CheckForUpdatesAsync()
     {
-        ActionFeedbackMessage = Loc.Get("AboutUpdateUpToDate");
+        if (IsUpdateBusy) return;
+
+        IsCheckingUpdates = true;
+        ActionFeedbackMessage = null;
+        UpdateErrorMessage = null;
+        DownloadStatusText = string.Empty;
+        try
+        {
+            var outcome = await _updater.CheckForUpdatesAsync();
+            if (outcome.IsUpdateAvailable && outcome.Manifest is not null)
+            {
+                _availableManifest = outcome.Manifest;
+                _availableReleaseUrl = outcome.ReleasePageUrl;
+                HasAvailableUpdate = true;
+                RefreshAvailableUpdateStrings();
+            }
+            else
+            {
+                _availableManifest = null;
+                _availableReleaseUrl = outcome.ReleasePageUrl;
+                HasAvailableUpdate = false;
+                ActionFeedbackMessage = Loc.Format("AboutUpdateUpToDateFmt", outcome.CurrentVersion);
+            }
+        }
+        catch (TaskCanceledException)
+        {
+            UpdateErrorMessage = Loc.Get("AboutUpdateTimeout");
+        }
+        catch (HttpRequestException ex)
+        {
+            UpdateErrorMessage = Loc.Format("AboutUpdateCheckFailedFmt", LocalizationService.SanitizeErrorText(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            UpdateErrorMessage = Loc.Format("AboutUpdateCheckFailedFmt", LocalizationService.SanitizeErrorText(ex.Message));
+        }
+        finally
+        {
+            IsCheckingUpdates = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task DownloadAndInstallUpdateAsync()
+    {
+        if (_availableManifest is null || IsDownloadingUpdate)
+            return;
+
+        // Idle-only install guard matching crates/justdrop-service/src/updater.rs
+        if (_store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
+        {
+            UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
+            return;
+        }
+
+        IsDownloadingUpdate = true;
+        UpdateErrorMessage = null;
+        ActionFeedbackMessage = null;
+        DownloadProgressPercent = 0;
+        DownloadStatusText = Loc.Format("AboutUpdateDownloadingFmt", 0, "0.0 MB", LocalizationService.FormatBytes((ulong)_availableManifest.SizeBytes));
+
+        try
+        {
+            var progress = new Progress<UpdateDownloadProgress>(p =>
+            {
+                DownloadProgressPercent = p.Percent;
+                var pct = (int)Math.Round(p.Percent);
+                var received = LocalizationService.FormatBytes((ulong)Math.Max(0, p.BytesReceived));
+                var total = LocalizationService.FormatBytes((ulong)Math.Max(0, p.TotalBytes));
+                DownloadStatusText = Loc.Format("AboutUpdateDownloadingFmt", pct, received, total);
+            });
+
+            var installerPath = await _updater.DownloadAndVerifyInstallerAsync(_availableManifest, progress);
+            DownloadProgressPercent = 100;
+            DownloadStatusText = Loc.Get("AboutUpdateLaunching");
+
+            var started = UpdateService.LaunchVerifiedInstaller(installerPath);
+            if (!started)
+            {
+                DownloadStatusText = string.Empty;
+                ActionFeedbackMessage = Loc.Get("AboutUpdateCancelled");
+                return;
+            }
+
+            // Exit the desktop client cleanly so Inno Setup can replace all files and relaunch the new build.
+            Application.Current.Exit();
+        }
+        catch (InvalidDataException)
+        {
+            DownloadStatusText = string.Empty;
+            UpdateErrorMessage = Loc.Get("AboutUpdateVerifyFailed");
+        }
+        catch (Exception ex)
+        {
+            DownloadStatusText = string.Empty;
+            UpdateErrorMessage = Loc.Format("AboutUpdateDownloadFailedFmt", LocalizationService.SanitizeErrorText(ex.Message));
+        }
+        finally
+        {
+            IsDownloadingUpdate = false;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenReleasePage()
+    {
+        var url = !string.IsNullOrWhiteSpace(_availableReleaseUrl)
+            ? _availableReleaseUrl
+            : "https://github.com/deepfry666/justdrop/releases";
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            });
+        }
+        catch
+        {
+            // Ignore shell launch error
+        }
     }
 
     [RelayCommand]
@@ -61,5 +235,22 @@ public sealed partial class AboutViewModel : ObservableObject
         {
             IsRestoringWifi = false;
         }
+    }
+
+    private void RefreshAvailableUpdateStrings()
+    {
+        if (_availableManifest is null)
+        {
+            AvailableVersionTitle = string.Empty;
+            AvailableUpdateDetail = string.Empty;
+            return;
+        }
+
+        AvailableVersionTitle = Loc.Format("AboutUpdateAvailableTitleFmt", _availableManifest.Version);
+        var notes = Loc.IsChinese ? _availableManifest.ReleaseNotesZh : _availableManifest.ReleaseNotesEn;
+        var size = LocalizationService.FormatBytes((ulong)Math.Max(0, _availableManifest.SizeBytes));
+        AvailableUpdateDetail = string.IsNullOrWhiteSpace(notes)
+            ? Loc.Format("AboutUpdatePackageMetaFmt", size)
+            : $"{notes} ({Loc.Format("AboutUpdatePackageMetaFmt", size)})";
     }
 }

@@ -224,6 +224,20 @@
   <data name="AboutVersionValue" xml:space="preserve"><value>0.1.0-alpha.1</value></data>
   <data name="AboutCheckUpdatesBtn.Content" xml:space="preserve"><value>检查更新</value></data>
   <data name="AboutUpdateUpToDate" xml:space="preserve"><value>当前已是最新预览版本（0.1.0-alpha.1）。</value></data>
+  <data name="AboutUpdateUpToDateFmt" xml:space="preserve"><value>当前已是最新版本（v{0}）。</value></data>
+  <data name="AboutUpdateAvailableTitleFmt" xml:space="preserve"><value>发现新版本：v{0}</value></data>
+  <data name="AboutUpdatePackageMetaFmt" xml:space="preserve"><value>{0} · SHA-256 完整性校验</value></data>
+  <data name="AboutUpdateInstallBtn" xml:space="preserve"><value>下载并安装更新</value></data>
+  <data name="AboutUpdateDownloadingBtn" xml:space="preserve"><value>正在下载更新…</value></data>
+  <data name="AboutUpdateViewReleaseBtn" xml:space="preserve"><value>查看更新日志</value></data>
+  <data name="AboutUpdateDownloadingFmt" xml:space="preserve"><value>正在下载并校验安装包… {0}%（{1} / {2}）</value></data>
+  <data name="AboutUpdateLaunching" xml:space="preserve"><value>SHA-256 校验通过，正在启动安装程序并自动升级…</value></data>
+  <data name="AboutUpdateCancelled" xml:space="preserve"><value>已取消安装，您可随时再次点击「下载并安装更新」。</value></data>
+  <data name="AboutUpdateTransferBusy" xml:space="preserve"><value>当前有正在进行的传输任务，请等待传输完成后再安装更新。</value></data>
+  <data name="AboutUpdateVerifyFailed" xml:space="preserve"><value>安装包 SHA-256 完整性校验未通过，已自动删除临时文件，请重试。</value></data>
+  <data name="AboutUpdateTimeout" xml:space="preserve"><value>检查更新超时，请检查网络连接（访问 GitHub）后重试。</value></data>
+  <data name="AboutUpdateCheckFailedFmt" xml:space="preserve"><value>检查更新失败：{0}</value></data>
+  <data name="AboutUpdateDownloadFailedFmt" xml:space="preserve"><value>下载更新失败：{0}</value></data>
   <data name="AboutRestoreWifiTitle.Text" xml:space="preserve"><value>一键恢复 Windows Wi-Fi</value></data>
   <data name="AboutRestoreWifiDesc.Text" xml:space="preserve"><value>立即停止无线电子进程、清理 awdl0 入站防火墙规则与异常退出标记，并将网卡归还 Windows 原厂 Wi-Fi 驱动。</value></data>
   <data name="AboutRestoreWifiBtn.Content" xml:space="preserve"><value>恢复 Windows Wi-Fi</value></data>

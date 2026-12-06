@@ -35,6 +35,7 @@ public sealed partial class AboutPage : Page
         PageSubtitleText.Text = loc.Get("AboutSubtitle.Text");
         VersionLabel.Text = loc.Get("AboutVersionLabel.Text");
         CheckUpdatesBtn.Content = loc.Get("AboutCheckUpdatesBtn.Content");
+        ViewReleaseBtn.Content = loc.Get("AboutUpdateViewReleaseBtn");
         RestoreWifiTitle.Text = loc.Get("AboutRestoreWifiTitle.Text");
         RestoreWifiDesc.Text = loc.Get("AboutRestoreWifiDesc.Text");
         RestoreWifiBtn.Content = loc.Get("AboutRestoreWifiBtn.Content");

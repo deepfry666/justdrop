@@ -224,6 +224,20 @@
   <data name="AboutVersionValue" xml:space="preserve"><value>0.1.0-alpha.1</value></data>
   <data name="AboutCheckUpdatesBtn.Content" xml:space="preserve"><value>Check for Updates</value></data>
   <data name="AboutUpdateUpToDate" xml:space="preserve"><value>You are running the latest preview release (0.1.0-alpha.1).</value></data>
+  <data name="AboutUpdateUpToDateFmt" xml:space="preserve"><value>You are up to date (v{0}).</value></data>
+  <data name="AboutUpdateAvailableTitleFmt" xml:space="preserve"><value>Update Available: v{0}</value></data>
+  <data name="AboutUpdatePackageMetaFmt" xml:space="preserve"><value>{0} · SHA-256 verified</value></data>
+  <data name="AboutUpdateInstallBtn" xml:space="preserve"><value>Download &amp; Install Update</value></data>
+  <data name="AboutUpdateDownloadingBtn" xml:space="preserve"><value>Downloading Update…</value></data>
+  <data name="AboutUpdateViewReleaseBtn" xml:space="preserve"><value>View Release Notes</value></data>
+  <data name="AboutUpdateDownloadingFmt" xml:space="preserve"><value>Downloading &amp; verifying installer… {0}% ({1} / {2})</value></data>
+  <data name="AboutUpdateLaunching" xml:space="preserve"><value>SHA-256 verified. Launching installer for in-place upgrade…</value></data>
+  <data name="AboutUpdateCancelled" xml:space="preserve"><value>Installation was cancelled. You can click "Download &amp; Install Update" again anytime.</value></data>
+  <data name="AboutUpdateTransferBusy" xml:space="preserve"><value>An AirDrop transfer is in progress. Please wait for it to finish before installing an update.</value></data>
+  <data name="AboutUpdateVerifyFailed" xml:space="preserve"><value>Installer SHA-256 integrity verification failed. The temporary file was removed; please retry.</value></data>
+  <data name="AboutUpdateTimeout" xml:space="preserve"><value>Update check timed out. Verify your internet connection to GitHub and try again.</value></data>
+  <data name="AboutUpdateCheckFailedFmt" xml:space="preserve"><value>Update check failed: {0}</value></data>
+  <data name="AboutUpdateDownloadFailedFmt" xml:space="preserve"><value>Failed to download update: {0}</value></data>
   <data name="AboutRestoreWifiTitle.Text" xml:space="preserve"><value>One-Click Restore Windows Wi-Fi</value></data>
   <data name="AboutRestoreWifiDesc.Text" xml:space="preserve"><value>Immediately terminates any child radio process, removes awdl0 inbound firewall rules and crash markers, and returns your adapter to Windows OEM Wi-Fi.</value></data>
   <data name="AboutRestoreWifiBtn.Content" xml:space="preserve"><value>Restore Windows Wi-Fi</value></data>

@@ -63,10 +63,81 @@
                         x:Uid="AboutCheckUpdatesBtn"
                         Grid.Column="2"
                         VerticalAlignment="Center"
+                        IsEnabled="{x:Bind ViewModel.CanCheckUpdates, Mode=OneWay}"
                         Style="{StaticResource JustDropSecondaryButtonStyle}"
                         Command="{x:Bind ViewModel.CheckForUpdatesCommand}"
                         AutomationProperties.Name="Check for JustDrop updates" />
                 </Grid>
+            </Border>
+
+            <ProgressBar
+                IsIndeterminate="True"
+                Visibility="{x:Bind ViewModel.IsCheckingUpdates, Mode=OneWay}"
+                AutomationProperties.Name="Checking for updates" />
+
+            <!-- Available Update Card (SHA-256 verified one-click download & install) -->
+            <Border
+                Visibility="{x:Bind ViewModel.HasAvailableUpdate, Mode=OneWay}"
+                CornerRadius="{StaticResource JustDropCardCornerRadius}"
+                Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                BorderBrush="{ThemeResource JustDropBrandAccentBrush}"
+                BorderThickness="1"
+                Padding="16">
+                <StackPanel Spacing="10">
+                    <TextBlock
+                        Text="{x:Bind ViewModel.AvailableVersionTitle, Mode=OneWay}"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                        TextWrapping="Wrap" />
+                    <TextBlock
+                        Text="{x:Bind ViewModel.AvailableUpdateDetail, Mode=OneWay}"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="12"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextWrapping="Wrap" />
+                    <ProgressBar
+                        Minimum="0"
+                        Maximum="100"
+                        Value="{x:Bind ViewModel.DownloadProgressPercent, Mode=OneWay}"
+                        Visibility="{x:Bind ViewModel.IsDownloadingUpdate, Mode=OneWay}"
+                        AutomationProperties.Name="Update download progress" />
+                    <TextBlock
+                        Visibility="{x:Bind ViewModel.HasDownloadStatus, Mode=OneWay}"
+                        Text="{x:Bind ViewModel.DownloadStatusText, Mode=OneWay}"
+                        Style="{StaticResource JustDropTabularCaptionStyle}"
+                        TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button
+                            Content="{x:Bind ViewModel.InstallButtonText, Mode=OneWay}"
+                            IsEnabled="{x:Bind ViewModel.CanInstallUpdate, Mode=OneWay}"
+                            Style="{StaticResource JustDropPrimaryButtonStyle}"
+                            Command="{x:Bind ViewModel.DownloadAndInstallUpdateCommand}"
+                            AutomationProperties.Name="Download, verify, and install update" />
+                        <Button
+                            x:Name="ViewReleaseBtn"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Command="{x:Bind ViewModel.OpenReleasePageCommand}"
+                            AutomationProperties.Name="Open GitHub Release page in browser" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Update Error Banner -->
+            <Border
+                Visibility="{x:Bind ViewModel.HasUpdateError, Mode=OneWay}"
+                CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
+                BorderBrush="{ThemeResource JustDropStatusErrorBrush}"
+                BorderThickness="1"
+                Padding="12,10">
+                <TextBlock
+                    Text="{x:Bind ViewModel.UpdateErrorMessage, Mode=OneWay}"
+                    FontFamily="{StaticResource JustDropFontFamily}"
+                    FontSize="12"
+                    Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                    TextWrapping="Wrap" />
             </Border>
 
             <!-- Action Feedback Banner -->

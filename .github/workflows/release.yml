@@ -140,7 +140,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 -o dist/stage/app
+          $version = "${{ steps.meta.outputs.version }}"
+          dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 "-p:Version=$version" -p:IncludeSourceRevisionInInformationalVersion=false -o dist/stage/app
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
           foreach ($loc in @("zh-CN", "en-US")) {
             $resw = "dist\stage\app\Strings\$loc\Resources.resw"

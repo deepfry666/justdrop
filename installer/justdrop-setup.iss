@@ -196,6 +196,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#MyAppExeName}"; \
   Description: "{cm:LaunchApp}"; \
   Flags: nowait postinstall skipifsilent runasoriginaluser
+; Auto-relaunch after streamlined silent in-app upgrade (/SP- /SILENT /CLOSEAPPLICATIONS):
+Filename: "{app}\{#MyAppExeName}"; \
+  Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
 ; STEP 1 (FIRST!): Restore Windows OEM Wi-Fi, stop radio daemons, and remove awdl0 firewall rules
