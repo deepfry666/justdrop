@@ -181,8 +181,10 @@ RegProxyExecuteDmaKillSwitchLocked(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
             }
         }
 
-        /* Allow any in-flight PCIe DMA write bursts to drain before freeing pages. */
-        if (opCount > 0u && ctx->ActiveDmaCount > 0u) {
+        /* Allow any in-flight PCIe DMA write bursts to drain before returning
+         * from EvtFileCleanup / RESET_DMA — even when user-mode AWE DMA is
+         * active in UMDF 2 (`ActiveDmaCount == 0`). */
+        if (opCount > 0u) {
             Sleep(2);
         }
     }

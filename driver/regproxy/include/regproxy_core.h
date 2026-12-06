@@ -409,11 +409,11 @@ inline bool is_usermode_write_denied(
     case PciChipFamily::RealtekRtw8852ce:
         /* Approved architecture for RTL8852CE (PCIe V1): the exclusive
          * SYSTEM/Administrator radio client (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` +
-         * Exclusive=1 + IOMMU DmaRemappingCompatible=1) requires MMIO write
-         * access to V1 DMA ring/config registers (`0x1000` HAXI_INIT_CFG1 and
-         * `0x1100..0x13FF` DMA_STOP2 / RWPTR_CLR / RXBD_IDX / DESA / BDRAM)
-         * for FWDL and 802.11 TX/RX. BAR bounds/alignment validation and the
-         * mandatory EvtFileClose hardware DMA kill-switch remain enforced. */
+         * Exclusive=1) requires MMIO write access to V1 DMA ring/config
+         * registers (`0x1000` HAXI_INIT_CFG1 and `0x1100..0x13FF` DMA_STOP2 /
+         * RWPTR_CLR / RXBD_IDX / DESA / BDRAM) for FWDL and 802.11 TX/RX over
+         * user-mode AWE DMA. BAR bounds/alignment validation and the mandatory
+         * EvtFileCleanup/EvtFileClose hardware DMA kill-switch remain enforced. */
         (void)off;
         (void)len;
         return false;
