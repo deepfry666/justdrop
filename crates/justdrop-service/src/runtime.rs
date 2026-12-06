@@ -18,9 +18,10 @@ use crate::state_machine::{
     VisibilityConfig, VisibilityController,
 };
 use crate::watchdog::{
-    CrashMarker, CrashMarkerStore, OsOemWifiDriverRestorer, RadioProcessController,
-    RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
-    discover_installed_oem_wifi_script,
+    CrashMarker, CrashMarkerStore, OemWifiDriverRestorer, OsOemWifiDriverRestorer,
+    OsPcieRegproxyBinder, PcieRegproxyBinder, RadioProcessController, RadioTakeoverKind,
+    RestoreReport, RestoreTrigger, WifiRestorer, default_pcie_firmware_search_dirs,
+    discover_installed_oem_wifi_script, verify_pcie_firmware_present,
 };
 use justdrop_core::{
     AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MotwWriter, ReceiveLimits,
@@ -83,8 +84,11 @@ pub struct ServiceConfig {
     pub log_file_path: Option<PathBuf>,
     /// Explicit path to SHA-256-verified `wintun.dll` (defaults to sibling of `current_exe()`).
     pub wintun_dll_path: Option<PathBuf>,
-    /// When `true` on Windows, `EnableAirDrop` opens Wintun `awdl0`, connects RAL rings,
-    /// spawns `AwdlNodeHandle`, binds AirDrop on `awdl0:8771`, and runs mDNS register/browse (Issues #2/#3/#4).
+    /// Directories searched for Realtek `rtw89` PCIe firmware blobs before binding `regproxy`.
+    pub firmware_search_dirs: Vec<PathBuf>,
+    /// When `true` on Windows, `EnableAirDrop` binds UMDF 2 `regproxy` (for PCIe), opens Wintun
+    /// `awdl0`, connects RAL rings, spawns `AwdlNodeHandle`, binds AirDrop on `awdl0:8771`, and
+    /// runs mDNS register/browse (Issues #2/#3/#4).
     pub enable_real_radio_dataplane: bool,
     /// Allows `[::1]` loopback target in `SendFiles` (for hardware-free CI tests only; `false` in production, Issue #1).
     pub allow_loopback_send_target: bool,
@@ -97,6 +101,7 @@ impl ServiceConfig {
         let wintun_dll_path = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("wintun.dll")));
+        let firmware_search_dirs = default_pcie_firmware_search_dirs(&dir);
         Self {
             device_name: "JustDrop PC".to_string(),
             receive_dir: dir.join("downloads"),
@@ -112,6 +117,7 @@ impl ServiceConfig {
             airdrop_bind_addr: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
             log_file_path: Some(dir.join("logs").join("justdrop-service.log")),
             wintun_dll_path,
+            firmware_search_dirs,
             enable_real_radio_dataplane: false,
             allow_loopback_send_target: false,
         }
@@ -310,6 +316,7 @@ pub struct ServiceRuntime {
     probe: Arc<dyn SystemProbe + Send + Sync>,
     firewall: Arc<dyn FirewallManager>,
     restorer: WifiRestorer,
+    pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
     motw: Arc<dyn MotwWriter>,
     inner: Mutex<RuntimeInner>,
     event_tx: broadcast::Sender<ServiceEvent>,
@@ -355,6 +362,28 @@ impl ServiceRuntime {
         )
     }
 
+    /// Constructs a [`ServiceRuntime`] with explicit OEM Wi-Fi restorer and PCIe `regproxy`
+    /// binder backends (used by Windows SCM host and PCIe integration tests).
+    pub fn with_pcie_backends(
+        config: ServiceConfig,
+        probe: Arc<dyn SystemProbe + Send + Sync>,
+        firewall: Arc<dyn FirewallManager>,
+        process_controller: Arc<dyn RadioProcessController>,
+        oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>>,
+        pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
+    ) -> Result<Arc<Self>> {
+        Self::with_backends(
+            config,
+            probe,
+            firewall,
+            process_controller,
+            default_motw_writer(),
+            default_identity_store(),
+            oem_restorer,
+            pcie_binder,
+        )
+    }
+
     /// Constructs a [`ServiceRuntime`] with custom [`MotwWriter`] and [`SecretStore`] backends.
     pub fn with_motw_and_identity(
         config: ServiceConfig,
@@ -364,18 +393,55 @@ impl ServiceRuntime {
         motw: Arc<dyn MotwWriter>,
         identity_store: Arc<dyn SecretStore>,
     ) -> Result<Arc<Self>> {
+        // Issue #11: Always attach OsOemWifiDriverRestorer (auto-discovering installed
+        // driver\regproxy\scripts\restore-oem-wifi.ps1) when running in production Windows mode.
+        let oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>> =
+            if config.enable_real_radio_dataplane || discover_installed_oem_wifi_script().is_some()
+            {
+                Some(Arc::new(OsOemWifiDriverRestorer::new(
+                    discover_installed_oem_wifi_script(),
+                )))
+            } else {
+                None
+            };
+        let pcie_binder: Option<Arc<dyn PcieRegproxyBinder>> = if config.enable_real_radio_dataplane
+        {
+            Some(Arc::new(OsPcieRegproxyBinder::discover_from_current_exe()))
+        } else {
+            None
+        };
+        Self::with_backends(
+            config,
+            probe,
+            firewall,
+            process_controller,
+            motw,
+            identity_store,
+            oem_restorer,
+            pcie_binder,
+        )
+    }
+
+    /// Constructs a [`ServiceRuntime`] with full control over all pluggable platform backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_backends(
+        config: ServiceConfig,
+        probe: Arc<dyn SystemProbe + Send + Sync>,
+        firewall: Arc<dyn FirewallManager>,
+        process_controller: Arc<dyn RadioProcessController>,
+        motw: Arc<dyn MotwWriter>,
+        identity_store: Arc<dyn SecretStore>,
+        oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>>,
+        pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
+    ) -> Result<Arc<Self>> {
         // Fail fast if SDDL violates JustDrop's strict local-only ACL policy.
         validate_control_pipe_sddl(&config.sddl)?;
 
         let marker_store = CrashMarkerStore::new(&config.crash_marker_path);
-        // Issue #11: Always attach OsOemWifiDriverRestorer (auto-discovering installed
-        // driver\regproxy\scripts\restore-oem-wifi.ps1) when running in production Windows mode.
         let mut restorer =
             WifiRestorer::new(marker_store, Arc::clone(&firewall), process_controller);
-        if config.enable_real_radio_dataplane || discover_installed_oem_wifi_script().is_some() {
-            restorer = restorer.with_oem_restorer(Arc::new(OsOemWifiDriverRestorer::new(
-                discover_installed_oem_wifi_script(),
-            )));
+        if let Some(oem) = oem_restorer {
+            restorer = restorer.with_oem_restorer(oem);
         }
         let (event_tx, _) = broadcast::channel(128);
         let event_notify = Arc::new(Notify::new());
@@ -460,6 +526,7 @@ impl ServiceRuntime {
             probe,
             firewall,
             restorer,
+            pcie_binder,
             motw,
             inner: Mutex::new(RuntimeInner {
                 state_machine,
@@ -1140,7 +1207,21 @@ impl ServiceRuntime {
             }
         };
 
-        // 3. Persist CrashMarker BEFORE taking over radio or touching firewall rules.
+        // 3a. In real-radio PCIe mode, verify required Realtek rtw89 firmware is present BEFORE
+        //     touching the host's Windows Wi-Fi driver or writing a takeover crash marker.
+        if self.config.enable_real_radio_dataplane
+            && takeover_kind == RadioTakeoverKind::Pcie
+            && let Err(err) = verify_pcie_firmware_present(
+                &radio_info.hardware_id,
+                &self.config.firmware_search_dirs,
+            )
+        {
+            self.rollback_probe_to_idle(&format!("PCIe firmware preflight check failed: {err}"));
+            return Err(err);
+        }
+
+        // 3b. Persist CrashMarker FIRST (before binding regproxy, taking over radio, or touching
+        //     firewall rules — zero-brick guarantee on crash/restart).
         let mut marker = CrashMarker::new(
             takeover_kind,
             &radio_info.adapter_name,
@@ -1150,6 +1231,38 @@ impl ServiceRuntime {
         if let Err(err) = self.restorer.marker_store().write(&marker) {
             self.rollback_probe_to_idle(&format!("failed to persist crash marker: {err}"));
             return Err(err);
+        }
+
+        // 3c. For built-in PCIe adapters, bind UMDF 2 regproxy AFTER CrashMarker is persisted and
+        //     BEFORE opening Wintun, applying firewall rules, or spawning justdrop-radio-pcie.
+        if takeover_kind == RadioTakeoverKind::Pcie
+            && let Some(binder) = self.pcie_binder.clone()
+        {
+            let bind_hwid = radio_info.hardware_id.clone();
+            let bind_res = tokio::task::spawn_blocking(move || binder.bind_regproxy(&bind_hwid))
+                .await
+                .map_err(|e| ServiceError::Watchdog {
+                    reason: format!("PCIe regproxy bind task panicked: {e}"),
+                })
+                .and_then(|r| r);
+            match bind_res {
+                Ok(bind_report) => {
+                    tracing::info!(
+                        hardware_id = %bind_report.hardware_id,
+                        already_bound = bind_report.already_bound,
+                        method = %bind_report.method,
+                        detail = %bind_report.detail,
+                        "PCIe UMDF 2 regproxy binding ready"
+                    );
+                }
+                Err(err) => {
+                    let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
+                    self.rollback_probe_to_idle(&format!(
+                        "failed to bind PCIe adapter to regproxy: {err}"
+                    ));
+                    return Err(err);
+                }
+            }
         }
 
         // 4. In production Windows real-radio mode, bring up Wintun `awdl0` FIRST so

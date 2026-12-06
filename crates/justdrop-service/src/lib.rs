@@ -79,10 +79,18 @@ pub use updater::{
 pub use watchdog::WindowsJobObject;
 pub use watchdog::{
     CRASH_MARKER_SCHEMA_VERSION, CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID,
-    DEFAULT_USB_RADIO_ID, MockOemWifiDriverRestorer, MockRadioProcessController,
-    OemDriverRestoreResult, OemWifiDriverRestorer, OsOemWifiDriverRestorer,
-    OsRadioProcessController, RadioProcessController, RadioTakeoverKind, RestoreReport,
-    RestoreTrigger, WifiRestorer, discover_installed_oem_wifi_script,
+    DEFAULT_PNP_SETTLE_POLL_INTERVAL, DEFAULT_PNP_SETTLE_TIMEOUT, DEFAULT_USB_RADIO_ID,
+    MIN_PCIE_FIRMWARE_BYTES, MockOemWifiDriverRestorer, MockPcieRegproxyBinder,
+    MockRadioProcessController, OemDriverRestoreResult, OemWifiDriverRestorer,
+    OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController, PcieFirmwarePresence,
+    PcieRegproxyBindResult, PcieRegproxyBinder, REGPROXY_DEVICE_INTERFACE_GUID_STR,
+    RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH, RadioProcessController,
+    RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
+    default_pcie_firmware_search_dirs, discover_installed_oem_wifi_script,
+    discover_installed_regproxy_driver_dir, discover_installed_regproxy_script,
+    discover_regproxy_driver_dir_in_dir, discover_regproxy_script_in_dir,
+    expected_pcie_firmware_rel_path, normalize_pci_bind_hardware_id, validate_pci_hardware_id,
+    verify_pcie_firmware_present,
 };
 pub use windows_service::{
     ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,

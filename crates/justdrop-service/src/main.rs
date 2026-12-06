@@ -222,7 +222,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let probe = Arc::new(NativeProbe);
         let firewall = default_firewall();
         let proc_ctrl = Arc::new(OsRadioProcessController::discover_from_current_exe()?);
-        let service = ServiceRuntime::new(config.clone(), probe, firewall, proc_ctrl)?;
+        let oem_restorer = Arc::new(OsOemWifiDriverRestorer::new(
+            discover_installed_oem_wifi_script(),
+        ));
+        let service = ServiceRuntime::with_pcie_backends(
+            config.clone(),
+            probe,
+            firewall,
+            proc_ctrl,
+            Some(oem_restorer),
+            None,
+        )?;
         let watchdog = service.spawn_visibility_watchdog();
 
         let status = service.status()?;

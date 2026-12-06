@@ -15,12 +15,15 @@ use justdrop_service::{
     CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult, DuplexRpcTransport,
     ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
     FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockOemWifiDriverRestorer,
-    MockRadioProcessController, OsOemWifiDriverRestorer, OsRadioProcessController, PeerInfo,
-    PreflightPolicy, RadioLifecycleState, RadioProcessController, RadioStateMachine,
-    RadioTakeoverKind, RestoreReport, RestoreTrigger, RpcMethod, ServiceConfig, ServiceErrorCode,
-    ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus, ServiceVisibilityMode,
-    SignOutIdentityResult, VisibilityConfig, VisibilityController, VisibilityStatusResult,
-    WifiRestorer, WindowsServiceConfig, validate_control_pipe_sddl,
+    MockPcieRegproxyBinder, MockRadioProcessController, OsOemWifiDriverRestorer,
+    OsPcieRegproxyBinder, OsRadioProcessController, PcieRegproxyBinder, PeerInfo, PreflightPolicy,
+    RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState,
+    RadioProcessController, RadioStateMachine, RadioTakeoverKind, RestoreReport, RestoreTrigger,
+    RpcMethod, ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime,
+    ServiceStartType, ServiceStatus, ServiceVisibilityMode, SignOutIdentityResult,
+    VisibilityConfig, VisibilityController, VisibilityStatusResult, WifiRestorer,
+    WindowsServiceConfig, expected_pcie_firmware_rel_path, normalize_pci_bind_hardware_id,
+    validate_control_pipe_sddl, validate_pci_hardware_id, verify_pcie_firmware_present,
 };
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -1360,4 +1363,477 @@ async fn security_hardening_blocks_global_ipv6_send_system_paths_and_streams_wai
         )
         .await;
     assert!(bob_st.ok);
+}
+
+fn realtek_8852ce_snapshot() -> RawSystemSnapshot {
+    let mut snap = tier1_usb_snapshot();
+    snap.adapters = vec![RawAdapter {
+        friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
+        description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
+        manufacturer: Some("Realtek Semiconductor Corp.".into()),
+        hardware_ids: vec![
+            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into(),
+            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC".into(),
+        ],
+        driver_version: Some("6001.16.172.0".into()),
+        driver_provider: Some("Realtek Semiconductor Corp.".into()),
+        bus_hint: BusType::Pci,
+        is_present: true,
+        is_enabled: true,
+        is_wireless: true,
+        mac_address: Some("BC:C7:46:A3:19:30".into()),
+        ipv4_addresses: Vec::new(),
+        ipv6_addresses: Vec::new(),
+        connected_ssid: None,
+    }];
+    snap
+}
+
+struct FailingSpawnRadioController;
+
+impl RadioProcessController for FailingSpawnRadioController {
+    fn spawn_radio(
+        &self,
+        _kind: RadioTakeoverKind,
+        _hardware_id: &str,
+    ) -> justdrop_service::Result<Option<u32>> {
+        Err(ServiceError::Watchdog {
+            reason: "simulated justdrop-radio-pcie.exe spawn failure".into(),
+        })
+    }
+
+    fn terminate_radio(&self) -> justdrop_service::Result<bool> {
+        Ok(false)
+    }
+
+    fn is_radio_alive(&self) -> bool {
+        false
+    }
+
+    fn teardown_virtual_adapter(&self, _alias: &str) -> justdrop_service::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn pci_hardware_id_validation_rejects_injection_and_normalizes_ven_dev() {
+    assert_eq!(
+        validate_pci_hardware_id(r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01").unwrap(),
+        r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01"
+    );
+    assert_eq!(
+        normalize_pci_bind_hardware_id(r"pci\ven_10ec&dev_c852&subsys_c85210ec&rev_01").unwrap(),
+        r"PCI\VEN_10EC&DEV_C852"
+    );
+    assert_eq!(
+        normalize_pci_bind_hardware_id(r"PCI\VEN_10EC&DEV_8922").unwrap(),
+        r"PCI\VEN_10EC&DEV_8922"
+    );
+
+    let injection_payloads = [
+        "",
+        r"PCI\VEN_10EC&DEV_C852; calc.exe",
+        r"PCI\VEN_10EC&DEV_C852$(whoami)",
+        "PCI\\VEN_10EC&DEV_C852`echo pwn`",
+        r"PCI\VEN_10EC&DEV_C852 | whoami",
+        "PCI\\VEN_10EC&DEV_C852' -DryRun",
+        "PCI\\VEN_10EC&DEV_C852\" -DryRun",
+        "PCI\\VEN_10EC&DEV_C852\nwhoami",
+        r"USB\VID_2357&PID_012D",
+        r"PCI\VEN_ZZZZ&DEV_C852",
+        r"PCI\VEN_10EC&DEV_C85",
+        r"PCI\VEN_10EC",
+    ];
+    for payload in injection_payloads {
+        let err = validate_pci_hardware_id(payload)
+            .expect_err(&format!("unsafe or malformed HWID '{payload}' MUST fail"));
+        assert_eq!(err.code(), ServiceErrorCode::WatchdogError);
+    }
+}
+
+#[test]
+fn os_pcie_regproxy_binder_discovers_package_verifies_dll_and_builds_safe_args() {
+    let tmp = TempDir::new().unwrap();
+    let driver_dir = tmp.path().join("driver").join("regproxy");
+    let scripts_dir = driver_dir.join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    let script_path = scripts_dir.join("install-regproxy.ps1");
+    std::fs::write(&script_path, "# stub script\n").unwrap();
+    std::fs::write(driver_dir.join("regproxy.inf"), "[Version]\n").unwrap();
+
+    // Missing justdrop_regproxy.dll MUST fail cleanly before invoking PowerShell and localize.
+    let missing_dll_binder = OsPcieRegproxyBinder::discover_in_dir(tmp.path());
+    assert_eq!(
+        missing_dll_binder.script_path(),
+        Some(script_path.as_path())
+    );
+    assert_eq!(missing_dll_binder.driver_dir(), Some(driver_dir.as_path()));
+    let err = missing_dll_binder
+        .verify_driver_package()
+        .expect_err("missing justdrop_regproxy.dll MUST fail package verification");
+    assert_eq!(err.code(), ServiceErrorCode::WatchdogError);
+    let rpc = err.to_rpc_error();
+    assert!(rpc.why_en.contains("justdrop_regproxy.dll"));
+    assert!(rpc.why_zh.contains("justdrop_regproxy.dll"));
+
+    // Once justdrop_regproxy.dll exists, package verification and argv construction succeed.
+    std::fs::write(driver_dir.join("justdrop_regproxy.dll"), b"MZ-stub").unwrap();
+    let ready_binder = OsPcieRegproxyBinder::discover_in_dir(tmp.path());
+    let (resolved_script, resolved_dir) = ready_binder.verify_driver_package().unwrap();
+    assert_eq!(resolved_script, script_path);
+    assert_eq!(resolved_dir, driver_dir);
+
+    let args = OsPcieRegproxyBinder::build_powershell_args(
+        &resolved_script,
+        &resolved_dir,
+        r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01",
+    )
+    .unwrap();
+    assert_eq!(
+        args,
+        vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            resolved_script.to_string_lossy().into_owned(),
+            "-DriverDir".to_string(),
+            resolved_dir.to_string_lossy().into_owned(),
+            "-HardwareId".to_string(),
+            r"PCI\VEN_10EC&DEV_C852".to_string(),
+        ]
+    );
+
+    // Injection attempt through build_powershell_args is rejected.
+    assert!(
+        OsPcieRegproxyBinder::build_powershell_args(
+            &resolved_script,
+            &resolved_dir,
+            r"PCI\VEN_10EC&DEV_C852; whoami",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pcie_firmware_presence_helper_validates_rtw89_blobs_and_rejects_invalid_files() {
+    assert_eq!(
+        expected_pcie_firmware_rel_path(r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01"),
+        Some(RTW89_8852C_FIRMWARE_REL_PATH)
+    );
+    assert_eq!(
+        expected_pcie_firmware_rel_path(r"PCI\VEN_10EC&DEV_8922"),
+        Some(RTW89_8922A_FIRMWARE_REL_PATH)
+    );
+    assert_eq!(
+        expected_pcie_firmware_rel_path(r"PCI\VEN_8086&DEV_2725"),
+        None
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let fw_root = tmp.path().join("firmware");
+    let dirs = vec![fw_root.clone()];
+
+    // Non-Realtek PCIe adapter returns Ok(None).
+    assert!(
+        verify_pcie_firmware_present(r"PCI\VEN_8086&DEV_2725", &dirs)
+            .unwrap()
+            .is_none()
+    );
+
+    // Missing RTL8852CE firmware fails with localized bilingual error naming exact path.
+    let err = verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC", &dirs)
+        .expect_err("missing firmware MUST fail");
+    let rpc = err.to_rpc_error();
+    assert!(rpc.why_en.contains("rtw89/rtw8852c_fw-1.bin"));
+    assert!(
+        rpc.how_to_fix_zh
+            .contains(r"C:\ProgramData\JustDrop\firmware\rtw89\rtw8852c_fw-1.bin")
+    );
+
+    // Truncated (<1024 B) file is rejected.
+    let fw_file = fw_root.join("rtw89").join("rtw8852c_fw-1.bin");
+    std::fs::create_dir_all(fw_file.parent().unwrap()).unwrap();
+    std::fs::write(&fw_file, vec![0u8; 64]).unwrap();
+    assert!(verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_C852", &dirs).is_err());
+
+    // Valid regular file (>=1024 B) passes presence check.
+    std::fs::write(&fw_file, vec![0xA5u8; 4096]).unwrap();
+    let found = verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_C852", &dirs)
+        .unwrap()
+        .expect("RTL8852CE firmware should be found");
+    assert_eq!(found.relative_path, RTW89_8852C_FIRMWARE_REL_PATH);
+    assert_eq!(found.found_path.as_deref(), Some(fw_file.as_path()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_root = tmp.path().join("sym-fw");
+        std::fs::create_dir_all(sym_root.join("rtw89")).unwrap();
+        symlink(&fw_file, sym_root.join("rtw89").join("rtw8852c_fw-1.bin")).unwrap();
+        assert!(
+            verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_C852", &[sym_root]).is_err(),
+            "symlinked firmware file MUST be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pcie_enable_persists_crash_marker_before_binding_regproxy_and_skips_for_usb() {
+    // 1. PCIe path: CrashMarker MUST already exist on disk when bind_regproxy is invoked.
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+    let marker_path = cfg.crash_marker_path.clone();
+
+    let binder = Arc::new(MockPcieRegproxyBinder::new());
+    let marker_seen_before_bind = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let marker_seen = Arc::clone(&marker_seen_before_bind);
+        let marker_path_hook = marker_path.clone();
+        binder.set_on_bind_hook(move |_hwid| {
+            if marker_path_hook.exists() {
+                marker_seen.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+    let oem_restorer = Arc::new(MockOemWifiDriverRestorer::new());
+    let rt = ServiceRuntime::with_pcie_backends(
+        cfg,
+        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Some(Arc::clone(&oem_restorer) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
+        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::json!({ "allow_pcie_takeover": true }),
+        ))
+        .await;
+    assert!(resp.ok, "PCIe EnableAirDrop failed: {:?}", resp.error);
+    let status: ServiceStatus = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert_eq!(status.state, RadioLifecycleState::RunningPcie);
+    assert!(
+        marker_seen_before_bind.load(std::sync::atomic::Ordering::Acquire),
+        "CrashMarker MUST be persisted on disk BEFORE PcieRegproxyBinder::bind_regproxy runs"
+    );
+    assert_eq!(binder.bind_call_count(), 1);
+    assert_eq!(binder.script_exec_count(), 1);
+    assert_eq!(
+        binder.recorded_hardware_ids(),
+        vec![r"PCI\VEN_10EC&DEV_C852".to_string()]
+    );
+    assert_eq!(oem_restorer.call_count(), 0);
+
+    // Disabling PCIe MUST route through Restoring -> Idle and invoke OEM Wi-Fi rollback.
+    let dis = rt
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::DisableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(dis.ok);
+    let dis_status: ServiceStatus = serde_json::from_value(dis.result.unwrap()).unwrap();
+    assert_eq!(dis_status.state, RadioLifecycleState::Idle);
+    assert!(!dis_status.crash_marker_present);
+    assert_eq!(oem_restorer.call_count(), 1);
+
+    // 2. USB path: PcieRegproxyBinder MUST NOT be invoked for Tier 1 USB takeover.
+    let usb_tmp = TempDir::new().unwrap();
+    let mut usb_cfg = ServiceConfig::with_data_dir(usb_tmp.path());
+    usb_cfg.bind_airdrop_engine = false;
+    let usb_binder = Arc::new(MockPcieRegproxyBinder::new());
+    let usb_rt = ServiceRuntime::with_pcie_backends(
+        usb_cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Some(Arc::new(MockOemWifiDriverRestorer::new())),
+        Some(Arc::clone(&usb_binder) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+    let usb_resp = usb_rt
+        .handle_rpc(ControlRpcRequest::new(
+            3,
+            RpcMethod::EnableAirDrop,
+            serde_json::Value::Null,
+        ))
+        .await;
+    assert!(usb_resp.ok);
+    let usb_status: ServiceStatus = serde_json::from_value(usb_resp.result.unwrap()).unwrap();
+    assert_eq!(usb_status.state, RadioLifecycleState::RunningUsb);
+    assert_eq!(
+        usb_binder.bind_call_count(),
+        0,
+        "Tier 1 USB takeover must NEVER invoke PCIe regproxy binder"
+    );
+}
+
+#[tokio::test]
+async fn pcie_enable_skips_rebind_when_regproxy_already_bound() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+
+    let binder = Arc::new(MockPcieRegproxyBinder::new());
+    binder.set_already_bound(true);
+
+    let rt = ServiceRuntime::with_pcie_backends(
+        cfg,
+        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Some(Arc::new(MockOemWifiDriverRestorer::new())),
+        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::json!({ "allow_pcie_takeover": true }),
+        ))
+        .await;
+    assert!(resp.ok, "EnableAirDrop failed: {:?}", resp.error);
+    assert_eq!(binder.bind_call_count(), 1);
+    assert_eq!(
+        binder.script_exec_count(),
+        0,
+        "already-bound regproxy must skip re-running install-regproxy.ps1"
+    );
+}
+
+#[tokio::test]
+async fn pcie_enable_rolls_back_oem_wifi_when_regproxy_bind_or_spawn_fails() {
+    // Case A: bind_regproxy fails (e.g. missing justdrop_regproxy.dll).
+    let tmp_a = TempDir::new().unwrap();
+    let mut cfg_a = ServiceConfig::with_data_dir(tmp_a.path());
+    cfg_a.bind_airdrop_engine = false;
+
+    let binder_a = Arc::new(MockPcieRegproxyBinder::new());
+    binder_a.set_failure(Some(
+        "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found; cannot bind built-in PCIe adapter to regproxy"
+            .into(),
+    ));
+    let oem_a = Arc::new(MockOemWifiDriverRestorer::new());
+    let rt_a = ServiceRuntime::with_pcie_backends(
+        cfg_a,
+        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Some(Arc::clone(&oem_a) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
+        Some(Arc::clone(&binder_a) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+
+    let resp_a = rt_a
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::json!({ "allow_pcie_takeover": true }),
+        ))
+        .await;
+    assert!(!resp_a.ok);
+    let rpc_err = resp_a.error.unwrap();
+    assert_eq!(rpc_err.code, ServiceErrorCode::WatchdogError);
+    assert!(rpc_err.why_zh.contains("justdrop_regproxy.dll"));
+    assert_eq!(oem_a.call_count(), 1);
+    let st_a = rt_a.status().unwrap();
+    assert_eq!(st_a.state, RadioLifecycleState::Idle);
+    assert!(!st_a.crash_marker_present);
+
+    // Case B: bind_regproxy succeeds, then radio spawn fails -> MUST roll back OEM Wi-Fi + return Idle.
+    let tmp_b = TempDir::new().unwrap();
+    let mut cfg_b = ServiceConfig::with_data_dir(tmp_b.path());
+    cfg_b.bind_airdrop_engine = false;
+
+    let binder_b = Arc::new(MockPcieRegproxyBinder::new());
+    let oem_b = Arc::new(MockOemWifiDriverRestorer::new());
+    let fw_b = Arc::new(MockFirewallManager::new());
+    let rt_b = ServiceRuntime::with_pcie_backends(
+        cfg_b,
+        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
+        Arc::clone(&fw_b) as Arc<dyn FirewallManager>,
+        Arc::new(FailingSpawnRadioController),
+        Some(Arc::clone(&oem_b) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
+        Some(Arc::clone(&binder_b) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+
+    let resp_b = rt_b
+        .handle_rpc(ControlRpcRequest::new(
+            2,
+            RpcMethod::EnableAirDrop,
+            serde_json::json!({ "allow_pcie_takeover": true }),
+        ))
+        .await;
+    assert!(!resp_b.ok);
+    assert_eq!(binder_b.bind_call_count(), 1);
+    assert_eq!(
+        oem_b.call_count(),
+        1,
+        "post-bind radio failure MUST roll back regproxy -> OEM Wi-Fi"
+    );
+    assert!(
+        oem_b
+            .last_hardware_id()
+            .as_deref()
+            .is_some_and(|h| h.contains("VEN_10EC") && h.contains("DEV_C852")),
+        "OEM rollback should receive the PCIe adapter HWID from CrashMarker"
+    );
+    assert!(fw_b.list_active_rules().unwrap().is_empty());
+    let st_b = rt_b.status().unwrap();
+    assert_eq!(st_b.state, RadioLifecycleState::Idle);
+    assert!(!st_b.crash_marker_present);
+}
+
+#[tokio::test]
+async fn pcie_real_radio_mode_rejects_missing_rtw89_firmware_before_binding_regproxy() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+    cfg.enable_real_radio_dataplane = true;
+    cfg.firmware_search_dirs = vec![tmp.path().join("empty-firmware")];
+
+    let binder = Arc::new(MockPcieRegproxyBinder::new());
+    let oem = Arc::new(MockOemWifiDriverRestorer::new());
+    let rt = ServiceRuntime::with_pcie_backends(
+        cfg,
+        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Some(Arc::clone(&oem) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
+        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+
+    let resp = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::EnableAirDrop,
+            serde_json::json!({ "allow_pcie_takeover": true }),
+        ))
+        .await;
+    assert!(!resp.ok);
+    let err = resp.error.unwrap();
+    assert_eq!(err.code, ServiceErrorCode::WatchdogError);
+    assert!(err.why_en.contains("rtw89/rtw8852c_fw-1.bin"));
+    assert!(err.why_zh.contains("rtw89/rtw8852c_fw-1.bin"));
+    assert_eq!(
+        binder.bind_call_count(),
+        0,
+        "missing firmware MUST abort BEFORE touching regproxy or OEM Wi-Fi"
+    );
+    assert_eq!(oem.call_count(), 0);
+    let st = rt.status().unwrap();
+    assert_eq!(st.state, RadioLifecycleState::Idle);
+    assert!(!st.crash_marker_present);
 }

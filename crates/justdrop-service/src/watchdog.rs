@@ -7,10 +7,10 @@ use crate::firewall::{FirewallManager, REQUIRED_FIREWALL_INTERFACE};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Current schema version for the persisted [`CrashMarker`] JSON file.
 pub const CRASH_MARKER_SCHEMA_VERSION: u32 = 1;
@@ -20,6 +20,24 @@ pub const DEFAULT_USB_RADIO_ID: &str = "usb0";
 
 /// Default RAL radio identifier passed to `justdrop-radio-pcie --radio-id <id>`.
 pub const DEFAULT_PCIE_RADIO_ID: &str = "pcie0";
+
+/// Windows UMDF 2 `regproxy` device interface GUID string (`GUID_DEVINTERFACE_JUSTDROP_REGPROXY`).
+pub const REGPROXY_DEVICE_INTERFACE_GUID_STR: &str = "{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}";
+
+/// Default maximum wait for the UMDF 2 `regproxy` device interface to appear after binding.
+pub const DEFAULT_PNP_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default polling interval while waiting for the UMDF 2 `regproxy` device interface to settle.
+pub const DEFAULT_PNP_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Expected relative firmware path for Realtek RTL8852CE (`PCI\VEN_10EC&DEV_C852`).
+pub const RTW89_8852C_FIRMWARE_REL_PATH: &str = "rtw89/rtw8852c_fw-1.bin";
+
+/// Expected relative firmware path for Realtek RTL8922AE (`PCI\VEN_10EC&DEV_8922`).
+pub const RTW89_8922A_FIRMWARE_REL_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
+
+/// Minimum acceptable PCIe firmware file size in bytes (matches `justdrop-radio-pcie`).
+pub const MIN_PCIE_FIRMWARE_BYTES: u64 = 1024;
 
 /// Which radio backend mode performed the hardware takeover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -489,6 +507,799 @@ pub fn discover_installed_oem_wifi_script() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Discovers `install-regproxy.ps1` relative to `base_dir` (e.g. `current_exe().parent()`).
+pub fn discover_regproxy_script_in_dir(base_dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        Path::new("driver")
+            .join("regproxy")
+            .join("scripts")
+            .join("install-regproxy.ps1"),
+        Path::new("scripts").join("install-regproxy.ps1"),
+        PathBuf::from("install-regproxy.ps1"),
+    ] {
+        let candidate = base_dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Discovers the installed `install-regproxy.ps1` script relative to `current_exe().parent()`.
+pub fn discover_installed_regproxy_script() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))?;
+    discover_regproxy_script_in_dir(&exe_dir)
+}
+
+/// Discovers the `regproxy` driver directory relative to `base_dir`, preferring a directory
+/// containing `justdrop_regproxy.dll` and falling back to `driver/regproxy` if present.
+pub fn discover_regproxy_driver_dir_in_dir(base_dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        base_dir.join("driver").join("regproxy"),
+        base_dir
+            .join("driver")
+            .join("regproxy")
+            .join("build")
+            .join("x64")
+            .join("Release"),
+    ];
+    for dir in &candidates {
+        if dir.join("justdrop_regproxy.dll").is_file() {
+            return Some(dir.clone());
+        }
+    }
+    candidates.into_iter().find(|dir| dir.is_dir())
+}
+
+/// Discovers the installed `driver\regproxy` directory relative to `current_exe().parent()`.
+pub fn discover_installed_regproxy_driver_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))?;
+    discover_regproxy_driver_dir_in_dir(&exe_dir)
+}
+
+/// Strictly validates a PCIe hardware ID string against injection attacks before it is ever
+/// passed to PowerShell or Windows PnP APIs.
+///
+/// Permits ONLY ASCII `[A-Za-z0-9\\_&-]` up to 128 characters and requires a `PCI\VEN_XXXX&DEV_YYYY`
+/// prefix (case-insensitive, with 4-hex-digit vendor and device IDs).
+pub fn validate_pci_hardware_id(hardware_id: &str) -> Result<&str> {
+    if hardware_id.is_empty() || hardware_id.len() > 128 {
+        return Err(ServiceError::Watchdog {
+            reason: format!(
+                "invalid PCIe hardware_id length {} (must be 1..=128)",
+                hardware_id.len()
+            ),
+        });
+    }
+    if !hardware_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'_' | b'&' | b'-'))
+    {
+        return Err(ServiceError::Watchdog {
+            reason: "invalid PCIe hardware_id: contains disallowed characters outside [A-Za-z0-9\\\\_&-]"
+                .to_string(),
+        });
+    }
+    let upper = hardware_id.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix("PCI\\VEN_") else {
+        return Err(ServiceError::Watchdog {
+            reason: format!(
+                "invalid PCIe hardware_id '{hardware_id}': must start with 'PCI\\VEN_'"
+            ),
+        });
+    };
+    let Some((ven, after_ven)) = rest.split_once("&DEV_") else {
+        return Err(ServiceError::Watchdog {
+            reason: format!("invalid PCIe hardware_id '{hardware_id}': missing '&DEV_' segment"),
+        });
+    };
+    let dev = after_ven.split('&').next().unwrap_or("");
+    if ven.len() != 4
+        || !ven.bytes().all(|b| b.is_ascii_hexdigit())
+        || dev.len() != 4
+        || !dev.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ServiceError::Watchdog {
+            reason: format!(
+                "invalid PCIe hardware_id '{hardware_id}': VEN and DEV must be 4-digit hex IDs"
+            ),
+        });
+    }
+    Ok(hardware_id)
+}
+
+/// Strictly validates `hardware_id` via [`validate_pci_hardware_id`] and returns the canonical
+/// uppercase 2-part PCI Hardware ID (`PCI\VEN_XXXX&DEV_YYYY`) matching `regproxy.inf` and
+/// `install-regproxy.ps1 -HardwareId`.
+pub fn normalize_pci_bind_hardware_id(hardware_id: &str) -> Result<String> {
+    let valid = validate_pci_hardware_id(hardware_id)?;
+    let upper = valid.to_ascii_uppercase();
+    let rest = &upper["PCI\\VEN_".len()..];
+    let (ven, after_ven) = rest
+        .split_once("&DEV_")
+        .expect("validated by validate_pci_hardware_id");
+    let dev = after_ven.split('&').next().unwrap_or("");
+    Ok(format!("PCI\\VEN_{ven}&DEV_{dev}"))
+}
+
+/// Outcome of binding a built-in PCIe Wi-Fi adapter to the UMDF 2 `regproxy` driver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcieRegproxyBindResult {
+    /// Canonical PCI Hardware ID that was checked/bound (e.g. `PCI\VEN_10EC&DEV_C852`).
+    pub hardware_id: String,
+    /// `true` if the adapter was already bound to `regproxy` and re-binding was skipped.
+    pub already_bound: bool,
+    /// `true` if `install-regproxy.ps1` was invoked during this call.
+    pub script_executed: bool,
+    /// Mechanism used (`"install-regproxy.ps1"`, `"already_bound"`, `"mock"`, `"non_windows_noop"`).
+    pub method: String,
+    /// Human-readable diagnostic note.
+    pub detail: String,
+}
+
+/// Platform-abstracted binder that binds a built-in Tier 2 PCIe Wi-Fi adapter to JustDrop's
+/// UMDF 2 `regproxy` driver before launching `justdrop-radio-pcie`.
+pub trait PcieRegproxyBinder: Send + Sync {
+    /// Returns `true` if a UMDF 2 `regproxy` device interface matching `hardware_id` is already
+    /// present on the host.
+    fn is_regproxy_bound(&self, hardware_id: &str) -> Result<bool>;
+
+    /// Ensures the PCIe adapter matching `hardware_id` is bound to UMDF 2 `regproxy` (skipping
+    /// re-bind when already bound) and waits for the UMDF device interface
+    /// `{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}` to appear.
+    fn bind_regproxy(&self, hardware_id: &str) -> Result<PcieRegproxyBindResult>;
+}
+
+/// Deterministic in-memory [`PcieRegproxyBinder`] for hardware-free CI tests.
+#[derive(Default)]
+pub struct MockPcieRegproxyBinder {
+    state: Mutex<MockPcieBinderState>,
+}
+
+type BindHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct MockPcieBinderState {
+    already_bound: bool,
+    fail_with: Option<String>,
+    on_bind_hook: Option<BindHook>,
+    is_bound_check_count: usize,
+    bind_call_count: usize,
+    script_exec_count: usize,
+    recorded_hardware_ids: Vec<String>,
+}
+
+impl std::fmt::Debug for MockPcieRegproxyBinder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockPcieRegproxyBinder").finish()
+    }
+}
+
+impl MockPcieRegproxyBinder {
+    /// Creates a new [`MockPcieRegproxyBinder`] that succeeds and records bind calls.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures whether the mock reports the PCIe adapter as already bound to `regproxy`.
+    pub fn set_already_bound(&self, already_bound: bool) {
+        if let Ok(mut g) = self.state.lock() {
+            g.already_bound = already_bound;
+        }
+    }
+
+    /// Configures an error message to return from [`PcieRegproxyBinder::bind_regproxy`].
+    pub fn set_failure(&self, reason: Option<String>) {
+        if let Ok(mut g) = self.state.lock() {
+            g.fail_with = reason;
+        }
+    }
+
+    /// Installs an observer callback invoked inside `bind_regproxy` (useful for asserting that
+    /// `CrashMarker` is already persisted on disk before binding begins).
+    pub fn set_on_bind_hook(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        if let Ok(mut g) = self.state.lock() {
+            g.on_bind_hook = Some(Arc::new(hook));
+        }
+    }
+
+    /// Returns how many times `is_regproxy_bound` was called.
+    pub fn is_bound_check_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| g.is_bound_check_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns how many times `bind_regproxy` was invoked.
+    pub fn bind_call_count(&self) -> usize {
+        self.state.lock().map(|g| g.bind_call_count).unwrap_or(0)
+    }
+
+    /// Returns how many times a simulated `install-regproxy.ps1` execution occurred.
+    pub fn script_exec_count(&self) -> usize {
+        self.state.lock().map(|g| g.script_exec_count).unwrap_or(0)
+    }
+
+    /// Returns all canonical PCI hardware IDs passed to `bind_regproxy` in call order.
+    pub fn recorded_hardware_ids(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|g| g.recorded_hardware_ids.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl PcieRegproxyBinder for MockPcieRegproxyBinder {
+    fn is_regproxy_bound(&self, hardware_id: &str) -> Result<bool> {
+        let _ = normalize_pci_bind_hardware_id(hardware_id)?;
+        let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
+            reason: "mock PCIe regproxy binder mutex poisoned".into(),
+        })?;
+        g.is_bound_check_count += 1;
+        Ok(g.already_bound)
+    }
+
+    fn bind_regproxy(&self, hardware_id: &str) -> Result<PcieRegproxyBindResult> {
+        let bind_hwid = normalize_pci_bind_hardware_id(hardware_id)?;
+        let hook = {
+            let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
+                reason: "mock PCIe regproxy binder mutex poisoned".into(),
+            })?;
+            g.bind_call_count += 1;
+            g.recorded_hardware_ids.push(bind_hwid.clone());
+            g.on_bind_hook.clone()
+        };
+        if let Some(cb) = hook {
+            cb(&bind_hwid);
+        }
+
+        let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
+            reason: "mock PCIe regproxy binder mutex poisoned".into(),
+        })?;
+        if let Some(err_reason) = &g.fail_with {
+            return Err(ServiceError::Watchdog {
+                reason: err_reason.clone(),
+            });
+        }
+        if g.already_bound {
+            return Ok(PcieRegproxyBindResult {
+                hardware_id: bind_hwid,
+                already_bound: true,
+                script_executed: false,
+                method: "already_bound".to_string(),
+                detail: "simulated regproxy interface already present; skipped re-bind".to_string(),
+            });
+        }
+        g.script_exec_count += 1;
+        g.already_bound = true;
+        Ok(PcieRegproxyBindResult {
+            hardware_id: bind_hwid.clone(),
+            already_bound: false,
+            script_executed: true,
+            method: "mock".to_string(),
+            detail: format!(
+                "simulated UMDF 2 regproxy bind for {bind_hwid} ({REGPROXY_DEVICE_INTERFACE_GUID_STR})"
+            ),
+        })
+    }
+}
+
+/// Real Windows UMDF 2 `regproxy` binder that verifies `justdrop_regproxy.dll` + `regproxy.inf` +
+/// `install-regproxy.ps1`, skips re-binding if the UMDF device interface
+/// `{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}` is already present, invokes `install-regproxy.ps1`
+/// with strict argv sanitization and `CREATE_NO_WINDOW`, and polls SetupAPI until the UMDF device
+/// interface settles.
+#[derive(Debug, Clone)]
+pub struct OsPcieRegproxyBinder {
+    script_path: Option<PathBuf>,
+    driver_dir: Option<PathBuf>,
+    pnp_settle_timeout: Duration,
+    pnp_poll_interval: Duration,
+}
+
+impl Default for OsPcieRegproxyBinder {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+impl OsPcieRegproxyBinder {
+    /// Creates an [`OsPcieRegproxyBinder`] with explicit optional paths to `install-regproxy.ps1`
+    /// and the `driver\regproxy` package directory.
+    pub fn new(script_path: Option<PathBuf>, driver_dir: Option<PathBuf>) -> Self {
+        Self {
+            script_path,
+            driver_dir,
+            pnp_settle_timeout: DEFAULT_PNP_SETTLE_TIMEOUT,
+            pnp_poll_interval: DEFAULT_PNP_SETTLE_POLL_INTERVAL,
+        }
+    }
+
+    /// Discovers sibling `driver\regproxy\scripts\install-regproxy.ps1` and `driver\regproxy`
+    /// relative to `base_dir`.
+    pub fn discover_in_dir(base_dir: &Path) -> Self {
+        Self::new(
+            discover_regproxy_script_in_dir(base_dir),
+            discover_regproxy_driver_dir_in_dir(base_dir),
+        )
+    }
+
+    /// Discovers sibling `driver\regproxy\scripts\install-regproxy.ps1` and `driver\regproxy`
+    /// relative to `std::env::current_exe().parent()`.
+    pub fn discover_from_current_exe() -> Self {
+        Self::new(
+            discover_installed_regproxy_script(),
+            discover_installed_regproxy_driver_dir(),
+        )
+    }
+
+    /// Overrides the PnP settle wait timeout after executing `install-regproxy.ps1`.
+    pub fn with_pnp_settle_timeout(mut self, timeout: Duration) -> Self {
+        self.pnp_settle_timeout = timeout;
+        self
+    }
+
+    /// Returns the discovered or configured `install-regproxy.ps1` path, if any.
+    pub fn script_path(&self) -> Option<&Path> {
+        self.script_path.as_deref()
+    }
+
+    /// Returns the discovered or configured `driver\regproxy` directory, if any.
+    pub fn driver_dir(&self) -> Option<&Path> {
+        self.driver_dir.as_deref()
+    }
+
+    /// Returns the configured PnP settle wait timeout.
+    pub const fn pnp_settle_timeout(&self) -> Duration {
+        self.pnp_settle_timeout
+    }
+
+    /// Returns the configured PnP settle polling interval.
+    pub const fn pnp_poll_interval(&self) -> Duration {
+        self.pnp_poll_interval
+    }
+
+    /// Verifies that `justdrop_regproxy.dll`, `regproxy.inf`, and `install-regproxy.ps1` all
+    /// exist as regular files before invoking PowerShell.
+    pub fn verify_driver_package(&self) -> Result<(PathBuf, PathBuf)> {
+        let Some(driver_dir) = &self.driver_dir else {
+            return Err(ServiceError::Watchdog {
+                reason: "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found in installation directory; cannot bind built-in PCIe adapter to regproxy".to_string(),
+            });
+        };
+        let dll_path = driver_dir.join("justdrop_regproxy.dll");
+        if !dll_path.is_file() {
+            return Err(ServiceError::Watchdog {
+                reason: format!(
+                    "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found at {}; cannot bind built-in PCIe adapter to regproxy",
+                    dll_path.display()
+                ),
+            });
+        }
+        let inf_path = driver_dir.join("regproxy.inf");
+        if !inf_path.is_file() {
+            return Err(ServiceError::Watchdog {
+                reason: format!(
+                    "UMDF 2 regproxy driver INF (regproxy.inf) not found at {}; cannot bind built-in PCIe adapter to regproxy",
+                    inf_path.display()
+                ),
+            });
+        }
+        let Some(script_path) = &self.script_path else {
+            return Err(ServiceError::Watchdog {
+                reason: "UMDF 2 regproxy install script (install-regproxy.ps1) not found; cannot bind built-in PCIe adapter to regproxy".to_string(),
+            });
+        };
+        if !script_path.is_file() {
+            return Err(ServiceError::Watchdog {
+                reason: format!(
+                    "UMDF 2 regproxy install script (install-regproxy.ps1) not found at {}; cannot bind built-in PCIe adapter to regproxy",
+                    script_path.display()
+                ),
+            });
+        }
+        Ok((script_path.clone(), driver_dir.clone()))
+    }
+
+    /// Builds the direct PowerShell argv invocation for `install-regproxy.ps1` after strictly
+    /// validating and normalizing `hardware_id` (ZERO PowerShell injection).
+    pub fn build_powershell_args(
+        script_path: &Path,
+        driver_dir: &Path,
+        hardware_id: &str,
+    ) -> Result<Vec<String>> {
+        let bind_hwid = normalize_pci_bind_hardware_id(hardware_id)?;
+        Ok(vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            script_path.to_string_lossy().into_owned(),
+            "-DriverDir".to_string(),
+            driver_dir.to_string_lossy().into_owned(),
+            "-HardwareId".to_string(),
+            bind_hwid,
+        ])
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> {
+    use std::mem::{offset_of, size_of};
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    };
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, WIN32_ERROR};
+    use windows::core::{GUID, PCWSTR};
+
+    const GUID_DEVINTERFACE_JUSTDROP_REGPROXY: GUID = GUID {
+        data1: 0x8B6E_4A10,
+        data2: 0x3C7D,
+        data3: 0x4E5F,
+        data4: [0x9A, 0x2B, 0x1C, 0x0D, 0x8E, 0x7F, 0x6A, 0x52],
+    };
+    const MAX_INTERFACE_DETAIL_BYTES: u32 = 64 * 1024;
+
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid HDEVINFO returned by `SetupDiGetClassDevsW`.
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+
+    let needle = normalized_hwid
+        .strip_prefix("PCI\\")
+        .unwrap_or(normalized_hwid)
+        .to_ascii_lowercase();
+
+    // SAFETY: Querying present UMDF `regproxy` device interfaces by exact custom GUID.
+    let dev_info_raw = unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_DEVINTERFACE_JUSTDROP_REGPROXY),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }
+    .map_err(|e| ServiceError::Watchdog {
+        reason: format!("SetupDiGetClassDevsW(regproxy) failed: {e}"),
+    })?;
+    let dev_info = DevInfoGuard(dev_info_raw);
+
+    let mut index = 0u32;
+    loop {
+        let mut iface_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dev_info.0` is valid and `iface_data.cbSize` is initialized.
+        let enum_res = unsafe {
+            SetupDiEnumDeviceInterfaces(
+                dev_info.0,
+                None,
+                &GUID_DEVINTERFACE_JUSTDROP_REGPROXY,
+                index,
+                &mut iface_data,
+            )
+        };
+        if let Err(err) = enum_res {
+            if err.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
+                break;
+            }
+            return Err(ServiceError::Watchdog {
+                reason: format!("SetupDiEnumDeviceInterfaces(regproxy) failed: {err}"),
+            });
+        }
+        index = index.saturating_add(1);
+
+        let mut required_size = 0u32;
+        let size_res = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info.0,
+                &iface_data,
+                None,
+                0,
+                Some(&mut required_size),
+                None,
+            )
+        };
+        if let Err(err) = size_res
+            && err.code() != WIN32_ERROR(ERROR_INSUFFICIENT_BUFFER.0).to_hresult()
+        {
+            continue;
+        }
+
+        let min_size = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath) as u32 + 2;
+        if required_size < min_size || required_size > MAX_INTERFACE_DETAIL_BYTES {
+            continue;
+        }
+
+        let alloc_bytes =
+            (required_size as usize).max(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>());
+        let word_count = alloc_bytes.div_ceil(size_of::<u64>());
+        let mut aligned_buf = vec![0u64; word_count];
+        let detail_ptr = aligned_buf
+            .as_mut_ptr()
+            .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        let mut returned_size = 0u32;
+
+        // SAFETY: `aligned_buf` is 8-byte aligned and sized >= `required_size`.
+        unsafe {
+            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                dev_info.0,
+                &iface_data,
+                Some(detail_ptr),
+                required_size,
+                Some(&mut returned_size),
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let path_offset = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+            let effective_len = if returned_size > 0 {
+                (returned_size as usize).min(required_size as usize)
+            } else {
+                required_size as usize
+            };
+            if effective_len <= path_offset {
+                continue;
+            }
+            let u16_max_len = (effective_len - path_offset) / size_of::<u16>();
+            let path_ptr = (aligned_buf.as_ptr().cast::<u8>().add(path_offset)).cast::<u16>();
+            let slice = std::slice::from_raw_parts(path_ptr, u16_max_len);
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let device_path = String::from_utf16_lossy(&slice[..nul_pos]).to_ascii_lowercase();
+            if device_path.contains(&needle) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+impl PcieRegproxyBinder for OsPcieRegproxyBinder {
+    fn is_regproxy_bound(&self, hardware_id: &str) -> Result<bool> {
+        let bind_hwid = normalize_pci_bind_hardware_id(hardware_id)?;
+        #[cfg(windows)]
+        {
+            is_windows_regproxy_interface_present(&bind_hwid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bind_hwid;
+            Ok(false)
+        }
+    }
+
+    fn bind_regproxy(&self, hardware_id: &str) -> Result<PcieRegproxyBindResult> {
+        let bind_hwid = normalize_pci_bind_hardware_id(hardware_id)?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::time::Instant;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            if self.is_regproxy_bound(&bind_hwid)? {
+                return Ok(PcieRegproxyBindResult {
+                    hardware_id: bind_hwid,
+                    already_bound: true,
+                    script_executed: false,
+                    method: "already_bound".to_string(),
+                    detail: format!(
+                        "UMDF 2 regproxy device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR} already present; skipped re-bind"
+                    ),
+                });
+            }
+
+            let (script_path, driver_dir) = self.verify_driver_package()?;
+            let args = Self::build_powershell_args(&script_path, &driver_dir, &bind_hwid)?;
+            let output = Command::new("powershell.exe")
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output()
+                .map_err(|e| {
+                    ServiceError::io(
+                        format!("execute regproxy bind script {}", script_path.display()),
+                        e,
+                    )
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let raw_diag = if !stderr.is_empty() { stderr } else { stdout };
+                let snippet: String = raw_diag.chars().take(512).collect();
+                return Err(ServiceError::Watchdog {
+                    reason: format!(
+                        "install-regproxy.ps1 failed for {bind_hwid} (exit {}): {snippet}",
+                        output.status
+                    ),
+                });
+            }
+
+            // Bounded PnP settle wait for UMDF device interface {8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}.
+            let deadline = Instant::now() + self.pnp_settle_timeout;
+            loop {
+                if self.is_regproxy_bound(&bind_hwid)? {
+                    return Ok(PcieRegproxyBindResult {
+                        hardware_id: bind_hwid,
+                        already_bound: false,
+                        script_executed: true,
+                        method: "install-regproxy.ps1".to_string(),
+                        detail: format!(
+                            "bound via {} and verified UMDF device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR}",
+                            script_path.display()
+                        ),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    return Err(ServiceError::Watchdog {
+                        reason: format!(
+                            "install-regproxy.ps1 succeeded for {bind_hwid}, but UMDF 2 regproxy device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR} did not appear within {}ms",
+                            self.pnp_settle_timeout.as_millis()
+                        ),
+                    });
+                }
+                std::thread::sleep(self.pnp_poll_interval);
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = self.verify_driver_package()?;
+            Ok(PcieRegproxyBindResult {
+                hardware_id: bind_hwid,
+                already_bound: false,
+                script_executed: false,
+                method: "non_windows_noop".to_string(),
+                detail: "UMDF 2 regproxy binding is Windows-only; skipped on non-Windows host"
+                    .to_string(),
+            })
+        }
+    }
+}
+
+/// Result of checking local Realtek PCIe firmware presence prior to binding `regproxy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcieFirmwarePresence {
+    /// Expected relative firmware path (e.g. `rtw89/rtw8852c_fw-1.bin`).
+    pub relative_path: String,
+    /// Resolved full path on disk if a regular non-empty firmware file was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found_path: Option<PathBuf>,
+    /// Directories that were searched.
+    pub searched_dirs: Vec<PathBuf>,
+}
+
+/// Returns the expected `rtw89` relative firmware path for a supported Realtek Tier 2 PCIe
+/// hardware ID, or `None` for non-Realtek adapters.
+pub fn expected_pcie_firmware_rel_path(hardware_id: &str) -> Option<&'static str> {
+    let upper = hardware_id.to_ascii_uppercase();
+    if upper.contains("VEN_10EC") && upper.contains("DEV_C852") {
+        Some(RTW89_8852C_FIRMWARE_REL_PATH)
+    } else if upper.contains("VEN_10EC") && upper.contains("DEV_8922") {
+        Some(RTW89_8922A_FIRMWARE_REL_PATH)
+    } else {
+        None
+    }
+}
+
+/// Returns the default PCIe firmware search directories matching `justdrop-radio-pcie`
+/// (`<data_dir>/firmware` and `<current_exe_dir>/firmware`).
+pub fn default_pcie_firmware_search_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![data_dir.join("firmware")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("firmware");
+        if !dirs.contains(&sibling) {
+            dirs.push(sibling);
+        }
+    }
+    dirs
+}
+
+/// Verifies that the required Realtek PCIe firmware file for `hardware_id` is present as a
+/// regular, non-symlink file of at least [`MIN_PCIE_FIRMWARE_BYTES`] in `search_dirs`.
+///
+/// Full SHA-256 allowlist & MFW container verification is performed by `justdrop-radio-pcie`;
+/// this pre-check prevents disrupting the user's OEM Windows Wi-Fi when the firmware blob is
+/// obviously missing or invalid.
+pub fn verify_pcie_firmware_present(
+    hardware_id: &str,
+    search_dirs: &[PathBuf],
+) -> Result<Option<PcieFirmwarePresence>> {
+    let Some(rel_path) = expected_pcie_firmware_rel_path(hardware_id) else {
+        return Ok(None);
+    };
+
+    for root in search_dirs {
+        let mut walk = root.clone();
+        let mut missing = false;
+        for comp in Path::new(rel_path).components() {
+            if let Component::Normal(seg) = comp {
+                walk.push(seg);
+                match fs::symlink_metadata(&walk) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(ServiceError::Watchdog {
+                                reason: format!(
+                                    "firmware '{rel_path}' at {} is invalid: symbolic links are rejected",
+                                    walk.display()
+                                ),
+                            });
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                        break;
+                    }
+                    Err(_) => {
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if missing {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&walk) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.file_type().is_file() {
+            return Err(ServiceError::Watchdog {
+                reason: format!(
+                    "firmware '{rel_path}' at {} is invalid: not a regular file",
+                    walk.display()
+                ),
+            });
+        }
+        if meta.len() < MIN_PCIE_FIRMWARE_BYTES {
+            return Err(ServiceError::Watchdog {
+                reason: format!(
+                    "firmware '{rel_path}' at {} is invalid: size {} bytes is below minimum {MIN_PCIE_FIRMWARE_BYTES} bytes",
+                    walk.display(),
+                    meta.len()
+                ),
+            });
+        }
+        return Ok(Some(PcieFirmwarePresence {
+            relative_path: rel_path.to_string(),
+            found_path: Some(walk),
+            searched_dirs: search_dirs.to_vec(),
+        }));
+    }
+
+    let searched_display = search_dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ServiceError::Watchdog {
+        reason: format!(
+            "required Realtek PCIe firmware '{rel_path}' not found in [{searched_display}]"
+        ),
+    })
 }
 
 impl RadioProcessController for OsRadioProcessController {

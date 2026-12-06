@@ -79,7 +79,10 @@ pub mod scm {
     use crate::firewall::WindowsFirewallManager;
     use crate::ipc::windows_pipe::{WindowsNamedPipeServer, WindowsPipeConfig};
     use crate::runtime::{ServiceConfig, ServiceRuntime};
-    use crate::watchdog::OsRadioProcessController;
+    use crate::watchdog::{
+        OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
+        discover_installed_oem_wifi_script,
+    };
     use justdrop_diag::NativeProbe;
     use std::ffi::c_void;
     use std::sync::{Arc, OnceLock};
@@ -272,13 +275,26 @@ pub mod scm {
             // Issue #3: Discover sibling justdrop-radio-usb.exe / justdrop-radio-pcie.exe
             // next to justdrop-service.exe instead of leaving binary paths None.
             let proc_ctrl = Arc::new(OsRadioProcessController::discover_from_current_exe()?);
+            // Explicitly wire OEM Wi-Fi rollback (restore-oem-wifi.ps1) and PCIe UMDF 2 regproxy
+            // binder (install-regproxy.ps1 + justdrop_regproxy.dll) in production SCM mode.
+            let oem_restorer = Arc::new(OsOemWifiDriverRestorer::new(
+                discover_installed_oem_wifi_script(),
+            ));
+            let pcie_binder = Arc::new(OsPcieRegproxyBinder::discover_from_current_exe());
             let pipe_cfg = WindowsPipeConfig {
                 pipe_path: config.pipe_path.clone(),
                 sddl: config.sddl.clone(),
                 ..WindowsPipeConfig::default()
             };
 
-            let service = ServiceRuntime::new(config, probe, firewall, proc_ctrl)?;
+            let service = ServiceRuntime::with_pcie_backends(
+                config,
+                probe,
+                firewall,
+                proc_ctrl,
+                Some(oem_restorer),
+                Some(pcie_binder),
+            )?;
             let watchdog_handle = service.spawn_visibility_watchdog();
             let mut pipe_server = WindowsNamedPipeServer::new(pipe_cfg)?;
 

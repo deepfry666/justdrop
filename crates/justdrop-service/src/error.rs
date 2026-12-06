@@ -530,6 +530,59 @@ fn build_preflight_rejected_rpc_error(
 fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason: &str) -> RpcError {
     let lower = reason.to_ascii_lowercase();
 
+    if lower.contains("invalid pcie hardware_id") {
+        return RpcError {
+            code,
+            message,
+            what_happened_en:
+                "Refused to bind built-in PCIe adapter due to an invalid Hardware ID.".into(),
+            why_en: "The reported PCIe Hardware ID failed strict safety validation before invoking driver binding.".into(),
+            how_to_fix_en:
+                "Re-run Hardware Compatibility to refresh adapter detection, or use a Tier 1 USB Wi-Fi adapter."
+                    .into(),
+            what_happened_zh: "内置 PCIe 无线网卡硬件 ID 校验未通过，已拒绝执行驱动绑定。".into(),
+            why_zh: "系统服务在调用驱动绑定前对 PCIe 硬件 ID 执行了严格安全校验，当前值不符合规范。".into(),
+            how_to_fix_zh:
+                "请重新运行「兼容性检测」刷新网卡信息，或改用推荐的 Tier 1 独立 USB 无线网卡。"
+                    .into(),
+        };
+    }
+
+    if lower.contains("install-regproxy.ps1 failed")
+        || lower.contains("install-regproxy.ps1 succeeded")
+        || (lower.contains("regproxy")
+            && (lower.contains("did not appear") || lower.contains("failed for")))
+    {
+        let settle_timeout = lower.contains("did not appear");
+        let (why_en, why_zh) = if settle_timeout {
+            (
+                "JustDrop ran install-regproxy.ps1, but the UMDF 2 regproxy device interface ({8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}) did not come online before timeout. Your original Windows OEM Wi-Fi driver has been automatically rolled back.".into(),
+                "已执行 install-regproxy.ps1 绑定脚本，但 UMDF 2 regproxy 设备接口（{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}）未在超时时间内就绪；系统已自动回滚原厂 Windows Wi-Fi 驱动以保障不断网。".into(),
+            )
+        } else {
+            (
+                "Automatic UMDF 2 regproxy driver binding (install-regproxy.ps1) failed. JustDrop has automatically rolled back to your original Windows OEM Wi-Fi driver.".into(),
+                "自动绑定 UMDF 2 regproxy 驱动（install-regproxy.ps1）执行失败，JustDrop 已自动回滚恢复原厂 Windows Wi-Fi 驱动。".into(),
+            )
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en:
+                "Failed to bind built-in PCIe Wi-Fi adapter to the JustDrop regproxy driver."
+                    .into(),
+            why_en,
+            how_to_fix_en:
+                "Check C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log for details. If Wi-Fi has not reconnected, run Restore Windows Wi-Fi, or plug in a Tier 1 USB adapter for zero-interruption AirDrop."
+                    .into(),
+            what_happened_zh: "内置 PCIe 无线网卡自动绑定 JustDrop 驱动（regproxy）失败。".into(),
+            why_zh,
+            how_to_fix_zh:
+                "请查看 C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log 获取详细日志；若系统 Wi-Fi 尚未重连，可执行「恢复 Windows Wi-Fi」，或接入 Tier 1 独立 USB 网卡获得全程不断网体验。"
+                    .into(),
+        };
+    }
+
     if lower.contains("bound to regproxy") || lower.contains("regproxy") {
         return RpcError {
             code,
@@ -547,20 +600,47 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
 
     if lower.contains("firmware")
         && (lower.contains("not found")
+            || lower.contains("missing")
             || lower.contains("mismatch")
             || lower.contains("invalid")
             || lower.contains("sha-256"))
     {
+        let fw_rel = extract_between(reason, "firmware '", "'");
+        let (why_en, how_to_fix_en, why_zh, how_to_fix_zh) = match fw_rel {
+            Some(rel) => {
+                let win_rel = rel.replace('/', "\\");
+                (
+                    format!(
+                        "Required chipset firmware '{rel}' was not found or failed integrity validation before starting the radio backend (your Windows Wi-Fi was not interrupted)."
+                    ),
+                    format!(
+                        "Place the verified upstream linux-firmware file at C:\\ProgramData\\JustDrop\\firmware\\{win_rel} (with LICENCE.rtlwifi_firmware.txt) and retry."
+                    ),
+                    format!(
+                        "在启动无线电后端前未找到所需的 Realtek 固件文件（{rel}），或该文件未通过完整性/安全校验；为保护网络，本次未中断当前 Windows Wi-Fi。"
+                    ),
+                    format!(
+                        "请将官方 linux-firmware 仓库中对应版本的固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\{win_rel}（建议同时放置 LICENCE.rtlwifi_firmware.txt）后重试。"
+                    ),
+                )
+            }
+            None => (
+                format!("Radio backend firmware check failed: {reason}"),
+                "Place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin or rtw88\\rtw8822b_fw.bin) and retry.".into(),
+                "JustDrop 出于开源许可与安全校验要求，启动无线电后端前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
+                "请将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
+            ),
+        };
         return RpcError {
             code,
             message,
-            what_happened_en: "Required wireless chipset firmware is missing or failed verification."
-                .into(),
-            why_en: format!("Radio backend firmware check failed: {reason}"),
-            how_to_fix_en: "Place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin or rtw88\\rtw8822b_fw.bin) and retry.".into(),
+            what_happened_en:
+                "Required wireless chipset firmware is missing or failed verification.".into(),
+            why_en,
+            how_to_fix_en,
             what_happened_zh: "缺少无线网卡固件或固件校验未通过，无线电后端未能启动。".into(),
-            why_zh: "JustDrop 出于开源许可与安全校验要求，启动无线电后端前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
-            how_to_fix_zh: "请将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
+            why_zh,
+            how_to_fix_zh,
         };
     }
 
@@ -675,5 +755,77 @@ mod tests {
         assert_eq!(rpc.code, ServiceErrorCode::IpcError);
         assert!(rpc.what_happened_zh.contains("无线电后端启动失败"));
         assert!(!rpc.why_zh.contains("failed to connect to RAL pipe"));
+    }
+
+    #[test]
+    fn pcie_regproxy_missing_dll_maps_to_localized_bilingual_error() {
+        let err = ServiceError::Watchdog {
+            reason: "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found at C:\\Program Files\\JustDrop\\driver\\regproxy\\justdrop_regproxy.dll; cannot bind built-in PCIe adapter to regproxy".into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(rpc.what_happened_en.contains("regproxy"));
+        assert!(rpc.why_en.contains("justdrop_regproxy.dll"));
+        assert!(rpc.what_happened_zh.contains("regproxy"));
+        assert!(rpc.why_zh.contains("justdrop_regproxy.dll"));
+        assert!(!rpc.why_zh.contains("cannot bind built-in"));
+    }
+
+    #[test]
+    fn pcie_regproxy_bind_failure_and_settle_timeout_localize_cleanly() {
+        let bind_err = ServiceError::Watchdog {
+            reason:
+                r"install-regproxy.ps1 failed for PCI\VEN_10EC&DEV_C852 (exit 1): access denied"
+                    .into(),
+        };
+        let rpc = bind_err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(rpc.what_happened_zh.contains("自动绑定"));
+        assert!(rpc.why_zh.contains("自动回滚"));
+        assert!(!rpc.why_zh.contains("access denied"));
+
+        let settle_err = ServiceError::Watchdog {
+            reason: r"install-regproxy.ps1 succeeded for PCI\VEN_10EC&DEV_C852, but UMDF 2 regproxy device interface {8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52} did not appear within 5000ms".into(),
+        };
+        let settle_rpc = settle_err.to_rpc_error();
+        assert!(settle_rpc.why_en.contains("rolled back"));
+        assert!(
+            settle_rpc
+                .why_zh
+                .contains("{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}")
+        );
+        assert!(!settle_rpc.why_zh.contains("did not appear"));
+    }
+
+    #[test]
+    fn pcie_firmware_missing_error_names_exact_rtw89_path_in_en_and_zh() {
+        let err = ServiceError::Watchdog {
+            reason: r"required Realtek PCIe firmware 'rtw89/rtw8852c_fw-1.bin' not found in [C:\ProgramData\JustDrop\firmware]".into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(rpc.why_en.contains("rtw89/rtw8852c_fw-1.bin"));
+        assert!(
+            rpc.how_to_fix_en
+                .contains(r"C:\ProgramData\JustDrop\firmware\rtw89\rtw8852c_fw-1.bin")
+        );
+        assert!(rpc.why_zh.contains("rtw89/rtw8852c_fw-1.bin"));
+        assert!(
+            rpc.how_to_fix_zh
+                .contains(r"C:\ProgramData\JustDrop\firmware\rtw89\rtw8852c_fw-1.bin")
+        );
+        assert!(!rpc.why_zh.contains("not found in"));
+    }
+
+    #[test]
+    fn invalid_pcie_hwid_error_is_localized() {
+        let err = ServiceError::Watchdog {
+            reason: "invalid PCIe hardware_id: contains disallowed characters outside [A-Za-z0-9\\\\_&-]"
+                .into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(rpc.what_happened_zh.contains("硬件 ID"));
+        assert!(!rpc.why_zh.contains("disallowed characters"));
     }
 }
