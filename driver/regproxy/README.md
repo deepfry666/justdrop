@@ -93,10 +93,10 @@ NuGet package (`10.0.26100.6584`) with CMake + MSVC (`v143`) and WDK `Inf2Cat.ex
 
 ```powershell
 cmake -S driver/regproxy -B dist/regproxy-build -A x64 `
-  -DREGPROXY_BUILD_UMDF_DRIVER=ON `
-  -DWDK_ROOT="C:/path/to/Microsoft.Windows.WDK.x64/c" `
-  -DWDK_VERSION=10.0.26100.0 `
-  -DUMDF_VERSION=2.15
+  "-DREGPROXY_BUILD_UMDF_DRIVER=ON" `
+  "-DWDK_ROOT=C:/path/to/Microsoft.Windows.WDK.x64/c" `
+  "-DWDK_VERSION=10.0.26100.0" `
+  "-DUMDF_VERSION=2.15"
 cmake --build dist/regproxy-build --config Release
 ```
 
