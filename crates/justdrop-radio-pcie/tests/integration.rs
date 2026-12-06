@@ -15,7 +15,7 @@ use justdrop_radio_pcie::{
     H2C_FUNC_USR_EDCA, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_BATCH_REG, IOCTL_REGPROXY_FREE_DMA,
     IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
     IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
-    IOCTL_REGPROXY_WRITE_REG, MockRegProxyTransport, PcieChipset, PcieFirmwareStore,
+    IOCTL_REGPROXY_WRITE_REG, MockRegProxyTransport, MockTxWdFrame, PcieChipset, PcieFirmwareStore,
     PcieRadioAdapter, PcieRadioDaemon, PcieRadioDriver, PcieRadioError,
     REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION,
     REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN,
@@ -38,10 +38,11 @@ use justdrop_radio_proto::rtw89_desc::{
     RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt, Rtw89PciRxbdInfo, Rtw89PhyStsHdr,
 };
 use justdrop_radio_proto::{
-    AWDL_BSSID, BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth, FrameFlags,
-    FrameMeta, InMemoryControlChannel, IpcRadioClient, RadioBackend, RadioError, build_dot11_frame,
-    create_default_duplex_rings,
+    AWDL_BSSID, BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth,
+    DEFAULT_MAX_TX_QUEUED_BYTES, FrameFlags, FrameMeta, InMemoryControlChannel, IpcRadioClient,
+    IpcRadioServer, RadioBackend, RadioError, build_dot11_frame, create_default_duplex_rings,
 };
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -1805,4 +1806,529 @@ fn txwd_v1_unicast_data_uses_bounded_retries_rate_fallback_and_ht20_bw() {
     assert_eq!(txwd_mg.data_bw, 0);
 
     driver.stop().expect("stop");
+}
+
+#[test]
+fn sustained_500_frame_burst_ipc_pcie_backpressure_fifo_and_rx_ack_delivery() {
+    const TOTAL_DATA_FRAMES: u32 = 500;
+    const DATA_FRAME_LEN: usize = 1500;
+    const AIR_DRAIN_BATCH: usize = 12;
+
+    struct InFlightBeFrame {
+        frame_idx: u32,
+        bd_slot: u16,
+        wp_seq: u16,
+        snapshot: MockTxWdFrame,
+    }
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver = Rtw89PcieDriver::open(Arc::clone(&mock)).expect("open rtl8852ce");
+    let mfw_blob = build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 2, &[0x5Au8; 1024])]);
+    let fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, mfw_blob).expect("fw");
+    driver.init_and_load_firmware(&fw).expect("init+fw");
+    let station_mac = driver.station_mac();
+    let peer_mac = [0x02, 0x10, 0x20, 0x30, 0x40, 0x50];
+
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (host_rings, radio_rings) = create_default_duplex_rings().expect("duplex rings");
+    let adapter = PcieRadioAdapter::new(driver);
+    let mut server = IpcRadioServer::new(ctrl_server, radio_rings, adapter);
+
+    // Connect, tune to AWDL ch 149 @ 80 MHz, and start radio through real RAL control RPCs.
+    let client = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let client =
+                IpcRadioClient::connect(ctrl_client, host_rings).expect("connect IPC client");
+            assert_eq!(client.max_tx_queued_bytes(), DEFAULT_MAX_TX_QUEUED_BYTES);
+            client
+                .set_channel(149, ChannelBandwidth::Mhz80)
+                .expect("SetChannel 149/80");
+            client.start().expect("StartRadio");
+            client
+        });
+        for _ in 0..3 {
+            assert!(
+                server
+                    .poll_control(Duration::from_secs(2))
+                    .expect("poll_control"),
+                "expected initial RAL setup RPC"
+            );
+        }
+        handle.join().expect("client setup thread")
+    });
+
+    let make_data_frame = |seq_idx: u32| -> (FrameMeta, Vec<u8>) {
+        let mut body = vec![0u8; DATA_FRAME_LEN - 24];
+        body[0..4].copy_from_slice(b"JD50");
+        body[4..8].copy_from_slice(&seq_idx.to_le_bytes());
+        body[8..1472].fill(((seq_idx ^ 0xA5) & 0xFF) as u8);
+        body[1472..1476].copy_from_slice(&seq_idx.to_le_bytes());
+
+        let mut frame = build_dot11_frame(0x0008, peer_mac, station_mac, AWDL_BSSID, &body);
+        assert_eq!(frame.len(), DATA_FRAME_LEN);
+        let hdr_seq = (seq_idx + 1) as u16;
+        frame[22..24].copy_from_slice(&(hdr_seq << 4).to_le_bytes());
+
+        let meta = FrameMeta {
+            timestamp_us: 100_000 + u64::from(seq_idx) * 200,
+            channel: 149,
+            bandwidth: ChannelBandwidth::Mhz80,
+            rssi_dbm: -36,
+            rate_mbps: 56, // HT20 MCS7
+            flags: FrameFlags::HT | FrameFlags::SHORT_GI | FrameFlags::INJECT_NO_ACK,
+            payload_len: frame.len() as u32,
+            crc32: 0,
+        };
+        (meta, frame)
+    };
+
+    let make_rx_ack_frame = |ack_seq: u32| -> (FrameMeta, Vec<u8>) {
+        let mut body = b"IPHONE_TCP_ACK_".to_vec();
+        body.extend_from_slice(&ack_seq.to_le_bytes());
+        let frame = build_dot11_frame(0x0008, station_mac, peer_mac, AWDL_BSSID, &body);
+        let meta = FrameMeta {
+            timestamp_us: 200_000 + u64::from(ack_seq) * 500,
+            channel: 149,
+            bandwidth: ChannelBandwidth::Mhz80,
+            rssi_dbm: -38,
+            rate_mbps: 56,
+            flags: FrameFlags::HT | FrameFlags::SHORT_GI,
+            payload_len: frame.len() as u32,
+            crc32: 0,
+        };
+        (meta, frame)
+    };
+
+    let make_action_frame = |action_seq: u32| -> (FrameMeta, Vec<u8>) {
+        let mut body = b"AWDL_PSF_SYNC_".to_vec();
+        body.extend_from_slice(&action_seq.to_le_bytes());
+        let frame = build_dot11_frame(0x00D0, [0xFF; 6], station_mac, AWDL_BSSID, &body);
+        let meta = FrameMeta {
+            timestamp_us: 300_000 + u64::from(action_seq) * 1000,
+            channel: 149,
+            bandwidth: ChannelBandwidth::Mhz80,
+            rssi_dbm: -35,
+            rate_mbps: 12,
+            flags: FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK,
+            payload_len: frame.len() as u32,
+            crc32: 0,
+        };
+        (meta, frame)
+    };
+
+    let mut next_data_to_send = 0u32;
+    let mut next_expected_be_tx = 0u32;
+    let mut tx_be_seen = 0u64;
+    let mut tx_mgmt_seen = 0u64;
+
+    let mut in_flight_be: VecDeque<InFlightBeFrame> = VecDeque::new();
+    let mut in_flight_be_wps: HashSet<u16> = HashSet::new();
+    let mut completed_be_order: Vec<u32> = Vec::with_capacity(TOTAL_DATA_FRAMES as usize);
+
+    let mut shm_hwm_ring_full_count = 0usize;
+    let mut client_ring_full_count = 0usize;
+    let mut saw_hw_ring_full = false;
+    let mut saw_ack_during_hw_saturation = false;
+
+    let mut next_ack_seq = 0u32;
+    let mut received_acks: Vec<(u32, u64)> = Vec::new();
+    let mut next_action_seq = 0u32;
+    let mut pending_expected_actions: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
+    let mut verified_action_count = 0usize;
+
+    let inspect_new_be_tx = |mock: &MockRegProxyTransport,
+                             prev_count: u64,
+                             new_count: u64,
+                             next_expected: &mut u32,
+                             in_flight: &mut VecDeque<InFlightBeFrame>,
+                             in_flight_wps: &mut HashSet<u16>| {
+        for abs_idx in prev_count..new_count {
+            let bd_slot = (abs_idx % u64::from(TX_BE_RING_LEN)) as u16;
+            let snapshot =
+                read_mock_tx_wd_frame(mock, false, bd_slot).expect("read BE WD DMA slot");
+            let (_bd, txwd, wp, _addrs, payload) = &snapshot;
+
+            assert!(wp.is_valid(), "WP entry must be valid at bd_slot={bd_slot}");
+            assert!(
+                in_flight_wps.insert(wp.seq()),
+                "in-flight WP slot {} was overwritten before RPQ release at frame {}",
+                wp.seq(),
+                *next_expected
+            );
+
+            let expected_idx = *next_expected;
+            let expected_sw_seq = (expected_idx + 1) as u16;
+            assert_eq!(
+                txwd.sw_seq, expected_sw_seq,
+                "strict FIFO sw_seq mismatch at frame {expected_idx}"
+            );
+            assert_eq!(txwd.data_rate, 0x087, "HT MCS7 must encode to 0x087");
+            assert_eq!(txwd.gi_ltf, 1, "SHORT_GI must set gi_ltf=1");
+            assert_eq!(txwd.data_bw, 0, "HT20 must use data_bw=0");
+            assert!(txwd.tx_cnt_lmt_en);
+            assert_eq!(txwd.tx_cnt_lmt, 4);
+            assert!(!txwd.dis_data_fb);
+            assert_eq!(txwd.data_retry_lowest_rate, 0x008);
+            assert!(!txwd.rts_en);
+            assert!(!txwd.hw_rts_en);
+            assert!(!txwd.agg_en);
+
+            let (_exp_meta, exp_payload) = make_data_frame(expected_idx);
+            assert_eq!(
+                payload.len(),
+                DATA_FRAME_LEN,
+                "transmitted payload length must stay 1500B"
+            );
+            assert_eq!(
+                &payload[24..28],
+                b"JD50",
+                "payload magic corrupted at frame {expected_idx}"
+            );
+            let actual_tag = u32::from_le_bytes(payload[28..32].try_into().unwrap());
+            assert_eq!(
+                actual_tag, expected_idx,
+                "strict FIFO payload tag mismatch: expected {expected_idx}, got {actual_tag}"
+            );
+            assert_eq!(
+                *payload, exp_payload,
+                "full 1500B payload mismatch at frame {expected_idx}"
+            );
+
+            in_flight.push_back(InFlightBeFrame {
+                frame_idx: expected_idx,
+                bd_slot,
+                wp_seq: wp.seq(),
+                snapshot,
+            });
+            assert!(
+                in_flight.len() <= usize::from(TX_BE_INFLIGHT_CAP),
+                "in-flight BE frames {} exceeded TX_BE_INFLIGHT_CAP ({})",
+                in_flight.len(),
+                TX_BE_INFLIGHT_CAP
+            );
+            *next_expected += 1;
+        }
+    };
+
+    let inspect_and_release_mgmt_tx = |mock: &MockRegProxyTransport,
+                                       prev_count: u64,
+                                       new_count: u64,
+                                       expected_actions: &mut VecDeque<(u32, Vec<u8>)>,
+                                       verified: &mut usize,
+                                       ts_base: u64| {
+        let mut mgmt_rpps = Vec::new();
+        for abs_idx in prev_count..new_count {
+            let bd_slot = (abs_idx % u64::from(TX_MGMT_RING_LEN)) as u16;
+            let (_bd, txwd, wp, _addrs, payload) =
+                read_mock_tx_wd_frame(mock, true, bd_slot).expect("read CH8 mgmt WD slot");
+            assert!(wp.is_valid());
+            assert_eq!(txwd.ch_dma, Rtw89ChDma::Ch8Mgmt as u8);
+            let (action_seq, exp_payload) = expected_actions
+                .pop_front()
+                .expect("unexpected CH8 action frame");
+            assert_eq!(
+                payload, exp_payload,
+                "CH8 AWDL Action frame {action_seq} payload mismatch"
+            );
+            mgmt_rpps.push(Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: Rtw89ChDma::Ch8Mgmt as u8,
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq: wp.seq(),
+                polluted: false,
+            });
+            *verified += 1;
+        }
+        if !mgmt_rpps.is_empty() {
+            inject_mock_rpq_release(mock, &mgmt_rpps, ts_base).expect("release CH8 RPQ");
+        }
+    };
+
+    let release_be_air_batch = |mock: &MockRegProxyTransport,
+                                batch_size: usize,
+                                in_flight: &mut VecDeque<InFlightBeFrame>,
+                                in_flight_wps: &mut HashSet<u16>,
+                                completed: &mut Vec<u32>,
+                                ts_us: u64| {
+        let count = in_flight.len().min(batch_size);
+        if count == 0 {
+            return;
+        }
+        let mut rpps = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = in_flight.pop_front().unwrap();
+            // Re-read DMA before releasing to prove zero in-flight slots were overwritten.
+            let current = read_mock_tx_wd_frame(mock, false, entry.bd_slot)
+                .expect("re-read in-flight BE WD slot before RPQ release");
+            assert_eq!(
+                current, entry.snapshot,
+                "in-flight BE frame {} (bd_slot={}, wp_seq={}) was overwritten before RPQ release",
+                entry.frame_idx, entry.bd_slot, entry.wp_seq
+            );
+            assert!(in_flight_wps.remove(&entry.wp_seq));
+            completed.push(entry.frame_idx);
+            rpps.push(Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: 0x00, // RTW89_TX_QSEL_BE_0 -> ACH0
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq: entry.wp_seq,
+                polluted: false,
+            });
+        }
+        inject_mock_rpq_release(mock, &rpps, ts_us).expect("inject BE RPQ batch release");
+    };
+
+    // Drive sustained 500-frame burst across:
+    // IpcRadioClient (48 KiB HWM) -> SHM DuplexRingEndpoint -> IpcRadioServer ->
+    // PcieRadioAdapter -> Rtw89PcieDriver<MockRegProxyTransport>.
+    for tick in 0u64..400 {
+        // Phase A (ticks 0..=1): hold off RPQ releases so both SHM HWM and hardware BE TX
+        // ring (`TX_BE_INFLIGHT_CAP = 32`) fill and engage backpressure cleanly.
+        // Phase B (ticks >= 2): release RPQ slots incrementally in batches (simulating air drain).
+        if tick >= 2 {
+            release_be_air_batch(
+                &mock,
+                AIR_DRAIN_BATCH,
+                &mut in_flight_be,
+                &mut in_flight_be_wps,
+                &mut completed_be_order,
+                500_000 + tick * 1_000,
+            );
+        }
+
+        // 1. Producer pushes 1500B HT MCS7+SGI frames until SHM HWM or consumer backpressure fires.
+        while next_data_to_send < TOTAL_DATA_FRAMES {
+            let (meta, payload) = make_data_frame(next_data_to_send);
+            match client.send_frame(&meta, &payload) {
+                Ok(()) => next_data_to_send += 1,
+                Err(RadioError::RingFull) => {
+                    client_ring_full_count += 1;
+                    if !server.has_pending_tx() {
+                        shm_hwm_ring_full_count += 1;
+                        assert!(
+                            client.tx_queued_bytes() <= DEFAULT_MAX_TX_QUEUED_BYTES,
+                            "SHM HWM exceeded: {} > {}",
+                            client.tx_queued_bytes(),
+                            DEFAULT_MAX_TX_QUEUED_BYTES
+                        );
+                    }
+                    break;
+                }
+                Err(err) => panic!("unexpected client send_frame error: {err}"),
+            }
+        }
+
+        // 2. Periodically send priority AWDL Action (PSF/MIF) frames even while data is backpressured;
+        //    they must bypass both the 48 KiB SHM HWM and blocked BE data to reach CH8 immediately.
+        let inject_action =
+            tick == 1 || (tick >= 4 && tick % 8 == 0 && next_data_to_send < TOTAL_DATA_FRAMES);
+        if inject_action {
+            let (act_meta, act_payload) = make_action_frame(next_action_seq);
+            client
+                .send_frame(&act_meta, &act_payload)
+                .expect("AWDL_ACTION must bypass data HWM and BE backpressure");
+            pending_expected_actions.push_back((next_action_seq, act_payload));
+            next_action_seq += 1;
+        }
+
+        // 3. Periodically inject mock RX ACK frames throughout early, saturated, and mid/late TX burst.
+        let mut expected_acks_this_tick: Vec<(u32, Vec<u8>)> = Vec::new();
+        let inject_ack = tick <= 2
+            || (tick % 4 == 0
+                && (next_data_to_send < TOTAL_DATA_FRAMES || !in_flight_be.is_empty()));
+        if inject_ack {
+            let (ack_meta, ack_payload) = make_rx_ack_frame(next_ack_seq);
+            inject_mock_rx_frame(&mock, &ack_meta, &ack_payload, true)
+                .expect("inject mock RX ACK frame");
+            expected_acks_this_tick.push((next_ack_seq, ack_payload));
+            next_ack_seq += 1;
+        }
+
+        // 4. Server pumps TX and RX across SHM -> PcieRadioAdapter -> Rtw89PcieDriver.
+        let (_pumped_tx, _pumped_rx) = server.pump_data(64).expect("server.pump_data");
+
+        // 5. Inspect hardware DMA rings for strict FIFO order, zero overwrite, and CH8 action bypass.
+        let hw_counters = server
+            .backend()
+            .with_driver(|d| d.counters())
+            .expect("driver counters");
+        inspect_new_be_tx(
+            &mock,
+            tx_be_seen,
+            hw_counters.tx_be_ok,
+            &mut next_expected_be_tx,
+            &mut in_flight_be,
+            &mut in_flight_be_wps,
+        );
+        tx_be_seen = hw_counters.tx_be_ok;
+
+        inspect_and_release_mgmt_tx(
+            &mock,
+            tx_mgmt_seen,
+            hw_counters.tx_mgmt_ok,
+            &mut pending_expected_actions,
+            &mut verified_action_count,
+            600_000 + tick * 1_000,
+        );
+        tx_mgmt_seen = hw_counters.tx_mgmt_ok;
+        assert!(
+            pending_expected_actions.is_empty(),
+            "AWDL_ACTION frame was delayed behind blocked BE data on tick {tick}"
+        );
+
+        if tick == 1 {
+            // Confirm hardware TX ring backpressure engaged cleanly at TX_BE_INFLIGHT_CAP
+            // AND every single one of the 32 in-flight DMA slots remained completely untouched.
+            assert!(
+                hw_counters.tx_ring_full >= 1,
+                "hardware BE TX ring must return RingFull once TX_BE_INFLIGHT_CAP is reached"
+            );
+            assert!(
+                server.has_pending_tx(),
+                "IpcRadioServer must park overflow data frames instead of dropping them"
+            );
+            assert_eq!(in_flight_be.len(), usize::from(TX_BE_INFLIGHT_CAP));
+            for entry in &in_flight_be {
+                let current = read_mock_tx_wd_frame(&mock, false, entry.bd_slot)
+                    .expect("verify saturated in-flight BE slot");
+                assert_eq!(
+                    current, entry.snapshot,
+                    "saturated RingFull corrupted in-flight BE slot {}",
+                    entry.bd_slot
+                );
+            }
+            saw_hw_ring_full = true;
+        }
+
+        // 6. Verify every mock RX ACK injected on this tick arrives on THIS EXACT pump cycle
+        //    with zero starvation behind the active TX burst.
+        for (expected_ack_seq, expected_ack_payload) in expected_acks_this_tick {
+            let rx_frame = client
+                .try_recv_frame()
+                .expect("client try_recv_frame")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "mock RX ACK {expected_ack_seq} was starved during TX burst on tick {tick}"
+                    )
+                });
+            assert_eq!(rx_frame.payload, expected_ack_payload);
+            assert_eq!(rx_frame.meta.channel, 149);
+            assert_eq!(rx_frame.meta.rssi_dbm, -38);
+            received_acks.push((expected_ack_seq, tx_be_seen));
+            if tick == 1 {
+                saw_ack_during_hw_saturation = true;
+            }
+        }
+        assert!(
+            client.try_recv_frame().expect("drain check").is_none(),
+            "unexpected extra RX frame on tick {tick}"
+        );
+
+        if next_data_to_send == TOTAL_DATA_FRAMES
+            && !server.has_pending_tx()
+            && client.tx_pending_frames() == 0
+            && in_flight_be.is_empty()
+        {
+            break;
+        }
+    }
+
+    // Drain any final RPQ notifications in driver counters before closing.
+    let final_counters = server
+        .backend()
+        .with_driver(|d| {
+            let _ = d.drain_rpq();
+            d.counters()
+        })
+        .expect("final driver counters");
+
+    // Fetch stats and cleanly stop radio over real RAL control RPCs.
+    let final_stats = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let stats = client.stats().expect("GetStats");
+            client.stop().expect("StopRadio");
+            stats
+        });
+        for _ in 0..2 {
+            assert!(
+                server
+                    .poll_control(Duration::from_secs(2))
+                    .expect("poll_control teardown"),
+                "expected teardown control RPC"
+            );
+        }
+        handle.join().expect("client teardown thread")
+    });
+
+    // Assert both backpressure layers engaged cleanly.
+    assert!(
+        shm_hwm_ring_full_count >= 2,
+        "SHM 48 KiB HWM backpressure must engage cleanly, count={shm_hwm_ring_full_count}"
+    );
+    assert!(
+        client_ring_full_count >= 10,
+        "expected sustained client-side RingFull backpressure, count={client_ring_full_count}"
+    );
+    assert!(saw_hw_ring_full);
+    assert!(
+        final_counters.tx_ring_full >= 1,
+        "hardware TX ring backpressure counter must increment"
+    );
+    assert!(
+        final_stats.tx_ring_overruns >= 1,
+        "PcieRadioAdapter must report hardware RingFull as tx_ring_overruns"
+    );
+
+    // Assert 0 frames dropped and all 500 frames transmitted & reclaimed in strict FIFO order.
+    assert_eq!(final_stats.tx_drops, 0, "zero TX frames may be dropped");
+    assert_eq!(final_stats.rx_drops, 0, "zero RX frames may be dropped");
+    assert_eq!(next_data_to_send, TOTAL_DATA_FRAMES);
+    assert_eq!(next_expected_be_tx, TOTAL_DATA_FRAMES);
+    assert_eq!(final_counters.tx_be_ok, u64::from(TOTAL_DATA_FRAMES));
+    assert_eq!(
+        final_counters.rpq_reclaimed,
+        u64::from(TOTAL_DATA_FRAMES) + verified_action_count as u64
+    );
+    assert_eq!(final_counters.rpq_tx_fail, 0);
+    let expected_fifo: Vec<u32> = (0..TOTAL_DATA_FRAMES).collect();
+    assert_eq!(
+        completed_be_order, expected_fifo,
+        "all 500 frames must complete in strict FIFO order with zero drops"
+    );
+
+    // Assert AWDL Action frames bypassed blocked BE data throughout the burst.
+    assert!(
+        verified_action_count >= 5,
+        "expected multiple mid-burst AWDL Action bypasses, got {verified_action_count}"
+    );
+
+    // Assert mock RX ACKs were delivered promptly throughout the TX burst without starvation.
+    assert!(saw_ack_during_hw_saturation);
+    assert_eq!(received_acks.len(), next_ack_seq as usize);
+    assert!(
+        received_acks.len() >= 10,
+        "expected >= 10 interleaved RX ACKs across 500-frame burst, got {}",
+        received_acks.len()
+    );
+    assert!(
+        received_acks
+            .iter()
+            .any(|&(_, tx_at_rx)| tx_at_rx > 0 && tx_at_rx < 100),
+        "RX ACKs must arrive early during TX burst"
+    );
+    assert!(
+        received_acks
+            .iter()
+            .any(|&(_, tx_at_rx)| (100..400).contains(&tx_at_rx)),
+        "RX ACKs must arrive mid-burst without starvation"
+    );
+    assert!(
+        received_acks.iter().any(|&(_, tx_at_rx)| tx_at_rx >= 400),
+        "RX ACKs must continue arriving through end of TX burst"
+    );
+    assert_eq!(mock.active_dma_count(), 0, "stop() must free all DMA rings");
 }
