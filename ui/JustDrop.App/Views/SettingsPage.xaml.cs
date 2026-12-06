@@ -15,10 +15,12 @@ namespace JustDrop.App.Views;
 public sealed partial class SettingsPage : Page
 {
     public SettingsViewModel ViewModel { get; private set; } = null!;
+    private AppStateStore? _store;
 
     public SettingsPage()
     {
         InitializeComponent();
+        Loaded += OnPageLoaded;
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -26,59 +28,80 @@ public sealed partial class SettingsPage : Page
         base.OnNavigatedTo(e);
         if (e.Parameter is ValueTuple<AppStateStore, WindowLifecycleService> ctx)
         {
+            _store = ctx.Item1;
             ViewModel = new SettingsViewModel(ctx.Item1);
             ApplyLocalizedText();
-            ctx.Item1.Localization.LanguageChanged += (_, _) => ApplyLocalizedText();
+            _store.Localization.LanguageChanged += OnLanguageChanged;
         }
     }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        if (_store is not null)
+        {
+            _store.Localization.LanguageChanged -= OnLanguageChanged;
+        }
+    }
+
+    private void OnPageLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_store is not null)
+        {
+            FluentMotion.AnimatePageEntrance(ContentStack, _store.Theme.AreAnimationsEnabled);
+        }
+    }
+
+    private void OnLanguageChanged(object? sender, string locale) => ApplyLocalizedText();
 
     private void ApplyLocalizedText()
     {
         var loc = ViewModel.Loc;
         PageTitleText.Text = loc.Get("SettingsTitle.Text");
         PageSubtitleText.Text = loc.Get("SettingsSubtitle.Text");
+
         GeneralHeader.Text = loc.Get("SettingsGeneralHeader.Text");
-        AutoStartToggle.Header = loc.Get("SettingsAutoStart.Header");
-        AutoStartDesc.Text = loc.Get("SettingsAutoStartDesc.Text");
-        SaveDirBox.Header = loc.Get("SettingsSaveDir.Header");
+        AutoStartRow.Title = loc.Get("SettingsAutoStart.Header");
+        AutoStartRow.Description = loc.Get("SettingsAutoStartDesc.Text");
+        SaveDirRow.Title = loc.Get("SettingsSaveDir.Header");
         BrowseDirButton.Content = loc.Get("SettingsBrowseBtn.Content");
-        AutoOpenToggle.Header = loc.Get("SettingsAutoOpenFolder.Header");
-        AutoCopyImageToggle.Header = loc.Get("SettingsAutoCopyImage.Header");
-        CompactCapsuleToggle.Header = loc.Get("SettingsCompactCapsule.Header");
+        AutoOpenRow.Title = loc.Get("SettingsAutoOpenFolder.Header");
+        AutoCopyImageRow.Title = loc.Get("SettingsAutoCopyImage.Header");
+        CompactCapsuleRow.Title = loc.Get("SettingsCompactCapsule.Header");
 
         AppearanceHeader.Text = loc.Get("SettingsAppearanceHeader.Text");
-        ThemeCombo.Header = loc.Get("SettingsTheme.Header");
+        ThemeRow.Title = loc.Get("SettingsTheme.Header");
         ThemeSystemItem.Content = loc.Get("SettingsThemeSystem");
         ThemeLightItem.Content = loc.Get("SettingsThemeLight");
         ThemeDarkItem.Content = loc.Get("SettingsThemeDark");
 
-        AccentCombo.Header = loc.Get("SettingsAccent.Header");
+        AccentRow.Title = loc.Get("SettingsAccent.Header");
         AccentBrandItem.Content = loc.Get("SettingsAccentBrand");
         AccentSystemItem.Content = loc.Get("SettingsAccentSystem");
 
-        LanguageCombo.Header = loc.Get("SettingsLanguage.Header");
+        LanguageRow.Title = loc.Get("SettingsLanguage.Header");
         LangSystemItem.Content = loc.Get("SettingsLangSystem");
         LangZhCnItem.Content = loc.Get("SettingsLangZhCn");
         LangEnUsItem.Content = loc.Get("SettingsLangEnUs");
 
-        CardCornerCombo.Header = loc.Get("SettingsCardCorner.Header");
+        CardCornerRow.Title = loc.Get("SettingsCardCorner.Header");
         CornerBottomRightItem.Content = loc.Get("SettingsCornerBottomRight");
         CornerBottomLeftItem.Content = loc.Get("SettingsCornerBottomLeft");
         CornerTopRightItem.Content = loc.Get("SettingsCornerTopRight");
         CornerTopLeftItem.Content = loc.Get("SettingsCornerTopLeft");
 
         ReceivingHeader.Text = loc.Get("SettingsReceivingHeader.Text");
-        DefaultVisCombo.Header = loc.Get("SettingsDefaultVisibility.Header");
+        DefaultVisRow.Title = loc.Get("SettingsDefaultVisibility.Header");
         DefVisOffItem.Content = loc.Get("VisibilityOff");
         DefVisContactsItem.Content = loc.Get("VisibilityContactsOnly");
         DefVisEveryoneItem.Content = loc.Get("VisibilityEveryone10Min");
 
-        AllowPcieToggle.Header = loc.Get("SettingsAllowPcie.Header");
-        AllowPcieWarning.Text = loc.Get("SettingsAllowPcieWarning.Text");
+        AllowPcieRow.Title = loc.Get("SettingsAllowPcie.Header");
+        AllowPcieRow.Description = loc.Get("SettingsAllowPcieWarning.Text");
 
         AppleIdHeader.Text = loc.Get("SettingsAppleIdHeader.Text");
-        AppleIdPrivacyNote.Text = loc.Get("SettingsAppleIdPrivacyNote.Text");
-        AutoAcceptOwnToggle.Header = loc.Get("SettingsAutoAcceptOwnDevices.Header");
+        AppleIdStatusRow.Description = loc.Get("SettingsAppleIdPrivacyNote.Text");
+        AutoAcceptOwnRow.Title = loc.Get("SettingsAutoAcceptOwnDevices.Header");
         SignOutAppleIdBtn.Content = loc.Get("SettingsAppleIdSignOutBtn.Content");
     }
 

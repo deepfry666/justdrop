@@ -1,6 +1,8 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.ComponentModel;
+using JustDrop.App.Models;
 using JustDrop.App.Services;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
@@ -16,9 +18,10 @@ namespace JustDrop.App.Views;
 
 /// <summary>
 /// On-demand Fluent 2 main window with <see cref="MicaKind.BaseAlt"/> (<c>MicaAlt</c>) backdrop,
-/// <c>ExtendsContentIntoTitleBar</c>, and strictly 4 core pages (<c>Overview</c>,
-/// <c>Compatibility</c>, <c>Settings</c>, <c>About</c>). Closing this window tears down the
-/// visual tree to keep background tray footprint ≤ 35 MB (<c>docs/UI_DESIGN.md</c> §4).
+/// <c>ExtendsContentIntoTitleBar</c>, synchronized Windows 11 DWM caption chrome, and strictly
+/// 4 core pages (<c>Overview</c>, <c>Compatibility</c>, <c>Settings</c>, <c>About</c>).
+/// Closing this window tears down the visual tree to keep background tray footprint ≤ 35 MB
+/// (<c>docs/UI_DESIGN.md</c> §4).
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -37,8 +40,15 @@ public sealed partial class MainWindow : Window
         SetTitleBar(AppTitleBar);
 
         _store.Theme.RegisterRoot(RootGrid);
+        NativeWindowChrome.ConfigureMainWindow(this, _store.Theme.IsEffectiveDarkTheme());
+        _store.Theme.RegisterWindow(this, isMainWindow: true);
+
         ApplyNavigationLabels();
+        UpdatePaneStatusFooter();
+
         _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.PropertyChanged += OnStorePropertyChanged;
+        _store.Theme.ThemeOrMotionChanged += OnThemeOrMotionChanged;
 
         ConfigureInitialSize();
     }
@@ -70,6 +80,9 @@ public sealed partial class MainWindow : Window
     public void ReleaseVisualTree()
     {
         _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.PropertyChanged -= OnStorePropertyChanged;
+        _store.Theme.ThemeOrMotionChanged -= OnThemeOrMotionChanged;
+        FluentMotion.StopPulseRing(PaneStatusHalo);
         ContentFrame.Content = null;
         ContentFrame.BackStack.Clear();
         Content = null;
@@ -80,13 +93,24 @@ public sealed partial class MainWindow : Window
         var hwnd = WindowNative.GetWindowHandle(this);
         var id = Win32Interop.GetWindowIdFromWindow(hwnd);
         var appWindow = AppWindow.GetFromWindowId(id);
-        appWindow.Resize(new SizeInt32(960, 680));
+        appWindow.Resize(new SizeInt32(980, 700));
     }
 
     private void OnLanguageChanged(object? sender, string locale)
     {
         ApplyNavigationLabels();
+        UpdatePaneStatusFooter();
         NavigateFrame(_currentPageTag);
+    }
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        UpdatePaneStatusFooter();
+    }
+
+    private void OnThemeOrMotionChanged(object? sender, EventArgs e)
+    {
+        UpdatePaneStatusFooter();
     }
 
     private void ApplyNavigationLabels()
@@ -97,6 +121,40 @@ public sealed partial class MainWindow : Window
         NavCompatibilityItem.Content = loc.Get("NavCompatibility.Content");
         NavSettingsItem.Content = loc.Get("NavSettings.Content");
         NavAboutItem.Content = loc.Get("NavAbout.Content");
+    }
+
+    private void UpdatePaneStatusFooter()
+    {
+        PaneDeviceNameText.Text = _store.Settings.DeviceName;
+        PaneRadioStatusText.Text = _store.BuildRadioModeLabel();
+
+        var isReady = _store.IsServiceConnected
+            && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+
+        var dotColor = isReady
+            ? (_store.Theme.IsEffectiveDarkTheme()
+                ? Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58)
+                : Windows.UI.Color.FromArgb(0xFF, 0x15, 0x80, 0x3D))
+            : (_store.Theme.IsEffectiveDarkTheme()
+                ? Windows.UI.Color.FromArgb(0xFF, 0x9C, 0xA3, 0xAF)
+                : Windows.UI.Color.FromArgb(0xFF, 0x64, 0x74, 0x8B));
+
+        var brush = new SolidColorBrush(dotColor);
+        PaneStatusDot.Fill = brush;
+        PaneStatusHalo.Fill = brush;
+
+        FluentMotion.StartStatusBreathing(PaneStatusHalo, isReady, _store.Theme.AreAnimationsEnabled);
+    }
+
+    private void OnNavigationPaneOpening(NavigationView sender, object args)
+    {
+        PaneStatusBadge.Visibility = Visibility.Visible;
+        FluentMotion.AnimateOpacity(PaneStatusBadge, 1.0f, _store.Theme.AreAnimationsEnabled, 160);
+    }
+
+    private void OnNavigationPaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args)
+    {
+        PaneStatusBadge.Visibility = Visibility.Collapsed;
     }
 
     private void OnNavigationSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)

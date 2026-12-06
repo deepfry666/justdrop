@@ -24,10 +24,19 @@ public sealed partial class OverviewViewModel : ObservableObject
     public ObservableCollection<TransferHistoryItem> RecentTransfers => _store.RecentTransfers;
 
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
+    public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+    public bool AreAnimationsEnabled => _store.Theme.AreAnimationsEnabled;
     public string RadioStatusLabel => _store.BuildRadioModeLabel();
     public string ActiveAdapterDetail => _store.ActiveRadio is not null
         ? $"{_store.ActiveRadio.AdapterName} · {_store.ActiveRadio.HardwareId}"
         : _store.Settings.DeviceName;
+
+    public int SelectedVisibilityIndex => _store.VisibilityMode switch
+    {
+        ServiceVisibilityMode.ContactsOnly => 1,
+        ServiceVisibilityMode.Everyone => 2,
+        _ => 0,
+    };
 
     public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
     public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
@@ -37,6 +46,9 @@ public sealed partial class OverviewViewModel : ObservableObject
     public bool HasNoRecentTransfers => _store.RecentTransfers.Count == 0;
     public bool HasError => _store.LastError is not null;
     public UserFriendlyError? CurrentError => _store.LastError;
+    public string ErrorDetailMessage => CurrentError is null
+        ? string.Empty
+        : $"{CurrentError.Why}\n{CurrentError.HowToFix}";
     public bool IsPcieAuthorizationRequired => _store.IsPcieAuthorizationRequired;
     public bool ShowOpenCompatibilityAction =>
         _store.LastError?.Code == ServiceErrorCode.PreflightRejected || _store.IsPcieAuthorizationRequired;
@@ -84,6 +96,11 @@ public sealed partial class OverviewViewModel : ObservableObject
     private void OpenSaveFolder()
     {
         _store.OpenDownloadsFolder();
+    }
+
+    public void RevealTransferFile(TransferHistoryItem item)
+    {
+        _store.OpenDownloadsFolder(item.PrimaryPath);
     }
 
     public void SendDroppedFiles(IReadOnlyList<string> paths)

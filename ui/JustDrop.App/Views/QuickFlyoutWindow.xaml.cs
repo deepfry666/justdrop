@@ -1,10 +1,10 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.ComponentModel;
+using System.Threading.Tasks;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
-using Microsoft.UI;
-using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -13,56 +13,102 @@ using WinRT.Interop;
 namespace JustDrop.App.Views;
 
 /// <summary>
-/// Compact 320px Acrylic quick-control flyout anchored above the system tray icon.
-/// Automatically dismisses when focus leaves the popup.
+/// Edge-to-edge Windows 11 Acrylic quick-control flyout anchored above the system tray icon
+/// with DWM native rounded corners, spring-animated segmented visibility control, and graceful
+/// slide/fade entrance &amp; dismissal.
 /// </summary>
 public sealed partial class QuickFlyoutWindow : Window
 {
+    private readonly AppStateStore _store;
     public QuickFlyoutViewModel ViewModel { get; }
     private bool _suppressToggleCallback;
+    private bool _isDismissing;
+    private bool _hasAnimatedIn;
 
     public QuickFlyoutWindow(AppStateStore store, WindowLifecycleService windows)
     {
+        _store = store;
         ViewModel = new QuickFlyoutViewModel(store, windows);
         InitializeComponent();
 
         SystemBackdrop = new DesktopAcrylicBackdrop();
-        store.Theme.RegisterRoot(RootGrid);
-        ApplyLocalizationLabels();
-        store.Localization.LanguageChanged += (_, _) => ApplyLocalizationLabels();
+        _store.Theme.RegisterRoot(RootGrid);
+        NativeWindowChrome.ConfigureOverlayWindow(this, _store.Theme.IsEffectiveDarkTheme());
+        _store.Theme.RegisterWindow(this, isMainWindow: false);
 
-        ConfigureBorderlessTopmostChrome();
+        ApplyLocalizationLabels();
+        _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.PropertyChanged += OnStorePropertyChanged;
+
+        RootGrid.Loaded += OnRootLoaded;
         Activated += OnWindowActivated;
+        Closed += OnWindowClosed;
     }
+
+    /// <summary>
+    /// Smoothly fades and slides down the flyout before closing it.
+    /// </summary>
+    public async Task DismissGracefullyAsync()
+    {
+        if (_isDismissing)
+            return;
+
+        _isDismissing = true;
+        FluentMotion.StopPulseRing(FlyoutStatusHalo);
+        await FluentMotion.AnimateOverlayExitAsync(
+            FlyoutContent,
+            _store.Theme.AreAnimationsEnabled,
+            slideY: 12f,
+            durationMs: 140);
+        Close();
+    }
+
+    private void OnRootLoaded(object sender, RoutedEventArgs e)
+    {
+        if (!_hasAnimatedIn)
+        {
+            _hasAnimatedIn = true;
+            FluentMotion.AnimateOverlayEnter(
+                FlyoutContent,
+                _store.Theme.AreAnimationsEnabled,
+                slideY: 16f,
+                startScale: 0.965f,
+                durationMs: 220);
+        }
+
+        UpdateStatusHalo();
+    }
+
+    private void OnLanguageChanged(object? sender, string locale) => ApplyLocalizationLabels();
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) => UpdateStatusHalo();
 
     private void ApplyLocalizationLabels()
     {
         VisibilityHeading.Text = ViewModel.Loc.Get("FlyoutVisibilityLabel");
     }
 
-    private void ConfigureBorderlessTopmostChrome()
+    private void UpdateStatusHalo()
     {
-        var hwnd = WindowNative.GetWindowHandle(this);
-        var id = Win32Interop.GetWindowIdFromWindow(hwnd);
-        var appWindow = AppWindow.GetFromWindowId(id);
-        appWindow.IsShownInSwitchers = false;
-
-        if (appWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.SetBorderAndTitleBar(hasBorder: false, hasTitleBar: false);
-            presenter.IsResizable = false;
-            presenter.IsMaximizable = false;
-            presenter.IsMinimizable = false;
-            presenter.IsAlwaysOnTop = true;
-        }
+        FluentMotion.StartStatusBreathing(
+            FlyoutStatusHalo,
+            ViewModel.IsRadioReady,
+            _store.Theme.AreAnimationsEnabled);
     }
 
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
         if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
-            Close();
+            _ = DismissGracefullyAsync();
         }
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.PropertyChanged -= OnStorePropertyChanged;
+        FluentMotion.StopPulseRing(FlyoutStatusHalo);
     }
 
     private async void OnAirDropToggled(object sender, RoutedEventArgs e)
@@ -82,14 +128,44 @@ public sealed partial class QuickFlyoutWindow : Window
         }
     }
 
+    private async void OnVisibilitySelectionRequested(object? sender, string modeName)
+    {
+        await ViewModel.SelectVisibilityCommand.ExecuteAsync(modeName);
+    }
+
+    private void OnDropZoneDragEnter(object sender, DragEventArgs e)
+    {
+        SetDropHighlight(active: true);
+    }
+
     private void OnDropZoneDragOver(object sender, DragEventArgs e) =>
         FilePickerHelper.HandleFileDragOver(e);
 
+    private void OnDropZoneDragLeave(object sender, DragEventArgs e)
+    {
+        SetDropHighlight(active: false);
+    }
+
     private async void OnDropZoneDrop(object sender, DragEventArgs e)
     {
+        SetDropHighlight(active: false);
         var paths = await FilePickerHelper.ExtractDroppedPathsAsync(e);
         if (paths is not null)
             ViewModel.LaunchSendRadar(paths);
+    }
+
+    private void SetDropHighlight(bool active)
+    {
+        var animEnabled = _store.Theme.AreAnimationsEnabled;
+        FluentMotion.AnimateSpringScale(DropSendButton, active ? 1.02f : 1.0f, animEnabled);
+        FluentMotion.AnimateSpringScale(DropIconBadge, active ? 1.12f : 1.0f, animEnabled);
+
+        var accent = _store.Theme.ResolveActiveAccentColor();
+        var isDark = _store.Theme.IsEffectiveDarkTheme();
+        byte bgAlpha = active ? (isDark ? (byte)0x2A : (byte)0x1C) : (isDark ? (byte)0x12 : (byte)0x08);
+        byte borderAlpha = active ? (byte)0xFF : (isDark ? (byte)0x59 : (byte)0x4D);
+        DropSendButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
+        DropSendButton.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(borderAlpha, accent.R, accent.G, accent.B));
     }
 
     private async void OnPickFilesClicked(object sender, RoutedEventArgs e)

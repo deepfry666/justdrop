@@ -23,6 +23,14 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject
 
     public string DeviceName => _store.Settings.DeviceName;
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
+    public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+    public bool AreAnimationsEnabled => _store.Theme.AreAnimationsEnabled;
+    public int SelectedVisibilityIndex => _store.VisibilityMode switch
+    {
+        ServiceVisibilityMode.ContactsOnly => 1,
+        ServiceVisibilityMode.Everyone => 2,
+        _ => 0,
+    };
     public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
     public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
     public bool IsEveryoneSelected => _store.VisibilityMode == ServiceVisibilityMode.Everyone;

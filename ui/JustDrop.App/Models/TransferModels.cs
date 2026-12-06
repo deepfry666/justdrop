@@ -106,6 +106,15 @@ public sealed class TransferHistoryItem
     public string? PrimaryPath { get; set; }
     public DateTimeOffset CompletedAt { get; set; } = DateTimeOffset.Now;
     public string CompletedAtDisplay => CompletedAt.ToString("HH:mm");
+
+    public string DirectionGlyph => Direction == TransferDirection.Incoming ? "\uE896" : "\uE898";
+
+    public string DeviceFontGlyph => DeviceKind switch
+    {
+        AppleDeviceKind.IPad => "\uE70A",
+        AppleDeviceKind.Mac => "\uE7F8",
+        _ => "\uE8EA",
+    };
 }
 
 /// <summary>

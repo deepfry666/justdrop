@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="JustDrop.App.Controls.SettingsRowControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Border
+        CornerRadius="{StaticResource JustDropCardCornerRadius}"
+        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+        BorderThickness="1"
+        Padding="16,13"
+        MinHeight="62">
+        <Grid ColumnSpacing="14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Native Windows 11 Settings Fluent Icon -->
+            <FontIcon
+                x:Name="GlyphIcon"
+                Grid.Column="0"
+                FontSize="18"
+                VerticalAlignment="Center"
+                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+
+            <!-- Title + Optional Secondary Description -->
+            <StackPanel
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                Spacing="2">
+                <TextBlock
+                    x:Name="TitleText"
+                    FontFamily="{StaticResource JustDropFontFamily}"
+                    FontSize="14"
+                    FontWeight="Normal"
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    x:Name="DescriptionText"
+                    FontFamily="{StaticResource JustDropFontFamily}"
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextWrapping="Wrap"
+                    Visibility="Collapsed" />
+            </StackPanel>
+
+            <!-- Right-aligned Control (ToggleSwitch, ComboBox, Button, etc.) -->
+            <ContentPresenter
+                x:Name="ActionPresenter"
+                Grid.Column="2"
+                VerticalAlignment="Center" />
+        </Grid>
+    </Border>
+</UserControl>

@@ -3,6 +3,7 @@
 using System;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
 
@@ -11,10 +12,12 @@ namespace JustDrop.App.Views;
 public sealed partial class AboutPage : Page
 {
     public AboutViewModel ViewModel { get; private set; } = null!;
+    private AppStateStore? _store;
 
     public AboutPage()
     {
         InitializeComponent();
+        Loaded += OnPageLoaded;
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -22,11 +25,31 @@ public sealed partial class AboutPage : Page
         base.OnNavigatedTo(e);
         if (e.Parameter is ValueTuple<AppStateStore, WindowLifecycleService> ctx)
         {
+            _store = ctx.Item1;
             ViewModel = new AboutViewModel(ctx.Item1);
             ApplyLocalizedText();
-            ctx.Item1.Localization.LanguageChanged += (_, _) => ApplyLocalizedText();
+            _store.Localization.LanguageChanged += OnLanguageChanged;
         }
     }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        if (_store is not null)
+        {
+            _store.Localization.LanguageChanged -= OnLanguageChanged;
+        }
+    }
+
+    private void OnPageLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_store is not null)
+        {
+            FluentMotion.AnimatePageEntrance(ContentStack, _store.Theme.AreAnimationsEnabled);
+        }
+    }
+
+    private void OnLanguageChanged(object? sender, string locale) => ApplyLocalizedText();
 
     private void ApplyLocalizedText()
     {

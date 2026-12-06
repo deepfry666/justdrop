@@ -242,6 +242,17 @@ public sealed class PeerInfo
 
     [JsonPropertyName("address")]
     public string Address { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string DeviceFontGlyph => ActiveTransferState.ClassifyDeviceModel(ModelName, ComputerName) switch
+    {
+        AppleDeviceKind.IPad => "\uE70A",
+        AppleDeviceKind.Mac => "\uE7F8",
+        _ => "\uE8EA",
+    };
+
+    [JsonIgnore]
+    public string DisplayModelName => string.IsNullOrWhiteSpace(ModelName) ? "Apple" : ModelName;
 }
 
 /// <summary>
@@ -668,6 +679,20 @@ public sealed class EvaluatedAdapter
 
     [JsonPropertyName("is_wireless")]
     public bool IsWireless { get; set; }
+
+    [JsonIgnore]
+    public string BusGlyph => string.Equals(Bus, "usb", StringComparison.OrdinalIgnoreCase)
+        ? "\uE88E"
+        : "\uE701";
+
+    [JsonIgnore]
+    public string TierDisplay => Tier switch
+    {
+        "tier1" => "Tier 1 · USB",
+        "tier2" => "Tier 2 · PCIe",
+        "tier3" => "Tier 3",
+        _ => "Tier 4",
+    };
 }
 
 public sealed class BleCapabilities
@@ -775,6 +800,14 @@ public sealed class GuidanceItem
 
     [JsonPropertyName("how_to_fix")]
     public string HowToFix { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string SeverityGlyph => Severity.ToLowerInvariant() switch
+    {
+        "error" => "\uEA39",
+        "warning" => "\uE7BA",
+        _ => "\uE946",
+    };
 }
 
 public sealed class RecommendedUsbSpec

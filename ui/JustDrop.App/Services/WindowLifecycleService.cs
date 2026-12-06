@@ -66,15 +66,17 @@ public sealed class WindowLifecycleService : IDisposable
             return;
         }
 
-        _quickFlyoutWindow = new QuickFlyoutWindow(_store, this);
-        _quickFlyoutWindow.Closed += (_, _) =>
+        var flyout = new QuickFlyoutWindow(_store, this);
+        _quickFlyoutWindow = flyout;
+        flyout.Closed += (_, _) =>
         {
-            _quickFlyoutWindow = null;
+            if (ReferenceEquals(_quickFlyoutWindow, flyout))
+                _quickFlyoutWindow = null;
             ReclaimWindowMemory();
         };
 
-        PositionNearAnchorOrCorner(_quickFlyoutWindow, 320, 468, anchorX, anchorY, TransferCardCorner.BottomRight);
-        _quickFlyoutWindow.Activate();
+        PositionNearAnchorOrCorner(flyout, 336, 444, anchorX, anchorY, TransferCardCorner.BottomRight);
+        flyout.Activate();
     }
 
     public void CloseQuickFlyout()
@@ -82,29 +84,31 @@ public sealed class WindowLifecycleService : IDisposable
         if (_quickFlyoutWindow is null) return;
         var win = _quickFlyoutWindow;
         _quickFlyoutWindow = null;
-        win.Close();
+        _ = win.DismissGracefullyAsync();
     }
 
     public void ShowOrUpdateTransferCard(ActiveTransferState transfer)
     {
         if (_disposed) return;
 
-        if (_transferCardWindow is null)
+        if (_transferCardWindow is null || _transferCardWindow.IsDismissing)
         {
-            _transferCardWindow = new TransferCardWindow(_store, this);
-            _transferCardWindow.Closed += (_, _) =>
+            var card = new TransferCardWindow(_store, this);
+            _transferCardWindow = card;
+            card.Closed += (_, _) =>
             {
-                _transferCardWindow = null;
+                if (ReferenceEquals(_transferCardWindow, card))
+                    _transferCardWindow = null;
                 ReclaimWindowMemory();
             };
         }
 
         _transferCardWindow.BindTransfer(transfer);
         var compactHeight = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule
-            ? 84
-            : 156;
+            ? 88
+            : 146;
         var width = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule
-            ? 340
+            ? 344
             : 372;
 
         PositionInCorner(_transferCardWindow, width, compactHeight, _store.Settings.TransferCardCorner);
@@ -116,7 +120,7 @@ public sealed class WindowLifecycleService : IDisposable
         if (_transferCardWindow is null) return;
         var win = _transferCardWindow;
         _transferCardWindow = null;
-        win.Close();
+        _ = win.DismissGracefullyAsync();
     }
 
     public void ShowSendRadar(IReadOnlyList<string> filePaths, int? anchorX = null, int? anchorY = null)
@@ -132,21 +136,23 @@ public sealed class WindowLifecycleService : IDisposable
             return;
         }
 
-        _sendRadarWindow = new SendRadarWindow(_store, this, filePaths);
-        _sendRadarWindow.Closed += (_, _) =>
+        var radar = new SendRadarWindow(_store, this, filePaths);
+        _sendRadarWindow = radar;
+        radar.Closed += (_, _) =>
         {
-            _sendRadarWindow = null;
+            if (ReferenceEquals(_sendRadarWindow, radar))
+                _sendRadarWindow = null;
             ReclaimWindowMemory();
         };
 
         if (anchorX.HasValue && anchorY.HasValue)
         {
-            PositionNearAnchorOrCorner(_sendRadarWindow, 360, 420, anchorX.Value, anchorY.Value, _store.Settings.TransferCardCorner);
+            PositionNearAnchorOrCorner(_sendRadarWindow, 364, 424, anchorX.Value, anchorY.Value, _store.Settings.TransferCardCorner);
         }
         else
         {
             GetCursorPos(out var pt);
-            PositionNearAnchorOrCorner(_sendRadarWindow, 360, 420, pt.X, pt.Y, _store.Settings.TransferCardCorner);
+            PositionNearAnchorOrCorner(_sendRadarWindow, 364, 424, pt.X, pt.Y, _store.Settings.TransferCardCorner);
         }
 
         _sendRadarWindow.Activate();

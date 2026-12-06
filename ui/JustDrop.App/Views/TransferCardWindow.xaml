@@ -5,24 +5,25 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="JustDrop">
 
+    <!-- Edge-to-edge native Windows 11 Acrylic notification toast with DWM rounded corners & shadow -->
     <Grid
         x:Name="RootGrid"
-        Padding="8"
-        Background="Transparent"
+        Background="{ThemeResource JustDropOverlaySurfaceBrush}"
         PointerEntered="OnCardPointerEntered"
         PointerExited="OnCardPointerExited">
 
         <Border
             x:Name="CardBorder"
-            CornerRadius="{StaticResource JustDropCardCornerRadius}"
-            Background="{ThemeResource JustDropCardBackgroundBrush}"
             BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
-            BorderThickness="1"
-            Padding="14">
+            BorderThickness="0,1,0,0"
+            Padding="16,14">
 
-            <StackPanel Spacing="10">
+            <Grid>
                 <!-- Stage 1: Incoming Offer -->
-                <Grid Visibility="{x:Bind ViewModel.IsIncomingOffer, Mode=OneWay}" RowSpacing="12">
+                <Grid
+                    x:Name="StageOfferPanel"
+                    Visibility="{x:Bind ViewModel.IsIncomingOffer, Mode=OneWay}"
+                    RowSpacing="12">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
@@ -35,12 +36,14 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <!-- Apple Device Contour Glyph (iPhone / iPad / Mac) -->
+                        <!-- Apple Device Contour Emblem -->
                         <Border
                             Width="44"
                             Height="44"
-                            CornerRadius="10"
-                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                            CornerRadius="12"
+                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1">
                             <PathIcon
                                 x:Name="OfferDeviceGlyph"
                                 Width="22"
@@ -58,17 +61,20 @@
                                 TextTrimming="CharacterEllipsis" />
                             <TextBlock
                                 Text="{x:Bind ViewModel.FileSummaryText, Mode=OneWay}"
+                                Typography.NumeralAlignment="Tabular"
                                 Style="{StaticResource JustDropTabularCaptionStyle}"
                                 TextTrimming="CharacterEllipsis" />
                         </StackPanel>
 
-                        <!-- Photo Thumbnail Preview (visible when incoming photo thumbnail exists) -->
+                        <!-- Photo Thumbnail Preview -->
                         <Border
                             x:Name="ThumbnailPreviewBorder"
                             Grid.Column="2"
                             Width="44"
                             Height="44"
                             CornerRadius="8"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
                             Visibility="Collapsed">
                             <Image
                                 x:Name="OfferThumbnailImage"
@@ -100,8 +106,12 @@
                     </Grid>
                 </Grid>
 
-                <!-- Stage 2: Active Transfer Compact Progress Capsule (Tabular Numerals + Hover Cancel) -->
-                <Grid Visibility="{x:Bind ViewModel.IsInProgress, Mode=OneWay}" RowSpacing="8">
+                <!-- Stage 2: Active Transfer Compact Progress Capsule -->
+                <Grid
+                    x:Name="StageProgressPanel"
+                    Visibility="{x:Bind ViewModel.IsInProgress, Mode=OneWay}"
+                    RowSpacing="10"
+                    VerticalAlignment="Center">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
@@ -114,22 +124,28 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <PathIcon
-                            x:Name="ProgressDeviceGlyph"
-                            Width="20"
-                            Height="20"
-                            Data="M7,2 L17,2 C18.1,2 19,2.9 19,4 L19,20 C19,21.1 18.1,22 17,22 L7,22 C5.9,22 5,21.1 5,20 L5,4 C5,2.9 5.9,2 7,2 Z M7,4 L7,19 L17,19 L17,4 L7,4 Z M10.5,20 L13.5,20 L13.5,21 L10.5,21 Z"
-                            Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                            VerticalAlignment="Center" />
+                        <Border
+                            Width="34"
+                            Height="34"
+                            CornerRadius="17"
+                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                            VerticalAlignment="Center">
+                            <PathIcon
+                                x:Name="ProgressDeviceGlyph"
+                                Width="18"
+                                Height="18"
+                                Data="M7,2 L17,2 C18.1,2 19,2.9 19,4 L19,20 C19,21.1 18.1,22 17,22 L7,22 C5.9,22 5,21.1 5,20 L5,4 C5,2.9 5.9,2 7,2 Z M7,4 L7,19 L17,19 L17,4 L7,4 Z M10.5,20 L13.5,20 L13.5,21 L10.5,21 Z"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                        </Border>
 
-                        <StackPanel Grid.Column="1" Spacing="2">
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                             <TextBlock
                                 Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
                                 FontFamily="{StaticResource JustDropFontFamily}"
                                 FontSize="13"
                                 FontWeight="SemiBold"
                                 TextTrimming="CharacterEllipsis" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
                                 <TextBlock
                                     Text="{x:Bind ViewModel.RateText, Mode=OneWay}"
                                     Typography.NumeralAlignment="Tabular"
@@ -146,13 +162,15 @@
                             </StackPanel>
                         </StackPanel>
 
-                        <!-- Hover-revealed Cancel Button -->
+                        <!-- Smoothly Hover-Revealed Cancel Button -->
                         <Button
                             x:Name="HoverCancelButton"
                             Grid.Column="2"
                             Opacity="0"
+                            IsHitTestVisible="False"
+                            VerticalAlignment="Center"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Padding="10,4"
+                            Padding="10,5"
                             FontSize="12"
                             Content="{x:Bind ViewModel.CancelLabel, Mode=OneWay}"
                             Command="{x:Bind ViewModel.CancelCommand}"
@@ -168,39 +186,44 @@
                         AutomationProperties.Name="AirDrop transfer progress" />
                 </Grid>
 
-                <!-- Stage 3: Completed Toast (Open Folder + Copy Image + 4s auto-fade) -->
-                <Grid Visibility="{x:Bind ViewModel.IsCompleted, Mode=OneWay}" RowSpacing="10">
+                <!-- Stage 3: Completed Toast (Spring Checkmark + 4s Graceful Auto-Fade) -->
+                <Grid
+                    x:Name="StageCompletedPanel"
+                    Visibility="{x:Bind ViewModel.IsCompleted, Mode=OneWay}"
+                    RowSpacing="12">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
                         <Border
-                            Width="36"
-                            Height="36"
-                            CornerRadius="18"
+                            x:Name="CompletedCheckBadge"
+                            Width="38"
+                            Height="38"
+                            CornerRadius="19"
                             Background="{ThemeResource JustDropStatusReadySubtleBrush}">
-                            <FontIcon Glyph="&#xE73E;" FontSize="16" Foreground="{ThemeResource JustDropStatusReadyBrush}" />
+                            <FontIcon
+                                Glyph="&#xE73E;"
+                                FontSize="17"
+                                Foreground="{ThemeResource JustDropStatusReadyBrush}" />
                         </Border>
 
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                             <TextBlock
                                 Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
                                 FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="13"
+                                FontSize="13.5"
                                 FontWeight="SemiBold"
                                 TextTrimming="CharacterEllipsis" />
                             <TextBlock
                                 Text="{x:Bind ViewModel.CompletedSavedText, Mode=OneWay}"
-                                FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="12"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
                                 TextTrimming="CharacterEllipsis" />
                         </StackPanel>
                     </Grid>
@@ -220,26 +243,33 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Failed Transfer Notice -->
-                <Grid Visibility="{x:Bind ViewModel.IsFailed, Mode=OneWay}" ColumnSpacing="10">
+                <!-- Stage 4: Failed Transfer Notice -->
+                <Grid
+                    x:Name="StageFailedPanel"
+                    Visibility="{x:Bind ViewModel.IsFailed, Mode=OneWay}"
+                    ColumnSpacing="12"
+                    VerticalAlignment="Center">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
                     <Border
-                        Width="36"
-                        Height="36"
-                        CornerRadius="18"
+                        Width="38"
+                        Height="38"
+                        CornerRadius="19"
                         Background="{ThemeResource JustDropStatusErrorSubtleBrush}">
-                        <FontIcon Glyph="&#xEA39;" FontSize="16" Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                        <FontIcon
+                            Glyph="&#xEA39;"
+                            FontSize="17"
+                            Foreground="{ThemeResource JustDropStatusErrorBrush}" />
                     </Border>
 
                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                         <TextBlock
                             Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
                             FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="13"
+                            FontSize="13.5"
                             FontWeight="SemiBold" />
                         <TextBlock
                             Text="{x:Bind ViewModel.FailureMessageText, Mode=OneWay}"
@@ -249,7 +279,7 @@
                             TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
-            </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

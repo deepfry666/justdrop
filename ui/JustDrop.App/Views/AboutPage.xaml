@@ -5,25 +5,28 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,16,12">
-        <StackPanel Spacing="18" MaxWidth="820" HorizontalAlignment="Left">
-            <!-- Header & Version Card -->
-            <StackPanel Spacing="4">
+        <StackPanel
+            x:Name="ContentStack"
+            Spacing="14"
+            MaxWidth="860"
+            HorizontalAlignment="Stretch">
+
+            <!-- Native Page Header -->
+            <StackPanel Spacing="4" Margin="0,0,0,4">
                 <TextBlock
                     x:Name="PageTitleText"
                     x:Uid="AboutTitle"
-                    FontFamily="{StaticResource JustDropFontFamily}"
-                    FontSize="26"
-                    FontWeight="SemiBold" />
+                    Style="{StaticResource JustDropPageTitleStyle}" />
                 <TextBlock
                     x:Name="PageSubtitleText"
                     x:Uid="AboutSubtitle"
-                    FontFamily="{StaticResource JustDropFontFamily}"
+                    Style="{StaticResource JustDropTabularCaptionStyle}"
                     FontSize="13"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     TextWrapping="Wrap" />
             </StackPanel>
 
-            <Border Style="{StaticResource JustDropCardBorderStyle}">
+            <!-- Hero Brand & Version Card -->
+            <Border Style="{StaticResource JustDropHeroCardBorderStyle}">
                 <Grid ColumnSpacing="16">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -32,13 +35,15 @@
                     </Grid.ColumnDefinitions>
 
                     <Border
-                        Width="48"
-                        Height="48"
-                        CornerRadius="12"
-                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                        Width="52"
+                        Height="52"
+                        CornerRadius="14"
+                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1">
                         <PathIcon
-                            Width="26"
-                            Height="26"
+                            Width="28"
+                            Height="28"
                             Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
                             Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                     </Border>
@@ -47,14 +52,12 @@
                         <TextBlock
                             x:Name="VersionLabel"
                             x:Uid="AboutVersionLabel"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="12"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            Style="{StaticResource JustDropTabularCaptionStyle}" />
                         <TextBlock
                             Text="{x:Bind ViewModel.VersionText, Mode=OneWay}"
                             Typography.NumeralAlignment="Tabular"
                             Style="{StaticResource JustDropTabularTextStyle}"
-                            FontSize="17"
+                            FontSize="18"
                             FontWeight="SemiBold" />
                     </StackPanel>
 
@@ -78,34 +81,40 @@
             <!-- Available Update Card (SHA-256 verified one-click download & install) -->
             <Border
                 Visibility="{x:Bind ViewModel.HasAvailableUpdate, Mode=OneWay}"
-                CornerRadius="{StaticResource JustDropCardCornerRadius}"
+                CornerRadius="{StaticResource JustDropHeroCardCornerRadius}"
                 Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
                 BorderBrush="{ThemeResource JustDropBrandAccentBrush}"
                 BorderThickness="1"
-                Padding="16">
+                Padding="18,16">
                 <StackPanel Spacing="10">
-                    <TextBlock
-                        Text="{x:Bind ViewModel.AvailableVersionTitle, Mode=OneWay}"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="15"
-                        FontWeight="SemiBold"
-                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                        TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon
+                            Glyph="&#xE896;"
+                            FontSize="16"
+                            Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                        <TextBlock
+                            Text="{x:Bind ViewModel.AvailableVersionTitle, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="15"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
                     <TextBlock
                         Text="{x:Bind ViewModel.AvailableUpdateDetail, Mode=OneWay}"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="12"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Style="{StaticResource JustDropTabularCaptionStyle}"
                         TextWrapping="Wrap" />
                     <ProgressBar
                         Minimum="0"
                         Maximum="100"
                         Value="{x:Bind ViewModel.DownloadProgressPercent, Mode=OneWay}"
                         Visibility="{x:Bind ViewModel.IsDownloadingUpdate, Mode=OneWay}"
+                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
                         AutomationProperties.Name="Update download progress" />
                     <TextBlock
                         Visibility="{x:Bind ViewModel.HasDownloadStatus, Mode=OneWay}"
                         Text="{x:Bind ViewModel.DownloadStatusText, Mode=OneWay}"
+                        Typography.NumeralAlignment="Tabular"
                         Style="{StaticResource JustDropTabularCaptionStyle}"
                         TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Spacing="8">
@@ -124,102 +133,136 @@
                 </StackPanel>
             </Border>
 
-            <!-- Update Error Banner -->
-            <Border
-                Visibility="{x:Bind ViewModel.HasUpdateError, Mode=OneWay}"
-                CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
-                BorderBrush="{ThemeResource JustDropStatusErrorBrush}"
-                BorderThickness="1"
-                Padding="12,10">
-                <TextBlock
-                    Text="{x:Bind ViewModel.UpdateErrorMessage, Mode=OneWay}"
-                    FontFamily="{StaticResource JustDropFontFamily}"
-                    FontSize="12"
-                    Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                    TextWrapping="Wrap" />
-            </Border>
+            <!-- Native InfoBar for Update Errors -->
+            <InfoBar
+                Severity="Error"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.HasUpdateError, Mode=OneWay}"
+                Message="{x:Bind ViewModel.UpdateErrorMessage, Mode=OneWay}" />
 
-            <!-- Action Feedback Banner -->
-            <Border
-                Visibility="{x:Bind ViewModel.HasActionFeedback, Mode=OneWay}"
-                CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                Background="{ThemeResource JustDropStatusReadySubtleBrush}"
-                Padding="12,10">
-                <TextBlock
-                    Text="{x:Bind ViewModel.ActionFeedbackMessage, Mode=OneWay}"
-                    FontFamily="{StaticResource JustDropFontFamily}"
-                    FontSize="13"
-                    Foreground="{ThemeResource JustDropStatusReadyBrush}"
-                    TextWrapping="Wrap" />
-            </Border>
+            <!-- Native InfoBar for Action Feedback -->
+            <InfoBar
+                Severity="Success"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.HasActionFeedback, Mode=OneWay}"
+                Message="{x:Bind ViewModel.ActionFeedbackMessage, Mode=OneWay}" />
 
             <!-- One-Click Restore Windows Wi-Fi Safety Action -->
             <Border Style="{StaticResource JustDropCardBorderStyle}">
-                <StackPanel Spacing="10">
-                    <TextBlock
-                        x:Name="RestoreWifiTitle"
-                        x:Uid="AboutRestoreWifiTitle"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="15"
-                        FontWeight="SemiBold" />
-                    <TextBlock
-                        x:Name="RestoreWifiDesc"
-                        x:Uid="AboutRestoreWifiDesc"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="13"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        TextWrapping="Wrap" />
-                    <Button
-                        x:Name="RestoreWifiBtn"
-                        x:Uid="AboutRestoreWifiBtn"
-                        Style="{StaticResource JustDropPrimaryButtonStyle}"
-                        Command="{x:Bind ViewModel.RestoreWifiCommand}"
-                        AutomationProperties.Name="Restore Windows Wi-Fi immediately" />
-                </StackPanel>
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <FontIcon
+                        Glyph="&#xE72C;"
+                        FontSize="18"
+                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                        VerticalAlignment="Top"
+                        Margin="0,3,0,0" />
+
+                    <StackPanel Grid.Column="1" Spacing="4">
+                        <TextBlock
+                            x:Name="RestoreWifiTitle"
+                            x:Uid="AboutRestoreWifiTitle"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="14"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            x:Name="RestoreWifiDesc"
+                            x:Uid="AboutRestoreWifiDesc"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <StackPanel
+                        Grid.Column="2"
+                        Orientation="Horizontal"
+                        Spacing="10"
+                        VerticalAlignment="Center">
+                        <ProgressRing
+                            Width="18"
+                            Height="18"
+                            IsActive="{x:Bind ViewModel.IsRestoringWifi, Mode=OneWay}"
+                            Visibility="{x:Bind ViewModel.IsRestoringWifi, Mode=OneWay}" />
+                        <Button
+                            x:Name="RestoreWifiBtn"
+                            x:Uid="AboutRestoreWifiBtn"
+                            Style="{StaticResource JustDropPrimaryButtonStyle}"
+                            Command="{x:Bind ViewModel.RestoreWifiCommand}"
+                            AutomationProperties.Name="Restore Windows Wi-Fi immediately" />
+                    </StackPanel>
+                </Grid>
             </Border>
 
             <!-- Privacy & Security Notice -->
             <Border Style="{StaticResource JustDropCardBorderStyle}">
-                <StackPanel Spacing="8">
-                    <TextBlock
-                        x:Name="PrivacyTitle"
-                        x:Uid="AboutPrivacyTitle"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="15"
-                        FontWeight="SemiBold" />
-                    <TextBlock
-                        x:Name="PrivacyBody"
-                        x:Uid="AboutPrivacyBody"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="13"
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <FontIcon
+                        Glyph="&#xEA18;"
+                        FontSize="18"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        TextWrapping="Wrap" />
-                </StackPanel>
+                        VerticalAlignment="Top"
+                        Margin="0,2,0,0" />
+
+                    <StackPanel Grid.Column="1" Spacing="6">
+                        <TextBlock
+                            x:Name="PrivacyTitle"
+                            x:Uid="AboutPrivacyTitle"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="14"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            x:Name="PrivacyBody"
+                            x:Uid="AboutPrivacyBody"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+                </Grid>
             </Border>
 
             <!-- Open-Source Licenses & Attributions -->
             <Border Style="{StaticResource JustDropCardBorderStyle}">
-                <StackPanel Spacing="10">
-                    <TextBlock
-                        x:Name="LicensesTitle"
-                        x:Uid="AboutLicensesTitle"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="15"
-                        FontWeight="SemiBold" />
-                    <TextBlock
-                        x:Name="LicensesBody"
-                        x:Uid="AboutLicensesBody"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="13"
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <FontIcon
+                        Glyph="&#xE943;"
+                        FontSize="18"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        TextWrapping="Wrap" />
-                    <HyperlinkButton
-                        x:Name="RepoLink"
-                        x:Uid="AboutRepoLink"
-                        NavigateUri="https://github.com/deepfry666/justdrop"
-                        AutomationProperties.Name="Open JustDrop project repository" />
-                </StackPanel>
+                        VerticalAlignment="Top"
+                        Margin="0,2,0,0" />
+
+                    <StackPanel Grid.Column="1" Spacing="8">
+                        <TextBlock
+                            x:Name="LicensesTitle"
+                            x:Uid="AboutLicensesTitle"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="14"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            x:Name="LicensesBody"
+                            x:Uid="AboutLicensesBody"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            TextWrapping="Wrap" />
+                        <HyperlinkButton
+                            x:Name="RepoLink"
+                            x:Uid="AboutRepoLink"
+                            Padding="0,4"
+                            NavigateUri="https://github.com/deepfry666/justdrop"
+                            AutomationProperties.Name="Open JustDrop project repository" />
+                    </StackPanel>
+                </Grid>
             </Border>
         </StackPanel>
     </ScrollViewer>

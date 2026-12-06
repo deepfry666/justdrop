@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="JustDrop.App.Controls.SegmentedVisibilityControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Border
+        x:Name="TrackBorder"
+        CornerRadius="{StaticResource JustDropCardCornerRadius}"
+        Background="{ThemeResource JustDropSegmentTrackBrush}"
+        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+        BorderThickness="1"
+        Padding="3"
+        SizeChanged="OnTrackSizeChanged">
+
+        <Grid x:Name="SegmentsGrid">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="1.18*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- GPU Composition spring-animated active pill -->
+            <Border
+                x:Name="ActivePill"
+                Grid.Column="0"
+                Grid.ColumnSpan="3"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Stretch"
+                CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                Background="{ThemeResource JustDropSegmentPillBrush}"
+                BorderBrush="{ThemeResource JustDropSegmentPillBorderBrush}"
+                BorderThickness="1"
+                IsHitTestVisible="False" />
+
+            <Button
+                x:Name="BtnOff"
+                Grid.Column="0"
+                Style="{StaticResource JustDropSegmentItemButtonStyle}"
+                Click="OnOffClicked"
+                AutomationProperties.Name="Set visibility to Off" />
+
+            <Button
+                x:Name="BtnContacts"
+                Grid.Column="1"
+                Style="{StaticResource JustDropSegmentItemButtonStyle}"
+                Click="OnContactsClicked"
+                AutomationProperties.Name="Set visibility to Contacts Only" />
+
+            <Button
+                x:Name="BtnEveryone"
+                Grid.Column="2"
+                Style="{StaticResource JustDropSegmentItemButtonStyle}"
+                Click="OnEveryoneClicked"
+                AutomationProperties.Name="Set visibility to Everyone for 10 minutes" />
+        </Grid>
+    </Border>
+</UserControl>
