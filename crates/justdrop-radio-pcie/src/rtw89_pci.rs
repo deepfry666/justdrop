@@ -1559,8 +1559,11 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             if attempt > 0 {
                 tracing::warn!(
                     attempt = attempt + 1,
-                    "retrying RTL8852CE WCPU firmware download"
+                    "retrying RTL8852CE WCPU firmware download after resetting CPU, DLE, and CH12"
                 );
+                let _ = self.mac_disable_cpu_ax();
+                self.mac_dmac_pre_init_8852c()?;
+                self.pci_mac_pre_init_v1()?;
             }
             match self.try_upload_firmware_once(fw, &parsed, ax_chip) {
                 Ok(()) => {
@@ -1647,23 +1650,46 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         }
 
         // 5. Poll `B_AX_WCPU_FWDL_STS_MASK == RTW89_FWDL_WCPU_FW_INIT_RDY (7)`.
+        //    Per upstream `rtw89/fw.h`:
+        //      0 = INITIAL, 1 = ONGOING, 5 = RSVD0, 6 = WCPU_FWDL_RDY (verified; booting FreeRTOS!)
+        //      2 = CHECKSUM_FAIL, 3 = SECURITY_FAIL, 4 = CV_NOT_MATCH (hard rejections)
+        //      7 = WCPU_FW_INIT_RDY (FreeRTOS booted and ready for H2C)
         let status_reg = self.poll_reg32(
             rtw8852c_regs::R_AX_WCPU_FW_CTRL,
-            1000,
+            2000,
             "WCPU_FW_INIT_RDY",
             |v| {
                 let sts = ((v & rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
                     >> rtw8852c_regs::B_AX_WCPU_FWDL_STS_SHIFT) as u8;
-                sts == rtw8852c_regs::RTW89_FWDL_WCPU_FW_INIT_RDY || matches!(sts, 4..=6)
+                sts == rtw8852c_regs::RTW89_FWDL_WCPU_FW_INIT_RDY
+                    || matches!(
+                        sts,
+                        rtw8852c_regs::RTW89_FWDL_CHECKSUM_FAIL
+                            | rtw8852c_regs::RTW89_FWDL_SECURITY_FAIL
+                            | rtw8852c_regs::RTW89_FWDL_CV_NOT_MATCH
+                    )
             },
         )?;
         let final_sts = ((status_reg & rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
             >> rtw8852c_regs::B_AX_WCPU_FWDL_STS_SHIFT) as u8;
         if final_sts != rtw8852c_regs::RTW89_FWDL_WCPU_FW_INIT_RDY {
+            let detail = match final_sts {
+                rtw8852c_regs::RTW89_FWDL_CHECKSUM_FAIL => "CHECKSUM_FAIL (2)",
+                rtw8852c_regs::RTW89_FWDL_SECURITY_FAIL => "SECURITY_FAIL (3)",
+                rtw8852c_regs::RTW89_FWDL_CV_NOT_MATCH => "CV_NOT_MATCH (4)",
+                other => {
+                    return Err(PcieRadioError::FirmwareInvalid {
+                        path: fw.source_path.clone(),
+                        reason: format!(
+                            "WCPU unexpected FWDL status {other} (R_AX_WCPU_FW_CTRL=0x{status_reg:08X})"
+                        ),
+                    });
+                }
+            };
             return Err(PcieRadioError::FirmwareInvalid {
                 path: fw.source_path.clone(),
                 reason: format!(
-                    "WCPU rejected firmware image (R_AX_WCPU_FW_CTRL=0x{status_reg:08X}, sts={final_sts})"
+                    "WCPU rejected firmware image: {detail} (R_AX_WCPU_FW_CTRL=0x{status_reg:08X})"
                 ),
             });
         }

@@ -587,10 +587,13 @@ impl MockRegProxyTransport {
                             fw_ctrl | rtw8852c_regs::B_AX_FWDL_PATH_RDY,
                         );
                     } else if (fw_ctrl & rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK) == 0 {
-                        let ready = (fw_ctrl & !rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
-                            | ((rtw8852c_regs::RTW89_FWDL_WCPU_FW_INIT_RDY as u32)
+                        // Mirror real RTL8852CE silicon: transition through `sts = 6`
+                        // (`RTW89_FWDL_WCPU_FWDL_RDY`, FreeRTOS booting) before `sts = 7`
+                        // (`RTW89_FWDL_WCPU_FW_INIT_RDY`) on the subsequent status poll.
+                        let fwdl_rdy = (fw_ctrl & !rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
+                            | ((rtw8852c_regs::RTW89_FWDL_WCPU_FWDL_RDY as u32)
                                 << rtw8852c_regs::B_AX_WCPU_FWDL_STS_SHIFT);
-                        write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_WCPU_FW_CTRL, ready);
+                        write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_WCPU_FW_CTRL, fwdl_rdy);
                     }
                 }
             }
@@ -620,14 +623,25 @@ impl RegProxyTransport for MockRegProxyTransport {
 
     fn read32(&self, offset: u32) -> Result<u32> {
         validate_bar_access(self.info.bar_index as u32, self.info.bar_length, offset, 4)?;
-        let guard = self.lock_connected()?;
+        let mut guard = self.lock_connected()?;
         let off = offset as usize;
-        Ok(u32::from_le_bytes([
+        let val = u32::from_le_bytes([
             guard.bar[off],
             guard.bar[off + 1],
             guard.bar[off + 2],
             guard.bar[off + 3],
-        ]))
+        ]);
+        if offset == rtw8852c_regs::R_AX_WCPU_FW_CTRL {
+            let sts = ((val & rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
+                >> rtw8852c_regs::B_AX_WCPU_FWDL_STS_SHIFT) as u8;
+            if sts == rtw8852c_regs::RTW89_FWDL_WCPU_FWDL_RDY {
+                let init_rdy = (val & !rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK)
+                    | ((rtw8852c_regs::RTW89_FWDL_WCPU_FW_INIT_RDY as u32)
+                        << rtw8852c_regs::B_AX_WCPU_FWDL_STS_SHIFT);
+                guard.bar[off..off + 4].copy_from_slice(&init_rdy.to_le_bytes());
+            }
+        }
+        Ok(val)
     }
 
     fn write8(&self, offset: u32, value: u8) -> Result<()> {
