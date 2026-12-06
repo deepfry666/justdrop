@@ -87,6 +87,25 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Setup MSBuild (Visual Studio)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build WinUI 3 desktop client (Release | x64)
+        shell: pwsh
+        run: |
+          dotnet build ui/JustDrop.App/JustDrop.App.csproj -c Release -p:Platform=x64
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "=== dotnet build failed; running in-process MSBuild CompileXaml for exact diagnostics ==="
+            msbuild ui\JustDrop.App\JustDrop.App.csproj /p:Configuration=Release /p:Platform=x64 /p:UseXamlCompilerExecutable=false /v:normal
+            $msExit = $LASTEXITCODE
+            Write-Host "MSBuild exit code: $msExit"
+            Get-ChildItem -Path "ui/JustDrop.App/obj" -Recurse -Include "input.json","output.json" -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "--- $($_.FullName) ---"
+              Get-Content -LiteralPath $_.FullName -Raw
+            }
+            exit 1
+          }
+
       - name: Run Rust Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -99,30 +118,6 @@ jobs:
       - name: Verify & stage all 6 Windows Rust release artifacts
         shell: pwsh
         run: .\scripts\stage-windows-artifacts.ps1 -SourceDir "target\release" -DestinationDir "dist\stage\bin"
-
-      - name: Build WinUI 3 desktop client (Release | x64)
-        shell: pwsh
-        run: |
-          dotnet build ui/JustDrop.App/JustDrop.App.csproj -c Release -p:Platform=x64 -v:normal
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "=== WinUI 3 build failed; inspecting XamlCompiler input/output ==="
-            Get-ChildItem -Path "ui/JustDrop.App/obj" -Recurse -Include "output.json","*.xaml.g.cs" -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host "--- $($_.FullName) ---"
-              Get-Content -LiteralPath $_.FullName -Raw
-            }
-            $inputJson = Get-ChildItem -Path "ui/JustDrop.App/obj" -Recurse -Filter "input.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-            $compiler = Get-ChildItem -Path "$env:USERPROFILE\.nuget\packages\microsoft.windowsappsdk" -Recurse -Filter "XamlCompiler.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($inputJson -and $compiler) {
-              Write-Host "--- Re-running $($compiler.FullName) directly ---"
-              $diagOut = Join-Path $inputJson.DirectoryName "diag-output.json"
-              & $compiler.FullName $inputJson.FullName $diagOut
-              if (Test-Path -LiteralPath $diagOut) {
-                Write-Host "--- diag-output.json ---"
-                Get-Content -LiteralPath $diagOut -Raw
-              }
-            }
-            exit 1
-          }
 
       - name: Validate Sparse MSIX manifest via MakeAppx pack /v
         shell: pwsh
