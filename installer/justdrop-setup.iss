@@ -227,12 +227,12 @@ Filename: "powershell.exe"; \
   RunOnceId: "JustDropDeleteService"; \
   Flags: runhidden waituntilterminated
 
-; STEP 3: Unregister Windows 11 Sparse MSIX File Explorer context menu (interactive user)
+; STEP 3: Unregister Windows 11 Sparse MSIX File Explorer context menu
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\unregister-sparse-package.ps1"""; \
   RunOnceId: "JustDropUnregisterShellExt"; \
   Check: UnregisterShellExtScriptExists; \
-  Flags: runhidden waituntilterminated runasoriginaluser
+  Flags: runhidden waituntilterminated
 
 [UninstallDelete]
 ; Remove runtime logs, crash markers, SYSTEM per-SID DPAPI identity blobs (Issue #19), and temporary directories

@@ -16,7 +16,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $PackageName = "JustDrop.ShellExt"
-$Installed = @(Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue)
+$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+$Installed = if ($IsAdmin) {
+    @(Get-AppxPackage -AllUsers -Name $PackageName -ErrorAction SilentlyContinue)
+} else {
+    @(Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue)
+}
+if ($Installed.Count -eq 0 -and $IsAdmin) {
+    $Installed = @(Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue)
+}
 
 if ($Installed.Count -eq 0) {
     Write-Host "[JustDrop.ShellExt] No sparse package registration found; nothing to remove."
@@ -25,7 +35,15 @@ if ($Installed.Count -eq 0) {
 
 foreach ($Pkg in $Installed) {
     Write-Host "[JustDrop.ShellExt] Removing $($Pkg.PackageFullName)..."
-    Remove-AppxPackage -Package $Pkg.PackageFullName
+    if ($IsAdmin) {
+        try {
+            Remove-AppxPackage -AllUsers -Package $Pkg.PackageFullName -ErrorAction Stop
+        } catch {
+            Remove-AppxPackage -Package $Pkg.PackageFullName -ErrorAction SilentlyContinue
+        }
+    } else {
+        Remove-AppxPackage -Package $Pkg.PackageFullName
+    }
 }
 
 Write-Host "[JustDrop.ShellExt] Sparse package unregistered cleanly."
