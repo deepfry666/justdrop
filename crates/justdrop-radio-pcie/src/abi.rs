@@ -41,6 +41,30 @@ pub const REGPROXY_FLAG_DMA_KILLSWITCH: u32 = 1 << 3;
 /// `RegProxyDeviceInfo::flags`: 64-bit DMA addressing is enabled.
 pub const REGPROXY_FLAG_DMA_64BIT: u32 = 1 << 4;
 
+/// `RegProxyDeviceInfo::flags`: driver supports `IOCTL_REGPROXY_BATCH_REG` (`0x8000E024`).
+pub const REGPROXY_FLAG_BATCH_IOCTL: u32 = 1 << 5;
+
+/// Maximum number of [`RegProxyBatchOp`] entries accepted in a single `IOCTL_REGPROXY_BATCH_REG`.
+pub const REGPROXY_MAX_BATCH_OPS: usize = 1024;
+
+/// Maximum microsecond delay permitted in a single `REGPROXY_BATCH_OP_DELAY_US` entry (5 ms).
+pub const REGPROXY_MAX_BATCH_DELAY_US: u32 = 5_000;
+
+/// Maximum cumulative microsecond delay permitted across one `IOCTL_REGPROXY_BATCH_REG` call (50 ms).
+pub const REGPROXY_MAX_BATCH_TOTAL_DELAY_US: u32 = 50_000;
+
+/// `RegProxyBatchOp::op`: read 8/16/32-bit register from primary BAR (result written to `value`).
+pub const REGPROXY_BATCH_OP_READ: u8 = 0;
+
+/// `RegProxyBatchOp::op`: write 8/16/32-bit `value` to primary BAR.
+pub const REGPROXY_BATCH_OP_WRITE: u8 = 1;
+
+/// `RegProxyBatchOp::op`: read-modify-write `(read & !mask) | (value & mask)` on primary BAR.
+pub const REGPROXY_BATCH_OP_MASK_WRITE: u8 = 2;
+
+/// `RegProxyBatchOp::op`: busy/QPC delay for `value` microseconds (`<= 5000`).
+pub const REGPROXY_BATCH_OP_DELAY_US: u8 = 3;
+
 /// `RegProxyDmaAllocReq::flags`: default allocation flags.
 pub const REGPROXY_DMA_FLAG_NONE: u32 = 0;
 
@@ -154,6 +178,14 @@ pub const IOCTL_REGPROXY_RESET_DMA: u32 = ctl_code(
 pub const IOCTL_REGPROXY_WAIT_IRQ: u32 = ctl_code(
     FILE_DEVICE_JUSTDROP_REGPROXY,
     0x808,
+    METHOD_BUFFERED,
+    FILE_RW_ACCESS,
+);
+
+/// IOCTL: Execute a validated batch of 1..=1024 primary-BAR register/delay ops (fn `0x809`).
+pub const IOCTL_REGPROXY_BATCH_REG: u32 = ctl_code(
+    FILE_DEVICE_JUSTDROP_REGPROXY,
+    0x809,
     METHOD_BUFFERED,
     FILE_RW_ACCESS,
 );
@@ -301,6 +333,124 @@ pub struct RegProxyWaitIrqResp {
     pub timestamp_us: u64,
 }
 
+/// Single operation entry for `IOCTL_REGPROXY_BATCH_REG` (16 bytes, `align(4)`).
+///
+/// Matches `RegProxyBatchOp` in `driver/regproxy/include/regproxy_ioctl.h` byte-for-byte.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RegProxyBatchOp {
+    /// Operation code (`0=READ`, `1=WRITE`, `2=MASK_WRITE`, `3=DELAY_US`).
+    pub op: u8,
+    /// Access width in bytes (`1`, `2`, or `4` for MMIO ops; `0` / ignored for `DELAY_US`).
+    pub width: u8,
+    /// Reserved (must be `0`).
+    pub reserved: u16,
+    /// Primary BAR byte offset (naturally aligned to `width`; `0` / ignored for `DELAY_US`).
+    pub offset: u32,
+    /// Write value, pre-shifted masked bits, or delay microseconds; driver writes read-back value here for `READ`.
+    pub value: u32,
+    /// Bitmask for `MASK_WRITE`; must be `0` for `READ`, `WRITE`, and `DELAY_US`.
+    pub mask: u32,
+}
+
+impl RegProxyBatchOp {
+    /// Constructs a 32-bit BAR read op.
+    pub const fn read32(offset: u32) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_READ,
+            width: 4,
+            reserved: 0,
+            offset,
+            value: 0,
+            mask: 0,
+        }
+    }
+
+    /// Constructs a 16-bit BAR read op.
+    pub const fn read16(offset: u32) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_READ,
+            width: 2,
+            reserved: 0,
+            offset,
+            value: 0,
+            mask: 0,
+        }
+    }
+
+    /// Constructs an 8-bit BAR read op.
+    pub const fn read8(offset: u32) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_READ,
+            width: 1,
+            reserved: 0,
+            offset,
+            value: 0,
+            mask: 0,
+        }
+    }
+
+    /// Constructs a 32-bit BAR write op.
+    pub const fn write32(offset: u32, value: u32) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_WRITE,
+            width: 4,
+            reserved: 0,
+            offset,
+            value,
+            mask: 0,
+        }
+    }
+
+    /// Constructs a 16-bit BAR write op.
+    pub const fn write16(offset: u32, value: u16) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_WRITE,
+            width: 2,
+            reserved: 0,
+            offset,
+            value: value as u32,
+            mask: 0,
+        }
+    }
+
+    /// Constructs an 8-bit BAR write op.
+    pub const fn write8(offset: u32, value: u8) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_WRITE,
+            width: 1,
+            reserved: 0,
+            offset,
+            value: value as u32,
+            mask: 0,
+        }
+    }
+
+    /// Constructs a 32-bit masked read-modify-write op (`(orig & !mask) | (shifted_val & mask)`).
+    pub const fn mask_write32(offset: u32, mask: u32, shifted_val: u32) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_MASK_WRITE,
+            width: 4,
+            reserved: 0,
+            offset,
+            value: shifted_val & mask,
+            mask,
+        }
+    }
+
+    /// Constructs a microsecond delay op (`us <= REGPROXY_MAX_BATCH_DELAY_US`).
+    pub const fn delay_us(us: u32) -> Self {
+        Self {
+            op: REGPROXY_BATCH_OP_DELAY_US,
+            width: 0,
+            reserved: 0,
+            offset: 0,
+            value: us,
+            mask: 0,
+        }
+    }
+}
+
 /// IRQ wait status code indicating an interrupt was observed before timeout.
 pub const REGPROXY_IRQ_SIGNALED: u32 = 0;
 
@@ -327,6 +477,7 @@ const _: () = {
     assert!(IOCTL_REGPROXY_WRITE_DMA == 0x8000_E018);
     assert!(IOCTL_REGPROXY_RESET_DMA == 0x8000_E01C);
     assert!(IOCTL_REGPROXY_WAIT_IRQ == 0x8000_E020);
+    assert!(IOCTL_REGPROXY_BATCH_REG == 0x8000_E024);
 
     assert!(size_of::<RegProxyDeviceInfo>() == 32);
     assert!(offset_of!(RegProxyDeviceInfo, abi_version) == 0);
@@ -377,4 +528,12 @@ const _: () = {
     assert!(offset_of!(RegProxyWaitIrqResp, status) == 0);
     assert!(offset_of!(RegProxyWaitIrqResp, isr_value) == 4);
     assert!(offset_of!(RegProxyWaitIrqResp, timestamp_us) == 8);
+
+    assert!(size_of::<RegProxyBatchOp>() == 16);
+    assert!(offset_of!(RegProxyBatchOp, op) == 0);
+    assert!(offset_of!(RegProxyBatchOp, width) == 1);
+    assert!(offset_of!(RegProxyBatchOp, reserved) == 2);
+    assert!(offset_of!(RegProxyBatchOp, offset) == 4);
+    assert!(offset_of!(RegProxyBatchOp, value) == 8);
+    assert!(offset_of!(RegProxyBatchOp, mask) == 12);
 };

@@ -45,18 +45,21 @@ pub mod win_regproxy;
 
 pub use abi::{
     FILE_DEVICE_JUSTDROP_REGPROXY, FILE_RW_ACCESS, GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR,
-    IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_FREE_DMA, IOCTL_REGPROXY_GET_DEVICE_INFO,
-    IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG, IOCTL_REGPROXY_RESET_DMA,
-    IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA, IOCTL_REGPROXY_WRITE_REG, METHOD_BUFFERED,
-    REGPROXY_ABI_VERSION, REGPROXY_DEFAULT_DMA_ALIGNMENT, REGPROXY_DMA_FLAG_COHERENT,
-    REGPROXY_DMA_FLAG_NONE, REGPROXY_DMA_FLAG_ZERO_INIT, REGPROXY_FLAG_BAR_MAPPED,
+    IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_BATCH_REG, IOCTL_REGPROXY_FREE_DMA,
+    IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
+    IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
+    IOCTL_REGPROXY_WRITE_REG, METHOD_BUFFERED, REGPROXY_ABI_VERSION, REGPROXY_BATCH_OP_DELAY_US,
+    REGPROXY_BATCH_OP_MASK_WRITE, REGPROXY_BATCH_OP_READ, REGPROXY_BATCH_OP_WRITE,
+    REGPROXY_DEFAULT_DMA_ALIGNMENT, REGPROXY_DMA_FLAG_COHERENT, REGPROXY_DMA_FLAG_NONE,
+    REGPROXY_DMA_FLAG_ZERO_INIT, REGPROXY_FLAG_BAR_MAPPED, REGPROXY_FLAG_BATCH_IOCTL,
     REGPROXY_FLAG_DMA_64BIT, REGPROXY_FLAG_DMA_CAPABLE, REGPROXY_FLAG_DMA_KILLSWITCH,
     REGPROXY_FLAG_IRQ_SUPPORTED, REGPROXY_IRQ_CANCELLED, REGPROXY_IRQ_SIGNALED,
     REGPROXY_IRQ_TIMEOUT, REGPROXY_IRQ_UNSUPPORTED, REGPROXY_MAX_BAR_COUNT,
+    REGPROXY_MAX_BATCH_DELAY_US, REGPROXY_MAX_BATCH_OPS, REGPROXY_MAX_BATCH_TOTAL_DELAY_US,
     REGPROXY_MAX_DMA_ALIGNMENT, REGPROXY_MAX_DMA_BUFFERS, REGPROXY_MAX_DMA_SIZE,
-    REGPROXY_MAX_WAIT_IRQ_MS, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
-    RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyWaitIrqReq,
-    RegProxyWaitIrqResp, ctl_code,
+    REGPROXY_MAX_WAIT_IRQ_MS, RegProxyBatchOp, RegProxyDeviceInfo, RegProxyDmaAllocReq,
+    RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess,
+    RegProxyWaitIrqReq, RegProxyWaitIrqResp, ctl_code,
 };
 pub use daemon::{DaemonSummary, DaemonTick, PcieRadioAdapter, PcieRadioDaemon};
 pub use device::{
@@ -73,7 +76,8 @@ pub use firmware::{
 };
 pub use regproxy::{
     DEFAULT_MOCK_BAR_LENGTH, DmaAllocation, IrqStatus, MockRegProxyTransport, RegProxyEnumerator,
-    RegProxyTransport, RegisterWriteEvent, validate_bar_access,
+    RegProxyTransport, RegisterWriteEvent, execute_batch_fallback, validate_bar_access,
+    validate_batch_ops,
 };
 pub use rtw89_fw::{
     ParsedRtw89Firmware, RTW89_FW_HDR_V0_SIZE, RTW89_FW_HDR_V1_SIZE, RTW89_FW_SECTION_HDR_SIZE,
@@ -83,22 +87,31 @@ pub use rtw89_fw::{
     parse_firmware_image, parse_fw_header, parse_mfw_header,
 };
 pub use rtw89_h2c::{
-    FWCMD_TYPE_H2C, H2C_CAT_MAC, H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FWDL,
-    H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_FWHDR_DL,
-    H2C_FUNC_MAC_FWROLE_MAINTAIN, RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN,
-    RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C, RTW89_RX_TYPE_PPDU_STAT,
-    RTW89_RX_TYPE_WIFI, Rtw89H2cHeader, build_fwdl_chunk_packet, build_h2c_addr_cam_v0_payload,
-    build_h2c_ba_cam_payload, build_h2c_fwdl_header_packet, build_h2c_packet,
-    build_h2c_role_maintain_payload, encode_fwcmd_txdesc_v1,
+    FWCMD_TYPE_H2C, H2C_CAT_MAC, H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG,
+    H2C_CL_MAC_FW_OFLD, H2C_CL_MAC_FWDL, H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD,
+    H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_CCTLINFO_UD, H2C_FUNC_MAC_CCTLINFO_UD_V1,
+    H2C_FUNC_MAC_FWHDR_DL, H2C_FUNC_MAC_FWROLE_MAINTAIN, H2C_FUNC_MAC_JOININFO,
+    H2C_FUNC_MAC_MACID_PAUSE, H2C_FUNC_USR_EDCA, RTW89_FWCMD_TXDESC_V1_SIZE,
+    RTW89_H2C_ADDR_CAM_V0_LEN, RTW89_H2C_BA_CAM_LEN, RTW89_H2C_CMC_TBL_LEN, RTW89_H2C_EDCA_LEN,
+    RTW89_H2C_HEADER_LEN, RTW89_H2C_JOIN_INFO_LEN, RTW89_H2C_MACID_PAUSE_LEN,
+    RTW89_H2C_ROLE_MAINTAIN_LEN, RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C,
+    RTW89_RX_TYPE_PPDU_STAT, RTW89_RX_TYPE_TX_REPORT, RTW89_RX_TYPE_WIFI, Rtw89H2cHeader,
+    addr_cam_mac_hash, build_fwdl_chunk_packet, build_h2c_addr_cam_v0_entry_payload,
+    build_h2c_addr_cam_v0_payload, build_h2c_ba_cam_payload, build_h2c_cctlinfo_ud_payload,
+    build_h2c_edca_payload, build_h2c_fwdl_header_packet, build_h2c_join_info_payload,
+    build_h2c_macid_pause_payload, build_h2c_packet, build_h2c_role_maintain_payload,
+    encode_fwcmd_txdesc_v1,
 };
 pub use rtw89_pci::{
-    AWDL_CHANNELS, CHANNELS_2_4GHZ, CHANNELS_5GHZ, DMA_SLOT_BYTES, PcieChipInfo, PcieRadioDriver,
-    RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, RX_RING_LEN,
-    Rtw89ChDma, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc,
-    Rtw8852cChannelConfig, TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN,
-    all_dual_band_channels, compute_8852c_channel_config, inject_mock_raw_rx_packet,
-    inject_mock_rx_frame, read_mock_ch12_slot, read_mock_tx_slot, rtw_tx_desc_checksum,
-    rtw89_decode_rate, rtw89_encode_rate, strip_fcs_if_present, validate_channel_bandwidth,
+    AWDL_CHANNELS, CHANNELS_2_4GHZ, CHANNELS_5GHZ, DMA_SLOT_BYTES, MockTxWdFrame, PcieChipInfo,
+    PcieRadioCounters, PcieRadioDriver, RPQ_RING_LEN, RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE,
+    RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, RX_RING_LEN, Rtw89ChDma, Rtw89PciRxBd, Rtw89PciTxBd,
+    Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc, Rtw8852cChannelConfig, TX_BE_RING_LEN,
+    TX_FW_RING_LEN, TX_MGMT_RING_LEN, TransportMmioAdapter, all_dual_band_channels,
+    compute_8852c_channel_config, inject_mock_raw_rx_packet, inject_mock_rpq_release,
+    inject_mock_rx_frame, is_awdl_action_frame, read_mock_ch12_slot, read_mock_tx_slot,
+    read_mock_tx_wd_frame, rtw_tx_desc_checksum, rtw89_decode_rate, rtw89_encode_rate,
+    strip_fcs_if_present, validate_channel_bandwidth,
 };
 pub use win_regproxy::WinRegProxyEnumerator;
 #[cfg(windows)]

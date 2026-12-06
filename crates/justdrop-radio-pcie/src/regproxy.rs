@@ -1,10 +1,13 @@
 //! Portable UMDF 2 `regproxy` transport trait and in-memory [`MockRegProxyTransport`] for CI.
 
 use crate::abi::{
-    REGPROXY_ABI_VERSION, REGPROXY_FLAG_BAR_MAPPED, REGPROXY_FLAG_DMA_64BIT,
-    REGPROXY_FLAG_DMA_CAPABLE, REGPROXY_FLAG_DMA_KILLSWITCH, REGPROXY_FLAG_IRQ_SUPPORTED,
-    REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, REGPROXY_MAX_DMA_BUFFERS, REGPROXY_MAX_DMA_SIZE,
-    RegProxyDeviceInfo,
+    REGPROXY_ABI_VERSION, REGPROXY_BATCH_OP_DELAY_US, REGPROXY_BATCH_OP_MASK_WRITE,
+    REGPROXY_BATCH_OP_READ, REGPROXY_BATCH_OP_WRITE, REGPROXY_FLAG_BAR_MAPPED,
+    REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_FLAG_DMA_64BIT, REGPROXY_FLAG_DMA_CAPABLE,
+    REGPROXY_FLAG_DMA_KILLSWITCH, REGPROXY_FLAG_IRQ_SUPPORTED, REGPROXY_IRQ_SIGNALED,
+    REGPROXY_IRQ_TIMEOUT, REGPROXY_MAX_BATCH_DELAY_US, REGPROXY_MAX_BATCH_OPS,
+    REGPROXY_MAX_BATCH_TOTAL_DELAY_US, REGPROXY_MAX_DMA_BUFFERS, REGPROXY_MAX_DMA_SIZE,
+    RegProxyBatchOp, RegProxyDeviceInfo,
 };
 use crate::device::{PcieChipset, PcieDeviceInfo};
 use crate::error::{PcieRadioError, Result};
@@ -84,8 +87,149 @@ pub trait RegProxyTransport: Send + Sync {
     /// Waits up to `timeout_ms` for an interrupt matching `mask`.
     fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus>;
 
+    /// Executes a batch of primary-BAR register/delay operations.
+    ///
+    /// Transports supporting `IOCTL_REGPROXY_BATCH_REG` (`REGPROXY_FLAG_BATCH_IOCTL`) submit
+    /// chunks of up to [`REGPROXY_MAX_BATCH_OPS`] in a single IOCTL; others fall back to
+    /// individual single-register reads/writes and host sleeps.
+    fn batch_reg(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+        execute_batch_fallback(self, ops)
+    }
+
+    /// Returns `true` when this transport is an in-memory mock (no physical silicon attached).
+    fn is_mock(&self) -> bool {
+        false
+    }
+
     /// Returns the Windows device interface path (or mock identifier) for diagnostics.
     fn device_path(&self) -> &str;
+}
+
+/// Validates a slice of [`RegProxyBatchOp`] entries against primary BAR bounds and delay limits
+/// (fail-closed parity with `driver/regproxy/include/regproxy_core.h:validate_batch_ops`).
+pub fn validate_batch_ops(bar_index: u32, bar_length: u64, ops: &[RegProxyBatchOp]) -> Result<()> {
+    if ops.is_empty() || ops.len() > REGPROXY_MAX_BATCH_OPS {
+        return Err(PcieRadioError::Transport(format!(
+            "invalid batch op count {} (expected 1..={REGPROXY_MAX_BATCH_OPS})",
+            ops.len()
+        )));
+    }
+    let mut total_delay_us = 0u64;
+    for (idx, op) in ops.iter().enumerate() {
+        if op.reserved != 0 {
+            return Err(PcieRadioError::InvalidRegisterAccess {
+                bar_index,
+                offset: op.offset,
+                width: op.width as u32,
+                reason: format!("batch op[{idx}] reserved field must be 0"),
+            });
+        }
+        match op.op {
+            REGPROXY_BATCH_OP_READ | REGPROXY_BATCH_OP_WRITE => {
+                if op.mask != 0 {
+                    return Err(PcieRadioError::InvalidRegisterAccess {
+                        bar_index,
+                        offset: op.offset,
+                        width: op.width as u32,
+                        reason: format!("batch op[{idx}] mask must be 0 for READ/WRITE"),
+                    });
+                }
+                validate_bar_access(bar_index, bar_length, op.offset, op.width as u32)?;
+            }
+            REGPROXY_BATCH_OP_MASK_WRITE => {
+                validate_bar_access(bar_index, bar_length, op.offset, op.width as u32)?;
+            }
+            REGPROXY_BATCH_OP_DELAY_US => {
+                if op.mask != 0 {
+                    return Err(PcieRadioError::InvalidRegisterAccess {
+                        bar_index,
+                        offset: op.offset,
+                        width: 0,
+                        reason: format!("batch op[{idx}] mask must be 0 for DELAY_US"),
+                    });
+                }
+                if op.value > REGPROXY_MAX_BATCH_DELAY_US {
+                    return Err(PcieRadioError::Transport(format!(
+                        "batch op[{idx}] delay {}us exceeds max {REGPROXY_MAX_BATCH_DELAY_US}us",
+                        op.value
+                    )));
+                }
+                total_delay_us = total_delay_us.saturating_add(op.value as u64);
+                if total_delay_us > REGPROXY_MAX_BATCH_TOTAL_DELAY_US as u64 {
+                    return Err(PcieRadioError::Transport(format!(
+                        "batch total delay {total_delay_us}us exceeds max {REGPROXY_MAX_BATCH_TOTAL_DELAY_US}us"
+                    )));
+                }
+            }
+            other => {
+                return Err(PcieRadioError::InvalidRegisterAccess {
+                    bar_index,
+                    offset: op.offset,
+                    width: op.width as u32,
+                    reason: format!("batch op[{idx}] unknown opcode {other}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Executes `ops` via individual single-register `RegProxyTransport` calls when
+/// `REGPROXY_FLAG_BATCH_IOCTL` is unavailable on an older driver binding.
+pub fn execute_batch_fallback<T: RegProxyTransport + ?Sized>(
+    transport: &T,
+    ops: &mut [RegProxyBatchOp],
+) -> Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let info = transport.device_info()?;
+    for chunk in ops.chunks_mut(REGPROXY_MAX_BATCH_OPS) {
+        validate_batch_ops(info.bar_index as u32, info.bar_length, chunk)?;
+        for op in chunk.iter_mut() {
+            match op.op {
+                REGPROXY_BATCH_OP_READ => {
+                    op.value = match op.width {
+                        1 => transport.read8(op.offset)? as u32,
+                        2 => transport.read16(op.offset)? as u32,
+                        4 => transport.read32(op.offset)?,
+                        _ => unreachable!("validated above"),
+                    };
+                }
+                REGPROXY_BATCH_OP_WRITE => match op.width {
+                    1 => transport.write8(op.offset, (op.value & 0xFF) as u8)?,
+                    2 => transport.write16(op.offset, (op.value & 0xFFFF) as u16)?,
+                    4 => transport.write32(op.offset, op.value)?,
+                    _ => unreachable!("validated above"),
+                },
+                REGPROXY_BATCH_OP_MASK_WRITE => match op.width {
+                    1 => {
+                        let cur = transport.read8(op.offset)? as u32;
+                        let next = (cur & !op.mask) | (op.value & op.mask);
+                        transport.write8(op.offset, (next & 0xFF) as u8)?;
+                    }
+                    2 => {
+                        let cur = transport.read16(op.offset)? as u32;
+                        let next = (cur & !op.mask) | (op.value & op.mask);
+                        transport.write16(op.offset, (next & 0xFFFF) as u16)?;
+                    }
+                    4 => {
+                        let cur = transport.read32(op.offset)?;
+                        let next = (cur & !op.mask) | (op.value & op.mask);
+                        transport.write32(op.offset, next)?;
+                    }
+                    _ => unreachable!("validated above"),
+                },
+                REGPROXY_BATCH_OP_DELAY_US => {
+                    if op.value > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(op.value as u64));
+                    }
+                }
+                _ => unreachable!("validated above"),
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<T: RegProxyTransport + ?Sized> RegProxyTransport for Arc<T> {
@@ -139,6 +283,14 @@ impl<T: RegProxyTransport + ?Sized> RegProxyTransport for Arc<T> {
 
     fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
         (**self).wait_irq(timeout_ms, mask)
+    }
+
+    fn batch_reg(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+        (**self).batch_reg(ops)
+    }
+
+    fn is_mock(&self) -> bool {
+        (**self).is_mock()
     }
 
     fn device_path(&self) -> &str {
@@ -197,6 +349,14 @@ impl RegProxyTransport for Box<dyn RegProxyTransport> {
 
     fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
         (**self).wait_irq(timeout_ms, mask)
+    }
+
+    fn batch_reg(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+        (**self).batch_reg(ops)
+    }
+
+    fn is_mock(&self) -> bool {
+        (**self).is_mock()
     }
 
     fn device_path(&self) -> &str {
@@ -321,7 +481,8 @@ impl MockRegProxyTransport {
                 | REGPROXY_FLAG_DMA_CAPABLE
                 | REGPROXY_FLAG_IRQ_SUPPORTED
                 | REGPROXY_FLAG_DMA_KILLSWITCH
-                | REGPROXY_FLAG_DMA_64BIT,
+                | REGPROXY_FLAG_DMA_64BIT
+                | REGPROXY_FLAG_BATCH_IOCTL,
             max_dma_buffers: REGPROXY_MAX_DMA_BUFFERS as u32,
         };
         let device_path = format!(
@@ -528,6 +689,34 @@ impl MockRegProxyTransport {
                 if (value & rtw8852c_regs::B_AX_RST_BDRAM) != 0 {
                     let cleared = value & !rtw8852c_regs::B_AX_RST_BDRAM;
                     write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_HAXI_INIT_CFG1, cleared);
+                }
+            }
+            rtw8852c_regs::R_AX_SS_CTRL if width == 1 || width == 4 => {
+                if (value & rtw8852c_regs::B_AX_SS_EN) != 0 {
+                    let cur = read_bar32(&guard.bar, rtw8852c_regs::R_AX_SS_CTRL);
+                    write_bar32(
+                        &mut guard.bar,
+                        rtw8852c_regs::R_AX_SS_CTRL,
+                        cur | rtw8852c_regs::B_AX_SS_INIT_DONE_1,
+                    );
+                }
+            }
+            rtw8852c_regs::R_AX_ADDR_CAM_CTRL if width == 4 => {
+                if (value & rtw8852c_regs::B_AX_ADDR_CAM_CLR) != 0 {
+                    write_bar32(
+                        &mut guard.bar,
+                        rtw8852c_regs::R_AX_ADDR_CAM_CTRL,
+                        value & !rtw8852c_regs::B_AX_ADDR_CAM_CLR,
+                    );
+                }
+            }
+            rtw8852c_regs::R_AX_RESPBA_CAM_CTRL if width == 4 => {
+                if (value & rtw8852c_regs::B_AX_BACAM_RST_MASK) != 0 {
+                    write_bar32(
+                        &mut guard.bar,
+                        rtw8852c_regs::R_AX_RESPBA_CAM_CTRL,
+                        value & !rtw8852c_regs::B_AX_BACAM_RST_MASK,
+                    );
                 }
             }
             rtw8852c_regs::R_AX_DMAC_FUNC_EN if width == 4 => {
@@ -808,6 +997,90 @@ impl RegProxyTransport for MockRegProxyTransport {
                 timestamp_us: guard.irq_timestamp_us,
             })
         }
+    }
+
+    fn batch_reg(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if (self.info.flags & REGPROXY_FLAG_BATCH_IOCTL) == 0 {
+            return execute_batch_fallback(self, ops);
+        }
+        let bar_index = self.info.bar_index as u32;
+        let bar_length = self.info.bar_length;
+
+        for chunk in ops.chunks_mut(REGPROXY_MAX_BATCH_OPS) {
+            // Atomic fail-closed validation before any op mutates BAR state.
+            validate_batch_ops(bar_index, bar_length, chunk)?;
+            let mut guard = self.lock_connected()?;
+            for op in chunk.iter_mut() {
+                let off = op.offset as usize;
+                match op.op {
+                    REGPROXY_BATCH_OP_READ => {
+                        op.value = match op.width {
+                            1 => guard.bar[off] as u32,
+                            2 => u16::from_le_bytes([guard.bar[off], guard.bar[off + 1]]) as u32,
+                            4 => u32::from_le_bytes([
+                                guard.bar[off],
+                                guard.bar[off + 1],
+                                guard.bar[off + 2],
+                                guard.bar[off + 3],
+                            ]),
+                            _ => unreachable!("validated above"),
+                        };
+                    }
+                    REGPROXY_BATCH_OP_WRITE => {
+                        match op.width {
+                            1 => guard.bar[off] = (op.value & 0xFF) as u8,
+                            2 => guard.bar[off..off + 2]
+                                .copy_from_slice(&((op.value & 0xFFFF) as u16).to_le_bytes()),
+                            4 => guard.bar[off..off + 4].copy_from_slice(&op.value.to_le_bytes()),
+                            _ => unreachable!("validated above"),
+                        }
+                        guard.write_log.push(RegisterWriteEvent {
+                            offset: op.offset,
+                            width: op.width as u32,
+                            value: op.value,
+                        });
+                        Self::emulate_hw_write(&mut guard, op.offset, op.width as u32, op.value);
+                    }
+                    REGPROXY_BATCH_OP_MASK_WRITE => {
+                        let cur = match op.width {
+                            1 => guard.bar[off] as u32,
+                            2 => u16::from_le_bytes([guard.bar[off], guard.bar[off + 1]]) as u32,
+                            4 => u32::from_le_bytes([
+                                guard.bar[off],
+                                guard.bar[off + 1],
+                                guard.bar[off + 2],
+                                guard.bar[off + 3],
+                            ]),
+                            _ => unreachable!("validated above"),
+                        };
+                        let next = (cur & !op.mask) | (op.value & op.mask);
+                        match op.width {
+                            1 => guard.bar[off] = (next & 0xFF) as u8,
+                            2 => guard.bar[off..off + 2]
+                                .copy_from_slice(&((next & 0xFFFF) as u16).to_le_bytes()),
+                            4 => guard.bar[off..off + 4].copy_from_slice(&next.to_le_bytes()),
+                            _ => unreachable!("validated above"),
+                        }
+                        guard.write_log.push(RegisterWriteEvent {
+                            offset: op.offset,
+                            width: op.width as u32,
+                            value: next,
+                        });
+                        Self::emulate_hw_write(&mut guard, op.offset, op.width as u32, next);
+                    }
+                    REGPROXY_BATCH_OP_DELAY_US => {}
+                    _ => unreachable!("validated above"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_mock(&self) -> bool {
+        true
     }
 
     fn device_path(&self) -> &str {

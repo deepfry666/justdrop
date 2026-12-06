@@ -488,18 +488,21 @@ mod platform {
         AweBlockBackend, AweMappedBlock, AweSlabPool, choose_awe_pfns, zero_volatile,
     };
     use crate::abi::{
-        GUID_DEVINTERFACE_JUSTDROP_REGPROXY, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_FREE_DMA,
-        IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
-        IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
-        IOCTL_REGPROXY_WRITE_REG, REGPROXY_ABI_VERSION, REGPROXY_FLAG_DMA_CAPABLE,
-        REGPROXY_MAX_DMA_ALIGNMENT, REGPROXY_MAX_DMA_SIZE, REGPROXY_MAX_WAIT_IRQ_MS,
-        RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq,
-        RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyWaitIrqReq, RegProxyWaitIrqResp,
+        GUID_DEVINTERFACE_JUSTDROP_REGPROXY, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_BATCH_REG,
+        IOCTL_REGPROXY_FREE_DMA, IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA,
+        IOCTL_REGPROXY_READ_REG, IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ,
+        IOCTL_REGPROXY_WRITE_DMA, IOCTL_REGPROXY_WRITE_REG, REGPROXY_ABI_VERSION,
+        REGPROXY_BATCH_OP_DELAY_US, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_FLAG_DMA_CAPABLE,
+        REGPROXY_MAX_BATCH_OPS, REGPROXY_MAX_BATCH_TOTAL_DELAY_US, REGPROXY_MAX_DMA_ALIGNMENT,
+        REGPROXY_MAX_DMA_SIZE, REGPROXY_MAX_WAIT_IRQ_MS, RegProxyBatchOp, RegProxyDeviceInfo,
+        RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader,
+        RegProxyRegAccess, RegProxyWaitIrqReq, RegProxyWaitIrqResp,
     };
     use crate::device::{PcieDeviceInfo, parse_pci_ven_dev_from_path};
     use crate::error::{PcieRadioError, Result};
     use crate::regproxy::{
-        DmaAllocation, IrqStatus, RegProxyEnumerator, RegProxyTransport, validate_bar_access,
+        DmaAllocation, IrqStatus, RegProxyEnumerator, RegProxyTransport, execute_batch_fallback,
+        validate_bar_access, validate_batch_ops,
     };
     use std::ffi::{OsStr, c_void};
     use std::mem::{offset_of, size_of};
@@ -1046,6 +1049,16 @@ mod platform {
                 });
             }
             transport.info = info;
+            tracing::info!(
+                vendor_id = format_args!("{:#06x}", info.vendor_id),
+                device_id = format_args!("{:#06x}", info.device_id),
+                bar_index = info.bar_index,
+                bar_length = format_args!("{:#x}", info.bar_length),
+                flags = format_args!("{:#x}", info.flags),
+                batch_ioctl = (info.flags & REGPROXY_FLAG_BATCH_IOCTL) != 0,
+                awe_dma = (info.flags & REGPROXY_FLAG_DMA_CAPABLE) == 0,
+                "opened Windows UMDF regproxy PCIe transport"
+            );
             Ok(transport)
         }
 
@@ -1261,6 +1274,67 @@ mod platform {
 
         fn write32(&self, offset: u32, value: u32) -> Result<()> {
             self.write_reg(offset, 4, value)
+        }
+
+        fn batch_reg(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+            if ops.is_empty() {
+                return Ok(());
+            }
+            if (self.info.flags & REGPROXY_FLAG_BATCH_IOCTL) == 0 {
+                return execute_batch_fallback(self, ops);
+            }
+
+            let bar_index = self.info.bar_index as u32;
+            let bar_length = self.info.bar_length;
+            let mut cursor = 0usize;
+
+            while cursor < ops.len() {
+                // Build a sub-chunk respecting both REGPROXY_MAX_BATCH_OPS and total delay cap.
+                let mut end = cursor;
+                let mut delay_sum = 0u64;
+                while end < ops.len() && (end - cursor) < REGPROXY_MAX_BATCH_OPS {
+                    let op = ops[end];
+                    if op.op == REGPROXY_BATCH_OP_DELAY_US {
+                        let next_sum = delay_sum.saturating_add(op.value as u64);
+                        if end > cursor && next_sum > REGPROXY_MAX_BATCH_TOTAL_DELAY_US as u64 {
+                            break;
+                        }
+                        delay_sum = next_sum;
+                    }
+                    end += 1;
+                }
+
+                let chunk = &mut ops[cursor..end];
+                validate_batch_ops(bar_index, bar_length, chunk)?;
+
+                let byte_len = std::mem::size_of_val(chunk);
+                let mut out_buf = vec![RegProxyBatchOp::default(); chunk.len()];
+
+                let _guard = self.io_lock.lock().map_err(|_| {
+                    PcieRadioError::Transport("regproxy IO lock poisoned".to_string())
+                })?;
+
+                // SAFETY: `chunk` and `out_buf` are contiguous `#[repr(C)]` arrays of exact 16B
+                // `RegProxyBatchOp` structs matching `IOCTL_REGPROXY_BATCH_REG` (`0x8000E024`).
+                let bytes_returned = unsafe {
+                    self.ioctl_overlapped(
+                        "IOCTL_REGPROXY_BATCH_REG",
+                        IOCTL_REGPROXY_BATCH_REG,
+                        Some(chunk.as_ptr().cast::<c_void>()),
+                        byte_len as u32,
+                        Some(out_buf.as_mut_ptr().cast::<c_void>()),
+                        byte_len as u32,
+                    )?
+                };
+                if (bytes_returned as usize) < byte_len {
+                    return Err(PcieRadioError::Transport(format!(
+                        "short IOCTL_REGPROXY_BATCH_REG response: {bytes_returned} < {byte_len}"
+                    )));
+                }
+                chunk.copy_from_slice(&out_buf);
+                cursor = end;
+            }
+            Ok(())
         }
 
         fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {

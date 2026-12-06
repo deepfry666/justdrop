@@ -8,26 +8,33 @@ use justdrop_radio_pcie::rtw89_pci::regs;
 use justdrop_radio_pcie::rtw8852c_regs;
 use justdrop_radio_pcie::{
     DMA_SLOT_BYTES, FirmwareSpec, GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR, H2C_CAT_MAC,
-    H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FWDL, H2C_CL_MAC_MEDIA_RPT,
-    H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_FWHDR_DL,
-    H2C_FUNC_MAC_FWROLE_MAINTAIN, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_FREE_DMA,
+    H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG, H2C_CL_MAC_FW_OFLD,
+    H2C_CL_MAC_FWDL, H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM,
+    H2C_FUNC_MAC_CCTLINFO_UD, H2C_FUNC_MAC_CCTLINFO_UD_V1, H2C_FUNC_MAC_FWHDR_DL,
+    H2C_FUNC_MAC_FWROLE_MAINTAIN, H2C_FUNC_MAC_JOININFO, H2C_FUNC_MAC_MACID_PAUSE,
+    H2C_FUNC_USR_EDCA, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_BATCH_REG, IOCTL_REGPROXY_FREE_DMA,
     IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
     IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
     IOCTL_REGPROXY_WRITE_REG, MockRegProxyTransport, PcieChipset, PcieFirmwareStore,
     PcieRadioDaemon, PcieRadioDriver, PcieRadioError, REALTEK_FIRMWARE_LICENSE_FILE,
-    REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT,
-    RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256,
-    RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256, RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN,
-    RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H,
-    RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C, RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE,
-    RX_RING_LEN, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq,
-    RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyTransport, RegProxyWaitIrqReq,
-    RegProxyWaitIrqResp, Rtw89ChDma, Rtw89H2cHeader, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver,
-    Rtw89RxDesc, Rtw89TxDesc, TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN,
-    VerifiedPcieFirmware, build_synthetic_mfw_image, compute_8852c_channel_config,
-    compute_sha256_hex, inject_mock_raw_rx_packet, inject_mock_rx_frame, lookup_pcie_device,
-    parse_firmware_image, parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_slot,
+    REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED,
+    REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID,
+    RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
+    RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN, RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE,
+    RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C,
+    RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE, RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo,
+    RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader,
+    RegProxyRegAccess, RegProxyTransport, RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma,
+    Rtw89H2cHeader, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc,
+    TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN, VerifiedPcieFirmware,
+    build_synthetic_mfw_image, compute_8852c_channel_config, compute_sha256_hex,
+    inject_mock_raw_rx_packet, inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device,
+    parse_firmware_image, parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_wd_frame,
     validate_relative_firmware_path,
+};
+use justdrop_radio_proto::rtw89_desc::{
+    RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE, RTW89_PCI_TXWP_INFO_SIZE,
+    RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt, Rtw89PciRxbdInfo, Rtw89PhyStsHdr,
 };
 use justdrop_radio_proto::{
     AWDL_BSSID, BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth, FrameFlags,
@@ -58,6 +65,8 @@ fn abi_contract_matches_driver_regproxy_and_rtl8852ce_v1_exact_values() {
     assert_eq!(IOCTL_REGPROXY_WRITE_DMA, 0x8000_E018);
     assert_eq!(IOCTL_REGPROXY_RESET_DMA, 0x8000_E01C);
     assert_eq!(IOCTL_REGPROXY_WAIT_IRQ, 0x8000_E020);
+    assert_eq!(IOCTL_REGPROXY_BATCH_REG, 0x8000_E024);
+    assert_eq!(REGPROXY_FLAG_BATCH_IOCTL, 1 << 5);
 
     // Hardware-verified RTL8852CE PCIe V1 register offsets & bitmasks (`rtw8852ce.c` / `pci.h` / `reg.h`).
     assert_eq!(regs::R_AX_PCIE_INIT_CFG1, 0x1000);
@@ -97,6 +106,7 @@ fn abi_contract_matches_driver_regproxy_and_rtl8852ce_v1_exact_values() {
     assert_eq!(size_of::<RegProxyDmaIoHeader>(), 16);
     assert_eq!(size_of::<RegProxyWaitIrqReq>(), 8);
     assert_eq!(size_of::<RegProxyWaitIrqResp>(), 16);
+    assert_eq!(size_of::<RegProxyBatchOp>(), 16);
 
     let hdr = RegProxyDmaIoHeader {
         handle: 7,
@@ -336,12 +346,16 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
         .expect("synthetic mfw");
     driver.init_and_load_firmware(&fw).expect("init+fw");
 
-    // 4 persistent rings (ACH0, CH8, CH12, RXQ) = 8 DMA allocations.
-    assert_eq!(mock.active_dma_count(), 8);
+    // 5 persistent rings: ACH0 (3: BD+WD+Data), CH8 (3: BD+WD+Data), CH12 (2), RXQ (2), RPQ (2) = 12 DMA allocations.
+    assert_eq!(mock.active_dma_count(), 12);
     assert_eq!(mock.peek_reg16(regs::R_AX_ACH0_TXBD_NUM), TX_BE_RING_LEN);
     assert_eq!(mock.peek_reg16(regs::R_AX_CH8_TXBD_NUM), TX_MGMT_RING_LEN);
     assert_eq!(mock.peek_reg16(regs::R_AX_CH12_TXBD_NUM), TX_FW_RING_LEN);
     assert_eq!(mock.peek_reg16(regs::R_AX_RXQ_RXBD_NUM), RX_RING_LEN);
+    assert_eq!(
+        mock.peek_reg16(rtw8852c_regs::R_AX_RPQ_RXBD_NUM_V1),
+        RPQ_RING_LEN
+    );
     assert_eq!(
         mock.peek_reg32(regs::R_AX_WCPU_FW_CTRL),
         regs::WCPU_FW_READY
@@ -418,28 +432,57 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
     assert_eq!(((txwd3 >> 24) & 0x0F) as u8, RTW89_RX_TYPE_FWDL);
     assert_eq!(txwd3 & 0x3FFF, 512);
 
-    // Slot 4 = H2C ROLE_MAINTAIN, Slot 5 = H2C ADDR_CAM (station MAC + AWDL BSSID).
+    // Slot 4 = MACID_PAUSE (unpause 0), Slot 5 = FWROLE_MAINTAIN, Slot 6 = JOININFO,
+    // Slot 7 = ADDR_CAM, Slot 8 = CCTLINFO_UD_V1, Slot 9 = CCTLINFO_UD, Slots 10..=13 = USR_EDCA.
     let (_bd4, pkt4) = read_mock_ch12_slot(&mock, 4).expect("ch12 slot 4");
     let h2c4 = Rtw89H2cHeader::decode(&pkt4[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c4");
-    assert_eq!(h2c4.class, H2C_CL_MAC_MEDIA_RPT);
-    assert_eq!(h2c4.func, H2C_FUNC_MAC_FWROLE_MAINTAIN);
+    assert_eq!(h2c4.class, H2C_CL_MAC_FW_OFLD);
+    assert_eq!(h2c4.func, H2C_FUNC_MAC_MACID_PAUSE);
 
     let (_bd5, pkt5) = read_mock_ch12_slot(&mock, 5).expect("ch12 slot 5");
     let h2c5 = Rtw89H2cHeader::decode(&pkt5[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c5");
-    assert_eq!(h2c5.class, H2C_CL_MAC_ADDR_CAM_UPDATE);
-    assert_eq!(h2c5.func, H2C_FUNC_MAC_ADDR_CAM_UPD);
+    assert_eq!(h2c5.class, H2C_CL_MAC_MEDIA_RPT);
+    assert_eq!(h2c5.func, H2C_FUNC_MAC_FWROLE_MAINTAIN);
 
-    // Program custom station MAC & Block Ack -> emits ADDR_CAM (slot 6) & BA_CAM (slot 7) H2C packets!
-    let custom_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
-    driver.set_mac_address(custom_mac).expect("set_mac");
     let (_bd6, pkt6) = read_mock_ch12_slot(&mock, 6).expect("ch12 slot 6");
     let h2c6 = Rtw89H2cHeader::decode(&pkt6[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c6");
-    assert_eq!(h2c6.class, H2C_CL_MAC_ADDR_CAM_UPDATE);
-    let cam_payload = &pkt6[RTW89_FWCMD_TXDESC_V1_SIZE + RTW89_H2C_HEADER_LEN..];
+    assert_eq!(h2c6.class, H2C_CL_MAC_MEDIA_RPT);
+    assert_eq!(h2c6.func, H2C_FUNC_MAC_JOININFO);
+
+    let (_bd7, pkt7) = read_mock_ch12_slot(&mock, 7).expect("ch12 slot 7");
+    let h2c7 = Rtw89H2cHeader::decode(&pkt7[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c7");
+    assert_eq!(h2c7.class, H2C_CL_MAC_ADDR_CAM_UPDATE);
+    assert_eq!(h2c7.func, H2C_FUNC_MAC_ADDR_CAM_UPD);
+
+    let (_bd8, pkt8) = read_mock_ch12_slot(&mock, 8).expect("ch12 slot 8");
+    let h2c8 = Rtw89H2cHeader::decode(&pkt8[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c8");
+    assert_eq!(h2c8.class, H2C_CL_MAC_FR_EXCHG);
+    assert_eq!(h2c8.func, H2C_FUNC_MAC_CCTLINFO_UD_V1);
+
+    let (_bd9, pkt9) = read_mock_ch12_slot(&mock, 9).expect("ch12 slot 9");
+    let h2c9 = Rtw89H2cHeader::decode(&pkt9[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c9");
+    assert_eq!(h2c9.class, H2C_CL_MAC_FR_EXCHG);
+    assert_eq!(h2c9.func, H2C_FUNC_MAC_CCTLINFO_UD);
+
+    for slot in 10..=13 {
+        let (_bd, pkt) = read_mock_ch12_slot(&mock, slot).expect("edca ch12 slot");
+        let h2c = Rtw89H2cHeader::decode(&pkt[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("edca h2c");
+        assert_eq!(h2c.class, H2C_CL_MAC_FW_OFLD);
+        assert_eq!(h2c.func, H2C_FUNC_USR_EDCA);
+    }
+
+    // Program custom station MAC -> emits ADDR_CAM (slot 14).
+    let custom_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+    driver.set_mac_address(custom_mac).expect("set_mac");
+    let (_bd14, pkt14) = read_mock_ch12_slot(&mock, 14).expect("ch12 slot 14");
+    let h2c14 = Rtw89H2cHeader::decode(&pkt14[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c14");
+    assert_eq!(h2c14.class, H2C_CL_MAC_ADDR_CAM_UPDATE);
+    let cam_payload = &pkt14[RTW89_FWCMD_TXDESC_V1_SIZE + RTW89_H2C_HEADER_LEN..];
     // Verify SMA (w4..w5) and AWDL BSSID 00:25:00:ff:94:73 (w13..w14) inside ADDR_CAM payload.
     assert_eq!(&cam_payload[16..22], &custom_mac);
     assert_eq!(&cam_payload[54..60], &AWDL_BSSID);
 
+    // Block Ack for a new peer registers peer MACID 1 (slots 15..=19) then emits BA_CAM (slot 20).
     driver
         .configure_block_ack(BlockAckConfig {
             peer_mac: [0x02, 0x10, 0x20, 0x30, 0x40, 0x50],
@@ -450,10 +493,13 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
             enabled: true,
         })
         .expect("ba config");
-    let (_bd7, pkt7) = read_mock_ch12_slot(&mock, 7).expect("ch12 slot 7");
-    let h2c7 = Rtw89H2cHeader::decode(&pkt7[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c7");
-    assert_eq!(h2c7.class, H2C_CL_BA_CAM);
-    assert_eq!(h2c7.func, H2C_FUNC_MAC_BA_CAM);
+    let (_bd17, pkt17) = read_mock_ch12_slot(&mock, 17).expect("peer addr_cam slot 17");
+    let h2c17 = Rtw89H2cHeader::decode(&pkt17[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c17");
+    assert_eq!(h2c17.class, H2C_CL_MAC_ADDR_CAM_UPDATE);
+    let (_bd20, pkt20) = read_mock_ch12_slot(&mock, 20).expect("ba_cam slot 20");
+    let h2c20 = Rtw89H2cHeader::decode(&pkt20[RTW89_FWCMD_TXDESC_V1_SIZE..]).expect("h2c20");
+    assert_eq!(h2c20.class, H2C_CL_BA_CAM);
+    assert_eq!(h2c20.func, H2C_FUNC_MAC_BA_CAM);
 
     // Verify AWDL channel tuning writes real MAC + BB (0x10000+) + RF SWSI V1 registers.
     let cfg6 = compute_8852c_channel_config(6, ChannelBandwidth::Mhz20).expect("ch6");
@@ -510,7 +556,7 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
     assert_ne!(mock.peek_reg32(regs::R_AX_PCIE_HIMR00_V1), 0);
 
     // Inject a C2H packet (rpkttype=10) + PPDU_STAT packet (rpkttype=1) + valid Wi-Fi frame:
-    // ONLY the valid Wi-Fi frame must be returned by `receive_frames()`.
+    // ONLY the valid Wi-Fi frame must be returned by `receive_frames()`, and PPDU_STAT updates RSSI!
     let c2h_desc = Rtw89RxDesc {
         rxd_len: 16,
         shift: 0,
@@ -526,16 +572,44 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
         rssi_dbm: -40,
         channel: 149,
     };
-    let mut c2h_pkt = c2h_desc.encode().to_vec();
+    let c2h_hw_size = RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SIZE + 16;
+    let c2h_bd = Rtw89PciRxbdInfo {
+        hw_size: c2h_hw_size as u16,
+        fs: true,
+        ls: true,
+        tag: 1,
+    };
+    let mut c2h_pkt = c2h_bd.encode().to_vec();
+    c2h_pkt.extend_from_slice(&c2h_desc.encode());
     c2h_pkt.extend_from_slice(&[0xCCu8; 16]);
     inject_mock_raw_rx_packet(&mock, &c2h_pkt, 100).expect("inject c2h");
 
+    // PPDU_STAT with rssi_avg = 148 -> (148 >> 1) - 110 = -36 dBm.
     let ppdu_desc = Rtw89RxDesc {
+        rxd_len: 8,
         rpkttype: RTW89_RX_TYPE_PPDU_STAT,
         ..c2h_desc
     };
-    let mut ppdu_pkt = ppdu_desc.encode().to_vec();
-    ppdu_pkt.extend_from_slice(&[0xDDu8; 16]);
+    let ppdu_bd = Rtw89PciRxbdInfo {
+        hw_size: (RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SIZE + 8) as u16,
+        fs: true,
+        ls: true,
+        tag: 2,
+    };
+    let mut ppdu_pkt = ppdu_bd.encode().to_vec();
+    ppdu_pkt.extend_from_slice(&ppdu_desc.encode());
+    ppdu_pkt.extend_from_slice(
+        &Rtw89PhyStsHdr {
+            ie_map: 0,
+            hdr_2_en: false,
+            valid: true,
+            len_8b: 1,
+            rssi_avg: 148,
+            rssi_a: 148,
+            rssi_b: 148,
+        }
+        .encode(),
+    );
     inject_mock_raw_rx_packet(&mock, &ppdu_pkt, 101).expect("inject ppdu");
 
     let wifi_frame = build_dot11_frame(
@@ -560,6 +634,12 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
     let rx = driver.receive_frames().expect("receive_frames");
     assert_eq!(rx.len(), 1, "C2H and PPDU_STAT must be filtered out");
     assert_eq!(rx[0].payload, wifi_frame);
+    let counters = driver.counters();
+    assert_eq!(counters.c2h_packets, 1);
+    assert_eq!(counters.ppdu_stat_packets, 1);
+    assert_eq!(counters.rx_packets, 1);
+    assert_eq!(counters.awdl_action_frames, 1);
+    assert_eq!(counters.last_rssi_dbm, -36);
 
     driver.stop().expect("stop");
     assert_eq!(mock.peek_reg32(regs::R_AX_PCIE_HIMR00_V1), 0);
@@ -647,12 +727,16 @@ fn rtw89_pcie_descriptors_and_dma_ring_framing_roundtrip() {
         .expect("synthetic fw");
     driver.init_and_load_firmware(&fw).expect("init+fw");
 
-    // 4 ring pairs (ACH0, CH8, CH12, RXQ) = 8 persistent DMA allocations.
-    assert_eq!(mock.active_dma_count(), 8);
+    // 5 ring sets (ACH0, CH8, CH12, RXQ, RPQ) = 12 persistent DMA allocations.
+    assert_eq!(mock.active_dma_count(), 12);
     assert_eq!(mock.peek_reg16(regs::R_AX_ACH0_TXBD_NUM), TX_BE_RING_LEN);
     assert_eq!(mock.peek_reg16(regs::R_AX_CH8_TXBD_NUM), TX_MGMT_RING_LEN);
     assert_eq!(mock.peek_reg16(regs::R_AX_CH12_TXBD_NUM), TX_FW_RING_LEN);
     assert_eq!(mock.peek_reg16(regs::R_AX_RXQ_RXBD_NUM), RX_RING_LEN);
+    assert_eq!(
+        mock.peek_reg16(rtw8852c_regs::R_AX_RPQ_RXBD_NUM_V1),
+        RPQ_RING_LEN
+    );
     assert_eq!(
         mock.peek_reg32(regs::R_AX_WCPU_FW_CTRL),
         regs::WCPU_FW_READY
@@ -692,20 +776,26 @@ fn rtw89_pcie_descriptors_and_dma_ring_framing_roundtrip() {
     driver.start().expect("start");
 
     // Transmit an AWDL Action frame (goes to CH8 Mgmt TXBD ring) and a Data frame (goes to ACH0 BE TXBD ring).
+    // Verify real RTL8852CE WD-page format: 56B TXWD V1 + 8B WP_INFO + 6B ADDR_INFO_V1 -> separate payload DMA!
+    let expected_wd_len =
+        (RTW89_TXWD_V1_FULL_SIZE + RTW89_PCI_TXWP_INFO_SIZE + RTW89_PCI_TXADDR_INFO_V1_SIZE) as u16;
     driver
         .transmit_frame(&tx_meta, &dot11_mgmt)
         .expect("tx mgmt");
     assert_eq!(mock.peek_reg16(regs::R_AX_CH8_TXBD_IDX), 1);
 
-    let (mgmt_bd, mgmt_dma_bytes) = read_mock_tx_slot(&mock, true, 0).expect("read mgmt tx slot");
+    let (mgmt_bd, mgmt_txwd, mgmt_wp, mgmt_addrs, mgmt_payload) =
+        read_mock_tx_wd_frame(&mock, true, 0).expect("read mgmt WD page");
     assert_eq!(mgmt_bd.option, Rtw89PciTxBd::OPT_LAST_SEGMENT);
-    assert_eq!(
-        mgmt_bd.length as usize,
-        RTW89_TX_DESC_SIZE + dot11_mgmt.len()
-    );
-    let mgmt_txwd = Rtw89TxDesc::decode(&mgmt_dma_bytes[..RTW89_TX_DESC_SIZE]).expect("txwd");
+    assert_eq!(mgmt_bd.length, expected_wd_len);
+    assert!(mgmt_txwd.wd_page);
+    assert_eq!(mgmt_txwd.wp_offset, 0);
     assert_eq!(mgmt_txwd.ch_dma, Rtw89ChDma::Ch8Mgmt as u8);
-    assert_eq!(&mgmt_dma_bytes[RTW89_TX_DESC_SIZE..], dot11_mgmt.as_slice());
+    assert_eq!(mgmt_txwd.pkt_size as usize, dot11_mgmt.len());
+    assert!(mgmt_wp.is_valid());
+    assert_eq!(mgmt_addrs.len(), 1);
+    assert!(mgmt_addrs[0].last_segment);
+    assert_eq!(mgmt_payload, dot11_mgmt);
 
     let dot11_data = build_dot11_frame(
         0x0008, // Data
@@ -728,11 +818,16 @@ fn rtw89_pcie_descriptors_and_dma_ring_framing_roundtrip() {
         .transmit_frame(&data_meta, &dot11_data)
         .expect("tx data");
     assert_eq!(mock.peek_reg16(regs::R_AX_ACH0_TXBD_IDX), 1);
-    let (_be_bd, be_dma_bytes) = read_mock_tx_slot(&mock, false, 0).expect("read be tx slot");
-    let be_txwd = Rtw89TxDesc::decode(&be_dma_bytes[..RTW89_TX_DESC_SIZE]).expect("be txwd");
+    let (be_bd, be_txwd, be_wp, be_addrs, be_payload) =
+        read_mock_tx_wd_frame(&mock, false, 0).expect("read be WD page");
+    assert_eq!(be_bd.length, expected_wd_len);
+    assert!(be_txwd.wd_page);
     assert_eq!(be_txwd.ch_dma, Rtw89ChDma::Ch0Be as u8);
     assert!(be_txwd.agg_en);
-    assert_eq!(&be_dma_bytes[RTW89_TX_DESC_SIZE..], dot11_data.as_slice());
+    assert!(be_wp.is_valid());
+    assert_eq!(be_addrs.len(), 1);
+    assert!(be_addrs[0].last_segment);
+    assert_eq!(be_payload, dot11_data);
 
     // Inject an incoming peer frame with 4-byte FCS into the RXBD ring and verify decode + FCS stripping.
     let rx_meta = FrameMeta {
@@ -789,7 +884,7 @@ fn register_and_dma_kill_switch_triggers_automatically_on_drop() {
             .expect("fw");
         driver.init_and_load_firmware(&fw).expect("init");
         driver.start().expect("start");
-        assert_eq!(mock.active_dma_count(), 8);
+        assert_eq!(mock.active_dma_count(), 12);
         assert_eq!(mock.reset_dma_calls(), 0);
         // Intentionally drop driver WITHOUT calling stop()!
     }
@@ -948,8 +1043,11 @@ fn full_pcie_radio_daemon_ipc_client_loopback_for_rtl8852ce() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(mock.peek_reg16(regs::R_AX_CH8_TXBD_IDX), 1);
-    let (_bd, dma_tx_bytes) = read_mock_tx_slot(&mock, true, 0).expect("read DMA TX slot");
-    assert_eq!(&dma_tx_bytes[RTW89_TX_DESC_SIZE..], awdl_action.as_slice());
+    let (_bd, txwd, wp, _addrs, dma_payload) =
+        read_mock_tx_wd_frame(&mock, true, 0).expect("read DMA WD TX slot");
+    assert!(txwd.wd_page);
+    assert!(wp.is_valid());
+    assert_eq!(dma_payload, awdl_action);
 
     // 8. Inject RX frame into PCIe RXBD DMA ring -> daemon -> 4 MiB RX SPSC ring -> IpcRadioClient
     let peer_frame = build_dot11_frame(
@@ -1000,4 +1098,228 @@ fn full_pcie_radio_daemon_ipc_client_loopback_for_rtl8852ce() {
     // Confirm DMA kill-switch cleaned up all DMA allocations.
     assert_eq!(mock.active_dma_count(), 0);
     assert!(mock.reset_dma_calls() >= 1);
+}
+
+#[test]
+fn batch_reg_ioctl_abi_execution_validation_and_fallback() {
+    let mock =
+        MockRegProxyTransport::new_for_chipset_with_bar_len(PcieChipset::Rtl8852ce, 0x10_0000);
+    assert_ne!(
+        mock.device_info().expect("device_info").flags & REGPROXY_FLAG_BATCH_IOCTL,
+        0,
+        "mock transport must advertise REGPROXY_FLAG_BATCH_IOCTL (bit 5)"
+    );
+
+    // 1. Mixed WRITE -> MASK_WRITE -> DELAY_US -> READ batch executes atomically in order.
+    let mut ops = [
+        RegProxyBatchOp::write32(0x1000, 0x1234_5678),
+        RegProxyBatchOp::mask_write32(0x1000, 0x0000_FF00, 0x0000_AB00),
+        RegProxyBatchOp::delay_us(50),
+        RegProxyBatchOp::read32(0x1000),
+        RegProxyBatchOp::write16(0x1004, 0xBEEF),
+        RegProxyBatchOp::read16(0x1004),
+        RegProxyBatchOp::write8(0x1006, 0x5A),
+        RegProxyBatchOp::read8(0x1006),
+    ];
+    mock.batch_reg(&mut ops).expect("batch_reg must succeed");
+    assert_eq!(ops[3].value, 0x1234_AB78);
+    assert_eq!(ops[5].value, 0xBEEF);
+    assert_eq!(ops[7].value, 0x5A);
+
+    // 2. Atomic fail-closed: an invalid op in the batch must NOT execute earlier writes.
+    mock.write32(0x1008, 0x1111_2222).expect("seed");
+    let mut bad_ops = [
+        RegProxyBatchOp::write32(0x1008, 0x9999_9999),
+        RegProxyBatchOp::write32(0x1002, 0xDEAD_BEEF), // unaligned 32-bit!
+    ];
+    assert!(mock.batch_reg(&mut bad_ops).is_err());
+    assert_eq!(
+        mock.read32(0x1008).expect("read"),
+        0x1111_2222,
+        "failed batch must not partially apply earlier writes"
+    );
+
+    // 3. Reject delay exceeding REGPROXY_MAX_BATCH_DELAY_US (5000 us).
+    let mut too_long_delay = [RegProxyBatchOp::delay_us(5001)];
+    assert!(mock.batch_reg(&mut too_long_delay).is_err());
+
+    // 4. Fallback path when REGPROXY_FLAG_BATCH_IOCTL is cleared.
+    let mut fb_ops = [
+        RegProxyBatchOp::write32(0x1010, 0xCAFE_0001),
+        RegProxyBatchOp::mask_write32(0x1010, 0x0000_00FF, 0x0000_0042),
+        RegProxyBatchOp::read32(0x1010),
+    ];
+    justdrop_radio_pcie::execute_batch_fallback(&mock, &mut fb_ops)
+        .expect("execute_batch_fallback");
+    assert_eq!(fb_ops[2].value, 0xCAFE_0042);
+}
+
+#[test]
+fn rpq_release_reclamation_and_wp_slot_recycling() {
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver = Rtw89PcieDriver::open(Arc::clone(&mock)).expect("open");
+    let mfw_blob = build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 2, &[0x5Au8; 1024])]);
+    let fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, mfw_blob).expect("fw");
+    driver.init_and_load_firmware(&fw).expect("init+fw");
+    driver.start().expect("start");
+
+    let frame = build_dot11_frame(
+        0x00D0,
+        [0xFF; 6],
+        driver.station_mac(),
+        AWDL_BSSID,
+        b"AWDL_RPQ_RECLAIM_TEST",
+    );
+    let meta = FrameMeta {
+        timestamp_us: 1000,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -35,
+        rate_mbps: 24,
+        flags: FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK,
+        payload_len: frame.len() as u32,
+        crc32: 0,
+    };
+
+    // Transmit 3 management frames on CH8 and collect their assigned WP sequence numbers.
+    let mut wp_seqs = Vec::new();
+    for slot in 0..3u16 {
+        driver.transmit_frame(&meta, &frame).expect("tx");
+        let (_bd, _txwd, wp, _addrs, payload) =
+            read_mock_tx_wd_frame(&mock, true, slot).expect("read WD");
+        assert!(wp.is_valid());
+        assert_eq!(payload, frame);
+        wp_seqs.push(wp.seq());
+    }
+    assert_eq!(driver.counters().tx_ok, 3);
+    assert_eq!(driver.counters().tx_mgmt_ok, 3);
+    assert_eq!(driver.counters().rpq_reclaimed, 0);
+
+    // Inject 2 TX_DONE + 1 TX_FAIL release reports into RPQ (`R_AX_RPQ_RXBD_*_V1`).
+    inject_mock_rpq_release(
+        &mock,
+        &[
+            Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: Rtw89ChDma::Ch8Mgmt as u8,
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq: wp_seqs[0],
+                polluted: false,
+            },
+            Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: Rtw89ChDma::Ch8Mgmt as u8,
+                tx_status: Rtw89PciRppFmt::TX_STATUS_DONE,
+                seq: wp_seqs[1],
+                polluted: false,
+            },
+            Rtw89PciRppFmt {
+                mac_id: 0,
+                qsel: Rtw89ChDma::Ch8Mgmt as u8,
+                tx_status: Rtw89PciRppFmt::TX_STATUS_RETRY_LIMIT,
+                seq: wp_seqs[2],
+                polluted: false,
+            },
+        ],
+        10_000,
+    )
+    .expect("inject RPQ");
+
+    let reclaimed = driver.drain_rpq().expect("drain_rpq");
+    assert_eq!(reclaimed, 3);
+    let counters = driver.counters();
+    assert_eq!(counters.rpq_reclaimed, 3);
+    assert_eq!(counters.rpq_tx_done, 2);
+    assert_eq!(counters.rpq_tx_fail, 1);
+    assert_eq!(counters.rpq_hw_idx, 1);
+
+    driver.stop().expect("stop");
+}
+
+#[test]
+fn dmac_cmac_port0_cctl_respba_and_mmio_adapter_verification() {
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver = Rtw89PcieDriver::open(Arc::clone(&mock)).expect("open");
+    assert_eq!(driver.bar_length(), 0x10_0000);
+    assert!(driver.supports_batch_ioctl());
+
+    let mfw_blob = build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 2, &[0xA5u8; 1024])]);
+    let fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, mfw_blob).expect("fw");
+    driver.init_and_load_firmware(&fw).expect("init+fw");
+
+    // Verify DMAC WDRLS/RPQ, STA-SCH, MPDU-PROC, CMAC PTCL/TRXPTCL/RMAC/NAV, Port 0, and RESPBA CAM.
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_WDRLS_CFG) & rtw8852c_regs::B_AX_WDRLS_MODE_MASK,
+        rtw8852c_regs::RTW89_RPR_MODE_POH,
+        "WDRLS must be configured in POH mode (0) for RPQ release reports"
+    );
+    assert_ne!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_RLSRPT0_CFG1),
+        0,
+        "RLSRPT0 aggnum & timeout must be configured for RPQ release reports"
+    );
+    assert_ne!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_SS_CTRL) & rtw8852c_regs::B_AX_SS_EN,
+        0,
+        "STA scheduler must be enabled"
+    );
+    assert_ne!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_PORT_CFG_P0) & rtw8852c_regs::B_AX_PORT_FUNC_EN,
+        0,
+        "Port 0 must be enabled"
+    );
+    assert_eq!(
+        (mock.peek_reg32(rtw8852c_regs::R_AX_PORT_CFG_P0) & rtw8852c_regs::B_AX_NET_TYPE_MASK)
+            >> rtw8852c_regs::B_AX_NET_TYPE_MASK.trailing_zeros(),
+        1,
+        "Port 0 net_type must be AD_HOC (1) for AWDL"
+    );
+    assert_eq!(
+        mock.peek_reg8(rtw8852c_regs::R_AX_CTN_TXEN),
+        rtw8852c_regs::B_AX_CTN_TXEN_ALL_MASK as u8,
+        "CMAC contention TX queues must all be enabled"
+    );
+    assert_ne!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_TRXPTCL_RESP_0)
+            & rtw8852c_regs::B_AX_WMAC_SPEC_SIFS_OFDM_MASK,
+        0,
+        "TRXPTCL 16 us OFDM SIFS must be programmed for HW ACKs"
+    );
+    assert_ne!(
+        mock.peek_reg8(rtw8852c_regs::R_AX_RCR) & rtw8852c_regs::B_AX_CH_EN_MASK,
+        0,
+        "RMAC RCR must enable CH0 RX"
+    );
+    // Verify RTL8852CE MUST NOT set B_AX_HOST_ADDR_INFO_8B_SEL (uses 6-byte tx_addr_info_32_v1).
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_TX_ADDRESS_INFO_MODE_SETTING)
+            & rtw8852c_regs::B_AX_HOST_ADDR_INFO_8B_SEL,
+        0,
+        "RTL8852CE must keep 6-byte TX addr info mode (B_AX_HOST_ADDR_INFO_8B_SEL = 0)"
+    );
+
+    // Verify `TransportMmioAdapter::write32_mask` uses Linux `rtw89_write32_mask` UNSHIFTED val semantics!
+    let mmio = driver.mmio_adapter();
+    mmio.write32(0x02_1000, 0xAAAA_0000).expect("write32");
+    mmio.write32_mask(0x02_1000, 0x0000_00F0, 0x0A)
+        .expect("write32_mask");
+    assert_eq!(
+        mmio.read32(0x02_1000).expect("read32"),
+        0xAAAA_00A0,
+        "TransportMmioAdapter::write32_mask must shift val by mask.trailing_zeros()"
+    );
+    mmio.batch_write32(&[(0x02_1004, 0x1122_3344), (0x02_1008, 0x5566_7788)])
+        .expect("batch_write32");
+    assert_eq!(mmio.read32(0x02_1004).expect("r1"), 0x1122_3344);
+    assert_eq!(mmio.read32(0x02_1008).expect("r2"), 0x5566_7788);
+
+    driver.stop().expect("stop");
 }

@@ -265,6 +265,12 @@ pub const R_AX_FILTER_MODEL_ADDR: u32 = 0x0C04;
 pub const R_AX_INDIR_ACCESS_ENTRY: u32 = 0x4_0000;
 /// `RTW89_MAC_MEM_CPU_LOCAL` base address (`CPU_LOCAL_BASE_ADDR`).
 pub const CPU_LOCAL_BASE_ADDR: u32 = 0x1800_3000;
+/// `DMAC_TBL_BASE_ADDR` (`0x1880_0000`, 16 bytes per MACID).
+pub const DMAC_TBL_BASE_ADDR: u32 = 0x1880_0000;
+/// `CMAC_TBL_BASE_ADDR` (`0x1884_0000`, 32 bytes per MACID).
+pub const CMAC_TBL_BASE_ADDR: u32 = 0x1884_0000;
+/// `CCTL_INFO_SIZE` (`32` bytes per MACID in CMAC table).
+pub const CCTL_INFO_SIZE: u32 = 32;
 /// WCPU watchdog control offset inside `CPU_LOCAL` (`R_AX_WDT_CTRL`).
 pub const R_AX_WDT_CTRL: u32 = 0x0040;
 /// WCPU watchdog status offset inside `CPU_LOCAL` (`R_AX_WDT_STATUS`).
@@ -636,6 +642,112 @@ pub const R_AX_PKTIN_SETTING: u32 = 0x9A00;
 /// `R_AX_PKTIN_SETTING`: WD address info length mode (`BIT(1)`, 0 for truncated mode).
 pub const B_AX_WD_ADDR_INFO_LENGTH: u32 = 1 << 1;
 
+/// WD release configuration (`R_AX_WDRLS_CFG`, `0x9408`).
+pub const R_AX_WDRLS_CFG: u32 = 0x9408;
+/// `R_AX_WDRLS_CFG`: WD release mode mask (`bits [1:0]`, `0` = `RTW89_RPR_MODE_POH`).
+pub const B_AX_WDRLS_MODE_MASK: u32 = 0x0000_0003;
+/// PCIe POH release report mode (`RTW89_RPR_MODE_POH = 0`).
+pub const RTW89_RPR_MODE_POH: u32 = 0;
+
+/// Release report 0 config 0 (`R_AX_RLSRPT0_CFG0`, `0x9410`).
+pub const R_AX_RLSRPT0_CFG0: u32 = 0x9410;
+/// `R_AX_RLSRPT0_CFG0`: filter map mask (`bits [27:24]`).
+pub const B_AX_RLSRPT0_FLTR_MAP_MASK: u32 = 0x0F00_0000;
+/// Release report 0 config 1 (`R_AX_RLSRPT0_CFG1`, `0x9414`).
+pub const R_AX_RLSRPT0_CFG1: u32 = 0x9414;
+/// `R_AX_RLSRPT0_CFG1`: aggregation count mask (`bits [7:0]`).
+pub const B_AX_RLSRPT0_AGGNUM_MASK: u32 = 0x0000_00FF;
+/// `R_AX_RLSRPT0_CFG1`: timeout mask (`bits [23:16]`).
+pub const B_AX_RLSRPT0_TO_MASK: u32 = 0x00FF_0000;
+
+/// MPDU processor control (`R_AX_MPDU_PROC`, `0x9C00`).
+pub const R_AX_MPDU_PROC: u32 = 0x9C00;
+/// `R_AX_MPDU_PROC`: append FCS (`BIT(0)`).
+pub const B_AX_APPEND_FCS: u32 = 1 << 0;
+/// `R_AX_MPDU_PROC`: accept ICV error (`BIT(1)`).
+pub const B_AX_A_ICV_ERR: u32 = 1 << 1;
+/// Action frame forwarding table 0 (`R_AX_ACTION_FWD0`, `0x9C04`).
+pub const R_AX_ACTION_FWD0: u32 = 0x9C04;
+/// Default MPDU processor action forwarding map (`TRXCFG_MPDU_PROC_ACT_FRWD`).
+pub const TRXCFG_MPDU_PROC_ACT_FRWD: u32 = 0x02A9_5A95;
+/// Trigger frame forwarding table (`R_AX_TF_FWD`, `0x9C14`).
+pub const R_AX_TF_FWD: u32 = 0x9C14;
+/// Default trigger frame forwarding map (`TRXCFG_MPDU_PROC_TF_FRWD`).
+pub const TRXCFG_MPDU_PROC_TF_FRWD: u32 = 0x0000_AA55;
+/// Cut A-MSDU control (`R_AX_CUT_AMSDU_CTRL`, `0x9C40`).
+pub const R_AX_CUT_AMSDU_CTRL: u32 = 0x9C40;
+/// Default cut A-MSDU config (`TRXCFG_MPDU_PROC_CUT_CTRL`).
+pub const TRXCFG_MPDU_PROC_CUT_CTRL: u32 = 0x010E_05F0;
+
+/// Security engine control (`R_AX_SEC_ENG_CTRL`, `0x9D00`).
+pub const R_AX_SEC_ENG_CTRL: u32 = 0x9D00;
+/// `R_AX_SEC_ENG_CTRL`: TX encryption enable (`BIT(0)`).
+pub const B_AX_SEC_TX_ENC: u32 = 1 << 0;
+/// `R_AX_SEC_ENG_CTRL`: RX decryption enable (`BIT(1)`).
+pub const B_AX_SEC_RX_DEC: u32 = 1 << 1;
+/// `R_AX_SEC_ENG_CTRL`: broadcast decrypt (`BIT(2)`).
+pub const B_AX_BC_DEC: u32 = 1 << 2;
+/// `R_AX_SEC_ENG_CTRL`: multicast decrypt (`BIT(3)`).
+pub const B_AX_MC_DEC: u32 = 1 << 3;
+/// `R_AX_SEC_ENG_CTRL`: unicast mgmt decrypt (`BIT(4)`, 8852C).
+pub const B_AX_UC_MGNT_DEC: u32 = 1 << 4;
+/// `R_AX_SEC_ENG_CTRL`: WEP/TKIP clock enable (`BIT(8)`).
+pub const B_AX_CLK_EN_WEP_TKIP: u32 = 1 << 8;
+/// `R_AX_SEC_ENG_CTRL`: WAPI clock enable (`BIT(9)`).
+pub const B_AX_CLK_EN_WAPI: u32 = 1 << 9;
+/// `R_AX_SEC_ENG_CTRL`: CCMP/GCMP clock enable (`BIT(10)`).
+pub const B_AX_CLK_EN_CGCMP: u32 = 1 << 10;
+/// `R_AX_SEC_ENG_CTRL`: TX partial mode (`BIT(11)`).
+pub const B_AX_TX_PARTIAL_MODE: u32 = 1 << 11;
+/// Security MPDU processor (`R_AX_SEC_MPDU_PROC`, `0x9D04`).
+pub const R_AX_SEC_MPDU_PROC: u32 = 0x9D04;
+/// `R_AX_SEC_MPDU_PROC`: append MIC (`BIT(0)`).
+pub const B_AX_APPEND_MIC: u32 = 1 << 0;
+/// `R_AX_SEC_MPDU_PROC`: append ICV (`BIT(1)`).
+pub const B_AX_APPEND_ICV: u32 = 1 << 1;
+/// Security debug 1 (`R_AX_SEC_DEBUG1`, `0x9D1C`).
+pub const R_AX_SEC_DEBUG1: u32 = 0x9D1C;
+/// `R_AX_SEC_DEBUG1`: TX timeout select mask (`bits [31:30]`).
+pub const B_AX_TX_TIMEOUT_SEL_MASK: u32 = 0xC000_0000;
+/// `R_AX_SEC_DEBUG1`: 8852C TX timeout value (`0x2`).
+pub const AX_TX_TO_VAL: u32 = 0x2;
+
+/// Station scheduler control (`R_AX_SS_CTRL`, `0x9E10`).
+pub const R_AX_SS_CTRL: u32 = 0x9E10;
+/// `R_AX_SS_CTRL`: enable station scheduler (`BIT(0)`).
+pub const B_AX_SS_EN: u32 = 1 << 0;
+/// `R_AX_SS_CTRL`: non-empty SS2F info enable (`BIT(28)`).
+pub const B_AX_SS_NONEMPTY_SS2FINFO_EN: u32 = 1 << 28;
+/// `R_AX_SS_CTRL`: warm init flag (`BIT(29)`).
+pub const B_AX_SS_WARM_INIT_FLG: u32 = 1 << 29;
+/// `R_AX_SS_CTRL`: STA scheduler init done (`BIT(31)`).
+pub const B_AX_SS_INIT_DONE_1: u32 = 1 << 31;
+/// SS2F info path (`R_AX_SS2FINFO_PATH`, `0x9E50`).
+pub const R_AX_SS2FINFO_PATH: u32 = 0x9E50;
+/// `R_AX_SS2FINFO_PATH`: destination queue mask (`bits [13:8]`).
+pub const B_AX_SS_DEST_QUEUE_MASK: u32 = 0x0000_3F00;
+/// `R_AX_SS2FINFO_PATH`: WLCPU path (`0x0A`).
+pub const SS2F_PATH_WLCPU: u32 = 0x0A;
+
+/// TX packet controller Band 0 preload config 0 (`R_AX_TXPKTCTL_B0_PRELD_CFG0`, `0x9F48`).
+pub const R_AX_TXPKTCTL_B0_PRELD_CFG0: u32 = 0x9F48;
+/// `R_AX_TXPKTCTL_B0_PRELD_CFG0`: max preload size mask (`bits [25:16]`).
+pub const B_AX_B0_PRELD_USEMAXSZ_MASK: u32 = 0x03FF_0000;
+/// `R_AX_TXPKTCTL_B0_PRELD_CFG0`: preload function enable (`BIT(31)`).
+pub const B_AX_B0_PRELD_FEN: u32 = 1 << 31;
+/// TX packet controller Band 0 preload config 1 (`R_AX_TXPKTCTL_B0_PRELD_CFG1`, `0x9F4C`).
+pub const R_AX_TXPKTCTL_B0_PRELD_CFG1: u32 = 0x9F4C;
+/// `R_AX_TXPKTCTL_B0_PRELD_CFG1`: next TX end window mask (`bits [11:8]`).
+pub const B_AX_B0_PRELD_NXT_TXENDWIN_MASK: u32 = 0x0000_0F00;
+/// `R_AX_TXPKTCTL_B0_PRELD_CFG1`: next reserve min size mask (`bits [7:0]`).
+pub const B_AX_B0_PRELD_NXT_RSVMINSZ_MASK: u32 = 0x0000_00FF;
+/// RTL8852C Band 0 preload max size (`PRELD_B0_ENT_NUM (10) * PRELD_AMSDU_SIZE (52)` = `520`).
+pub const PRELD_B0_MAX_SIZE_8852C: u32 = 10 * 52;
+/// RTL8852C Band 0 preload min reserved size (`PRELD_AMSDU_SIZE = 52`).
+pub const PRELD_AMSDU_SIZE: u32 = 52;
+/// RTL8852C Band 0 preload next window (`PRELD_NEXT_WND = 1`).
+pub const PRELD_NEXT_WND: u32 = 1;
+
 /// CMAC band 0 function enable (`R_AX_CMAC_FUNC_EN`).
 pub const R_AX_CMAC_FUNC_EN: u32 = 0xC000;
 /// Full RTL8852CE CMAC0 function enable mask from `rtw8852c_pwr_on_func`.
@@ -663,6 +775,159 @@ pub const B_AX_WMAC_RFMOD_MASK: u8 = 0x03;
 
 /// TX sub-carrier primary-channel encoding (`R_AX_TX_SUB_CARRIER_VALUE`).
 pub const R_AX_TX_SUB_CARRIER_VALUE: u32 = 0xC088;
+
+/// PTCL RRSR1 (`R_AX_PTCL_RRSR1`, `0xC090`).
+pub const R_AX_PTCL_RRSR1: u32 = 0xC090;
+/// `R_AX_PTCL_RRSR1`: RSC mask (`bits [7:6]`, 8852C sets `2`).
+pub const B_AX_RSC_MASK: u32 = 0x0000_00C0;
+
+/// Scheduler pre-backoff config 0 (`R_AX_PREBKF_CFG_0`, `0xC338`).
+pub const R_AX_PREBKF_CFG_0: u32 = 0xC338;
+/// `R_AX_PREBKF_CFG_0`: pre-backoff time mask (`bits [4:0]`).
+pub const B_AX_PREBKF_TIME_MASK: u32 = 0x0000_001F;
+/// 24 us pre-backoff (`SCH_PREBKF_24US = 0x18`).
+pub const SCH_PREBKF_24US: u32 = 0x18;
+/// Scheduler pre-backoff config 1 (`R_AX_PREBKF_CFG_1`, `0xC33C`).
+pub const R_AX_PREBKF_CFG_1: u32 = 0xC33C;
+/// `R_AX_PREBKF_CFG_1`: SIFS MACTXEN T1 mask (`bits [6:0]`).
+pub const B_AX_SIFS_MACTXEN_T1_MASK: u32 = 0x0000_007F;
+/// RTL8852C SIFS MACTXEN T1 (`SIFS_MACTXEN_T1_V1 = 0x41`).
+pub const SIFS_MACTXEN_T1_V1: u32 = 0x41;
+/// Scheduler CCA config 0 (`R_AX_CCA_CFG_0`, `0xC340`).
+pub const R_AX_CCA_CFG_0: u32 = 0xC340;
+/// `R_AX_CCA_CFG_0`: BTCCA enable (`BIT(5)`).
+pub const B_AX_BTCCA_EN: u32 = 1 << 5;
+/// Scheduler contention TX enable (`R_AX_CTN_TXEN`, `0xC348`).
+pub const R_AX_CTN_TXEN: u32 = 0xC348;
+/// `R_AX_CTN_TXEN`: enable all contention TX queues (`0xFFFF`).
+pub const B_AX_CTN_TXEN_ALL_MASK: u32 = 0x0000_FFFF;
+
+/// Band 0 CCA control (`R_AX_CCA_CONTROL`, `0xC390`).
+pub const R_AX_CCA_CONTROL: u32 = 0xC390;
+/// `R_AX_CCA_CONTROL`: bits set by `cca_ctrl_init_ax`.
+pub const CCA_CONTROL_SET_AX: u32 = (1 << 30) // TB_CHK_BASIC_NAV
+    | (1 << 29) // TB_CHK_BTCCA
+    | (1 << 28) // TB_CHK_EDCCA
+    | (1 << 24) // TB_CHK_CCA_P20
+    | (1 << 21) // SIFS_CHK_BTCCA
+    | (1 << 16) // SIFS_CHK_CCA_P20
+    | (1 << 7)  // CTN_CHK_INTRA_NAV
+    | (1 << 6)  // CTN_CHK_BASIC_NAV
+    | (1 << 5)  // CTN_CHK_BTCCA
+    | (1 << 4)  // CTN_CHK_EDCCA
+    | (1 << 3)  // CTN_CHK_CCA_S80
+    | (1 << 2)  // CTN_CHK_CCA_S40
+    | (1 << 1)  // CTN_CHK_CCA_S20
+    | (1 << 0); // CTN_CHK_CCA_P20
+/// `R_AX_CCA_CONTROL`: bits cleared by `cca_ctrl_init_ax`.
+pub const CCA_CONTROL_CLR_AX: u32 = (1 << 31) // TB_CHK_TX_NAV
+    | (1 << 27) // TB_CHK_CCA_S80
+    | (1 << 26) // TB_CHK_CCA_S40
+    | (1 << 25) // TB_CHK_CCA_S20
+    | (1 << 20) // SIFS_CHK_EDCCA
+    | (1 << 19) // SIFS_CHK_CCA_S80
+    | (1 << 18) // SIFS_CHK_CCA_S40
+    | (1 << 17) // SIFS_CHK_CCA_S20
+    | (1 << 8); // CTN_CHK_TXNAV
+
+/// Port 0 configuration (`R_AX_PORT_CFG_P0`, `0xC400`).
+pub const R_AX_PORT_CFG_P0: u32 = 0xC400;
+/// `R_AX_PORT_CFG_P0`: port function enable (`BIT(2)`).
+pub const B_AX_PORT_FUNC_EN: u32 = 1 << 2;
+/// `R_AX_PORT_CFG_P0`: TSF update enable (`BIT(3)`).
+pub const B_AX_TSF_UDT_EN: u32 = 1 << 3;
+/// `R_AX_PORT_CFG_P0`: RX BSSID fit enable (`BIT(4)`).
+pub const B_AX_RX_BSSID_FIT_EN: u32 = 1 << 4;
+/// `R_AX_PORT_CFG_P0`: TSF timer reset (`BIT(5)`).
+pub const B_AX_TSFTR_RST: u32 = 1 << 5;
+/// `R_AX_PORT_CFG_P0`: network type mask (`bits [11:10]`: `0`=NO_LINK, `1`=AD_HOC, `2`=INFRA, `3`=AP).
+pub const B_AX_NET_TYPE_MASK: u32 = 0x0000_0C00;
+/// `R_AX_PORT_CFG_P0`: beacon TX enable (`BIT(12)`).
+pub const B_AX_BCNTX_EN: u32 = 1 << 12;
+/// `R_AX_PORT_CFG_P0`: break setup (`BIT(16)`).
+pub const B_AX_BRK_SETUP: u32 = 1 << 16;
+
+/// PTCL common setting 0 (`R_AX_PTCL_COMMON_SETTING_0`, `0xC600`).
+pub const R_AX_PTCL_COMMON_SETTING_0: u32 = 0xC600;
+/// `R_AX_PTCL_COMMON_SETTING_0`: CMAC TX mode 0 (`BIT(0)`).
+pub const B_AX_CMAC_TX_MODE_0: u8 = 1 << 0;
+/// `R_AX_PTCL_COMMON_SETTING_0`: CMAC TX mode 1 (`BIT(1)`).
+pub const B_AX_CMAC_TX_MODE_1: u8 = 1 << 1;
+/// `R_AX_PTCL_COMMON_SETTING_0`: trigger SS enable bits `[4:2]`.
+pub const B_AX_PTCL_TRIGGER_SS_ALL: u8 = (1 << 2) | (1 << 3) | (1 << 4);
+/// PTCL SIFS / CTS2Self setting (`R_AX_SIFS_SETTING`, `0xC624`).
+pub const R_AX_SIFS_SETTING: u32 = 0xC624;
+/// `R_AX_SIFS_SETTING`: HW CTS2Self enable (`BIT(16)`).
+pub const B_AX_HW_CTS2SELF_EN: u32 = 1 << 16;
+/// `R_AX_SIFS_SETTING`: HW CTS2Self TWW threshold mask (`bits [23:18]`).
+pub const B_AX_HW_CTS2SELF_PKT_LEN_TH_TWW_MASK: u32 = 0x00FC_0000;
+/// `R_AX_SIFS_SETTING`: HW CTS2Self length threshold mask (`bits [31:24]`).
+pub const B_AX_HW_CTS2SELF_PKT_LEN_TH_MASK: u32 = 0xFF00_0000;
+/// PTCL report full handling (`R_AX_PTCLRPT_FULL_HDL`, `0xC660`).
+pub const R_AX_PTCLRPT_FULL_HDL: u32 = 0xC660;
+/// `R_AX_PTCLRPT_FULL_HDL`: SPE report path mask (`bits [5:4]`, `1` = `FWD_TO_WLCPU`).
+pub const B_AX_SPE_RPT_PATH_MASK: u8 = 0x30;
+/// PTCL FSM monitor (`R_AX_PTCL_FSM_MON`, `0xC6E8`).
+pub const R_AX_PTCL_FSM_MON: u32 = 0xC6E8;
+/// `R_AX_PTCL_FSM_MON`: TX arbitration timeout threshold mask (`bits [5:0]`, `0x3F` = 2 ms).
+pub const B_AX_PTCL_TX_ARB_TO_THR_MASK: u32 = 0x0000_003F;
+/// `R_AX_PTCL_FSM_MON`: TX arbitration timeout mode (`BIT(6)`).
+pub const B_AX_PTCL_TX_ARB_TO_MODE: u32 = 1 << 6;
+
+/// TMAC TCR0 (`R_AX_TCR0`, `0xCA00`).
+pub const R_AX_TCR0: u32 = 0xCA00;
+/// `R_AX_TCR0`: underflow threshold mask (`bits [22:16]`, `6` = `TCR_UDF_THSD`).
+pub const B_AX_TCR_UDF_THSD_MASK: u32 = 0x007F_0000;
+/// TMAC TXD FIFO control (`R_AX_TXD_FIFO_CTRL`, `0xCA1C`).
+pub const R_AX_TXD_FIFO_CTRL: u32 = 0xCA1C;
+/// `R_AX_TXD_FIFO_CTRL`: high-MCS threshold mask (`bits [15:12]`, `7`).
+pub const B_AX_TXDFIFO_HIGH_MCS_THRE_MASK: u32 = 0x0000_F000;
+/// `R_AX_TXD_FIFO_CTRL`: low-MCS threshold mask (`bits [11:8]`, `7`).
+pub const B_AX_TXDFIFO_LOW_MCS_THRE_MASK: u32 = 0x0000_0F00;
+
+/// Response check signal (`R_AX_RSP_CHK_SIG`, `0xCC00`).
+pub const R_AX_RSP_CHK_SIG: u32 = 0xCC00;
+/// `R_AX_RSP_CHK_SIG`: TXNAV | INTRA_NAV | BASIC_NAV (`bits [21:19]`).
+pub const B_AX_RSP_CHK_NAV_ALL: u32 = (1 << 19) | (1 << 20) | (1 << 21);
+/// TRXPTCL response 0 (`R_AX_TRXPTCL_RESP_0`, `0xCC04`).
+pub const R_AX_TRXPTCL_RESP_0: u32 = 0xCC04;
+/// `R_AX_TRXPTCL_RESP_0`: CCK spec SIFS mask (`bits [7:0]`, `0x0A`).
+pub const B_AX_WMAC_SPEC_SIFS_CCK_MASK: u32 = 0x0000_00FF;
+/// `R_AX_TRXPTCL_RESP_0`: OFDM spec SIFS mask (`bits [15:8]`, `0x11` for RTL8852C).
+pub const B_AX_WMAC_SPEC_SIFS_OFDM_MASK: u32 = 0x0000_FF00;
+/// `R_AX_TRXPTCL_RESP_0`: response CCA check bits (`bits [28:23]`).
+pub const B_AX_RSP_CHK_CCA_ALL: u32 =
+    (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28);
+/// TRXPTCL RRSR control 0 (`R_AX_TRXPTCL_RRSR_CTL_0`, `0xCC08`).
+pub const R_AX_TRXPTCL_RRSR_CTL_0: u32 = 0xCC08;
+/// `R_AX_TRXPTCL_RRSR_CTL_0`: response reference rate select (`BIT(9)`).
+pub const B_AX_WMAC_RESP_REF_RATE_SEL: u32 = 1 << 9;
+/// MAC loopback (`R_AX_MAC_LOOPBACK`, `0xCC20`).
+pub const R_AX_MAC_LOOPBACK: u32 = 0xCC20;
+/// `R_AX_MAC_LOOPBACK`: loopback enable (`BIT(0)`).
+pub const B_AX_MACLBK_EN: u32 = 1 << 0;
+/// WMAC NAV control (`R_AX_WMAC_NAV_CTL`, `0xCC80`).
+pub const R_AX_WMAC_NAV_CTL: u32 = 0xCC80;
+/// `R_AX_WMAC_NAV_CTL`: NAV upper limit mask (`bits [15:8]`, `0xC4` = 25 ms).
+pub const B_AX_WMAC_NAV_UPPER_MASK: u32 = 0x0000_FF00;
+/// `R_AX_WMAC_NAV_CTL`: TF/PLCP/upper NAV enable bits (`BIT(16) | BIT(17) | BIT(26)`).
+pub const B_AX_WMAC_NAV_EN_ALL: u32 = (1 << 16) | (1 << 17) | (1 << 26);
+/// RX trigger test user 2 (`R_AX_RXTRIG_TEST_USER_2`, `0xCCB0`).
+pub const R_AX_RXTRIG_TEST_USER_2: u32 = 0xCCB0;
+/// `R_AX_RXTRIG_TEST_USER_2`: RX trigger FCS check enable (`BIT(20)`).
+pub const B_AX_RXTRIG_FCSCHK_EN: u32 = 1 << 20;
+
+/// Band 0 RX control register (`R_AX_RCR`, `0xCE00`).
+pub const R_AX_RCR: u32 = 0xCE00;
+/// `R_AX_RCR`: channel enable mask (`bits [3:0]`, `1` = enable CH0 RX).
+pub const B_AX_CH_EN_MASK: u8 = 0x0F;
+/// Band 0 RX deadlock protection control (`R_AX_DLK_PROTECT_CTL`, `0xCE02`, 16-bit).
+pub const R_AX_DLK_PROTECT_CTL: u32 = 0xCE02;
+/// Band 0 PLCP header filter (`R_AX_PLCP_HDR_FLTR`, `0xCE04`, 16-bit).
+pub const R_AX_PLCP_HDR_FLTR: u32 = 0xCE04;
+/// Standard RTL8852C PLCP header filter value (all CRC/parity checks except VHT SU SIG-B).
+pub const PLCP_HDR_FLTR_8852C: u16 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6);
 
 /// TX rate check & band mode (`R_AX_TXRATE_CHK`, 8-bit).
 pub const R_AX_TXRATE_CHK: u32 = 0xC628;
@@ -721,14 +986,35 @@ pub const RX_FLTR_FRAME_TO_HOST: u32 = 0x5555_5555;
 
 /// Band 0 Address CAM control (`R_AX_ADDR_CAM_CTRL`).
 pub const R_AX_ADDR_CAM_CTRL: u32 = 0xCE34;
+/// `R_AX_ADDR_CAM_CTRL`: Address CAM range mask (`bits [23:16]`, `0x7F` = 128 entries).
+pub const B_AX_ADDR_CAM_RANGE_MASK: u32 = 0x00FF_0000;
+/// `R_AX_ADDR_CAM_CTRL`: clear Address CAM trigger (`BIT(8)`, self-clearing).
+pub const B_AX_ADDR_CAM_CLR: u32 = 1 << 8;
 /// `R_AX_ADDR_CAM_CTRL`: enable Address CAM (`BIT(0)`).
 pub const B_AX_ADDR_CAM_EN: u32 = 1 << 0;
 
 /// Band 0 Responder BA CAM control (`R_AX_RESPBA_CAM_CTRL`).
 pub const R_AX_RESPBA_CAM_CTRL: u32 = 0xCE3C;
+/// `R_AX_RESPBA_CAM_CTRL`: BA CAM reset mask (`bits [1:0]`, `2` = reset all, self-clearing).
+pub const B_AX_BACAM_RST_MASK: u32 = 0x0000_0003;
+/// `R_AX_RESPBA_CAM_CTRL`: reset all BA CAM entries (`S_AX_BACAM_RST_ALL = 2`).
+pub const S_AX_BACAM_RST_ALL: u32 = 2;
+/// `R_AX_RESPBA_CAM_CTRL`: SSN select (`BIT(2)`).
+pub const B_AX_SSN_SEL: u8 = 1 << 2;
 
 /// Band 0 PPDU status report control (`R_AX_PPDU_STAT`).
 pub const R_AX_PPDU_STAT: u32 = 0xCE40;
+/// `R_AX_PPDU_STAT`: enable PPDU status reports with MAC info & RX count (`BIT(0) | BIT(1) | BIT(2)`).
+pub const B_AX_PPDU_STAT_RPT_EN_ALL: u32 = (1 << 0) | (1 << 1) | (1 << 2);
+
+/// Band 0 RX spatial reuse control (`R_AX_RX_SR_CTRL`, `0xCE4A`, 8-bit).
+pub const R_AX_RX_SR_CTRL: u32 = 0xCE4A;
+/// `R_AX_RX_SR_CTRL`: spatial reuse enable (`BIT(0)`).
+pub const B_AX_SR_EN: u8 = 1 << 0;
+/// Band 0 BSSID source control (`R_AX_BSSID_SRC_CTRL`, `0xCE4B`, 8-bit).
+pub const R_AX_BSSID_SRC_CTRL: u32 = 0xCE4B;
+/// `R_AX_BSSID_SRC_CTRL`: PLCP source enable (`BIT(0)`).
+pub const B_AX_PLCP_SRC_EN: u8 = 1 << 0;
 
 // ---------------------------------------------------------------------------
 // 4. RTL8852C Baseband (BB) & RF SWSI V1 Registers (offset from BB_CR_BASE)
