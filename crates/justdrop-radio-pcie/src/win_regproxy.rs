@@ -12,9 +12,10 @@ mod platform {
         GUID_DEVINTERFACE_JUSTDROP_REGPROXY, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_FREE_DMA,
         IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
         IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
-        IOCTL_REGPROXY_WRITE_REG, REGPROXY_ABI_VERSION, REGPROXY_MAX_DMA_SIZE, RegProxyDeviceInfo,
-        RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader,
-        RegProxyRegAccess, RegProxyWaitIrqReq, RegProxyWaitIrqResp,
+        IOCTL_REGPROXY_WRITE_REG, REGPROXY_ABI_VERSION, REGPROXY_FLAG_DMA_CAPABLE,
+        REGPROXY_MAX_DMA_ALIGNMENT, REGPROXY_MAX_DMA_SIZE, REGPROXY_MAX_WAIT_IRQ_MS,
+        RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq,
+        RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyWaitIrqReq, RegProxyWaitIrqResp,
     };
     use crate::device::{PcieDeviceInfo, parse_pci_ven_dev_from_path};
     use crate::error::{PcieRadioError, Result};
@@ -358,9 +359,22 @@ mod platform {
         }
 
         fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {
+            if (self.info.flags & REGPROXY_FLAG_DMA_CAPABLE) == 0 {
+                return Err(PcieRadioError::Dma(
+                    "regproxy device does not report REGPROXY_FLAG_DMA_CAPABLE (common-buffer DMA unavailable)"
+                        .to_string(),
+                ));
+            }
             if size == 0 || (size as usize) > REGPROXY_MAX_DMA_SIZE {
                 return Err(PcieRadioError::Dma(format!(
                     "invalid DMA allocation size {size} (must be 1..={REGPROXY_MAX_DMA_SIZE})"
+                )));
+            }
+            if alignment != 0
+                && (!alignment.is_power_of_two() || alignment > REGPROXY_MAX_DMA_ALIGNMENT)
+            {
+                return Err(PcieRadioError::Dma(format!(
+                    "invalid DMA alignment {alignment} (must be 0 or power-of-two <= {REGPROXY_MAX_DMA_ALIGNMENT})"
                 )));
             }
             let _guard = self
@@ -392,6 +406,11 @@ mod platform {
                 return Err(PcieRadioError::Dma(format!(
                     "short IOCTL_REGPROXY_ALLOC_DMA response: {bytes_returned} bytes"
                 )));
+            }
+            if resp.handle == 0 {
+                return Err(PcieRadioError::Dma(
+                    "IOCTL_REGPROXY_ALLOC_DMA returned null handle (0)".to_string(),
+                ));
             }
 
             Ok(DmaAllocation {
@@ -513,7 +532,10 @@ mod platform {
         fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
             // Issue #16: Intentionally do NOT hold `self.io_lock` across an overlapped `WAIT_IRQ`
             // so concurrent register reads and `Drop`'s `CancelIoEx` + `RESET_DMA` never block!
-            let req = RegProxyWaitIrqReq { timeout_ms, mask };
+            let req = RegProxyWaitIrqReq {
+                timeout_ms: timeout_ms.min(REGPROXY_MAX_WAIT_IRQ_MS),
+                mask,
+            };
             let mut resp = RegProxyWaitIrqResp::default();
 
             // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
