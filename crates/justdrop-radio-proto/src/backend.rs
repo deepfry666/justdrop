@@ -13,29 +13,24 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Default soft high-water mark (in encoded ring bytes) enforced by [`IpcRadioClient::send_frame`]
-/// on the TX SPSC ring for data frames (`48 KiB` ≈ 30 full 1540-byte frames ≈ half an AWDL slot).
-///
-/// Bounding the SHM TX ring backlog ensures backpressure from a busy radio backend propagates
-/// immediately up to `owly-awdl`'s AWDL-16 slot scheduler (`Driver::transmit` / `flush_retries`)
-/// instead of buffering hundreds of stale frames into a 4 MiB ring. Time-critical AWDL Action
-/// frames ([`FrameFlags::AWDL_ACTION`], e.g. PSF/MIF sync frames) bypass this soft cap so they
-/// are never dropped during bulk uploads.
-pub const DEFAULT_MAX_TX_QUEUED_BYTES: usize = 48 * 1024;
+/// on the TX SPSC ring for data frames (`192 KiB`, sized to keep high-rate VHT80/A-MPDU pipelines
+/// saturated without triggering `owly-awdl` retry stalls). Time-critical AWDL Action frames
+/// ([`FrameFlags::AWDL_ACTION`], e.g. PSF/MIF sync frames) bypass this soft cap.
+pub const DEFAULT_MAX_TX_QUEUED_BYTES: usize = 192 * 1024;
 
 /// Maximum encoded bytes held in [`IpcRadioServer`]'s server-side FIFO hold queue while scanning
 /// past backpressured BE data frames to deliver priority `AWDL_ACTION` frames to CH8.
-///
-/// Sized above [`DEFAULT_MAX_TX_QUEUED_BYTES`] so every HWM-bounded data frame in the TX ring
-/// can be scanned past in a single pump without unbounded memory growth.
-pub const MAX_PENDING_DATA_BYTES: usize = 64 * 1024;
+pub const MAX_PENDING_DATA_BYTES: usize = 256 * 1024;
 
-/// Maximum number of frames held in [`IpcRadioServer`]'s server-side FIFO hold queue (guards
-/// against pathological tiny/0-byte frame floods).
-const MAX_PENDING_DATA_FRAMES: usize = 256;
+/// Maximum number of frames held in [`IpcRadioServer`]'s server-side FIFO hold queue.
+const MAX_PENDING_DATA_FRAMES: usize = 512;
 
 /// Number of TX frames forwarded between interleaved RX servicing passes in
 /// [`IpcRadioServer::pump_data`], preventing bulk TX bursts from starving incoming TCP ACKs.
-pub const TX_RX_INTERLEAVE_STRIDE: usize = 8;
+pub const TX_RX_INTERLEAVE_STRIDE: usize = 16;
+
+/// Maximum consecutive non-Action data frames coalesced into one [`RadioBackend::send_frames_batch`].
+const MAX_TX_BATCH_FRAMES: usize = 32;
 
 #[inline]
 fn is_priority_action_frame(meta: &FrameMeta) -> bool {
@@ -43,47 +38,45 @@ fn is_priority_action_frame(meta: &FrameMeta) -> bool {
 }
 
 /// Hardware-agnostic wireless radio interface consumed by `justdrop-core` (AWDL engine).
-///
-/// Implemented both by [`IpcRadioClient`] (talking to isolated USB/PCIe radio processes over
-/// Named Pipe + 4+4 MiB SPSC rings) and by [`crate::mock::MockRadio`] (pure in-memory air
-/// simulation for hardware-free CI).
 pub trait RadioBackend: Send + Sync {
     /// Returns static and dynamic capabilities of this radio backend.
     fn capabilities(&self) -> Result<RadioCapabilities>;
-
     /// Transitions the radio to active TX/RX mode.
     fn start(&self) -> Result<()>;
-
     /// Halts active TX/RX and places the radio in idle mode.
     fn stop(&self) -> Result<()>;
-
     /// Returns `true` if the radio is currently active.
     fn is_running(&self) -> bool;
-
     /// Tunes the radio to an IEEE 802.11 channel and bandwidth (e.g., ch 6, 44, or 149).
     fn set_channel(&self, channel: u16, bandwidth: ChannelBandwidth) -> Result<()>;
-
     /// Returns the currently configured `(channel, bandwidth)`.
     fn current_channel(&self) -> (u16, ChannelBandwidth);
-
     /// Sets the local station MAC address.
     fn set_mac_address(&self, mac: [u8; 6]) -> Result<()>;
-
     /// Returns the current station MAC address.
     fn mac_address(&self) -> [u8; 6];
-
     /// Configures or removes an 802.11 Block Ack aggregation session.
     fn configure_block_ack(&self, config: BlockAckConfig) -> Result<()>;
-
     /// Transmits a raw 802.11 frame with the supplied metadata.
     fn send_frame(&self, meta: &FrameMeta, payload: &[u8]) -> Result<()>;
-
+    /// Transmits a batch of raw 802.11 frames in strict FIFO order.
+    ///
+    /// Returns `Ok(frames.len())` on full acceptance, or `Err((sent_so_far, err))` on partial stop.
+    fn send_frames_batch(
+        &self,
+        frames: &[(FrameMeta, &[u8])],
+    ) -> std::result::Result<usize, (usize, RadioError)> {
+        for (idx, (meta, payload)) in frames.iter().enumerate() {
+            if let Err(err) = self.send_frame(meta, payload) {
+                return Err((idx, err));
+            }
+        }
+        Ok(frames.len())
+    }
     /// Attempts to dequeue the next received raw 802.11 frame without blocking.
     fn try_recv_frame(&self) -> Result<Option<RadioFrame>>;
-
     /// Waits up to `timeout` for the next received raw 802.11 frame.
     fn recv_frame_timeout(&self, timeout: Duration) -> Result<Option<RadioFrame>>;
-
     /// Returns cumulative radio and ring-buffer telemetry counters.
     fn stats(&self) -> Result<RadioStats>;
 }
@@ -107,16 +100,12 @@ impl<C: ControlClient> IpcRadioClient<C> {
     /// Probes initial capabilities immediately to synchronize the local MAC address.
     pub fn connect(control: C, rings: DuplexRingEndpoint) -> Result<Self> {
         let caps = control.probe_capabilities()?;
-        Ok(Self {
+        Ok(Self::from_parts(
             control,
-            tx: Mutex::new(rings.tx),
-            rx: Mutex::new(rings.rx),
-            running: AtomicBool::new(false),
-            channel: AtomicU16::new(149),
-            bandwidth: AtomicU8::new(ChannelBandwidth::Mhz80.to_wire_byte()),
-            mac: Mutex::new(caps.mac_address),
-            max_tx_queued_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUED_BYTES),
-        })
+            rings.tx,
+            rings.rx,
+            caps.mac_address,
+        ))
     }
 
     /// Creates an IPC radio client without issuing an initial `ProbeCapabilities` RPC.
@@ -138,13 +127,7 @@ impl<C: ControlClient> IpcRadioClient<C> {
         }
     }
 
-    /// Sets the soft TX queue high-water mark (in encoded ring bytes) enforced by
-    /// [`RadioBackend::send_frame`].
-    ///
-    /// When queued unread bytes in the TX SPSC ring would exceed this cap, `send_frame`
-    /// returns [`RadioError::RingFull`] so upstream flow control (e.g. `owly-awdl` AWDL-16
-    /// slot gating) engages promptly. Passing `0` disables the soft cap (falling back to the
-    /// underlying SPSC ring capacity).
+    /// Sets the soft TX queue high-water mark in encoded ring bytes (`0` disables the soft cap).
     pub fn set_max_tx_queued_bytes(&self, max_bytes: usize) {
         self.max_tx_queued_bytes.store(max_bytes, Ordering::Relaxed);
     }
@@ -156,15 +139,12 @@ impl<C: ControlClient> IpcRadioClient<C> {
 
     /// Returns the number of unread encoded bytes currently sitting in the TX SPSC ring.
     pub fn tx_queued_bytes(&self) -> usize {
-        self.tx
-            .lock()
-            .map(|tx| tx.available_read_bytes())
-            .unwrap_or(0)
+        self.tx.lock().map_or(0, |tx| tx.available_read_bytes())
     }
 
     /// Returns the number of unread frames currently sitting in the TX SPSC ring.
     pub fn tx_pending_frames(&self) -> u64 {
-        self.tx.lock().map(|tx| tx.pending_frames()).unwrap_or(0)
+        self.tx.lock().map_or(0, |tx| tx.pending_frames())
     }
 
     /// Sends a control-plane liveness heartbeat to the remote radio process.
@@ -242,34 +222,35 @@ impl<C: ControlClient> RadioBackend for IpcRadioClient<C> {
             });
         }
         let mut tx = self.tx.lock().map_err(|_| RadioError::Disconnected)?;
-        // Time-critical AWDL Action frames (PSF/MIF/Block Ack) are never retried by `owly-awdl`
-        // if `Air::send` returns `RingFull` and use the separate CH8 management ring on hardware.
-        // Bypass the soft data HWM and BE backpressure flag so sync frames never drop mid-upload;
-        // the underlying 4 MiB SPSC ring still bounds total memory.
+        // Priority AWDL Action frames (CH8) bypass data HWM and BE backpressure.
         if !is_priority_action_frame(meta) {
             if tx.is_backpressured() {
                 return Err(RadioError::RingFull);
             }
-            let max_queued = self.max_tx_queued_bytes.load(Ordering::Relaxed);
-            if max_queued > 0 {
-                let unread = tx.available_read_bytes();
-                let record_len = encoded_record_len(payload.len());
-                if unread > 0 && unread.saturating_add(record_len) > max_queued {
-                    return Err(RadioError::RingFull);
-                }
+            let cap = self.max_tx_queued_bytes.load(Ordering::Relaxed);
+            let unread = tx.available_read_bytes();
+            if cap > 0
+                && unread > 0
+                && unread.saturating_add(encoded_record_len(payload.len())) > cap
+            {
+                return Err(RadioError::RingFull);
             }
         }
         tx.try_push(meta, payload)
     }
 
     fn try_recv_frame(&self) -> Result<Option<RadioFrame>> {
-        let mut rx = self.rx.lock().map_err(|_| RadioError::Disconnected)?;
-        rx.try_pop()
+        self.rx
+            .lock()
+            .map_err(|_| RadioError::Disconnected)?
+            .try_pop()
     }
 
     fn recv_frame_timeout(&self, timeout: Duration) -> Result<Option<RadioFrame>> {
-        let mut rx = self.rx.lock().map_err(|_| RadioError::Disconnected)?;
-        rx.wait_pop(timeout)
+        self.rx
+            .lock()
+            .map_err(|_| RadioError::Disconnected)?
+            .wait_pop(timeout)
     }
 
     fn stats(&self) -> Result<RadioStats> {
@@ -293,37 +274,21 @@ pub fn dispatch_control_request<B: RadioBackend>(
     request: ControlRequest,
     server_epoch: Instant,
 ) -> ControlResponse {
+    let ack = |r: Result<()>| r.map_or_else(|e| error_to_response(&e), |()| ControlResponse::Ack);
     match request {
-        ControlRequest::ProbeCapabilities => match backend.capabilities() {
-            Ok(caps) => ControlResponse::Capabilities(caps),
-            Err(err) => error_to_response(&err),
-        },
+        ControlRequest::ProbeCapabilities => backend
+            .capabilities()
+            .map_or_else(|e| error_to_response(&e), ControlResponse::Capabilities),
         ControlRequest::SetChannel { channel, bandwidth } => {
-            match backend.set_channel(channel, bandwidth) {
-                Ok(()) => ControlResponse::Ack,
-                Err(err) => error_to_response(&err),
-            }
+            ack(backend.set_channel(channel, bandwidth))
         }
-        ControlRequest::SetMacAddress(mac) => match backend.set_mac_address(mac) {
-            Ok(()) => ControlResponse::Ack,
-            Err(err) => error_to_response(&err),
-        },
-        ControlRequest::ConfigureBlockAck(cfg) => match backend.configure_block_ack(cfg) {
-            Ok(()) => ControlResponse::Ack,
-            Err(err) => error_to_response(&err),
-        },
-        ControlRequest::StartRadio => match backend.start() {
-            Ok(()) => ControlResponse::Ack,
-            Err(err) => error_to_response(&err),
-        },
-        ControlRequest::StopRadio => match backend.stop() {
-            Ok(()) => ControlResponse::Ack,
-            Err(err) => error_to_response(&err),
-        },
-        ControlRequest::GetStats => match backend.stats() {
-            Ok(stats) => ControlResponse::Stats(stats),
-            Err(err) => error_to_response(&err),
-        },
+        ControlRequest::SetMacAddress(mac) => ack(backend.set_mac_address(mac)),
+        ControlRequest::ConfigureBlockAck(cfg) => ack(backend.configure_block_ack(cfg)),
+        ControlRequest::StartRadio => ack(backend.start()),
+        ControlRequest::StopRadio => ack(backend.stop()),
+        ControlRequest::GetStats => backend
+            .stats()
+            .map_or_else(|e| error_to_response(&e), ControlResponse::Stats),
         ControlRequest::Heartbeat { seq, .. } => ControlResponse::HeartbeatAck {
             seq,
             server_timestamp_us: server_epoch.elapsed().as_micros() as u64,
@@ -331,23 +296,44 @@ pub fn dispatch_control_request<B: RadioBackend>(
     }
 }
 
+#[derive(Default)]
+struct PumpState {
+    max_batch: usize,
+    tx_count: usize,
+    rx_count: usize,
+    tx_since_rx: usize,
+    data_blocked: bool,
+    action_blocked: bool,
+}
+
+impl PumpState {
+    fn batch_cap(&self) -> usize {
+        let rem = (self.max_batch - self.tx_count).min(MAX_TX_BATCH_FRAMES);
+        let rx_rem = TX_RX_INTERLEAVE_STRIDE
+            .saturating_sub(self.tx_since_rx)
+            .max(1);
+        if self.rx_count < self.max_batch {
+            rem.min(rx_rem)
+        } else {
+            rem
+        }
+    }
+}
+
 /// Server-side adapter exposing any [`RadioBackend`] over a [`ControlServer`] + duplex SPSC rings.
-///
-/// Useful both for real backend daemons (`justdrop-radio-usb`, `justdrop-radio-pcie`) and
-/// end-to-end IPC loopback tests.
 pub struct IpcRadioServer<S: ControlServer, B: RadioBackend> {
     control: S,
     backend: B,
     rings: DuplexRingEndpoint,
     epoch: Instant,
-    /// Strict-FIFO hold queue preserving popped data frames whenever the backend's BE TX ring
-    /// returns [`RadioError::RingFull`], so data frames are never dropped AND priority
-    /// `AWDL_ACTION` frames queued behind them can still bypass straight to the backend's CH8 ring.
+    /// Strict-FIFO hold queue preserving popped data frames whenever the backend returns `RingFull`.
     pending_data_tx: VecDeque<(FrameMeta, Vec<u8>)>,
-    /// Encoded bytes currently buffered in `pending_data_tx`.
     pending_data_bytes: usize,
-    /// One-frame fallback slot if the backend's priority action/mgmt ring itself returns `RingFull`.
+    /// One-frame fallback slot if the priority action/mgmt ring itself returns `RingFull`.
     pending_action_tx: Option<(FrameMeta, Vec<u8>)>,
+    /// Flat reusable payload buffer + `(meta, start, end)` spans for zero-alloc batched SHM pops.
+    tx_scratch: Vec<u8>,
+    tx_batch_spans: Vec<(FrameMeta, usize, usize)>,
 }
 
 impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
@@ -361,6 +347,8 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
             pending_data_tx: VecDeque::new(),
             pending_data_bytes: 0,
             pending_action_tx: None,
+            tx_scratch: Vec::new(),
+            tx_batch_spans: Vec::with_capacity(MAX_TX_BATCH_FRAMES),
         }
     }
 
@@ -374,9 +362,12 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         !self.pending_data_tx.is_empty() || self.pending_action_tx.is_some()
     }
 
+    /// Waits up to `timeout` for unread TX frames to arrive in the host-to-radio SHM ring.
+    pub fn wait_for_tx(&self, timeout: Duration) -> bool {
+        self.rings.rx.wait_for_data(timeout)
+    }
+
     /// Processes at most one pending control request within `timeout`.
-    ///
-    /// Returns `Ok(true)` if a request was handled, `Ok(false)` on timeout, or `Err(Disconnected)`.
     pub fn poll_control(&self, timeout: Duration) -> Result<bool> {
         let Some((id, req)) = self.control.recv_request_timeout(timeout)? else {
             return Ok(false);
@@ -401,208 +392,202 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         Ok(rx_count)
     }
 
-    fn push_pending_data_back(&mut self, meta: FrameMeta, payload: Vec<u8>) {
-        self.pending_data_bytes = self
-            .pending_data_bytes
-            .saturating_add(encoded_record_len(payload.len()));
+    fn record_tx(&mut self, st: &mut PumpState, sent: usize) -> Result<()> {
+        st.tx_count += sent;
+        st.tx_since_rx += sent;
+        if st.tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && st.rx_count < st.max_batch {
+            st.rx_count += self.drain_rx(st.max_batch - st.rx_count)?;
+            st.tx_since_rx = 0;
+        }
+        Ok(())
+    }
+
+    fn push_pending_data(&mut self, meta: FrameMeta, payload: Vec<u8>) {
+        let rec = encoded_record_len(payload.len());
+        self.pending_data_bytes = self.pending_data_bytes.saturating_add(rec);
         self.pending_data_tx.push_back((meta, payload));
         self.rings.rx.set_backpressure(true);
     }
 
-    fn push_pending_data_front(&mut self, meta: FrameMeta, payload: Vec<u8>) {
-        self.pending_data_bytes = self
-            .pending_data_bytes
-            .saturating_add(encoded_record_len(payload.len()));
-        self.pending_data_tx.push_front((meta, payload));
-        self.rings.rx.set_backpressure(true);
+    fn peek_ring_or_resync(&mut self) -> Result<Option<FrameMeta>> {
+        if let Some(meta) = self.rings.rx.peek_meta()? {
+            return Ok(Some(meta));
+        }
+        if self.rings.rx.has_pending() {
+            let _ = self.rings.rx.try_pop_into(&mut self.tx_scratch)?;
+        }
+        Ok(None)
     }
 
-    fn pop_pending_data_front(&mut self) -> Option<(FrameMeta, Vec<u8>)> {
-        let (meta, payload) = self.pending_data_tx.pop_front()?;
-        self.pending_data_bytes = self
-            .pending_data_bytes
-            .saturating_sub(encoded_record_len(payload.len()));
-        Some((meta, payload))
+    fn send_ring_action(&mut self, st: &mut PumpState) -> Result<bool> {
+        let Some(meta) = self.rings.rx.try_pop_into(&mut self.tx_scratch)? else {
+            return Ok(false);
+        };
+        match self.backend.send_frame(&meta, &self.tx_scratch) {
+            Ok(()) => self.record_tx(st, 1).map(|()| true),
+            Err(RadioError::RingFull) => {
+                self.pending_action_tx = Some((meta, self.tx_scratch.clone()));
+                st.action_blocked = true;
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn apply_batch_result(
+        &mut self,
+        st: &mut PumpState,
+        count: usize,
+        res: std::result::Result<usize, (usize, RadioError)>,
+        from_pending: bool,
+    ) -> Result<()> {
+        let sent = match &res {
+            Ok(n) | Err((n, _)) => (*n).min(count),
+        };
+        if from_pending {
+            for _ in 0..sent {
+                if let Some((_, p)) = self.pending_data_tx.pop_front() {
+                    let rec = encoded_record_len(p.len());
+                    self.pending_data_bytes = self.pending_data_bytes.saturating_sub(rec);
+                }
+            }
+            if self.pending_data_tx.is_empty() {
+                self.rings.rx.set_backpressure(false);
+            }
+        } else if matches!(res, Err((_, RadioError::RingFull))) {
+            for i in sent..count {
+                let (m, s, e) = self.tx_batch_spans[i];
+                self.push_pending_data(m, self.tx_scratch[s..e].to_vec());
+            }
+        }
+        self.record_tx(st, sent)?;
+        match res {
+            Ok(_) => Ok(()),
+            Err((_, RadioError::RingFull)) => {
+                st.data_blocked = true;
+                Ok(())
+            }
+            Err((_, e)) => Err(e),
+        }
     }
 
     /// Pumps pending frames in both directions between the SPSC rings and the underlying backend.
     ///
-    /// - Preserves strict FIFO data TX delivery with zero frame loss on [`RadioError::RingFull`]:
-    ///   when the backend's data TX ring is full, data frames are held in `pending_data_tx` and
-    ///   consumer backpressure is signaled to [`IpcRadioClient`] via the SPSC ring header.
-    /// - Prevents head-of-line blocking of time-critical AWDL Action frames
-    ///   ([`FrameFlags::AWDL_ACTION`], e.g. PSF/MIF routed to CH8): even while data TX is blocked
-    ///   on `RingFull`, `pump_data` continues scanning the TX ring to forward priority action
-    ///   frames immediately without reordering data frames.
-    /// - Interleaves RX servicing every [`TX_RX_INTERLEAVE_STRIDE`] TX frames (as well as at the
-    ///   end of the pump) so incoming peer TCP ACKs are never starved behind a full TX burst.
-    ///
-    /// Returns `(tx_forwarded, rx_forwarded)`.
+    /// Coalesces consecutive non-Action data frames (up to 32/batch) into
+    /// [`RadioBackend::send_frames_batch`] via a flat reusable scratch buffer while preserving
+    /// strict FIFO ordering on `RingFull`, immediate `AWDL_ACTION` bypass ahead of blocked data,
+    /// and RX interleaving every [`TX_RX_INTERLEAVE_STRIDE`] TX frames.
     pub fn pump_data(&mut self, max_batch: usize) -> Result<(usize, usize)> {
-        let mut tx_count = 0usize;
-        let mut rx_count = 0usize;
-        let mut tx_since_rx = 0usize;
-        let mut data_blocked = false;
-        let mut action_blocked = false;
+        let mut st = PumpState {
+            max_batch,
+            ..Default::default()
+        };
+        let empty = FrameMeta::new(0, ChannelBandwidth::Mhz20);
 
-        // 1. Retry any previously parked priority action frame first.
-        if tx_count < max_batch {
+        if st.tx_count < max_batch {
             if let Some((meta, payload)) = self.pending_action_tx.take() {
                 match self.backend.send_frame(&meta, &payload) {
-                    Ok(()) => {
-                        tx_count += 1;
-                        tx_since_rx += 1;
-                    }
+                    Ok(()) => self.record_tx(&mut st, 1)?,
                     Err(RadioError::RingFull) => {
                         self.pending_action_tx = Some((meta, payload));
-                        action_blocked = true;
+                        st.action_blocked = true;
                     }
                     Err(err) => return Err(err),
                 }
             }
         }
 
-        // 2. Service any priority AWDL_ACTION frames already sitting at the head of the SHM ring
-        //    before bulk data so PSF/MIF timestamps never incur queuing jitter behind parked data.
-        while tx_count < max_batch && !action_blocked {
-            let Some(head_meta) = self.rings.rx.peek_meta()? else {
-                break;
-            };
-            if !is_priority_action_frame(&head_meta) {
-                break;
-            }
-            let Some(frame) = self.rings.rx.try_pop()? else {
-                break;
-            };
-            match self.backend.send_frame(&frame.meta, &frame.payload) {
-                Ok(()) => {
-                    tx_count += 1;
-                    tx_since_rx += 1;
-                    if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
-                        rx_count += self.drain_rx(max_batch - rx_count)?;
-                        tx_since_rx = 0;
-                    }
-                }
-                Err(RadioError::RingFull) => {
-                    self.pending_action_tx = Some((frame.meta, frame.payload));
-                    action_blocked = true;
-                    break;
-                }
-                Err(err) => return Err(err),
+        while st.tx_count < max_batch && !st.action_blocked {
+            match self.rings.rx.peek_meta()? {
+                Some(m) if is_priority_action_frame(&m) && self.send_ring_action(&mut st)? => {}
+                _ => break,
             }
         }
 
-        // 3. Main TX pump: drain `pending_data_tx` in strict FIFO order, then pop from SHM ring.
-        //    If data hits `RingFull`, keep scanning SHM ring (up to `MAX_PENDING_DATA_BYTES`) to
-        //    rescue and immediately deliver any `AWDL_ACTION` frames queued behind data frames.
-        while tx_count < max_batch {
-            if !data_blocked {
-                if let Some((meta, payload)) = self.pop_pending_data_front() {
-                    match self.backend.send_frame(&meta, &payload) {
-                        Ok(()) => {
-                            if self.pending_data_tx.is_empty() {
-                                self.rings.rx.set_backpressure(false);
-                            }
-                            tx_count += 1;
-                            tx_since_rx += 1;
-                            if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
-                                rx_count += self.drain_rx(max_batch - rx_count)?;
-                                tx_since_rx = 0;
-                            }
-                        }
-                        Err(RadioError::RingFull) => {
-                            self.push_pending_data_front(meta, payload);
-                            data_blocked = true;
-                        }
-                        Err(err) => {
-                            if self.pending_data_tx.is_empty() {
-                                self.rings.rx.set_backpressure(false);
-                            }
-                            return Err(err);
-                        }
+        while st.tx_count < max_batch {
+            if !st.data_blocked {
+                let cap = st.batch_cap();
+                if !self.pending_data_tx.is_empty() {
+                    let take = self.pending_data_tx.len().min(cap);
+                    let mut refs = [(empty, &[][..]); MAX_TX_BATCH_FRAMES];
+                    for (slot, (m, p)) in
+                        refs.iter_mut().zip(self.pending_data_tx.iter().take(take))
+                    {
+                        *slot = (*m, p.as_slice());
+                    }
+                    let res = self.backend.send_frames_batch(&refs[..take]);
+                    self.apply_batch_result(&mut st, take, res, true)?;
+                    continue;
+                }
+
+                self.rings.rx.set_backpressure(false);
+                let Some(head) = self.peek_ring_or_resync()? else {
+                    break;
+                };
+                if is_priority_action_frame(&head) {
+                    if st.action_blocked || !self.send_ring_action(&mut st)? {
+                        break;
                     }
                     continue;
                 }
 
-                // `pending_data_tx` is empty: clear backpressure before popping fresh frames.
-                self.rings.rx.set_backpressure(false);
-
-                if action_blocked {
-                    if let Some(next_meta) = self.rings.rx.peek_meta()? {
-                        if is_priority_action_frame(&next_meta) {
+                self.tx_scratch.clear();
+                self.tx_batch_spans.clear();
+                let mut pop_err = None;
+                while self.tx_batch_spans.len() < cap {
+                    match self.rings.rx.peek_meta()? {
+                        Some(m) if !is_priority_action_frame(&m) => {}
+                        _ => break,
+                    }
+                    let start = self.tx_scratch.len();
+                    match self.rings.rx.try_pop_append(&mut self.tx_scratch) {
+                        Ok(Some(m)) => self.tx_batch_spans.push((m, start, self.tx_scratch.len())),
+                        Ok(None) => break,
+                        Err(e) => {
+                            pop_err = Some(e);
                             break;
                         }
                     }
                 }
 
-                let Some(frame) = self.rings.rx.try_pop()? else {
-                    break;
-                };
-                match self.backend.send_frame(&frame.meta, &frame.payload) {
-                    Ok(()) => {
-                        tx_count += 1;
-                        tx_since_rx += 1;
-                        if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
-                            rx_count += self.drain_rx(max_batch - rx_count)?;
-                            tx_since_rx = 0;
-                        }
+                let count = self.tx_batch_spans.len();
+                if count > 0 {
+                    let mut refs = [(empty, &[][..]); MAX_TX_BATCH_FRAMES];
+                    for (slot, &(m, s, e)) in refs.iter_mut().zip(self.tx_batch_spans.iter()) {
+                        *slot = (m, &self.tx_scratch[s..e]);
                     }
-                    Err(RadioError::RingFull) => {
-                        if is_priority_action_frame(&frame.meta) {
-                            self.pending_action_tx = Some((frame.meta, frame.payload));
-                            action_blocked = true;
-                        } else {
-                            self.push_pending_data_back(frame.meta, frame.payload);
-                            data_blocked = true;
-                        }
-                    }
-                    Err(err) => return Err(err),
+                    let res = self.backend.send_frames_batch(&refs[..count]);
+                    self.apply_batch_result(&mut st, count, res, false)?;
+                }
+                if let Some(e) = pop_err {
+                    return Err(e);
                 }
             } else {
-                // Data TX is full: bypass only priority `AWDL_ACTION` frames so they reach CH8
-                // immediately without getting stuck behind a full BE ring.
-                if action_blocked {
+                if st.action_blocked {
                     break;
                 }
-                let Some(next_meta) = self.rings.rx.peek_meta()? else {
+                let Some(next) = self.peek_ring_or_resync()? else {
                     break;
                 };
-                let next_is_action = is_priority_action_frame(&next_meta);
-                if !next_is_action
-                    && (self.pending_data_bytes >= MAX_PENDING_DATA_BYTES
-                        || self.pending_data_tx.len() >= MAX_PENDING_DATA_FRAMES)
+                if is_priority_action_frame(&next) {
+                    if !self.send_ring_action(&mut st)? {
+                        break;
+                    }
+                } else if self.pending_data_bytes >= MAX_PENDING_DATA_BYTES
+                    || self.pending_data_tx.len() >= MAX_PENDING_DATA_FRAMES
                 {
                     break;
-                }
-                let Some(frame) = self.rings.rx.try_pop()? else {
-                    break;
-                };
-                if is_priority_action_frame(&frame.meta) {
-                    match self.backend.send_frame(&frame.meta, &frame.payload) {
-                        Ok(()) => {
-                            tx_count += 1;
-                            tx_since_rx += 1;
-                            if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
-                                rx_count += self.drain_rx(max_batch - rx_count)?;
-                                tx_since_rx = 0;
-                            }
-                        }
-                        Err(RadioError::RingFull) => {
-                            self.pending_action_tx = Some((frame.meta, frame.payload));
-                            break;
-                        }
-                        Err(err) => return Err(err),
-                    }
+                } else if let Some(frame) = self.rings.rx.try_pop()? {
+                    self.push_pending_data(frame.meta, frame.payload);
                 } else {
-                    self.push_pending_data_back(frame.meta, frame.payload);
+                    break;
                 }
             }
         }
 
-        if rx_count < max_batch {
-            rx_count += self.drain_rx(max_batch - rx_count)?;
+        if st.rx_count < max_batch {
+            st.rx_count += self.drain_rx(max_batch - st.rx_count)?;
         }
-
-        Ok((tx_count, rx_count))
+        Ok((st.tx_count, st.rx_count))
     }
 }

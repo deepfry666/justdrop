@@ -485,3 +485,48 @@ fn visibility_mode_enforces_ten_minute_auto_fallback() {
     assert!(!VisibilityMode::Off.allows_unauthenticated_at(now));
     assert!(!VisibilityMode::ContactsOnly.allows_unauthenticated_at(now));
 }
+
+#[test]
+fn quarantine_ingest_uses_zero_copy_same_volume_move_with_motw_and_quotas() {
+    let parent = tempfile::tempdir().unwrap();
+    let quarantine = parent.path().join("intake");
+    let dest = parent.path().join("dest");
+    fs::create_dir_all(quarantine.join("Album")).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+
+    let src_file = quarantine.join("Album/photo.heic");
+    fs::write(&src_file, b"zero-copy-payload-bytes").unwrap();
+    #[cfg(unix)]
+    let src_ino = std::os::unix::fs::MetadataExt::ino(&fs::symlink_metadata(&src_file).unwrap());
+
+    let motw = Arc::new(RecordingMotwWriter::new());
+    let mut staging = IsolatedStaging::new(&dest, ReceiveLimits::default(), motw.clone()).unwrap();
+    staging
+        .ingest_from_quarantine(&quarantine, &[quarantine.join("Album")])
+        .unwrap();
+    assert!(!src_file.exists(), "same-volume rename should move file");
+    let out = staging.commit().unwrap();
+    let final_path = dest.join("Album/photo.heic");
+    assert_eq!(fs::read(&final_path).unwrap(), b"zero-copy-payload-bytes");
+    assert_eq!(out.total_bytes, 23);
+    assert!(motw.was_stamped_zone3(&final_path));
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&fs::symlink_metadata(&final_path).unwrap()),
+        src_ino
+    );
+
+    // Oversized quarantined file is rejected without moving out of quarantine.
+    let big = quarantine.join("big.bin");
+    fs::write(&big, [9u8; 64]).unwrap();
+    let limits = ReceiveLimits {
+        max_file_bytes: 32,
+        ..ReceiveLimits::default()
+    };
+    let mut strict = IsolatedStaging::new(&dest, limits, motw).unwrap();
+    let err = strict
+        .ingest_from_quarantine(&quarantine, std::slice::from_ref(&big))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+    assert!(big.exists());
+}

@@ -7,7 +7,22 @@ use crate::error::{RadioError, Result};
 use crate::ring::DuplexRingEndpoint;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Poll the control pipe every Nth active data-plane tick (always polled when idle).
+const CTRL_POLL_ACTIVE_STRIDE: u8 = 16;
+/// Per-tick bounded spin-yield window when `has_pending_tx()` is true (avoids Windows `Sleep(1)`).
+const PENDING_TX_SPIN_PAUSE: Duration = Duration::from_micros(50);
+/// Maximum consecutive spin-yield ticks (5 * 50us = 250us) before falling back to a 1ms sleep.
+const PENDING_TX_MAX_SPIN_TICKS: u8 = 5;
+
+fn spin_yield_for(duration: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        std::hint::spin_loop();
+        std::thread::yield_now();
+    }
+}
 
 /// Summary counters returned by a single [`RadioDaemon::pump_once`] iteration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,6 +76,8 @@ pub struct RadioDaemon<S: ControlServer, B: RadioBackend, L: DaemonLog = NoopDae
     shutdown: Arc<AtomicBool>,
     summary: DaemonSummary,
     log: L,
+    active_ticks: u8,
+    pending_spin_ticks: u8,
 }
 
 impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
@@ -72,6 +89,8 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
             shutdown: Arc::new(AtomicBool::new(false)),
             summary: DaemonSummary::default(),
             log,
+            active_ticks: 0,
+            pending_spin_ticks: 0,
         }
     }
 
@@ -95,33 +114,40 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
         self.summary
     }
 
-    /// Processes at most one control RPC request and pumps up to `max_batch` TX/RX frames.
-    pub fn pump_once(&mut self, control_timeout: Duration, max_batch: usize) -> Result<DaemonTick> {
-        let is_running = self.server.backend().is_running();
-        // When the radio data plane is active, poll control non-blocking first so TX/RX frames
-        // are pumped immediately with sub-millisecond latency instead of stalling behind
-        // `control_timeout`. Only sleep briefly at the end if both control and data were idle.
-        let effective_ctrl_timeout = if is_running {
-            Duration::ZERO
-        } else {
-            control_timeout
-        };
-        let control_handled = match self.server.poll_control(effective_ctrl_timeout) {
+    fn poll_control_step(&mut self, timeout: Duration) -> Result<bool> {
+        match self.server.poll_control(timeout) {
             Ok(handled) => {
                 if handled {
                     self.summary.control_requests += 1;
                 }
-                handled
+                Ok(handled)
             }
             Err(RadioError::Disconnected) => {
                 let _ = self.server.backend().stop();
                 self.shutdown.store(true, Ordering::Release);
-                return Err(RadioError::Disconnected);
+                Err(RadioError::Disconnected)
             }
             Err(err) => {
                 self.summary.pump_errors += 1;
-                return Err(err);
+                Err(err)
             }
+        }
+    }
+
+    /// Processes at most one control RPC request and pumps up to `max_batch` TX/RX frames.
+    pub fn pump_once(&mut self, control_timeout: Duration, max_batch: usize) -> Result<DaemonTick> {
+        let was_running = self.server.backend().is_running();
+        // Throttle non-blocking control-pipe checks to every 16th active tick (always poll when idle).
+        let polled_ctrl_early = !was_running || self.active_ticks == 0;
+        let mut control_handled = if polled_ctrl_early {
+            let t = if was_running {
+                Duration::ZERO
+            } else {
+                control_timeout
+            };
+            self.poll_control_step(t)?
+        } else {
+            false
         };
 
         let mut tx_forwarded = 0usize;
@@ -144,19 +170,44 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
                     self.log.on_data_pump_error(&err);
                 }
             }
+
+            let has_pending = self.server.has_pending_tx();
+            if tx_forwarded > 0 || rx_forwarded > 0 || !has_pending {
+                self.pending_spin_ticks = 0;
+            }
+            if tx_forwarded > 0 || rx_forwarded > 0 || has_pending {
+                self.active_ticks = (self.active_ticks + 1) % CTRL_POLL_ACTIVE_STRIDE;
+            } else {
+                self.active_ticks = 0;
+                if !polled_ctrl_early {
+                    control_handled = self.poll_control_step(Duration::ZERO)?;
+                }
+            }
+
             if !control_handled
                 && tx_forwarded == 0
                 && rx_forwarded == 0
                 && !control_timeout.is_zero()
             {
-                let idle_sleep = if self.server.has_pending_tx() {
-                    // Backend TX ring is momentarily full; re-poll promptly to drain completions.
-                    control_timeout.min(Duration::from_micros(250))
+                if has_pending {
+                    // Spin-yield in bounded 50us pauses (up to 250us) to avoid Windows `Sleep(1)`
+                    // 1-2ms stalls while waiting for backend TX ring completions.
+                    if self.pending_spin_ticks < PENDING_TX_MAX_SPIN_TICKS {
+                        self.pending_spin_ticks += 1;
+                        spin_yield_for(control_timeout.min(PENDING_TX_SPIN_PAUSE));
+                    } else {
+                        std::thread::sleep(control_timeout.min(Duration::from_millis(1)));
+                    }
                 } else {
-                    control_timeout.min(Duration::from_millis(1))
-                };
-                std::thread::sleep(idle_sleep);
+                    // Event-driven idle wait on TX SHM ring (wakes in <10us on host TX).
+                    let _ = self
+                        .server
+                        .wait_for_tx(control_timeout.min(Duration::from_millis(1)));
+                }
             }
+        } else {
+            self.active_ticks = 0;
+            self.pending_spin_ticks = 0;
         }
 
         Ok(DaemonTick {
@@ -282,6 +333,17 @@ pub mod windows_pipe {
             &self.pipe_path
         }
 
+        fn recv_request_packet(
+            stream: &mut FramedControlStream<File>,
+        ) -> ProtoResult<(u64, ControlRequest)> {
+            match stream.recv_packet()?.message {
+                ControlWireMessage::Request { id, request } => Ok((id, request)),
+                other => Err(RadioError::InvalidHeader(format!(
+                    "expected control Request on server pipe, got {other:?}"
+                ))),
+            }
+        }
+
         fn peek_and_recv(
             stream: &mut FramedControlStream<File>,
         ) -> ProtoResult<Option<(u64, ControlRequest)>> {
@@ -304,26 +366,14 @@ pub mod windows_pipe {
             if avail == 0 {
                 return Ok(None);
             }
-            let pkt = stream.recv_packet()?;
-            match pkt.message {
-                ControlWireMessage::Request { id, request } => Ok(Some((id, request))),
-                other => Err(RadioError::InvalidHeader(format!(
-                    "expected control Request on server pipe, got {other:?}"
-                ))),
-            }
+            Self::recv_request_packet(stream).map(Some)
         }
     }
 
     impl ControlServer for NamedPipeControlServer {
         fn recv_request(&self) -> ProtoResult<(u64, ControlRequest)> {
             let mut stream = self.stream.lock().map_err(|_| RadioError::Disconnected)?;
-            let pkt = stream.recv_packet()?;
-            match pkt.message {
-                ControlWireMessage::Request { id, request } => Ok((id, request)),
-                other => Err(RadioError::InvalidHeader(format!(
-                    "expected control Request on server pipe, got {other:?}"
-                ))),
-            }
+            Self::recv_request_packet(&mut stream)
         }
 
         fn recv_request_timeout(

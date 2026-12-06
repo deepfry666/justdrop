@@ -502,19 +502,12 @@ pub fn decode_control_packet(frame: &[u8]) -> Result<ControlPacket> {
         )));
     }
 
-    let payload = &frame[CONTROL_FRAME_HEADER_SIZE..];
-    verify_control_crc(&frame[0..12], payload, expected_crc)?;
-
-    if version != PROTOCOL_VERSION {
-        return Err(RadioError::ProtocolVersionMismatch {
-            expected: PROTOCOL_VERSION,
-            actual: version,
-        });
-    }
-
-    let message: ControlWireMessage =
-        serde_json::from_slice(payload).map_err(|e| RadioError::Serialization(e.to_string()))?;
-    Ok(ControlPacket { version, message })
+    decode_control_payload(
+        &frame[0..12],
+        version,
+        &frame[CONTROL_FRAME_HEADER_SIZE..],
+        expected_crc,
+    )
 }
 
 /// Writes a length-prefixed control packet to any synchronous [`Write`] stream and flushes it.
@@ -525,36 +518,50 @@ pub fn write_framed_packet<W: Write>(writer: &mut W, packet: &ControlPacket) -> 
     Ok(())
 }
 
+fn read_exact_or_disconnect<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
+    reader.read_exact(buf).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            RadioError::Disconnected
+        } else {
+            RadioError::Io(err)
+        }
+    })
+}
+
 /// Reads and validates a single length-prefixed control packet from any synchronous [`Read`] stream.
 pub fn read_framed_packet<R: Read>(reader: &mut R) -> Result<ControlPacket> {
     let mut header = [0u8; CONTROL_FRAME_HEADER_SIZE];
-    if let Err(err) = reader.read_exact(&mut header) {
-        if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            return Err(RadioError::Disconnected);
-        }
-        return Err(RadioError::Io(err));
-    }
-
+    read_exact_or_disconnect(reader, &mut header)?;
     let (version, payload_len, expected_crc) = parse_control_header(&header)?;
     let mut payload = vec![0u8; payload_len];
-    if let Err(err) = reader.read_exact(&mut payload) {
-        if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            return Err(RadioError::Disconnected);
-        }
-        return Err(RadioError::Io(err));
+    read_exact_or_disconnect(reader, &mut payload)?;
+    decode_control_payload(&header[0..12], version, &payload, expected_crc)
+}
+
+fn decode_control_payload(
+    header_prefix: &[u8],
+    version: u16,
+    payload: &[u8],
+    expected_crc: u32,
+) -> Result<ControlPacket> {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(header_prefix);
+    hasher.update(payload);
+    let computed = hasher.finalize();
+    if computed != expected_crc {
+        return Err(RadioError::CrcMismatch {
+            expected: expected_crc,
+            actual: computed,
+        });
     }
-
-    verify_control_crc(&header[0..12], &payload, expected_crc)?;
-
     if version != PROTOCOL_VERSION {
         return Err(RadioError::ProtocolVersionMismatch {
             expected: PROTOCOL_VERSION,
             actual: version,
         });
     }
-
-    let message: ControlWireMessage =
-        serde_json::from_slice(&payload).map_err(|e| RadioError::Serialization(e.to_string()))?;
+    let message =
+        serde_json::from_slice(payload).map_err(|e| RadioError::Serialization(e.to_string()))?;
     Ok(ControlPacket { version, message })
 }
 
@@ -585,20 +592,6 @@ fn parse_control_header(header: &[u8]) -> Result<(u16, usize, u32)> {
 
     let expected_crc = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
     Ok((version, payload_len, expected_crc))
-}
-
-fn verify_control_crc(header_prefix: &[u8], payload: &[u8], expected_crc: u32) -> Result<()> {
-    let mut hasher = Crc32Hasher::new();
-    hasher.update(header_prefix);
-    hasher.update(payload);
-    let computed = hasher.finalize();
-    if computed != expected_crc {
-        return Err(RadioError::CrcMismatch {
-            expected: expected_crc,
-            actual: computed,
-        });
-    }
-    Ok(())
 }
 
 /// Framed control transport adapter wrapping any `Read + Write` byte stream
@@ -653,11 +646,10 @@ pub trait ControlClient: Send + Sync {
 
     /// Queries capabilities from the radio backend.
     fn probe_capabilities(&self) -> Result<RadioCapabilities> {
-        match self.call(ControlRequest::ProbeCapabilities)? {
+        match check_rpc_response(self.call(ControlRequest::ProbeCapabilities)?)? {
             ControlResponse::Capabilities(caps) => Ok(caps),
-            ControlResponse::Error { code, message } => Err(map_rpc_error(code, message)),
             other => Err(RadioError::Backend(format!(
-                "unexpected response to ProbeCapabilities: {other:?}"
+                "unexpected ProbeCapabilities: {other:?}"
             ))),
         }
     }
@@ -689,25 +681,23 @@ pub trait ControlClient: Send + Sync {
 
     /// Retrieves telemetry statistics from the radio backend.
     fn get_stats(&self) -> Result<RadioStats> {
-        match self.call(ControlRequest::GetStats)? {
+        match check_rpc_response(self.call(ControlRequest::GetStats)?)? {
             ControlResponse::Stats(stats) => Ok(stats),
-            ControlResponse::Error { code, message } => Err(map_rpc_error(code, message)),
             other => Err(RadioError::Backend(format!(
-                "unexpected response to GetStats: {other:?}"
+                "unexpected GetStats: {other:?}"
             ))),
         }
     }
 
     /// Sends a liveness heartbeat and returns `(echoed_seq, server_timestamp_us)`.
     fn heartbeat(&self, seq: u64, timestamp_us: u64) -> Result<(u64, u64)> {
-        match self.call(ControlRequest::Heartbeat { seq, timestamp_us })? {
+        match check_rpc_response(self.call(ControlRequest::Heartbeat { seq, timestamp_us })?)? {
             ControlResponse::HeartbeatAck {
                 seq,
                 server_timestamp_us,
             } => Ok((seq, server_timestamp_us)),
-            ControlResponse::Error { code, message } => Err(map_rpc_error(code, message)),
             other => Err(RadioError::Backend(format!(
-                "unexpected response to Heartbeat: {other:?}"
+                "unexpected Heartbeat: {other:?}"
             ))),
         }
     }
@@ -728,10 +718,16 @@ pub trait ControlServer: Send + Sync {
     fn send_event(&self, event: ControlEvent) -> Result<()>;
 }
 
-fn expect_ack(resp: ControlResponse) -> Result<()> {
+fn check_rpc_response(resp: ControlResponse) -> Result<ControlResponse> {
     match resp {
-        ControlResponse::Ack => Ok(()),
         ControlResponse::Error { code, message } => Err(map_rpc_error(code, message)),
+        other => Ok(other),
+    }
+}
+
+fn expect_ack(resp: ControlResponse) -> Result<()> {
+    match check_rpc_response(resp)? {
+        ControlResponse::Ack => Ok(()),
         other => Err(RadioError::Backend(format!(
             "unexpected RPC response (expected Ack): {other:?}"
         ))),
@@ -877,12 +873,9 @@ pub struct InMemoryControlServer {
     tx: Mutex<mpsc::Sender<Vec<u8>>>,
 }
 
-impl ControlServer for InMemoryControlServer {
-    fn recv_request(&self) -> Result<(u64, ControlRequest)> {
-        let rx = self.rx.lock().map_err(|_| RadioError::Disconnected)?;
-        let raw = rx.recv().map_err(|_| RadioError::Disconnected)?;
-        let packet = decode_control_packet(&raw)?;
-        match packet.message {
+impl InMemoryControlServer {
+    fn decode_req(raw: &[u8]) -> Result<(u64, ControlRequest)> {
+        match decode_control_packet(raw)?.message {
             ControlWireMessage::Request { id, request } => Ok((id, request)),
             other => Err(RadioError::Backend(format!(
                 "expected Request on server control channel, got {other:?}"
@@ -890,33 +883,35 @@ impl ControlServer for InMemoryControlServer {
         }
     }
 
+    fn send_packet(&self, packet: &ControlPacket) -> Result<()> {
+        let wire = encode_control_packet(packet)?;
+        let tx = self.tx.lock().map_err(|_| RadioError::Disconnected)?;
+        tx.send(wire).map_err(|_| RadioError::Disconnected)
+    }
+}
+
+impl ControlServer for InMemoryControlServer {
+    fn recv_request(&self) -> Result<(u64, ControlRequest)> {
+        let rx = self.rx.lock().map_err(|_| RadioError::Disconnected)?;
+        let raw = rx.recv().map_err(|_| RadioError::Disconnected)?;
+        Self::decode_req(&raw)
+    }
+
     fn recv_request_timeout(&self, timeout: Duration) -> Result<Option<(u64, ControlRequest)>> {
         let rx = self.rx.lock().map_err(|_| RadioError::Disconnected)?;
         match rx.recv_timeout(timeout) {
-            Ok(raw) => {
-                let packet = decode_control_packet(&raw)?;
-                match packet.message {
-                    ControlWireMessage::Request { id, request } => Ok(Some((id, request))),
-                    other => Err(RadioError::Backend(format!(
-                        "expected Request on server control channel, got {other:?}"
-                    ))),
-                }
-            }
+            Ok(raw) => Self::decode_req(&raw).map(Some),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(RadioError::Disconnected),
         }
     }
 
     fn send_response(&self, id: u64, response: ControlResponse) -> Result<()> {
-        let wire = encode_control_packet(&ControlPacket::response(id, response))?;
-        let tx = self.tx.lock().map_err(|_| RadioError::Disconnected)?;
-        tx.send(wire).map_err(|_| RadioError::Disconnected)
+        self.send_packet(&ControlPacket::response(id, response))
     }
 
     fn send_event(&self, event: ControlEvent) -> Result<()> {
-        let wire = encode_control_packet(&ControlPacket::event(event))?;
-        let tx = self.tx.lock().map_err(|_| RadioError::Disconnected)?;
-        tx.send(wire).map_err(|_| RadioError::Disconnected)
+        self.send_packet(&ControlPacket::event(event))
     }
 }
 

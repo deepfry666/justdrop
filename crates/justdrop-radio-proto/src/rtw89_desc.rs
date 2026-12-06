@@ -389,19 +389,22 @@ impl Rtw89PciTxAddrInfoV1 {
     }
 }
 
-/// Splits a contiguous DMA payload `[dma_addr .. dma_addr + total_len)` into 1..=10
-/// `rtw89_pci_tx_addr_info_32_v1` segments (`<= 2044` bytes each, `last_segment = true` on final),
-/// matching upstream `rtw89_pci_fill_txaddr_info_v1`.
-pub fn encode_txaddr_info_v1_list(
+/// Zero-allocation stack helper that splits a contiguous DMA payload
+/// `[dma_addr .. dma_addr + payload_len)` into 1..=10 `rtw89_pci_tx_addr_info_32_v1` segments
+/// (`<= 2044` bytes each, `last_segment = true` on final) directly into `out`.
+///
+/// Returns `(bytes_written, entry_count)`, matching upstream `rtw89_pci_fill_txaddr_info_v1`.
+pub fn encode_txaddr_info_v1_into(
     dma_addr: u64,
-    total_len: usize,
-) -> std::result::Result<(Vec<u8>, u8), String> {
-    if total_len == 0 {
+    payload_len: usize,
+    out: &mut [u8; 60],
+) -> std::result::Result<(usize, u8), String> {
+    if payload_len == 0 {
         return Err("TX payload length cannot be zero".to_string());
     }
-    let mut remain = total_len;
+    let mut remain = payload_len;
     let mut cur_dma = dma_addr;
-    let mut out = Vec::new();
+    let mut offset = 0usize;
     let mut count = 0u8;
 
     while remain > 0 && (count as usize) < RTW89_TXADDR_INFO_NR_V1 {
@@ -413,18 +416,31 @@ pub fn encode_txaddr_info_v1_list(
             last_segment: remain == 0,
             dma_low: (cur_dma & 0xFFFF_FFFF) as u32,
         };
-        out.extend_from_slice(&entry.encode());
+        out[offset..offset + RTW89_PCI_TXADDR_INFO_V1_SIZE].copy_from_slice(&entry.encode());
+        offset += RTW89_PCI_TXADDR_INFO_V1_SIZE;
         cur_dma = cur_dma.wrapping_add(seg_len as u64);
         count += 1;
     }
 
     if remain != 0 {
         return Err(format!(
-            "TX payload length {total_len} exceeds {} x {RTW89_TXADDR_INFO_LEN_V1_MAX}B V1 addr_info limit",
+            "TX payload length {payload_len} exceeds {} x {RTW89_TXADDR_INFO_LEN_V1_MAX}B V1 addr_info limit",
             RTW89_TXADDR_INFO_NR_V1
         ));
     }
-    Ok((out, count))
+    Ok((offset, count))
+}
+
+/// Splits a contiguous DMA payload `[dma_addr .. dma_addr + total_len)` into 1..=10
+/// `rtw89_pci_tx_addr_info_32_v1` segments (`<= 2044` bytes each, `last_segment = true` on final),
+/// matching upstream `rtw89_pci_fill_txaddr_info_v1`.
+pub fn encode_txaddr_info_v1_list(
+    dma_addr: u64,
+    total_len: usize,
+) -> std::result::Result<(Vec<u8>, u8), String> {
+    let mut buf = [0u8; 60];
+    let (written, count) = encode_txaddr_info_v1_into(dma_addr, total_len, &mut buf)?;
+    Ok((buf[..written].to_vec(), count))
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,9 +1124,15 @@ mod tests {
 
         // Multi-segment > 2044 bytes splits cleanly into 2 entries with LS on entry 1.
         let dma = 0x0000_0003_1234_5000u64;
+        let mut stack_buf = [0u8; 60];
+        let (written, stack_nr) =
+            encode_txaddr_info_v1_into(dma, 2500, &mut stack_buf).expect("stack encode");
         let (encoded, nr) = encode_txaddr_info_v1_list(dma, 2500).expect("encode addr_info");
+        assert_eq!((written, stack_nr), (12, 2));
         assert_eq!(nr, 2);
-        assert_eq!(encoded.len(), 12);
+        assert_eq!(&stack_buf[..written], encoded.as_slice());
+        assert!(encode_txaddr_info_v1_into(dma, 0, &mut stack_buf).is_err());
+        assert!(encode_txaddr_info_v1_into(dma, 20_441, &mut stack_buf).is_err());
         let e0 = Rtw89PciTxAddrInfoV1::decode(&encoded[0..6]).expect("e0");
         let e1 = Rtw89PciTxAddrInfoV1::decode(&encoded[6..12]).expect("e1");
         assert_eq!(e0.length, 2044);

@@ -24,11 +24,38 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 
 fn sha256_file(path: &Path) -> [u8; 32] {
-    let bytes = fs::read(path).expect("read file for sha256");
-    let digest = Sha256::digest(&bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    Sha256::digest(fs::read(path).expect("read file for sha256")).into()
+}
+
+fn loopback_cfg(name: &str, dir: &Path, visibility: VisibilityMode) -> AirDropConfig {
+    let mut cfg = AirDropConfig::new(name, dir, SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+    cfg.visibility = visibility;
+    cfg
+}
+
+async fn next_event(rx: &mut mpsc::Receiver<EngineEvent>, secs: u64) -> EngineEvent {
+    tokio::time::timeout(Duration::from_secs(secs), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn accept_next_transfer(
+    rx: &mut mpsc::Receiver<EngineEvent>,
+    expected_sender: Option<&str>,
+) -> justdrop_core::ReceivedTransfer {
+    let EngineEvent::IncomingOffer(offer) = next_event(rx, 10).await else {
+        panic!("expected IncomingOffer");
+    };
+    if let Some(name) = expected_sender {
+        assert_eq!(offer.sender_computer_name, name);
+        assert_eq!(offer.files.len(), 3);
+    }
+    offer.accept();
+    let EngineEvent::TransferReceived(transfer) = next_event(rx, 15).await else {
+        panic!("expected TransferReceived");
+    };
+    transfer
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -173,116 +200,74 @@ async fn airdrop_e2e_loopback_multi_file_and_live_photo_with_motw_and_sha256() {
 
     let motw = Arc::new(RecordingMotwWriter::new());
 
-    let mut rx_cfg = AirDropConfig::new(
+    let mut rx_cfg = loopback_cfg(
         "JustDrop Receiver PC",
         rx_dest.path(),
-        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        VisibilityMode::everyone_default(),
     );
     rx_cfg.sender_id = "112233445566".to_string();
-    rx_cfg.visibility = VisibilityMode::everyone_default();
-
-    let mut tx_cfg = AirDropConfig::new(
-        "JustDrop Sender Mac",
-        tx_dest.path(),
-        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
-    );
+    let mut tx_cfg = loopback_cfg("JustDrop Sender Mac", tx_dest.path(), VisibilityMode::Off);
     tx_cfg.sender_id = "aabbccddeeff".to_string();
-    tx_cfg.visibility = VisibilityMode::Off;
 
-    let (receiver, mut rx_events) = AirDropEngine::start(rx_cfg, motw.clone())
-        .await
-        .expect("start AirDrop receiver");
+    let (receiver, mut rx_events) = AirDropEngine::start(rx_cfg, motw.clone()).await.unwrap();
     let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
         .await
-        .expect("start AirDrop sender");
-
+        .unwrap();
     let target = receiver.local_addr();
 
     // 1. Execute real TLS `/Discover` over IPv6 loopback `[::1]`.
     let discovered = sender
         .discover(target)
         .await
-        .expect("discover call")
-        .expect("receiver should be discoverable");
+        .unwrap()
+        .expect("discoverable");
     assert_eq!(discovered.computer_name, "JustDrop Receiver PC");
     assert_eq!(discovered.model_name.as_deref(), Some("Windows"));
-
-    // Drain Discovered event on receiver side.
-    let ev = tokio::time::timeout(Duration::from_secs(5), rx_events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(ev, EngineEvent::Discovered { .. }));
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::Discovered { .. }
+    ));
 
     // 2. Execute `/Ask` -> `/Upload` (DVZip) with Live Photo pair + multi-file folder.
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
     let payload = vec![heic_src.clone(), mov_src.clone(), folder_src.clone()];
-
-    let send_fut = sender.send_files(
-        target,
-        payload.clone(),
-        RECEIVER_FLAGS | SUPPORTS_DVZIP,
-        Some(progress_tx),
+    let (send_res, received) = tokio::join!(
+        sender.send_files(
+            target,
+            payload.clone(),
+            RECEIVER_FLAGS | SUPPORTS_DVZIP,
+            Some(progress_tx)
+        ),
+        accept_next_transfer(&mut rx_events, Some("JustDrop Sender Mac")),
     );
-    let recv_fut = async {
-        let offer = match tokio::time::timeout(Duration::from_secs(10), rx_events.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            EngineEvent::IncomingOffer(offer) => offer,
-            other => panic!("expected IncomingOffer, got {other:?}"),
-        };
-        assert_eq!(offer.sender_computer_name, "JustDrop Sender Mac");
-        assert_eq!(offer.files.len(), 3);
-        offer.accept();
-
-        match tokio::time::timeout(Duration::from_secs(15), rx_events.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            EngineEvent::TransferReceived(transfer) => transfer,
-            other => panic!("expected TransferReceived, got {other:?}"),
-        }
-    };
-
-    let (send_res, received) = tokio::join!(send_fut, recv_fut);
     assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
-
-    // Verify progress updates were emitted.
-    let mut progress_updates = Vec::new();
-    while let Ok(p) = progress_rx.try_recv() {
-        progress_updates.push(p);
-    }
     assert!(
-        !progress_updates.is_empty(),
+        progress_rx.try_recv().is_ok(),
         "expected upload progress snapshots"
     );
 
-    // Verify all 4 files committed atomically with byte-for-byte SHA-256 integrity.
-    assert_eq!(received.committed_paths.len(), 3);
-    assert_eq!(received.committed_files.len(), 4);
+    assert_eq!(
+        (
+            received.committed_paths.len(),
+            received.committed_files.len()
+        ),
+        (3, 4)
+    );
     assert_eq!(received.live_photo_pairs.len(), 1);
     assert_eq!(received.live_photo_pairs[0].stem, "IMG_0049");
 
-    let rx_heic = rx_dest.path().join("IMG_0049.HEIC");
-    let rx_mov = rx_dest.path().join("IMG_0049.MOV");
-    let rx_note = rx_dest.path().join("TripAlbum/notes.txt");
-    let rx_nested = rx_dest.path().join("TripAlbum/nested/photo.jpg");
-
-    assert_eq!(sha256_file(&rx_heic), heic_sha);
-    assert_eq!(sha256_file(&rx_mov), mov_sha);
-    assert_eq!(sha256_file(&rx_note), note_sha);
-    assert_eq!(sha256_file(&rx_nested), nested_sha);
-
-    // Verify Mark-of-the-Web ZoneId=3 was stamped on EVERY received file.
-    for path in [&rx_heic, &rx_mov, &rx_note, &rx_nested] {
-        assert!(
-            motw.was_stamped_zone3(path),
-            "expected MotW ZoneId=3 on {}",
-            path.display()
-        );
+    let first = [
+        (rx_dest.path().join("IMG_0049.HEIC"), heic_sha),
+        (rx_dest.path().join("IMG_0049.MOV"), mov_sha),
+        (rx_dest.path().join("TripAlbum/notes.txt"), note_sha),
+        (
+            rx_dest.path().join("TripAlbum/nested/photo.jpg"),
+            nested_sha,
+        ),
+    ];
+    for (p, sha) in &first {
+        assert_eq!(sha256_file(p), *sha);
+        assert!(motw.was_stamped_zone3(p));
     }
     assert!(
         motw.records()
@@ -290,47 +275,25 @@ async fn airdrop_e2e_loopback_multi_file_and_live_photo_with_motw_and_sha256() {
             .all(|r| r.content == MOTW_ZONE_CONTENT)
     );
 
-    // 3. Re-send the same files (gzip mode) to verify no-clobber collision renaming
-    //    and MotW stamping on collided names (`IMG_0049 (1).HEIC`, `TripAlbum (1)/...`).
-    let send_fut2 = sender.send_files(target, payload, RECEIVER_FLAGS, None);
-    let recv_fut2 = async {
-        let offer = match tokio::time::timeout(Duration::from_secs(10), rx_events.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            EngineEvent::IncomingOffer(offer) => offer,
-            other => panic!("expected second IncomingOffer, got {other:?}"),
-        };
-        offer.accept();
-        match tokio::time::timeout(Duration::from_secs(15), rx_events.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            EngineEvent::TransferReceived(transfer) => transfer,
-            other => panic!("expected second TransferReceived, got {other:?}"),
-        }
-    };
-    let (send_res2, received2) = tokio::join!(send_fut2, recv_fut2);
+    // 3. Re-send (gzip mode) to verify no-clobber collision renaming + MotW stamping.
+    let (send_res2, received2) = tokio::join!(
+        sender.send_files(target, payload, RECEIVER_FLAGS, None),
+        accept_next_transfer(&mut rx_events, None),
+    );
     assert_eq!(send_res2.unwrap(), SendOutcome::Delivered);
     assert_eq!(received2.committed_files.len(), 4);
 
-    let rx_heic_1 = rx_dest.path().join("IMG_0049 (1).HEIC");
-    let rx_mov_1 = rx_dest.path().join("IMG_0049 (1).MOV");
-    let rx_note_1 = rx_dest.path().join("TripAlbum (1)/notes.txt");
-    let rx_nested_1 = rx_dest.path().join("TripAlbum (1)/nested/photo.jpg");
-
-    assert_eq!(sha256_file(&rx_heic_1), heic_sha);
-    assert_eq!(sha256_file(&rx_mov_1), mov_sha);
-    assert_eq!(sha256_file(&rx_note_1), note_sha);
-    assert_eq!(sha256_file(&rx_nested_1), nested_sha);
-    for path in [&rx_heic_1, &rx_mov_1, &rx_note_1, &rx_nested_1] {
-        assert!(motw.was_stamped_zone3(path));
+    for (rel, sha) in [
+        ("IMG_0049 (1).HEIC", heic_sha),
+        ("IMG_0049 (1).MOV", mov_sha),
+        ("TripAlbum (1)/notes.txt", note_sha),
+        ("TripAlbum (1)/nested/photo.jpg", nested_sha),
+    ] {
+        let p = rx_dest.path().join(rel);
+        assert_eq!(sha256_file(&p), sha);
+        assert!(motw.was_stamped_zone3(&p));
     }
-
-    // Original files remain bit-for-bit untouched.
-    assert_eq!(sha256_file(&rx_heic), heic_sha);
+    assert_eq!(sha256_file(&first[0].0), heic_sha);
 
     receiver.shutdown();
     sender.shutdown();
@@ -338,25 +301,16 @@ async fn airdrop_e2e_loopback_multi_file_and_live_photo_with_motw_and_sha256() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn airdrop_e2e_visibility_off_and_expired_everyone_auto_decline() {
-    let rx_dest = tempfile::tempdir().unwrap();
-    let tx_dest = tempfile::tempdir().unwrap();
-    let src_dir = tempfile::tempdir().unwrap();
+    let (rx_dest, tx_dest, src_dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
     let file_path = src_dir.path().join("hello.txt");
     fs::write(&file_path, b"blocked").unwrap();
 
-    let mut rx_cfg = AirDropConfig::new(
-        "Closed Receiver",
-        rx_dest.path(),
-        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
-    );
-    rx_cfg.visibility = VisibilityMode::Off;
-
-    let tx_cfg = AirDropConfig::new(
-        "Sender",
-        tx_dest.path(),
-        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
-    );
-
+    let rx_cfg = loopback_cfg("Closed Receiver", rx_dest.path(), VisibilityMode::Off);
+    let tx_cfg = loopback_cfg("Sender", tx_dest.path(), VisibilityMode::ContactsOnly);
     let (receiver, mut rx_events) =
         AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
             .await
@@ -366,7 +320,7 @@ async fn airdrop_e2e_visibility_off_and_expired_everyone_auto_decline() {
         .unwrap();
 
     // Case 1: VisibilityMode::Off automatically declines.
-    let outcome = sender
+    let out = sender
         .send_files(
             receiver.local_addr(),
             vec![file_path.clone()],
@@ -375,13 +329,11 @@ async fn airdrop_e2e_visibility_off_and_expired_everyone_auto_decline() {
         )
         .await
         .unwrap();
-    assert_eq!(outcome, SendOutcome::Declined);
-
-    let ev = tokio::time::timeout(Duration::from_secs(5), rx_events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(ev, EngineEvent::TransferRejected { .. }));
+    assert_eq!(out, SendOutcome::Declined);
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::TransferRejected { .. }
+    ));
     assert!(!rx_dest.path().join("hello.txt").exists());
 
     // Case 2: Expired VisibilityMode::Everyone automatically falls back and declines.
@@ -389,18 +341,15 @@ async fn airdrop_e2e_visibility_off_and_expired_everyone_auto_decline() {
         expires_at: Some(SystemTime::now() - Duration::from_secs(1)),
     });
     assert_eq!(receiver.visibility(), VisibilityMode::ContactsOnly);
-
-    let outcome2 = sender
+    let out2 = sender
         .send_files(receiver.local_addr(), vec![file_path], RECEIVER_FLAGS, None)
         .await
         .unwrap();
-    assert_eq!(outcome2, SendOutcome::Declined);
-
-    let ev2 = tokio::time::timeout(Duration::from_secs(5), rx_events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(ev2, EngineEvent::TransferRejected { .. }));
+    assert_eq!(out2, SendOutcome::Declined);
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::TransferRejected { .. }
+    ));
     assert!(!rx_dest.path().join("hello.txt").exists());
 
     receiver.shutdown();
@@ -519,19 +468,16 @@ async fn airdrop_e2e_rejects_windows_reserved_name_offer_cross_platform() {
         let evil_src = src_dir.path().join("CON.txt");
         fs::write(&evil_src, b"reserved-device-payload").unwrap();
 
-        let mut rx_cfg = AirDropConfig::new(
+        let rx_cfg = loopback_cfg(
             "Safe Receiver",
             rx_dest.path(),
-            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            VisibilityMode::everyone_default(),
         );
-        rx_cfg.visibility = VisibilityMode::everyone_default();
-
-        let tx_cfg = AirDropConfig::new(
+        let tx_cfg = loopback_cfg(
             "Adversarial Sender",
             tx_dest.path(),
-            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            VisibilityMode::ContactsOnly,
         );
-
         let (receiver, mut rx_events) =
             AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
                 .await
@@ -541,20 +487,15 @@ async fn airdrop_e2e_rejects_windows_reserved_name_offer_cross_platform() {
                 .await
                 .unwrap();
 
-        let outcome = sender
+        let out = sender
             .send_files(receiver.local_addr(), vec![evil_src], RECEIVER_FLAGS, None)
             .await
             .unwrap();
-        assert_eq!(outcome, SendOutcome::Declined);
-
-        let ev = tokio::time::timeout(Duration::from_secs(5), rx_events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(ev, EngineEvent::TransferRejected { .. }),
-            "expected TransferRejected for CON.txt, got {ev:?}"
-        );
+        assert_eq!(out, SendOutcome::Declined);
+        assert!(matches!(
+            next_event(&mut rx_events, 5).await,
+            EngineEvent::TransferRejected { .. }
+        ));
         assert!(!rx_dest.path().join("CON.txt").exists());
 
         receiver.shutdown();

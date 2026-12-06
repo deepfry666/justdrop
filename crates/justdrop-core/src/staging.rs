@@ -191,11 +191,26 @@ impl IsolatedStaging {
         Ok(safe)
     }
 
-    /// Begins streaming a new regular file into staging with per-chunk quota enforcement.
-    pub fn begin_file(&mut self, raw_rel: &str) -> Result<StagedFileWriter<'_>> {
-        let safe = sanitize_relative_path(raw_rel, &self.limits)?;
-        self.record_entry(&safe)?;
+    fn check_file_quotas(&self, file_bytes: u64, delta: u64) -> Result<u64> {
+        if file_bytes > self.limits.max_file_bytes {
+            return Err(CoreError::LimitExceeded {
+                limit: "max_file_bytes",
+                actual: file_bytes,
+                max: self.limits.max_file_bytes,
+            });
+        }
+        let next_total = self.total_bytes.saturating_add(delta);
+        if next_total > self.limits.max_total_bytes {
+            return Err(CoreError::LimitExceeded {
+                limit: "max_total_bytes",
+                actual: next_total,
+                max: self.limits.max_total_bytes,
+            });
+        }
+        Ok(next_total)
+    }
 
+    fn open_staged_file(&mut self, safe: SafeRelPath) -> Result<StagedFileWriter<'_>> {
         let full = safe.join_onto(self.staging_dir.path());
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
@@ -212,13 +227,19 @@ impl IsolatedStaging {
             .map_err(|e| CoreError::io("create staged file", e))?;
 
         self.staged_files.push(safe.clone());
-
         Ok(StagedFileWriter {
             staging: self,
             file,
             path: safe,
             file_bytes: 0,
         })
+    }
+
+    /// Begins streaming a new regular file into staging with per-chunk quota enforcement.
+    pub fn begin_file(&mut self, raw_rel: &str) -> Result<StagedFileWriter<'_>> {
+        let safe = sanitize_relative_path(raw_rel, &self.limits)?;
+        self.record_entry(&safe)?;
+        self.open_staged_file(safe)
     }
 
     /// Writes an entire regular file into staging, enforcing all path and size limits.
@@ -284,9 +305,40 @@ impl IsolatedStaging {
                     });
                 }
             }
+            let safe = sanitize_relative_path(&rel_str, &self.limits)?;
+            self.check_file_quotas(meta.len(), meta.len())?;
+            self.record_entry(&safe)?;
+
+            // Zero-copy same-volume fast path: rename directly into the isolated staging sandbox
+            // after symlink/reparse/nlink/size validation; fall back to 64 KiB copy on EXDEV/error.
+            let full = safe.join_onto(self.staging_dir.path());
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
+            }
+            if fs::rename(current, &full).is_ok() {
+                let moved = fs::symlink_metadata(&full)
+                    .map_err(|e| CoreError::io("stat moved staged file", e))?;
+                if is_symlink_or_reparse(&moved) || !moved.is_file() {
+                    let _ = fs::remove_file(&full);
+                    return Err(CoreError::UnsupportedEntryType {
+                        kind: "non-regular-moved-file".to_string(),
+                    });
+                }
+                let next_total = match self.check_file_quotas(moved.len(), moved.len()) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let _ = fs::remove_file(&full);
+                        return Err(err);
+                    }
+                };
+                self.total_bytes = next_total;
+                self.staged_files.push(safe);
+                return Ok(());
+            }
+
             let mut src =
                 File::open(current).map_err(|e| CoreError::io("open quarantined file", e))?;
-            let mut writer = self.begin_file(&rel_str)?;
+            let mut writer = self.open_staged_file(safe)?;
             let mut buf = [0u8; 64 * 1024];
             loop {
                 let n = src
@@ -372,22 +424,7 @@ impl<'a> StagedFileWriter<'a> {
     pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         let len = chunk.len() as u64;
         let next_file = self.file_bytes.saturating_add(len);
-        if next_file > self.staging.limits.max_file_bytes {
-            return Err(CoreError::LimitExceeded {
-                limit: "max_file_bytes",
-                actual: next_file,
-                max: self.staging.limits.max_file_bytes,
-            });
-        }
-        let next_total = self.staging.total_bytes.saturating_add(len);
-        if next_total > self.staging.limits.max_total_bytes {
-            return Err(CoreError::LimitExceeded {
-                limit: "max_total_bytes",
-                actual: next_total,
-                max: self.staging.limits.max_total_bytes,
-            });
-        }
-
+        let next_total = self.staging.check_file_quotas(next_file, len)?;
         self.file
             .write_all(chunk)
             .map_err(|e| CoreError::io("write staged file", e))?;

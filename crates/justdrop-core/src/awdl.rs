@@ -221,13 +221,15 @@ pub struct AwdlNodeConfig {
     pub rate: TxRate,
     /// Enables 802.11 A-MSDU aggregation for unicast data frames up to the peer's limit.
     pub amsdu: bool,
+    /// Accepts incoming 802.11 ADDBA requests to enable RX A-MPDU aggregation from peers.
+    pub accept_addba: bool,
     /// Largest raw 802.11 frame (MAC header included) accepted by the underlying radio.
     pub max_frame: usize,
 }
 
 impl AwdlNodeConfig {
     /// Creates a standard fixed-channel configuration (suitable for Tier 1 USB/PCIe adapters
-    /// and MockRadio CI tests) with high-throughput HT MCS 7 + A-MSDU defaults.
+    /// and MockRadio CI tests) with high-throughput HT MCS 7 + A-MSDU + RX A-MPDU defaults.
     pub fn fixed(mac: MacAddr, hostname: impl Into<String>, channel: u8) -> Self {
         Self {
             mac,
@@ -237,6 +239,7 @@ impl AwdlNodeConfig {
             rssi_threshold: None,
             rate: DEFAULT_AWDL_TX_RATE,
             amsdu: true,
+            accept_addba: true,
             max_frame: DEFAULT_AWDL_MAX_FRAME,
         }
     }
@@ -261,92 +264,53 @@ impl AwdlNodeConfig {
         amsdu: Option<&str>,
         max_frame: Option<&str>,
     ) -> Self {
-        if let Some(raw_rate) = rate.map(str::trim).filter(|s| !s.is_empty()) {
-            let normalized = raw_rate.to_ascii_lowercase();
-            match TxRate::parse(&normalized) {
-                Some(parsed) => {
-                    tracing::info!(
-                        env = ENV_AWDL_RATE,
-                        rate = %parsed,
-                        "applying AWDL TX rate override"
-                    );
-                    self.rate = parsed;
+        fn trim(v: Option<&str>) -> Option<&str> {
+            v.map(str::trim).filter(|s| !s.is_empty())
+        }
+
+        if let Some(raw) = trim(rate) {
+            match TxRate::parse(&raw.to_ascii_lowercase()) {
+                Some(r) => {
+                    tracing::info!(env = ENV_AWDL_RATE, rate = %r, "AWDL TX rate override");
+                    self.rate = r;
                 }
-                None => {
-                    tracing::warn!(
-                        env = ENV_AWDL_RATE,
-                        value = raw_rate,
-                        "ignoring invalid AWDL TX rate override (expected e.g. 12, mcs5, mcs7, mcs7-sgi)"
-                    );
-                }
+                None => tracing::warn!(env = ENV_AWDL_RATE, value = raw, "invalid rate override"),
             }
         }
 
-        let mut explicit_max_frame = false;
-        if let Some(raw_max) = max_frame.map(str::trim).filter(|s| !s.is_empty()) {
-            match raw_max.parse::<usize>() {
+        let mut explicit_max = false;
+        if let Some(raw) = trim(max_frame) {
+            match raw.parse::<usize>() {
                 Ok(n) if n > DEFAULT_AWDL_MAX_FRAME => {
-                    tracing::warn!(
-                        env = ENV_AWDL_MAX_FRAME,
-                        requested = n,
-                        clamped = DEFAULT_AWDL_MAX_FRAME,
-                        "clamping AWDL max_frame override to safe radio DMA/A-MSDU ceiling"
-                    );
+                    tracing::warn!(env = ENV_AWDL_MAX_FRAME, req = n, "clamping max_frame");
                     self.max_frame = DEFAULT_AWDL_MAX_FRAME;
-                    explicit_max_frame = true;
+                    explicit_max = true;
                 }
                 Ok(n) if n >= MIN_AWDL_MAX_FRAME => {
-                    tracing::info!(
-                        env = ENV_AWDL_MAX_FRAME,
-                        max_frame = n,
-                        "applying AWDL max_frame override"
-                    );
+                    tracing::info!(env = ENV_AWDL_MAX_FRAME, max = n, "AWDL max_frame override");
                     self.max_frame = n;
-                    explicit_max_frame = true;
+                    explicit_max = true;
                 }
-                _ => {
-                    tracing::warn!(
-                        env = ENV_AWDL_MAX_FRAME,
-                        value = raw_max,
-                        min = MIN_AWDL_MAX_FRAME,
-                        max = DEFAULT_AWDL_MAX_FRAME,
-                        "ignoring invalid AWDL max_frame override (expected integer >= 1536)"
-                    );
-                }
+                _ => tracing::warn!(env = ENV_AWDL_MAX_FRAME, value = raw, "invalid max_frame"),
             }
         }
 
-        if let Some(raw_amsdu) = amsdu.map(str::trim).filter(|s| !s.is_empty()) {
-            match raw_amsdu.to_ascii_lowercase().as_str() {
+        if let Some(raw) = trim(amsdu) {
+            match raw.to_ascii_lowercase().as_str() {
                 "0" | "false" | "off" | "no" => {
-                    tracing::info!(
-                        env = ENV_AWDL_AMSDU,
-                        amsdu = false,
-                        "disabling AWDL A-MSDU via override"
-                    );
+                    tracing::info!(env = ENV_AWDL_AMSDU, amsdu = false, "AWDL A-MSDU override");
                     self.amsdu = false;
-                    if !explicit_max_frame {
+                    if !explicit_max {
                         self.max_frame = LEGACY_AWDL_MAX_FRAME;
                     }
                 }
                 "1" | "true" | "on" | "yes" => {
-                    tracing::info!(
-                        env = ENV_AWDL_AMSDU,
-                        amsdu = true,
-                        "enabling AWDL A-MSDU via override"
-                    );
+                    tracing::info!(env = ENV_AWDL_AMSDU, amsdu = true, "AWDL A-MSDU override");
                     self.amsdu = true;
                 }
-                _ => {
-                    tracing::warn!(
-                        env = ENV_AWDL_AMSDU,
-                        value = raw_amsdu,
-                        "ignoring invalid AWDL A-MSDU override (expected 0/1/true/false)"
-                    );
-                }
+                _ => tracing::warn!(env = ENV_AWDL_AMSDU, value = raw, "invalid A-MSDU override"),
             }
         }
-
         self
     }
 
@@ -363,6 +327,7 @@ impl AwdlNodeConfig {
         cfg.rssi_threshold = self.rssi_threshold;
         cfg.rate = self.rate;
         cfg.amsdu = self.amsdu;
+        cfg.accept_addba = self.accept_addba;
         cfg.max_frame = self.max_frame;
         cfg
     }
@@ -388,6 +353,7 @@ impl AwdlNodeHandle {
             channel = owly_cfg.radio.channel.0,
             rate = %owly_cfg.rate,
             amsdu = owly_cfg.amsdu,
+            accept_addba = owly_cfg.accept_addba,
             max_frame = owly_cfg.max_frame,
             "spawning AWDL node"
         );
@@ -447,172 +413,125 @@ mod tests {
     fn awdl_node_config_fixed_defaults_and_into_owly_config() {
         let mac = MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x42]);
         let cfg = AwdlNodeConfig::fixed(mac, "JustDrop-Test", 149);
-
         assert_eq!(cfg.mac, mac);
         assert_eq!(cfg.hostname, "JustDrop-Test");
-        assert_eq!(cfg.channel, 149);
-        assert_eq!(cfg.presence, Presence::Fixed);
-        assert_eq!(cfg.rssi_threshold, None);
+        assert_eq!((cfg.channel, cfg.presence), (149, Presence::Fixed));
+        assert_eq!((cfg.rssi_threshold, cfg.amsdu), (None, true));
+        assert_eq!((cfg.accept_addba, cfg.max_frame), (true, 3839));
         assert_eq!(cfg.rate, TxRate::Ht { mcs: 7, sgi: true });
         assert_eq!(cfg.rate, DEFAULT_AWDL_TX_RATE);
-        assert!(cfg.amsdu);
-        assert_eq!(cfg.max_frame, 3839);
         assert_eq!(cfg.max_frame, DEFAULT_AWDL_MAX_FRAME);
 
-        let owly = cfg.into_owly_config();
-        assert_eq!(owly.addr, mac);
-        assert_eq!(owly.name, "JustDrop-Test");
-        assert_eq!(owly.radio.channel, Channel(149));
-        assert_eq!(owly.radio.presence, Presence::Fixed);
-        assert_eq!(owly.rssi_threshold, None);
-        assert_eq!(owly.rate, TxRate::Ht { mcs: 7, sgi: true });
-        assert!(owly.amsdu);
-        assert_eq!(owly.max_frame, 3839);
+        let o = cfg.into_owly_config();
+        assert_eq!((o.addr, o.radio.channel), (mac, Channel(149)));
+        assert_eq!(
+            (o.radio.presence, o.rssi_threshold),
+            (Presence::Fixed, None)
+        );
+        assert_eq!(
+            (o.name.as_str(), o.rate),
+            ("JustDrop-Test", DEFAULT_AWDL_TX_RATE)
+        );
+        assert_eq!((o.amsdu, o.accept_addba, o.max_frame), (true, true, 3839));
 
-        // Verify custom overrides also propagate faithfully into owly_awdl::Config.
         let mut custom = AwdlNodeConfig::fixed(mac, "Custom-Node", 44);
         custom.rate = TxRate::Ht { mcs: 4, sgi: false };
         custom.amsdu = false;
+        custom.accept_addba = false;
         custom.max_frame = 2304;
         custom.rssi_threshold = Some(-70);
-        let owly_custom = custom.into_owly_config();
-        assert_eq!(owly_custom.rate, TxRate::Ht { mcs: 4, sgi: false });
-        assert!(!owly_custom.amsdu);
-        assert_eq!(owly_custom.max_frame, 2304);
-        assert_eq!(owly_custom.rssi_threshold, Some(-70));
+        let c = custom.into_owly_config();
+        assert_eq!(c.rate, TxRate::Ht { mcs: 4, sgi: false });
+        assert_eq!((c.amsdu, c.accept_addba), (false, false));
+        assert_eq!((c.max_frame, c.rssi_threshold), (2304, Some(-70)));
     }
 
     #[test]
     fn frame_to_ral_meta_encodes_exact_ht_mcs_0_to_7_and_legacy_rates() {
         let dst = MacAddr([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
-        // QoS Data frame control (0x0088 LE)
-        let data_bytes = vec![0x88, 0x00, 0x00, 0x00, 0x01, 0x02];
+        let data = [0x88u8, 0x00, 0x00, 0x00, 0x01, 0x02];
+        let to_meta = |b: &[u8], rate, no_ack, ch| {
+            let f = Frame {
+                bytes: b.to_vec(),
+                to: dst,
+                rate,
+                no_ack,
+            };
+            frame_to_ral_meta(&f, ch, ChannelBandwidth::Mhz80)
+        };
 
-        // Exact 1:1 HT 1SS MCS 0..=7 Mbps table: 7, 14, 21, 28, 35, 42, 49, 56.
-        let expected_ht_mbps: [u16; 8] = [7, 14, 21, 28, 35, 42, 49, 56];
-        for (mcs, &expected_mbps) in expected_ht_mbps.iter().enumerate() {
+        for (mcs, mbps) in (0u8..8).map(|i| (i, (u16::from(i) + 1) * 7)) {
             for sgi in [false, true] {
-                let frame = Frame {
-                    bytes: data_bytes.clone(),
-                    to: dst,
-                    rate: TxRate::Ht {
-                        mcs: mcs as u8,
-                        sgi,
-                    },
-                    no_ack: false,
-                };
-                let meta = frame_to_ral_meta(&frame, 149, ChannelBandwidth::Mhz80);
-                assert_eq!(meta.rate_mbps, expected_mbps, "HT MCS {mcs} sgi={sgi}");
-                assert!(meta.flags.contains(FrameFlags::HT));
-                assert_eq!(meta.flags.contains(FrameFlags::SHORT_GI), sgi);
-                assert!(!meta.flags.contains(FrameFlags::AWDL_ACTION));
-                assert!(!meta.flags.contains(FrameFlags::INJECT_NO_ACK));
-                assert_eq!(meta.payload_len as usize, data_bytes.len());
+                let rate = TxRate::Ht { mcs, sgi };
+                let m = to_meta(&data, rate, false, 149);
+                assert_eq!((m.rate_mbps, m.payload_len as usize), (mbps, data.len()));
+                assert!(m.flags.contains(FrameFlags::HT));
+                assert_eq!(m.flags.contains(FrameFlags::SHORT_GI), sgi);
+                assert!(!m.flags.contains(FrameFlags::AWDL_ACTION));
+                assert!(!m.flags.contains(FrameFlags::INJECT_NO_ACK));
             }
         }
 
-        // MCS > 7 clamps cleanly to 1SS MCS 7 (56 Mbps).
-        let clamped_frame = Frame {
-            bytes: data_bytes.clone(),
-            to: dst,
-            rate: TxRate::Ht { mcs: 15, sgi: true },
-            no_ack: false,
-        };
-        let clamped_meta = frame_to_ral_meta(&clamped_frame, 149, ChannelBandwidth::Mhz80);
-        assert_eq!(clamped_meta.rate_mbps, 56);
-        assert!(clamped_meta.flags.contains(FrameFlags::HT));
-        assert!(clamped_meta.flags.contains(FrameFlags::SHORT_GI));
+        let clamped = to_meta(&data, TxRate::Ht { mcs: 15, sgi: true }, false, 149);
+        assert_eq!(clamped.rate_mbps, 56);
+        assert!(
+            clamped
+                .flags
+                .contains(FrameFlags::HT | FrameFlags::SHORT_GI)
+        );
 
-        // Exact Legacy OFDM half-Mbps -> Mbps mapping.
-        for (half_mbps, expected_mbps) in [
-            (12u8, 6u16),
-            (18, 9),
-            (24, 12),
-            (36, 18),
-            (48, 24),
-            (72, 36),
-            (96, 48),
-            (108, 54),
-        ] {
-            let frame = Frame {
-                bytes: data_bytes.clone(),
-                to: dst,
-                rate: TxRate::Legacy(half_mbps),
-                no_ack: true,
-            };
-            let meta = frame_to_ral_meta(&frame, 44, ChannelBandwidth::Mhz80);
-            assert_eq!(meta.rate_mbps, expected_mbps, "Legacy({half_mbps})");
-            assert!(!meta.flags.contains(FrameFlags::HT));
-            assert!(!meta.flags.contains(FrameFlags::SHORT_GI));
-            assert!(meta.flags.contains(FrameFlags::INJECT_NO_ACK));
+        let legacy = [12u8, 18, 24, 36, 48, 72, 96, 108];
+        for half in legacy {
+            let m = to_meta(&data, TxRate::Legacy(half), true, 44);
+            assert_eq!(m.rate_mbps, u16::from(half) / 2);
+            assert!(!m.flags.contains(FrameFlags::HT) && !m.flags.contains(FrameFlags::SHORT_GI));
+            assert!(m.flags.contains(FrameFlags::INJECT_NO_ACK));
         }
 
-        // Management Action frame (0x00D0 LE) sets AWDL_ACTION flag.
-        let action_frame = Frame {
-            bytes: vec![0xD0, 0x00, 0x00, 0x00],
-            to: dst,
-            rate: TxRate::BASIC,
-            no_ack: true,
-        };
-        let action_meta = frame_to_ral_meta(&action_frame, 149, ChannelBandwidth::Mhz80);
-        assert_eq!(action_meta.rate_mbps, 12);
-        assert!(action_meta.flags.contains(FrameFlags::AWDL_ACTION));
-        assert!(action_meta.flags.contains(FrameFlags::INJECT_NO_ACK));
+        let act = to_meta(&[0xD0, 0x00, 0x00, 0x00], TxRate::BASIC, true, 149);
+        let act_flags = FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK;
+        assert_eq!(act.rate_mbps, 12);
+        assert!(act.flags.contains(act_flags));
     }
 
     #[test]
     fn awdl_node_config_field_fallback_overrides_parse_and_ignore_invalid_values() {
         let mac = MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x55]);
+        let base = || AwdlNodeConfig::fixed(mac, "T", 149);
+        let (dr, dm) = (DEFAULT_AWDL_TX_RATE, DEFAULT_AWDL_MAX_FRAME);
+        let ht = |mcs, sgi| TxRate::Ht { mcs, sgi };
 
-        // Full legacy fallback: JUSTDROP_AWDL_RATE=12 JUSTDROP_AWDL_AMSDU=0
-        let legacy = AwdlNodeConfig::fixed(mac, "Fallback", 149).apply_overrides(
-            Some("12"),
-            Some("0"),
-            None,
-        );
-        assert_eq!(legacy.rate, TxRate::BASIC);
-        assert!(!legacy.amsdu);
-        assert_eq!(legacy.max_frame, LEGACY_AWDL_MAX_FRAME);
-
-        // Conservative HT MCS5 without SGI, keeping A-MSDU enabled.
-        let mcs5 =
-            AwdlNodeConfig::fixed(mac, "MidRate", 149).apply_overrides(Some(" mcs5 "), None, None);
-        assert_eq!(mcs5.rate, TxRate::Ht { mcs: 5, sgi: false });
-        assert!(mcs5.amsdu);
-        assert_eq!(mcs5.max_frame, DEFAULT_AWDL_MAX_FRAME);
-
-        // Explicit rate + amsdu + max_frame (case-insensitive).
-        let custom = AwdlNodeConfig::fixed(mac, "Custom", 149).apply_overrides(
-            Some("MCS7-SGI"),
-            Some("false"),
-            Some("3072"),
-        );
-        assert_eq!(custom.rate, TxRate::Ht { mcs: 7, sgi: true });
-        assert!(!custom.amsdu);
-        assert_eq!(custom.max_frame, 3072);
-
-        // Oversized max_frame values (> 3839) are clamped cleanly to DEFAULT_AWDL_MAX_FRAME so
-        // frames never exceed the PCIe radio's 4096-byte DMA slot payload ceiling (4048B).
-        for oversized in ["3840", "4096", "8192", "999999"] {
-            let mut base = AwdlNodeConfig::fixed(mac, "Clamp", 149);
-            base.max_frame = LEGACY_AWDL_MAX_FRAME;
-            let clamped = base.apply_overrides(None, None, Some(oversized));
-            assert_eq!(
-                clamped.max_frame, DEFAULT_AWDL_MAX_FRAME,
-                "max_frame={oversized} must clamp to {DEFAULT_AWDL_MAX_FRAME}"
-            );
+        for (r, a, m, er, ea, em) in [
+            (
+                Some("12"),
+                Some("0"),
+                None,
+                TxRate::BASIC,
+                false,
+                LEGACY_AWDL_MAX_FRAME,
+            ),
+            (Some(" mcs5 "), None, None, ht(5, false), true, dm),
+            (
+                Some("MCS7-SGI"),
+                Some("false"),
+                Some("3072"),
+                ht(7, true),
+                false,
+                3072,
+            ),
+            (Some("bad"), Some("maybe"), Some("not-a-num"), dr, true, dm),
+            (Some("bad"), Some("maybe"), Some("0"), dr, true, dm),
+            (Some("bad"), Some("maybe"), Some("512"), dr, true, dm),
+            (Some("bad"), Some("maybe"), Some("1535"), dr, true, dm),
+        ] {
+            let c = base().apply_overrides(r, a, m);
+            assert_eq!((c.rate, c.amsdu, c.max_frame), (er, ea, em));
         }
 
-        // Invalid or too-small values are ignored safely without panicking or corrupting defaults.
-        for bad_max in ["not-a-num", "0", "512", "1535"] {
-            let invalid = AwdlNodeConfig::fixed(mac, "Safe", 149).apply_overrides(
-                Some("not-a-rate"),
-                Some("maybe"),
-                Some(bad_max),
-            );
-            assert_eq!(invalid.rate, DEFAULT_AWDL_TX_RATE);
-            assert!(invalid.amsdu);
-            assert_eq!(invalid.max_frame, DEFAULT_AWDL_MAX_FRAME);
+        for big in ["3840", "4096", "8192", "999999"] {
+            let mut b = base();
+            b.max_frame = LEGACY_AWDL_MAX_FRAME;
+            assert_eq!(b.apply_overrides(None, None, Some(big)).max_frame, dm);
         }
     }
 }

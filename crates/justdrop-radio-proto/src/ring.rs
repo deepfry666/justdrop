@@ -178,88 +178,112 @@ mod signal {
 }
 
 #[cfg(windows)]
-mod signal {
-    use crate::error::{RadioError, Result};
-    use std::ffi::OsStr;
+fn to_wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+struct WinHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 Event and FileMapping handles are kernel objects safe to use across threads.
+#[cfg(windows)]
+unsafe impl Send for WinHandle {}
+#[cfg(windows)]
+unsafe impl Sync for WinHandle {}
+
+#[cfg(windows)]
+impl WinHandle {
+    fn new(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<Self> {
+        if handle.is_null() {
+            Err(RadioError::Io(std::io::Error::last_os_error()))
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    fn into_raw(mut self) -> windows_sys::Win32::Foundation::HANDLE {
+        std::mem::replace(&mut self.0, ptr::null_mut())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Closing our owned Win32 kernel handle once on drop.
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod signal {
+    use super::{to_wide, WinHandle};
+    use crate::error::Result;
     use std::ptr;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{
         CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     };
 
-    /// Standard Win32 `SYNCHRONIZE` access right (`0x0010_0000`).
     const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
 
     pub struct RingSignal {
-        handle: HANDLE,
+        handle: WinHandle,
     }
-
-    // SAFETY: Win32 Event handles are kernel objects safe to signal/wait across threads.
-    unsafe impl Send for RingSignal {}
-    unsafe impl Sync for RingSignal {}
 
     impl RingSignal {
         pub fn new_anonymous() -> Result<Self> {
             // SAFETY: Creating an unnamed auto-reset event with default security attributes.
-            let handle = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
-            if handle.is_null() {
-                return Err(RadioError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(Self { handle })
+            Ok(Self {
+                handle: WinHandle::new(unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) })?,
+            })
         }
 
         pub fn create_named(name: &str) -> Result<Self> {
-            let wide: Vec<u16> = OsStr::new(name)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = to_wide(name);
             // SAFETY: Creating a named auto-reset event with a NUL-terminated UTF-16 name.
-            let handle = unsafe { CreateEventW(ptr::null(), 0, 0, wide.as_ptr()) };
-            if handle.is_null() {
-                return Err(RadioError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(Self { handle })
+            Ok(Self {
+                handle: WinHandle::new(unsafe { CreateEventW(ptr::null(), 0, 0, wide.as_ptr()) })?,
+            })
         }
 
         pub fn open_named(name: &str) -> Result<Self> {
-            let wide: Vec<u16> = OsStr::new(name)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = to_wide(name);
             // SAFETY: Opening an existing named event with wait + set permissions.
-            let handle =
-                unsafe { OpenEventW(SYNCHRONIZE_RIGHT | EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
-            if handle.is_null() {
-                return Err(RadioError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(Self { handle })
+            Ok(Self {
+                handle: WinHandle::new(unsafe {
+                    OpenEventW(SYNCHRONIZE_RIGHT | EVENT_MODIFY_STATE, 0, wide.as_ptr())
+                })?,
+            })
         }
 
         pub fn notify(&self) {
             // SAFETY: `self.handle` is a valid Win32 Event handle owned by this struct.
             unsafe {
-                let _ = SetEvent(self.handle);
+                let _ = SetEvent(self.handle.raw());
             }
         }
 
         pub fn wait_timeout(&self, timeout: Duration) -> bool {
-            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let ms = if timeout.is_zero() {
+                0
+            } else {
+                timeout.as_millis().clamp(1, u32::MAX as u128) as u32
+            };
             // SAFETY: `self.handle` is a valid Win32 Event handle.
-            let rc = unsafe { WaitForSingleObject(self.handle, ms) };
-            rc == WAIT_OBJECT_0
-        }
-    }
-
-    impl Drop for RingSignal {
-        fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: Closing our owned Win32 Event handle once on drop.
-                unsafe {
-                    let _ = CloseHandle(self.handle);
-                }
-            }
+            unsafe { WaitForSingleObject(self.handle.raw(), ms) == WAIT_OBJECT_0 }
         }
     }
 }
@@ -496,6 +520,21 @@ pub struct ShmRegion {
     inner: Arc<ShmInner>,
 }
 
+fn alloc_heap_backing(capacity: usize) -> Result<ShmBacking> {
+    validate_capacity(capacity)?;
+    let total = RING_HEADER_SIZE
+        .checked_add(capacity)
+        .ok_or_else(|| RadioError::InvalidRingLayout("ring size overflow".to_string()))?;
+    let layout = Layout::from_size_align(total, 64)
+        .map_err(|e| RadioError::InvalidRingLayout(e.to_string()))?;
+    // SAFETY: `layout` has non-zero size and 64-byte alignment.
+    let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
+        .ok_or_else(|| RadioError::InvalidRingLayout("allocation failed".to_string()))?;
+    // SAFETY: `ptr` owns `total` writable, 64-byte-aligned bytes.
+    unsafe { init_ring_header(ptr.as_ptr(), capacity) };
+    Ok(ShmBacking::Heap { ptr, layout })
+}
+
 impl ShmRegion {
     /// Creates an anonymous in-memory shared region with [`DEFAULT_RING_CAPACITY`] (4 MiB).
     pub fn create_default() -> Result<Self> {
@@ -504,23 +543,7 @@ impl ShmRegion {
 
     /// Creates an anonymous in-memory shared region with the specified power-of-two `capacity`.
     pub fn create_in_memory(capacity: usize) -> Result<Self> {
-        validate_capacity(capacity)?;
-        let total = RING_HEADER_SIZE
-            .checked_add(capacity)
-            .ok_or_else(|| RadioError::InvalidRingLayout("ring size overflow".to_string()))?;
-        let layout = Layout::from_size_align(total, 64)
-            .map_err(|e| RadioError::InvalidRingLayout(e.to_string()))?;
-
-        // SAFETY: `layout` has non-zero size and 64-byte alignment.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw)
-            .ok_or_else(|| RadioError::InvalidRingLayout("allocation failed".to_string()))?;
-
-        // SAFETY: `ptr` owns `total` writable, 64-byte-aligned bytes.
-        unsafe {
-            init_ring_header(ptr.as_ptr(), capacity);
-        }
-
+        let backing = alloc_heap_backing(capacity)?;
         #[cfg(windows)]
         let sig = signal::RingSignal::new_anonymous()?;
         #[cfg(not(windows))]
@@ -528,7 +551,7 @@ impl ShmRegion {
 
         Ok(Self {
             inner: Arc::new(ShmInner {
-                backing: ShmBacking::Heap { ptr, layout },
+                backing,
                 capacity,
                 mask: (capacity - 1) as u64,
                 signal: sig,
@@ -540,15 +563,19 @@ impl ShmRegion {
 
     /// Creates a named shared-memory ring region using the default paired event name
     /// (`"<name>.Event"`, matching [`crate::control::shm_event_name_for`]).
-    #[cfg(not(windows))]
     pub fn create_named(name: &str, capacity: usize) -> Result<Self> {
         Self::create_named_with_event(name, &shm_event_name_for(name), capacity)
     }
 
+    /// Opens an existing named shared-memory ring region created by another endpoint.
+    pub fn open_named(name: &str) -> Result<Self> {
+        Self::open_named_with_event(name, &shm_event_name_for(name))
+    }
+
     /// Creates a named shared-memory ring region with an explicit event name.
     ///
-    /// On non-Windows platforms, registers an aligned heap region in the in-process registry
-    /// and rejects duplicate live registrations to prevent silently overwriting an active ring.
+    /// Fails with `AlreadyExists` if a live region with `name` already exists so an active ring
+    /// header cannot be silently overwritten.
     #[cfg(not(windows))]
     pub fn create_named_with_event(name: &str, _event_name: &str, capacity: usize) -> Result<Self> {
         if name.is_empty() {
@@ -556,52 +583,24 @@ impl ShmRegion {
                 "shared memory name cannot be empty".to_string(),
             ));
         }
-        validate_capacity(capacity)?;
-        let total = RING_HEADER_SIZE
-            .checked_add(capacity)
-            .ok_or_else(|| RadioError::InvalidRingLayout("ring size overflow".to_string()))?;
-
         let mut reg = named_shm_registry()
             .lock()
             .map_err(|_| RadioError::InvalidRingLayout("registry lock poisoned".to_string()))?;
-        if let Some(existing) = reg.get(name) {
-            if existing.strong_count() > 0 {
-                return Err(RadioError::Io(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("SHM region '{name}' already exists"),
-                )));
-            }
+        if reg.get(name).is_some_and(|w| w.strong_count() > 0) {
+            return Err(RadioError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("SHM region '{name}' already exists"),
+            )));
         }
-
-        let layout = Layout::from_size_align(total, 64)
-            .map_err(|e| RadioError::InvalidRingLayout(e.to_string()))?;
-
-        // SAFETY: `layout` is non-zero and 64-byte aligned.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw)
-            .ok_or_else(|| RadioError::InvalidRingLayout("allocation failed".to_string()))?;
-        // SAFETY: `ptr` owns `total` writable bytes.
-        unsafe {
-            init_ring_header(ptr.as_ptr(), capacity);
-        }
-
         let inner = Arc::new(ShmInner {
-            backing: ShmBacking::Heap { ptr, layout },
+            backing: alloc_heap_backing(capacity)?,
             capacity,
             mask: (capacity - 1) as u64,
             signal: signal::RingSignal::new(),
             registered_name: Some(name.to_string()),
         });
-
         reg.insert(name.to_string(), Arc::downgrade(&inner));
-
         Ok(Self { inner })
-    }
-
-    /// Opens an existing named shared-memory ring region created by another endpoint.
-    #[cfg(not(windows))]
-    pub fn open_named(name: &str) -> Result<Self> {
-        Self::open_named_with_event(name, &shm_event_name_for(name))
     }
 
     /// Opens an existing named shared-memory ring region with an explicit event name.
@@ -610,10 +609,9 @@ impl ShmRegion {
         let reg = named_shm_registry()
             .lock()
             .map_err(|_| RadioError::InvalidRingLayout("registry lock poisoned".to_string()))?;
-        let weak = reg.get(name).ok_or_else(|| {
-            RadioError::InvalidRingLayout(format!("SHM region '{name}' not found"))
-        })?;
-        let inner = weak
+        let inner = reg
+            .get(name)
+            .ok_or_else(|| RadioError::InvalidRingLayout(format!("SHM region '{name}' not found")))?
             .upgrade()
             .ok_or_else(|| RadioError::InvalidRingLayout(format!("SHM region '{name}' closed")))?;
         // SAFETY: `inner.backing` holds a valid initialized ring header.
@@ -623,23 +621,14 @@ impl ShmRegion {
         Ok(Self { inner })
     }
 
-    /// Creates a named shared-memory ring region backed by Win32 FileMapping + Event,
-    /// using the default paired event name (`"<name>.Event"`, matching [`crate::control::shm_event_name_for`]).
-    #[cfg(windows)]
-    pub fn create_named(name: &str, capacity: usize) -> Result<Self> {
-        Self::create_named_with_event(name, &shm_event_name_for(name), capacity)
-    }
-
     /// Creates a named shared-memory ring region backed by Win32 FileMapping + explicit named Event.
     ///
     /// Fails with `AlreadyExists` if a FileMapping with `name` already exists so an active ring
     /// header cannot be silently overwritten.
     #[cfg(windows)]
     pub fn create_named_with_event(name: &str, event_name: &str, capacity: usize) -> Result<Self> {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{
-            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE,
+            GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE,
         };
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
@@ -654,35 +643,22 @@ impl ShmRegion {
         let total = RING_HEADER_SIZE
             .checked_add(capacity)
             .ok_or_else(|| RadioError::InvalidRingLayout("ring size overflow".to_string()))?;
-        let size_high = ((total as u64) >> 32) as u32;
-        let size_low = (total as u64 & 0xFFFF_FFFF) as u32;
-
-        let wide: Vec<u16> = OsStr::new(name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = to_wide(name);
 
         // SAFETY: Creating a pagefile-backed named mapping with validated non-zero size.
-        let mapping = unsafe {
+        let mapping = WinHandle::new(unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 ptr::null(),
                 PAGE_READWRITE,
-                size_high,
-                size_low,
+                ((total as u64) >> 32) as u32,
+                (total as u64 & 0xFFFF_FFFF) as u32,
                 wide.as_ptr(),
             )
-        };
-        if mapping.is_null() {
-            return Err(RadioError::Io(std::io::Error::last_os_error()));
-        }
-
+        })?;
         // Reject creating over an already-live mapping so an active ring header is never wiped.
         // SAFETY: Reading thread-local Win32 error immediately after CreateFileMappingW.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe {
-                let _ = CloseHandle(mapping);
-            }
             return Err(RadioError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("Win32 FileMapping '{name}' already exists"),
@@ -690,45 +666,30 @@ impl ShmRegion {
         }
 
         // SAFETY: Mapping the entire `total`-byte region for read/write access.
-        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total) };
-        let Some(ptr) = NonNull::new(view.Value as *mut u8) else {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                let _ = CloseHandle(mapping);
-            }
-            return Err(RadioError::Io(err));
-        };
-
+        let view = unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_ALL_ACCESS, 0, 0, total) };
+        let ptr = NonNull::new(view.Value as *mut u8)
+            .ok_or_else(|| RadioError::Io(std::io::Error::last_os_error()))?;
         // SAFETY: Mapped view is page-aligned (>= 4096) and `total` writable bytes long.
-        unsafe {
-            init_ring_header(ptr.as_ptr(), capacity);
-        }
+        unsafe { init_ring_header(ptr.as_ptr(), capacity) };
 
-        let backing = ShmBacking::WindowsFileMapping { mapping, view, ptr };
-        let sig = signal::RingSignal::create_named(event_name)?;
-
+        let backing = ShmBacking::WindowsFileMapping {
+            mapping: mapping.into_raw(),
+            view,
+            ptr,
+        };
         Ok(Self {
             inner: Arc::new(ShmInner {
                 backing,
                 capacity,
                 mask: (capacity - 1) as u64,
-                signal: sig,
+                signal: signal::RingSignal::create_named(event_name)?,
             }),
         })
-    }
-
-    /// Opens an existing named Win32 FileMapping + default paired Event (`"<name>.Event"`).
-    #[cfg(windows)]
-    pub fn open_named(name: &str) -> Result<Self> {
-        Self::open_named_with_event(name, &shm_event_name_for(name))
     }
 
     /// Opens an existing named Win32 FileMapping + explicit named Event created by the peer process.
     #[cfg(windows)]
     pub fn open_named_with_event(name: &str, event_name: &str) -> Result<Self> {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{
             MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
         };
@@ -738,73 +699,43 @@ impl ShmRegion {
                 "shared memory and event names cannot be empty".to_string(),
             ));
         }
-        let wide: Vec<u16> = OsStr::new(name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
+        let wide = to_wide(name);
         // SAFETY: Opening an existing named FileMapping for read/write.
-        let mapping = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) };
-        if mapping.is_null() {
-            return Err(RadioError::Io(std::io::Error::last_os_error()));
-        }
+        let mapping =
+            WinHandle::new(unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) })?;
 
         // Map the header first to read and validate the configured capacity.
         // SAFETY: Mapping the initial 256-byte header.
         let hdr_view =
-            unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, RING_HEADER_SIZE) };
+            unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_ALL_ACCESS, 0, 0, RING_HEADER_SIZE) };
         if hdr_view.Value.is_null() {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                let _ = CloseHandle(mapping);
-            }
-            return Err(RadioError::Io(err));
+            return Err(RadioError::Io(std::io::Error::last_os_error()));
         }
-
+        // SAFETY: `hdr_view` maps `RING_HEADER_SIZE` readable bytes; unmap unconditionally.
         let capacity_res = unsafe { validate_existing_header(hdr_view.Value as *const u8) };
         unsafe {
             let _ = UnmapViewOfFile(hdr_view);
         }
-        let capacity = match capacity_res {
-            Ok(c) => c,
-            Err(e) => {
-                unsafe {
-                    let _ = CloseHandle(mapping);
-                }
-                return Err(e);
-            }
-        };
+        let capacity = capacity_res?;
+        let total = RING_HEADER_SIZE
+            .checked_add(capacity)
+            .ok_or_else(|| RadioError::InvalidRingLayout("ring size overflow".to_string()))?;
 
-        let total = match RING_HEADER_SIZE.checked_add(capacity) {
-            Some(t) => t,
-            None => {
-                unsafe {
-                    let _ = CloseHandle(mapping);
-                }
-                return Err(RadioError::InvalidRingLayout(
-                    "ring size overflow".to_string(),
-                ));
-            }
-        };
         // SAFETY: Mapping the full validated header + circular data region.
-        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total) };
-        let Some(ptr) = NonNull::new(view.Value as *mut u8) else {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                let _ = CloseHandle(mapping);
-            }
-            return Err(RadioError::Io(err));
+        let view = unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_ALL_ACCESS, 0, 0, total) };
+        let ptr = NonNull::new(view.Value as *mut u8)
+            .ok_or_else(|| RadioError::Io(std::io::Error::last_os_error()))?;
+        let backing = ShmBacking::WindowsFileMapping {
+            mapping: mapping.into_raw(),
+            view,
+            ptr,
         };
-
-        let backing = ShmBacking::WindowsFileMapping { mapping, view, ptr };
-        let sig = signal::RingSignal::open_named(event_name)?;
-
         Ok(Self {
             inner: Arc::new(ShmInner {
                 backing,
                 capacity,
                 mask: (capacity - 1) as u64,
-                signal: sig,
+                signal: signal::RingSignal::open_named(event_name)?,
             }),
         })
     }
@@ -907,7 +838,8 @@ impl RingProducer {
         }
 
         let header = self.inner.header();
-        let write_pos = header.producer.write_pos.load(Ordering::Relaxed);
+        let p = &header.producer;
+        let write_pos = p.write_pos.load(Ordering::Relaxed);
         let read_pos = header.consumer.read_pos.load(Ordering::Acquire);
         let used_u64 = write_pos.wrapping_sub(read_pos);
         if used_u64 > capacity as u64 {
@@ -915,15 +847,9 @@ impl RingProducer {
                 "corrupted peer read_pos: used bytes ({used_u64}) exceeds capacity ({capacity})"
             )));
         }
-        let used = used_u64 as usize;
-        let free = capacity - used;
-
-        if free < record_len {
-            header.producer.drop_count.fetch_add(1, Ordering::Relaxed);
-            header
-                .producer
-                .overrun_count
-                .fetch_add(1, Ordering::Relaxed);
+        if capacity - (used_u64 as usize) < record_len {
+            p.drop_count.fetch_add(1, Ordering::Relaxed);
+            p.overrun_count.fetch_add(1, Ordering::Relaxed);
             return Err(RadioError::RingFull);
         }
 
@@ -936,44 +862,36 @@ impl RingProducer {
         unsafe {
             write_circular(data_base, capacity, mask, cursor, &wire_header);
             cursor = cursor.wrapping_add(FRAME_HEADER_SIZE as u64);
-
             for slice in payload_slices {
                 if !slice.is_empty() {
                     write_circular(data_base, capacity, mask, cursor, slice);
                     cursor = cursor.wrapping_add(slice.len() as u64);
                 }
             }
-
             let pad_len = record_len - raw_len;
             if pad_len > 0 {
-                let zeros = [0u8; RECORD_ALIGN];
-                write_circular(data_base, capacity, mask, cursor, &zeros[..pad_len]);
+                write_circular(
+                    data_base,
+                    capacity,
+                    mask,
+                    cursor,
+                    &[0u8; RECORD_ALIGN][..pad_len],
+                );
             }
         }
 
         let new_write_pos = write_pos.wrapping_add(record_len as u64);
-        header
-            .producer
-            .pushed_frames
-            .fetch_add(1, Ordering::Relaxed);
-        header
-            .producer
-            .pushed_bytes
+        p.pushed_frames.fetch_add(1, Ordering::Relaxed);
+        p.pushed_bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
-
         // Publish the completed record to the consumer with Release ordering.
-        header
-            .producer
-            .write_pos
-            .store(new_write_pos, Ordering::Release);
+        p.write_pos.store(new_write_pos, Ordering::Release);
 
-        // Full barrier pairs with the consumer's SeqCst store to `consumer_waiting`
-        // to prevent Dekker store-load reordering (lost wakeups).
+        // Full barrier pairs with the consumer's SeqCst fence to prevent lost wakeups (Dekker).
         std::sync::atomic::fence(Ordering::SeqCst);
         if header.signal.consumer_waiting.load(Ordering::Relaxed) != 0 {
             self.inner.signal.notify();
         }
-
         Ok(())
     }
 
@@ -1080,29 +998,34 @@ impl RingConsumer {
             return Ok(None);
         }
 
-        // Guard against a corrupted or malicious cross-process producer advancing `write_pos`
-        // past `read_pos + capacity`, which would otherwise permit out-of-bounds slice reads.
-        if available_u64 > capacity as u64 {
+        let mark_corrupt = |next_read: u64, err: RadioError| -> Result<Option<R>> {
             header
                 .consumer
                 .corrupt_count
                 .fetch_add(1, Ordering::Relaxed);
-            header.consumer.read_pos.store(write_pos, Ordering::Release);
-            return Err(RadioError::InvalidHeader(format!(
-                "corrupted ring indices: available bytes ({available_u64}) exceeds capacity ({capacity})"
-            )));
+            header.consumer.read_pos.store(next_read, Ordering::Release);
+            Err(err)
+        };
+
+        // Guard against a corrupted or malicious cross-process producer advancing `write_pos`
+        // past `read_pos + capacity`, which would otherwise permit out-of-bounds slice reads.
+        if available_u64 > capacity as u64 {
+            return mark_corrupt(
+                write_pos,
+                RadioError::InvalidHeader(format!(
+                    "corrupted ring indices: available bytes ({available_u64}) exceeds capacity ({capacity})"
+                )),
+            );
         }
 
         let available = available_u64 as usize;
         if available < FRAME_HEADER_SIZE {
-            header
-                .consumer
-                .corrupt_count
-                .fetch_add(1, Ordering::Relaxed);
-            header.consumer.read_pos.store(write_pos, Ordering::Release);
-            return Err(RadioError::InvalidHeader(format!(
-                "truncated ring record: {available} bytes available"
-            )));
+            return mark_corrupt(
+                write_pos,
+                RadioError::InvalidHeader(format!(
+                    "truncated ring record: {available} bytes available"
+                )),
+            );
         }
 
         let mask = self.inner.mask;
@@ -1117,14 +1040,7 @@ impl RingConsumer {
 
         let meta = match FrameMeta::decode_wire_header(&raw_header) {
             Ok(m) => m,
-            Err(e) => {
-                header
-                    .consumer
-                    .corrupt_count
-                    .fetch_add(1, Ordering::Relaxed);
-                header.consumer.read_pos.store(write_pos, Ordering::Release);
-                return Err(e);
-            }
+            Err(e) => return mark_corrupt(write_pos, e),
         };
 
         let payload_len = meta.payload_len as usize;
@@ -1134,14 +1050,12 @@ impl RingConsumer {
             || payload_len > MAX_FRAME_PAYLOAD_LEN
             || payload_len > capacity.saturating_sub(FRAME_HEADER_SIZE)
         {
-            header
-                .consumer
-                .corrupt_count
-                .fetch_add(1, Ordering::Relaxed);
-            header.consumer.read_pos.store(write_pos, Ordering::Release);
-            return Err(RadioError::InvalidHeader(format!(
-                "corrupted ring record length {record_len} (payload {payload_len}) exceeds available {available} / capacity {capacity}"
-            )));
+            return mark_corrupt(
+                write_pos,
+                RadioError::InvalidHeader(format!(
+                    "corrupted ring record length {record_len} (payload {payload_len}) exceeds available {available} / capacity {capacity}"
+                )),
+            );
         }
 
         let payload_start = read_pos.wrapping_add(FRAME_HEADER_SIZE as u64);
@@ -1166,43 +1080,34 @@ impl RingConsumer {
             (p1, p2)
         };
 
+        let next_pos = read_pos.wrapping_add(record_len as u64);
         if let Err(err) = meta.verify_crc_slices(&raw_header, part1, part2) {
-            header
-                .consumer
-                .corrupt_count
-                .fetch_add(1, Ordering::Relaxed);
-            let next_pos = read_pos.wrapping_add(record_len as u64);
-            header.consumer.read_pos.store(next_pos, Ordering::Release);
-            return Err(err);
+            return mark_corrupt(next_pos, err);
         }
 
         let result = visitor(meta, part1, part2);
-
-        let next_pos = read_pos.wrapping_add(record_len as u64);
-        header
-            .consumer
-            .popped_frames
-            .fetch_add(1, Ordering::Relaxed);
-        header
-            .consumer
-            .popped_bytes
+        let c = &header.consumer;
+        c.popped_frames.fetch_add(1, Ordering::Relaxed);
+        c.popped_bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
-
-        // Release consumed space back to the producer.
-        header.consumer.read_pos.store(next_pos, Ordering::Release);
-
+        c.read_pos.store(next_pos, Ordering::Release);
         Ok(Some(result))
     }
 
-    /// Single-copy consumer API: pops the next frame into a caller-owned reusable `Vec<u8>` buffer.
-    pub fn try_pop_into(&mut self, dst: &mut Vec<u8>) -> Result<Option<FrameMeta>> {
+    /// Appends the next frame's payload onto `dst` without clearing `dst` (zero-alloc batch pop).
+    pub fn try_pop_append(&mut self, dst: &mut Vec<u8>) -> Result<Option<FrameMeta>> {
         self.consume_with(|meta, part1, part2| {
-            dst.clear();
             dst.reserve(part1.len() + part2.len());
             dst.extend_from_slice(part1);
             dst.extend_from_slice(part2);
             meta
         })
+    }
+
+    /// Single-copy consumer API: pops the next frame into a caller-owned reusable `Vec<u8>` buffer.
+    pub fn try_pop_into(&mut self, dst: &mut Vec<u8>) -> Result<Option<FrameMeta>> {
+        dst.clear();
+        self.try_pop_append(dst)
     }
 
     /// Pops the next frame as an owned [`RadioFrame`], returning `Ok(None)` if the ring is empty.
@@ -1215,6 +1120,30 @@ impl RingConsumer {
         })
     }
 
+    /// Waits up to `timeout` until unread bytes are available in the ring without popping.
+    ///
+    /// Returns `true` when data is pending, or `false` on timeout.
+    pub fn wait_for_data(&self, timeout: Duration) -> bool {
+        if self.has_pending() {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let waiting = &self.inner.header().signal.consumer_waiting;
+        waiting.store(1, Ordering::Release);
+        // Full barrier pairs with producer's `write_pos` Release + SeqCst fence (Dekker guard).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let ready = if self.has_pending() {
+            true
+        } else {
+            let _ = self.inner.signal.wait_timeout(timeout);
+            self.has_pending()
+        };
+        waiting.store(0, Ordering::Relaxed);
+        ready
+    }
+
     /// Waits up to `timeout` for a frame to become available and pops it.
     pub fn wait_pop(&mut self, timeout: Duration) -> Result<Option<RadioFrame>> {
         if let Some(frame) = self.try_pop()? {
@@ -1223,38 +1152,13 @@ impl RingConsumer {
         if timeout.is_zero() {
             return Ok(None);
         }
-
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            self.inner
-                .header()
-                .signal
-                .consumer_waiting
-                .store(1, Ordering::SeqCst);
-            // Re-check after advertising waiting state (paired with producer's SeqCst fence).
-            if let Some(frame) = self.try_pop()? {
-                self.inner
-                    .header()
-                    .signal
-                    .consumer_waiting
-                    .store(0, Ordering::Relaxed);
-                return Ok(Some(frame));
-            }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                self.inner
-                    .header()
-                    .signal
-                    .consumer_waiting
-                    .store(0, Ordering::Relaxed);
                 return self.try_pop();
             }
-            let _ = self.inner.signal.wait_timeout(remaining);
-            self.inner
-                .header()
-                .signal
-                .consumer_waiting
-                .store(0, Ordering::Relaxed);
+            let _ = self.wait_for_data(remaining);
             if let Some(frame) = self.try_pop()? {
                 return Ok(Some(frame));
             }
@@ -1325,74 +1229,52 @@ mod tests {
     #[test]
     fn corrupted_write_pos_past_capacity_is_rejected_without_oob() {
         let (mut prod, mut cons) = ShmRegion::create_in_memory(1024).unwrap().split();
-
-        // Simulate a buggy/malicious peer process advancing write_pos beyond read_pos + capacity.
-        cons.inner
+        let inner = Arc::clone(&cons.inner);
+        inner
             .header()
             .producer
             .write_pos
             .store(1024 + 512, Ordering::Release);
 
-        let err = cons.try_pop().unwrap_err();
-        assert!(matches!(err, RadioError::InvalidHeader(_)));
-        assert_eq!(cons.stats().corrupt_count, 1);
-        assert_eq!(cons.stats().used_bytes, 0);
+        assert!(matches!(cons.try_pop(), Err(RadioError::InvalidHeader(_))));
+        assert_eq!(
+            (cons.stats().corrupt_count, cons.stats().used_bytes),
+            (1, 0)
+        );
 
-        // Ring recovers cleanly after resync and delivers subsequent valid frames.
         let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
         prod.try_push(&meta, b"recovered-after-bad-write-pos")
             .unwrap();
-        let rx = cons.try_pop().unwrap().unwrap();
-        assert_eq!(rx.payload, b"recovered-after-bad-write-pos");
+        let got = cons.try_pop().unwrap().unwrap();
+        assert_eq!(got.payload, b"recovered-after-bad-write-pos");
     }
 
     #[test]
     fn forged_payload_len_exceeding_ring_capacity_cannot_trigger_oob_slice() {
         let (mut prod, mut cons) = ShmRegion::create_in_memory(1024).unwrap().split();
-
-        // Forge a header inside the 1024-byte ring claiming payload_len = 4096 (<= MAX_FRAME_PAYLOAD_LEN,
-        // but > ring capacity 1024!) and also advance write_pos by 512 bytes (or 8192 bytes).
+        let inner = Arc::clone(&cons.inner);
+        let h = inner.header();
         let meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
-        let prefix = meta.encode_prefix(4096);
-        let mut forged_header = [0u8; FRAME_HEADER_SIZE];
-        forged_header[0..28].copy_from_slice(&prefix);
+        let mut forged = [0u8; FRAME_HEADER_SIZE];
+        forged[0..28].copy_from_slice(&meta.encode_prefix(4096));
 
-        // Case 1: write_pos = 512 (within capacity), forged payload_len = 4096 (> available and > capacity).
-        unsafe {
-            write_circular(cons.inner.data_ptr(), 1024, 1023, 0, &forged_header);
-        }
-        cons.inner
-            .header()
-            .producer
-            .write_pos
-            .store(512, Ordering::Release);
-
+        // Case 1: write_pos within capacity, forged payload_len > available & capacity.
+        unsafe { write_circular(inner.data_ptr(), 1024, 1023, 0, &forged) };
+        h.producer.write_pos.store(512, Ordering::Release);
         assert!(matches!(cons.try_pop(), Err(RadioError::InvalidHeader(_))));
         assert_eq!(cons.stats().corrupt_count, 1);
 
-        // Case 2: Both write_pos AND forged payload_len exceed capacity (the exact OOB attack vector).
-        let base_pos = cons
-            .inner
-            .header()
-            .consumer
-            .read_pos
-            .load(Ordering::Acquire);
-        unsafe {
-            write_circular(cons.inner.data_ptr(), 1024, 1023, base_pos, &forged_header);
-        }
-        cons.inner
-            .header()
-            .producer
+        // Case 2: Both write_pos AND forged payload_len exceed capacity (OOB vector).
+        let base_pos = h.consumer.read_pos.load(Ordering::Acquire);
+        unsafe { write_circular(inner.data_ptr(), 1024, 1023, base_pos, &forged) };
+        h.producer
             .write_pos
             .store(base_pos + 4096 + 32, Ordering::Release);
-
         assert!(matches!(cons.try_pop(), Err(RadioError::InvalidHeader(_))));
         assert_eq!(cons.stats().corrupt_count, 2);
 
-        // Still recovers cleanly for valid frames afterward.
         prod.try_push(&meta, b"post-forgery-ok").unwrap();
-        let rx = cons.try_pop().unwrap().unwrap();
-        assert_eq!(rx.payload, b"post-forgery-ok");
+        assert_eq!(cons.try_pop().unwrap().unwrap().payload, b"post-forgery-ok");
     }
 
     #[test]
@@ -1401,42 +1283,31 @@ mod tests {
         let meta = FrameMeta::new(44, ChannelBandwidth::Mhz80);
         prod.try_push(&meta, b"first-frame-corrupted").unwrap();
         prod.try_push(&meta, b"second-frame-intact").unwrap();
-
-        // Flip a byte inside the first frame's payload.
-        unsafe {
-            let byte_ptr = cons.inner.data_ptr().add(FRAME_HEADER_SIZE);
-            *byte_ptr ^= 0xFF;
-        }
+        unsafe { *cons.inner.data_ptr().add(FRAME_HEADER_SIZE) ^= 0xFF };
 
         assert!(matches!(
             cons.try_pop(),
             Err(RadioError::CrcMismatch { .. })
         ));
         assert_eq!(cons.stats().corrupt_count, 1);
-
-        let rx = cons.try_pop().unwrap().unwrap();
-        assert_eq!(rx.payload, b"second-frame-intact");
+        assert_eq!(
+            cons.try_pop().unwrap().unwrap().payload,
+            b"second-frame-intact"
+        );
     }
 
     #[test]
     fn rejects_corrupted_read_pos_in_producer_and_excessive_capacity() {
-        assert!(matches!(
-            ShmRegion::create_in_memory(MAX_RING_CAPACITY * 2),
-            Err(RadioError::InvalidRingLayout(_))
-        ));
+        let oversized = ShmRegion::create_in_memory(MAX_RING_CAPACITY * 2);
+        assert!(matches!(oversized, Err(RadioError::InvalidRingLayout(_))));
 
         let (mut prod, cons) = ShmRegion::create_in_memory(1024).unwrap().split();
-        // Simulate a corrupted peer setting read_pos behind write_pos by > capacity.
         cons.inner
             .header()
             .consumer
             .read_pos
             .store(u64::MAX - 2048, Ordering::Release);
-
-        let meta = FrameMeta::new(6, ChannelBandwidth::Mhz20);
-        assert!(matches!(
-            prod.try_push(&meta, b"test"),
-            Err(RadioError::InvalidRingLayout(_))
-        ));
+        let res = prod.try_push(&FrameMeta::new(6, ChannelBandwidth::Mhz20), b"test");
+        assert!(matches!(res, Err(RadioError::InvalidRingLayout(_))));
     }
 }
