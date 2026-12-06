@@ -139,6 +139,14 @@ jobs:
             -OutputDir "dist\stage\bin" `
             -LicenseDir "dist\stage\licenses"
 
+      - name: Fetch & SHA-256 verify upstream Realtek rtw89 firmware (RTL8852CE)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\installer\verify-firmware.ps1 `
+            -OutputDir "dist\stage\firmware" `
+            -LicenseDir "dist\stage\licenses"
+
       - name: Publish WinUI 3 desktop client (Release | win-x64)
         shell: pwsh
         run: |

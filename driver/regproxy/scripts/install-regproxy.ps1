@@ -51,6 +51,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 $ConfirmPreference     = 'None'
+try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [Console]::OutputEncoding = $utf8NoBom
+    $OutputEncoding = $utf8NoBom
+} catch {
+    # Non-fatal if host has no attached console handle.
+}
 
 # Ordered priority list: Realtek RTL8852CE is the primary first-class target.
 # Strictly whitelists supported Wi-Fi PCIe VEN/DEV pairs (never Ethernet NICs).
@@ -191,11 +198,13 @@ function Remove-EphemeralPrivateKey {
     Write-Host "[regproxy] Immediately destroying ephemeral private key for thumbprint $thumbprint..."
 
     # 1. Destroy underlying CNG RSA private key material if present.
+    $cngKeyDeleted = $false
     try {
         $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
         if ($null -ne $rsa) {
             if ($rsa -is [System.Security.Cryptography.RSACng] -and $null -ne $rsa.Key) {
                 $rsa.Key.Delete()
+                $cngKeyDeleted = $true
             }
             $rsa.Dispose()
         }
@@ -203,10 +212,16 @@ function Remove-EphemeralPrivateKey {
         Write-Warning "[regproxy] CNG key direct delete fallback triggered: $($_.Exception.Message)"
     }
 
-    # 2. Remove certificate + private key entry from LocalMachine\My.
+    # 2. Remove certificate entry from LocalMachine\My.
+    # Only pass -DeleteKey if CNG key deletion did not already destroy the keyset;
+    # otherwise Remove-Item -DeleteKey throws NTE_BAD_KEYSET ("Keyset does not exist").
     $myCertPath = "Cert:\LocalMachine\My\$thumbprint"
     if (Test-Path -LiteralPath $myCertPath) {
-        Remove-Item -LiteralPath $myCertPath -DeleteKey -Force -ErrorAction Stop
+        if ($cngKeyDeleted) {
+            Remove-Item -LiteralPath $myCertPath -Force -ErrorAction Stop
+        } else {
+            Remove-Item -LiteralPath $myCertPath -DeleteKey -Force -ErrorAction Stop
+        }
     }
 
     # 3. Hard verification: private key MUST NOT remain in LocalMachine\My or trust stores.

@@ -13,6 +13,7 @@
 ;   - {#StageDir}\licenses\THIRD_PARTY_NOTICES.md
 ;   - Optional signed {#StageDir}\msix\JustDrop.ShellExt.msix
 ;   - WDK-built {#StageDir}\driver\regproxy\{justdrop_regproxy.dll,regproxy.cat} (required when /DRequireRegProxy=1)
+;   - SHA-256 verified {#StageDir}\firmware\{rtw89\rtw8852c_fw-1.bin,LICENCE.rtlwifi_firmware.txt} (fetched at build time by verify-firmware.ps1; never in git)
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0-alpha.1"
@@ -169,9 +170,13 @@ Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{a
 #ifdef RequireRegProxy
 Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
+Source: "{#StageDir}\firmware\rtw89\rtw8852c_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion
+Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: regproxy; Flags: ignoreversion
 #else
 Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace skipifsourcedoesntexist
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\firmware\rtw89\rtw8852c_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 #endif
 
 ; --- Licenses & Third-Party Notices ---
@@ -182,6 +187,7 @@ Source: "{#RepoRoot}\crates\justdrop-radio-usb\NOTICE.md"; DestDir: "{app}\licen
 Source: "{#RepoRoot}\crates\justdrop-radio-pcie\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-pcie-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#RepoRoot}\crates\justdrop-identity\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-identity-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\licenses\WINTUN-LICENSE.txt"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\licenses\LICENCE.rtlwifi_firmware.txt"; DestDir: "{app}\licenses"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"

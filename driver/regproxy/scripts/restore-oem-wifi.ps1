@@ -47,6 +47,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
 $ConfirmPreference     = 'None'
+try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [Console]::OutputEncoding = $utf8NoBom
+    $OutputEncoding = $utf8NoBom
+} catch {
+    # Non-fatal if host has no attached console handle.
+}
 
 # Optional parameter accepted for CLI symmetry with install-regproxy.ps1.
 $null = $DriverDir
