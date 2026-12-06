@@ -97,14 +97,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             Write-Host "=== dotnet build failed; running in-process MSBuild CompileXaml for exact diagnostics ==="
             msbuild ui\JustDrop.App\JustDrop.App.csproj /p:Configuration=Release /p:Platform=x64 /p:UseXamlCompilerExecutable=false /v:normal
-            $msExit = $LASTEXITCODE
-            Write-Host "MSBuild exit code: $msExit"
-            Get-ChildItem -Path "ui/JustDrop.App/obj" -Recurse -Include "input.json","output.json" -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host "--- $($_.FullName) ---"
-              Get-Content -LiteralPath $_.FullName -Raw
-            }
             exit 1
           }
+          foreach ($loc in @("zh-CN", "en-US")) {
+            $resw = "ui\JustDrop.App\bin\x64\Release\net8.0-windows10.0.22621.0\win-x64\Strings\$loc\Resources.resw"
+            if (-not (Test-Path -LiteralPath $resw)) {
+              throw "Missing runtime localization file in WinUI 3 build output: $resw"
+            }
+          }
+          Write-Host "Verified zh-CN and en-US Resources.resw present in WinUI 3 build output."
 
       - name: Run Rust Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -1,4 +1,4 @@
-; JustDrop Windows x64 Installer Script (Inno Setup 6)
+﻿; JustDrop Windows x64 Installer Script (Inno Setup 6)
 ; License: MIT License — Copyright (c) 2026 deepfry666 (JustDrop Contributors)
 ;
 ; Staging expectations before running `iscc installer\justdrop-setup.iss`:
@@ -68,11 +68,7 @@ SetupLogging=yes
 ShowLanguageDialog=auto
 
 [Languages]
-#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-#else
-Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
-#endif
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]

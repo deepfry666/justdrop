@@ -1049,6 +1049,20 @@ impl ServiceRuntime {
         // 1. Transition Idle -> Probing.
         {
             let mut guard = self.lock_inner()?;
+            if guard.state_machine.state() == RadioLifecycleState::Unsupported {
+                let reset_tr = guard.state_machine.transition(
+                    RadioLifecycleState::Idle,
+                    "re-probing hardware after Unsupported state",
+                )?;
+                self.record_event_locked(
+                    &mut guard,
+                    ServiceEvent::StateChanged {
+                        from: reset_tr.from,
+                        to: reset_tr.to,
+                        reason: reset_tr.reason,
+                    },
+                );
+            }
             let tr = guard
                 .state_machine
                 .transition(RadioLifecycleState::Probing, "EnableAirDrop requested")?;

@@ -137,7 +137,18 @@ jobs:
             -LicenseDir "dist\stage\licenses"
 
       - name: Publish WinUI 3 desktop client (Release | win-x64)
-        run: dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 -o dist/stage/app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 -o dist/stage/app
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+          foreach ($loc in @("zh-CN", "en-US")) {
+            $resw = "dist\stage\app\Strings\$loc\Resources.resw"
+            if (-not (Test-Path -LiteralPath $resw)) {
+              throw "Missing runtime localization file in published app: $resw"
+            }
+          }
+          Write-Host "Verified zh-CN and en-US Resources.resw present in dist\stage\app."
 
       - name: Pack Sparse MSIX (JustDrop.ShellExt.msix) & optional Authenticode signing
         shell: pwsh

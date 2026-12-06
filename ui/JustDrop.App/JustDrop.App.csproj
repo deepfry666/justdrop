@@ -56,4 +56,29 @@
   <ItemGroup>
     <None Include="README.md" />
   </ItemGroup>
+
+  <!--
+    LocalizationService loads Strings\<locale>\Resources.resw at runtime for instant
+    zh-CN / en-US language switching without restart. Copy both .resw files explicitly
+    during Build and Publish without duplicating PRIResource items.
+  -->
+  <Target Name="CopyReswStringsToOutput" AfterTargets="Build">
+    <ItemGroup>
+      <_JustDropResw Include="Strings\**\Resources.resw" />
+    </ItemGroup>
+    <Copy
+      SourceFiles="@(_JustDropResw)"
+      DestinationFiles="@(_JustDropResw->'$(OutputPath)%(Identity)')"
+      SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyReswStringsToPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <_JustDropPublishResw Include="Strings\**\Resources.resw" />
+    </ItemGroup>
+    <Copy
+      SourceFiles="@(_JustDropPublishResw)"
+      DestinationFiles="@(_JustDropPublishResw->'$(PublishDir)%(Identity)')"
+      SkipUnchangedFiles="true" />
+  </Target>
 </Project>
