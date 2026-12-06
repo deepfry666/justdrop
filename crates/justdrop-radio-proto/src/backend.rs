@@ -5,23 +5,42 @@ use crate::control::{
     ControlEvent, ControlRequest, ControlResponse, ControlServer, RadioCapabilities, RadioStats,
 };
 use crate::error::{RadioError, Result};
-use crate::frame::{FrameMeta, RadioFrame, MAX_FRAME_PAYLOAD_LEN};
+use crate::frame::{FrameFlags, FrameMeta, RadioFrame, MAX_FRAME_PAYLOAD_LEN};
 use crate::ring::{encoded_record_len, DuplexRingEndpoint, RingConsumer, RingProducer};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Default soft high-water mark (in encoded ring bytes) enforced by [`IpcRadioClient::send_frame`]
-/// on the TX SPSC ring (`48 KiB` ≈ 30 full 1540-byte frames ≈ half an AWDL slot).
+/// on the TX SPSC ring for data frames (`48 KiB` ≈ 30 full 1540-byte frames ≈ half an AWDL slot).
 ///
 /// Bounding the SHM TX ring backlog ensures backpressure from a busy radio backend propagates
 /// immediately up to `owly-awdl`'s AWDL-16 slot scheduler (`Driver::transmit` / `flush_retries`)
-/// instead of buffering hundreds of stale frames into a 4 MiB ring.
+/// instead of buffering hundreds of stale frames into a 4 MiB ring. Time-critical AWDL Action
+/// frames ([`FrameFlags::AWDL_ACTION`], e.g. PSF/MIF sync frames) bypass this soft cap so they
+/// are never dropped during bulk uploads.
 pub const DEFAULT_MAX_TX_QUEUED_BYTES: usize = 48 * 1024;
+
+/// Maximum encoded bytes held in [`IpcRadioServer`]'s server-side FIFO hold queue while scanning
+/// past backpressured BE data frames to deliver priority `AWDL_ACTION` frames to CH8.
+///
+/// Sized above [`DEFAULT_MAX_TX_QUEUED_BYTES`] so every HWM-bounded data frame in the TX ring
+/// can be scanned past in a single pump without unbounded memory growth.
+pub const MAX_PENDING_DATA_BYTES: usize = 64 * 1024;
+
+/// Maximum number of frames held in [`IpcRadioServer`]'s server-side FIFO hold queue (guards
+/// against pathological tiny/0-byte frame floods).
+const MAX_PENDING_DATA_FRAMES: usize = 256;
 
 /// Number of TX frames forwarded between interleaved RX servicing passes in
 /// [`IpcRadioServer::pump_data`], preventing bulk TX bursts from starving incoming TCP ACKs.
 pub const TX_RX_INTERLEAVE_STRIDE: usize = 8;
+
+#[inline]
+fn is_priority_action_frame(meta: &FrameMeta) -> bool {
+    meta.flags.contains(FrameFlags::AWDL_ACTION)
+}
 
 /// Hardware-agnostic wireless radio interface consumed by `justdrop-core` (AWDL engine).
 ///
@@ -223,12 +242,21 @@ impl<C: ControlClient> RadioBackend for IpcRadioClient<C> {
             });
         }
         let mut tx = self.tx.lock().map_err(|_| RadioError::Disconnected)?;
-        let max_queued = self.max_tx_queued_bytes.load(Ordering::Relaxed);
-        if max_queued > 0 {
-            let unread = tx.available_read_bytes();
-            let record_len = encoded_record_len(payload.len());
-            if unread > 0 && unread.saturating_add(record_len) > max_queued {
+        // Time-critical AWDL Action frames (PSF/MIF/Block Ack) are never retried by `owly-awdl`
+        // if `Air::send` returns `RingFull` and use the separate CH8 management ring on hardware.
+        // Bypass the soft data HWM and BE backpressure flag so sync frames never drop mid-upload;
+        // the underlying 4 MiB SPSC ring still bounds total memory.
+        if !is_priority_action_frame(meta) {
+            if tx.is_backpressured() {
                 return Err(RadioError::RingFull);
+            }
+            let max_queued = self.max_tx_queued_bytes.load(Ordering::Relaxed);
+            if max_queued > 0 {
+                let unread = tx.available_read_bytes();
+                let record_len = encoded_record_len(payload.len());
+                if unread > 0 && unread.saturating_add(record_len) > max_queued {
+                    return Err(RadioError::RingFull);
+                }
             }
         }
         tx.try_push(meta, payload)
@@ -312,9 +340,14 @@ pub struct IpcRadioServer<S: ControlServer, B: RadioBackend> {
     backend: B,
     rings: DuplexRingEndpoint,
     epoch: Instant,
-    /// One-frame FIFO hold slot preserving a popped TX frame whenever `backend.send_frame`
-    /// returns [`RadioError::RingFull`], so frames are never dropped under backpressure.
-    pending_tx: Option<(FrameMeta, Vec<u8>)>,
+    /// Strict-FIFO hold queue preserving popped data frames whenever the backend's BE TX ring
+    /// returns [`RadioError::RingFull`], so data frames are never dropped AND priority
+    /// `AWDL_ACTION` frames queued behind them can still bypass straight to the backend's CH8 ring.
+    pending_data_tx: VecDeque<(FrameMeta, Vec<u8>)>,
+    /// Encoded bytes currently buffered in `pending_data_tx`.
+    pending_data_bytes: usize,
+    /// One-frame fallback slot if the backend's priority action/mgmt ring itself returns `RingFull`.
+    pending_action_tx: Option<(FrameMeta, Vec<u8>)>,
 }
 
 impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
@@ -325,7 +358,9 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
             backend,
             rings,
             epoch: Instant::now(),
-            pending_tx: None,
+            pending_data_tx: VecDeque::new(),
+            pending_data_bytes: 0,
+            pending_action_tx: None,
         }
     }
 
@@ -334,9 +369,9 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         &self.backend
     }
 
-    /// Returns `true` if a previously popped TX frame is parked awaiting backend TX ring space.
+    /// Returns `true` if at least one previously popped TX frame is parked awaiting backend TX space.
     pub fn has_pending_tx(&self) -> bool {
-        self.pending_tx.is_some()
+        !self.pending_data_tx.is_empty() || self.pending_action_tx.is_some()
     }
 
     /// Processes at most one pending control request within `timeout`.
@@ -366,11 +401,39 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         Ok(rx_count)
     }
 
+    fn push_pending_data_back(&mut self, meta: FrameMeta, payload: Vec<u8>) {
+        self.pending_data_bytes = self
+            .pending_data_bytes
+            .saturating_add(encoded_record_len(payload.len()));
+        self.pending_data_tx.push_back((meta, payload));
+        self.rings.rx.set_backpressure(true);
+    }
+
+    fn push_pending_data_front(&mut self, meta: FrameMeta, payload: Vec<u8>) {
+        self.pending_data_bytes = self
+            .pending_data_bytes
+            .saturating_add(encoded_record_len(payload.len()));
+        self.pending_data_tx.push_front((meta, payload));
+        self.rings.rx.set_backpressure(true);
+    }
+
+    fn pop_pending_data_front(&mut self) -> Option<(FrameMeta, Vec<u8>)> {
+        let (meta, payload) = self.pending_data_tx.pop_front()?;
+        self.pending_data_bytes = self
+            .pending_data_bytes
+            .saturating_sub(encoded_record_len(payload.len()));
+        Some((meta, payload))
+    }
+
     /// Pumps pending frames in both directions between the SPSC rings and the underlying backend.
     ///
-    /// - Preserves strict FIFO TX delivery with zero frame loss on [`RadioError::RingFull`]:
-    ///   if the backend's TX ring is full, the popped frame is retained in `pending_tx`, the
-    ///   TX batch stops cleanly, and `pending_tx` is retried first on the next pump.
+    /// - Preserves strict FIFO data TX delivery with zero frame loss on [`RadioError::RingFull`]:
+    ///   when the backend's data TX ring is full, data frames are held in `pending_data_tx` and
+    ///   consumer backpressure is signaled to [`IpcRadioClient`] via the SPSC ring header.
+    /// - Prevents head-of-line blocking of time-critical AWDL Action frames
+    ///   ([`FrameFlags::AWDL_ACTION`], e.g. PSF/MIF routed to CH8): even while data TX is blocked
+    ///   on `RingFull`, `pump_data` continues scanning the TX ring to forward priority action
+    ///   frames immediately without reordering data frames.
     /// - Interleaves RX servicing every [`TX_RX_INTERLEAVE_STRIDE`] TX frames (as well as at the
     ///   end of the pump) so incoming peer TCP ACKs are never starved behind a full TX burst.
     ///
@@ -379,18 +442,39 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         let mut tx_count = 0usize;
         let mut rx_count = 0usize;
         let mut tx_since_rx = 0usize;
+        let mut data_blocked = false;
+        let mut action_blocked = false;
 
-        while tx_count < max_batch {
-            let (meta, payload) = if let Some(pending) = self.pending_tx.take() {
-                pending
-            } else {
-                let Some(frame) = self.rings.rx.try_pop()? else {
-                    break;
-                };
-                (frame.meta, frame.payload)
+        // 1. Retry any previously parked priority action frame first.
+        if tx_count < max_batch {
+            if let Some((meta, payload)) = self.pending_action_tx.take() {
+                match self.backend.send_frame(&meta, &payload) {
+                    Ok(()) => {
+                        tx_count += 1;
+                        tx_since_rx += 1;
+                    }
+                    Err(RadioError::RingFull) => {
+                        self.pending_action_tx = Some((meta, payload));
+                        action_blocked = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        // 2. Service any priority AWDL_ACTION frames already sitting at the head of the SHM ring
+        //    before bulk data so PSF/MIF timestamps never incur queuing jitter behind parked data.
+        while tx_count < max_batch && !action_blocked {
+            let Some(head_meta) = self.rings.rx.peek_meta()? else {
+                break;
             };
-
-            match self.backend.send_frame(&meta, &payload) {
+            if !is_priority_action_frame(&head_meta) {
+                break;
+            }
+            let Some(frame) = self.rings.rx.try_pop()? else {
+                break;
+            };
+            match self.backend.send_frame(&frame.meta, &frame.payload) {
                 Ok(()) => {
                     tx_count += 1;
                     tx_since_rx += 1;
@@ -400,10 +484,118 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
                     }
                 }
                 Err(RadioError::RingFull) => {
-                    self.pending_tx = Some((meta, payload));
+                    self.pending_action_tx = Some((frame.meta, frame.payload));
+                    action_blocked = true;
                     break;
                 }
                 Err(err) => return Err(err),
+            }
+        }
+
+        // 3. Main TX pump: drain `pending_data_tx` in strict FIFO order, then pop from SHM ring.
+        //    If data hits `RingFull`, keep scanning SHM ring (up to `MAX_PENDING_DATA_BYTES`) to
+        //    rescue and immediately deliver any `AWDL_ACTION` frames queued behind data frames.
+        while tx_count < max_batch {
+            if !data_blocked {
+                if let Some((meta, payload)) = self.pop_pending_data_front() {
+                    match self.backend.send_frame(&meta, &payload) {
+                        Ok(()) => {
+                            if self.pending_data_tx.is_empty() {
+                                self.rings.rx.set_backpressure(false);
+                            }
+                            tx_count += 1;
+                            tx_since_rx += 1;
+                            if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
+                                rx_count += self.drain_rx(max_batch - rx_count)?;
+                                tx_since_rx = 0;
+                            }
+                        }
+                        Err(RadioError::RingFull) => {
+                            self.push_pending_data_front(meta, payload);
+                            data_blocked = true;
+                        }
+                        Err(err) => {
+                            if self.pending_data_tx.is_empty() {
+                                self.rings.rx.set_backpressure(false);
+                            }
+                            return Err(err);
+                        }
+                    }
+                    continue;
+                }
+
+                // `pending_data_tx` is empty: clear backpressure before popping fresh frames.
+                self.rings.rx.set_backpressure(false);
+
+                if action_blocked {
+                    if let Some(next_meta) = self.rings.rx.peek_meta()? {
+                        if is_priority_action_frame(&next_meta) {
+                            break;
+                        }
+                    }
+                }
+
+                let Some(frame) = self.rings.rx.try_pop()? else {
+                    break;
+                };
+                match self.backend.send_frame(&frame.meta, &frame.payload) {
+                    Ok(()) => {
+                        tx_count += 1;
+                        tx_since_rx += 1;
+                        if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
+                            rx_count += self.drain_rx(max_batch - rx_count)?;
+                            tx_since_rx = 0;
+                        }
+                    }
+                    Err(RadioError::RingFull) => {
+                        if is_priority_action_frame(&frame.meta) {
+                            self.pending_action_tx = Some((frame.meta, frame.payload));
+                            action_blocked = true;
+                        } else {
+                            self.push_pending_data_back(frame.meta, frame.payload);
+                            data_blocked = true;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                // Data TX is full: bypass only priority `AWDL_ACTION` frames so they reach CH8
+                // immediately without getting stuck behind a full BE ring.
+                if action_blocked {
+                    break;
+                }
+                let Some(next_meta) = self.rings.rx.peek_meta()? else {
+                    break;
+                };
+                let next_is_action = is_priority_action_frame(&next_meta);
+                if !next_is_action
+                    && (self.pending_data_bytes >= MAX_PENDING_DATA_BYTES
+                        || self.pending_data_tx.len() >= MAX_PENDING_DATA_FRAMES)
+                {
+                    break;
+                }
+                let Some(frame) = self.rings.rx.try_pop()? else {
+                    break;
+                };
+                if is_priority_action_frame(&frame.meta) {
+                    match self.backend.send_frame(&frame.meta, &frame.payload) {
+                        Ok(()) => {
+                            tx_count += 1;
+                            tx_since_rx += 1;
+                            if tx_since_rx >= TX_RX_INTERLEAVE_STRIDE && rx_count < max_batch {
+                                rx_count += self.drain_rx(max_batch - rx_count)?;
+                                tx_since_rx = 0;
+                            }
+                        }
+                        Err(RadioError::RingFull) => {
+                            self.pending_action_tx = Some((frame.meta, frame.payload));
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    self.push_pending_data_back(frame.meta, frame.payload);
+                }
             }
         }
 

@@ -390,6 +390,7 @@ struct BackpressureMockBackendState {
     tx_capacity: usize,
     in_flight_tx: VecDeque<RadioFrame>,
     completed_tx: Vec<RadioFrame>,
+    completed_action_tx: Vec<RadioFrame>,
     rx_queue: VecDeque<RadioFrame>,
     events: Vec<IoEvent>,
     auto_ack_every: Option<usize>,
@@ -412,6 +413,7 @@ impl BackpressureMockBackend {
                 tx_capacity,
                 in_flight_tx: VecDeque::new(),
                 completed_tx: Vec::new(),
+                completed_action_tx: Vec::new(),
                 rx_queue: VecDeque::new(),
                 events: Vec::new(),
                 auto_ack_every: None,
@@ -449,6 +451,14 @@ impl BackpressureMockBackend {
         st.completed_tx
             .iter()
             .chain(st.in_flight_tx.iter())
+            .map(|f| u32::from_le_bytes(f.payload[0..4].try_into().unwrap()))
+            .collect()
+    }
+
+    fn completed_action_seqs(&self) -> Vec<u32> {
+        let st = self.state.lock().unwrap();
+        st.completed_action_tx
+            .iter()
             .map(|f| u32::from_le_bytes(f.payload[0..4].try_into().unwrap()))
             .collect()
     }
@@ -527,14 +537,21 @@ impl RadioBackend for BackpressureMockBackend {
         if !st.running {
             return Err(RadioError::NotRunning);
         }
-        if st.in_flight_tx.len() >= st.tx_capacity {
-            return Err(RadioError::RingFull);
-        }
         let seq = if payload.len() >= 4 {
             u32::from_le_bytes(payload[0..4].try_into().unwrap())
         } else {
             0
         };
+        // Simulate hardware CH8 management ring being independent of the ACH0 BE data ring.
+        if meta.flags.contains(FrameFlags::AWDL_ACTION) {
+            st.completed_action_tx
+                .push(RadioFrame::new(*meta, payload.to_vec()));
+            st.events.push(IoEvent::Tx(seq));
+            return Ok(());
+        }
+        if st.in_flight_tx.len() >= st.tx_capacity {
+            return Err(RadioError::RingFull);
+        }
         st.in_flight_tx
             .push_back(RadioFrame::new(*meta, payload.to_vec()));
         st.events.push(IoEvent::Tx(seq));
@@ -813,4 +830,151 @@ fn ipc_radio_server_interleaves_rx_acks_during_continuous_tx_burst() {
     }
     let expected_acks: Vec<u32> = (0..=(BURST_TX / 4)).collect();
     assert_eq!(received_acks, expected_acks);
+}
+
+#[test]
+fn ipc_radio_client_allows_awdl_action_frames_when_data_hwm_is_full() {
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (svc_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let backend = BackpressureMockBackend::new(1024);
+    let mut server = IpcRadioServer::new(ctrl_server, radio_rings, backend.clone());
+
+    let client = IpcRadioClient::from_parts(
+        ctrl_client,
+        svc_rings.tx,
+        svc_rings.rx,
+        [0x02, 0x4A, 0x44, 0x00, 0x00, 0x99],
+    );
+    let start_thread = thread::spawn(move || {
+        client.start().unwrap();
+        client
+    });
+    assert!(server.poll_control(Duration::from_secs(1)).unwrap());
+    let client = start_thread.join().unwrap();
+
+    // Fill the TX SHM ring to the 48 KiB data HWM.
+    let data_meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    let mut data_sent = 0u32;
+    loop {
+        let mut p = vec![0xAAu8; 1540];
+        p[0..4].copy_from_slice(&data_sent.to_le_bytes());
+        match client.send_frame(&data_meta, &p) {
+            Ok(()) => data_sent += 1,
+            Err(RadioError::RingFull) => break,
+            Err(err) => panic!("unexpected data send error: {err}"),
+        }
+    }
+    assert!(data_sent >= 28);
+
+    // Additional data frame is still rejected at HWM.
+    assert!(matches!(
+        client.send_frame(&data_meta, &vec![0xBBu8; 1540]),
+        Err(RadioError::RingFull)
+    ));
+
+    // Time-critical AWDL Action frame (PSF/MIF) MUST bypass the data HWM and succeed!
+    let mut action_meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    action_meta.flags = FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK;
+    let mut action_payload = vec![0xD0u8; 220];
+    action_payload[0..4].copy_from_slice(&777u32.to_le_bytes());
+    client
+        .send_frame(&action_meta, &action_payload)
+        .expect("AWDL_ACTION frame must bypass data HWM so PSF/MIF sync frames never drop");
+
+    // Pump everything through and confirm both data and action frames arrived intact.
+    let (tx_done, _) = server.pump_data(64).unwrap();
+    assert_eq!(tx_done, data_sent as usize + 1);
+    assert_eq!(backend.completed_action_seqs(), vec![777]);
+    assert_eq!(
+        backend.completed_tx_seqs(),
+        (0..data_sent).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ipc_radio_server_bypasses_blocked_data_to_deliver_awdl_action_preserving_fifo() {
+    const BE_CAPACITY: usize = 4;
+    const DATA_FRAMES: u32 = 12;
+
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (svc_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let backend = BackpressureMockBackend::new(BE_CAPACITY);
+    let mut server = IpcRadioServer::new(ctrl_server, radio_rings, backend.clone());
+
+    let client = IpcRadioClient::from_parts(
+        ctrl_client,
+        svc_rings.tx,
+        svc_rings.rx,
+        [0x02, 0x4A, 0x44, 0x00, 0x00, 0x99],
+    );
+    let start_thread = thread::spawn(move || {
+        client.start().unwrap();
+        client
+    });
+    assert!(server.poll_control(Duration::from_secs(1)).unwrap());
+    let client = start_thread.join().unwrap();
+
+    let data_meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    let mut action_meta = FrameMeta::new(149, ChannelBandwidth::Mhz80);
+    action_meta.flags = FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK;
+
+    // Queue 12 data frames followed by an AWDL Action frame (seq 100) behind them in the SHM ring.
+    for seq in 0..DATA_FRAMES {
+        let mut p = vec![0x33u8; 1500];
+        p[0..4].copy_from_slice(&seq.to_le_bytes());
+        client.send_frame(&data_meta, &p).unwrap();
+    }
+    let mut action1 = vec![0xD0u8; 200];
+    action1[0..4].copy_from_slice(&100u32.to_le_bytes());
+    client.send_frame(&action_meta, &action1).unwrap();
+
+    // Single pump: BE accepts 4 data frames, hits RingFull on data #4, holds data #4..#11 in
+    // strict FIFO, AND delivers action #100 immediately on THIS same pump!
+    let (tx_first, _) = server.pump_data(64).unwrap();
+    assert_eq!(tx_first, BE_CAPACITY + 1);
+    assert!(server.has_pending_tx());
+    assert_eq!(
+        backend.completed_action_seqs(),
+        vec![100],
+        "action frame queued behind blocked data must be delivered immediately on the same pump"
+    );
+
+    // While BE is still full (backpressure signaled in SHM header), data returns RingFull,
+    // while a newly generated AWDL Action frame (#101) is accepted and delivered immediately!
+    assert!(matches!(
+        client.send_frame(&data_meta, &vec![0x44u8; 1500]),
+        Err(RadioError::RingFull)
+    ));
+    let mut action2 = vec![0xD0u8; 200];
+    action2[0..4].copy_from_slice(&101u32.to_le_bytes());
+    client
+        .send_frame(&action_meta, &action2)
+        .expect("action frame must bypass BE backpressure flag");
+
+    let (tx_second, _) = server.pump_data(64).unwrap();
+    assert_eq!(tx_second, 1);
+    assert_eq!(backend.completed_action_seqs(), vec![100, 101]);
+
+    // Now drain BE slots incrementally and confirm all 12 data frames finish in strict FIFO order.
+    for _ in 0..10 {
+        backend.drain_hw_tx(4);
+        let _ = server.pump_data(64).unwrap();
+        if !server.has_pending_tx() {
+            break;
+        }
+    }
+    backend.drain_hw_tx(BE_CAPACITY);
+
+    assert!(!server.has_pending_tx());
+    assert_eq!(
+        backend.completed_tx_seqs(),
+        (0..DATA_FRAMES).collect::<Vec<_>>(),
+        "data frames must preserve strict FIFO ordering across action bypass"
+    );
+    // Once pending data drains, backpressure clears and new data frames succeed again.
+    let mut after = vec![0x55u8; 1500];
+    after[0..4].copy_from_slice(&DATA_FRAMES.to_le_bytes());
+    client
+        .send_frame(&data_meta, &after)
+        .expect("data TX must resume cleanly after backpressure clears");
 }

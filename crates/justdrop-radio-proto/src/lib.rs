@@ -30,7 +30,7 @@ pub mod rtw89_desc;
 
 pub use backend::{
     dispatch_control_request, IpcRadioClient, IpcRadioServer, RadioBackend,
-    DEFAULT_MAX_TX_QUEUED_BYTES, TX_RX_INTERLEAVE_STRIDE,
+    DEFAULT_MAX_TX_QUEUED_BYTES, MAX_PENDING_DATA_BYTES, TX_RX_INTERLEAVE_STRIDE,
 };
 pub use control::{
     control_pipe_path, decode_control_packet, encode_control_packet, read_framed_packet,

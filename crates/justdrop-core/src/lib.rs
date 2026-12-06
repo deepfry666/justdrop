@@ -36,8 +36,8 @@ pub use airdrop::{
     VisibilityMode, ensure_crypto_provider, validate_ask_offer,
 };
 pub use awdl::{
-    AwdlNodeConfig, AwdlNodeHandle, DEFAULT_AWDL_MAX_FRAME, DEFAULT_AWDL_TX_RATE, RadioAir,
-    frame_to_ral_meta,
+    AwdlNodeConfig, AwdlNodeHandle, DEFAULT_AWDL_MAX_FRAME, DEFAULT_AWDL_TX_RATE, ENV_AWDL_AMSDU,
+    ENV_AWDL_MAX_FRAME, ENV_AWDL_RATE, LEGACY_AWDL_MAX_FRAME, RadioAir, frame_to_ral_meta,
 };
 #[cfg(windows)]
 pub use ble::WinRtBleAdvertiser;

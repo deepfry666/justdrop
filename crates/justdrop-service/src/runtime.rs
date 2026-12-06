@@ -3104,7 +3104,7 @@ fn connect_ral_and_spawn_awdl(
         reason: format!("RAL StartRadio failed: {e}"),
     })?;
 
-    let awdl_cfg = justdrop_core::AwdlNodeConfig::fixed(mac, device_name, 149);
+    let awdl_cfg = justdrop_core::AwdlNodeConfig::fixed(mac, device_name, 149).with_env_overrides();
     justdrop_core::AwdlNodeHandle::spawn(awdl_cfg, radio_client, netif).map_err(Into::into)
 }
 

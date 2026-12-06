@@ -31,6 +31,10 @@ pub const RING_SHM_VERSION: u32 = 1;
 /// Fixed size of the cache-line-padded SPSC header preceding the circular byte buffer (256 bytes).
 pub const RING_HEADER_SIZE: usize = 256;
 
+/// Bit flag in `SignalLine::flags` indicating the consumer's downstream data TX queue is
+/// currently backpressured (`RadioError::RingFull`).
+const RING_FLAG_BACKPRESSURE: u32 = 1 << 0;
+
 const RECORD_ALIGN: usize = 8;
 
 #[inline]
@@ -407,6 +411,21 @@ impl ShmInner {
         let popped = h.consumer.popped_frames.load(Ordering::Relaxed);
         let corrupt = h.consumer.corrupt_count.load(Ordering::Relaxed);
         pushed.saturating_sub(popped.saturating_add(corrupt))
+    }
+
+    #[inline]
+    fn set_backpressure(&self, active: bool) {
+        let flags = &self.header().signal.flags;
+        if active {
+            flags.fetch_or(RING_FLAG_BACKPRESSURE, Ordering::Release);
+        } else {
+            flags.fetch_and(!RING_FLAG_BACKPRESSURE, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn is_backpressured(&self) -> bool {
+        (self.header().signal.flags.load(Ordering::Acquire) & RING_FLAG_BACKPRESSURE) != 0
     }
 }
 
@@ -859,6 +878,11 @@ impl RingProducer {
         self.inner.pending_frames()
     }
 
+    /// Returns `true` if the peer consumer has signaled downstream data backpressure.
+    pub fn is_backpressured(&self) -> bool {
+        self.inner.is_backpressured()
+    }
+
     /// Enqueues a single frame (`meta` + contiguous `payload`) into the ring buffer without blocking.
     ///
     /// Returns [`RadioError::RingFull`] on backpressure and increments the atomic `drop_count` /
@@ -991,6 +1015,50 @@ impl RingConsumer {
         let read_pos = h.consumer.read_pos.load(Ordering::Relaxed);
         let write_pos = h.producer.write_pos.load(Ordering::Acquire);
         write_pos != read_pos
+    }
+
+    /// Signals or clears consumer-side data backpressure in the shared ring header.
+    pub fn set_backpressure(&self, active: bool) {
+        self.inner.set_backpressure(active);
+    }
+
+    /// Returns `true` if consumer-side data backpressure is currently asserted.
+    pub fn is_backpressured(&self) -> bool {
+        self.inner.is_backpressured()
+    }
+
+    /// Peeks the [`FrameMeta`] of the next unread frame without advancing `read_pos`.
+    ///
+    /// Returns `Ok(None)` when the ring is empty or when the head record header is invalid
+    /// (leaving corruption accounting to [`Self::consume_with`]).
+    pub fn peek_meta(&self) -> Result<Option<FrameMeta>> {
+        let header = self.inner.header();
+        let capacity = self.inner.capacity;
+        let read_pos = header.consumer.read_pos.load(Ordering::Relaxed);
+        let write_pos = header.producer.write_pos.load(Ordering::Acquire);
+        let available_u64 = write_pos.wrapping_sub(read_pos);
+
+        if available_u64 == 0
+            || available_u64 > capacity as u64
+            || (available_u64 as usize) < FRAME_HEADER_SIZE
+        {
+            return Ok(None);
+        }
+
+        let mut raw_header = [0u8; FRAME_HEADER_SIZE];
+        // SAFETY: `available_u64 >= FRAME_HEADER_SIZE` and `<= capacity`, published with Release
+        // before `write_pos` and synchronized via our Acquire load above.
+        unsafe {
+            read_circular(
+                self.inner.data_ptr(),
+                capacity,
+                self.inner.mask,
+                read_pos,
+                &mut raw_header,
+            );
+        }
+
+        Ok(FrameMeta::decode_wire_header(&raw_header).ok())
     }
 
     /// Zero-copy consumer API: validates magic + CRC-32 and invokes `visitor(meta, part1, part2)`

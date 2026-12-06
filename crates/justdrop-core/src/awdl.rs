@@ -185,6 +185,21 @@ pub const DEFAULT_AWDL_TX_RATE: TxRate = TxRate::Ht { mcs: 7, sgi: true };
 /// 4096-byte PCIe/USB DMA slot while respecting the IEEE 802.11n 3839-byte A-MSDU limit.
 pub const DEFAULT_AWDL_MAX_FRAME: usize = 3839;
 
+/// Legacy (non-A-MSDU) maximum 802.11 frame length in bytes (`owly-awdl` default).
+pub const LEGACY_AWDL_MAX_FRAME: usize = 2304;
+
+/// Environment variable overriding [`AwdlNodeConfig::rate`] at runtime without rebuilding
+/// (accepts [`TxRate::parse`] syntax: `6|9|12|18|24|36|48|54|mcs0..mcs15|mcs0-sgi..mcs15-sgi`).
+pub const ENV_AWDL_RATE: &str = "JUSTDROP_AWDL_RATE";
+
+/// Environment variable overriding [`AwdlNodeConfig::amsdu`] at runtime without rebuilding
+/// (`0|false|off|no` disables A-MSDU and reverts `max_frame` to 2304; `1|true|on|yes` enables it).
+pub const ENV_AWDL_AMSDU: &str = "JUSTDROP_AWDL_AMSDU";
+
+/// Environment variable overriding [`AwdlNodeConfig::max_frame`] at runtime without rebuilding
+/// (bytes in `1536..=16384`).
+pub const ENV_AWDL_MAX_FRAME: &str = "JUSTDROP_AWDL_MAX_FRAME";
+
 /// Configuration for spawning a JustDrop AWDL node over a [`RadioBackend`].
 #[derive(Debug, Clone)]
 pub struct AwdlNodeConfig {
@@ -222,6 +237,103 @@ impl AwdlNodeConfig {
         }
     }
 
+    /// Applies runtime field-fallback environment overrides from [`ENV_AWDL_RATE`],
+    /// [`ENV_AWDL_AMSDU`], and [`ENV_AWDL_MAX_FRAME`].
+    ///
+    /// Invalid values are logged and ignored so a misconfigured environment variable never
+    /// prevents the AWDL dataplane from starting.
+    pub fn with_env_overrides(self) -> Self {
+        let rate = std::env::var(ENV_AWDL_RATE).ok();
+        let amsdu = std::env::var(ENV_AWDL_AMSDU).ok();
+        let max_frame = std::env::var(ENV_AWDL_MAX_FRAME).ok();
+        self.apply_overrides(rate.as_deref(), amsdu.as_deref(), max_frame.as_deref())
+    }
+
+    /// Applies explicit string overrides (matching [`ENV_AWDL_RATE`], [`ENV_AWDL_AMSDU`], and
+    /// [`ENV_AWDL_MAX_FRAME`] syntax).
+    pub fn apply_overrides(
+        mut self,
+        rate: Option<&str>,
+        amsdu: Option<&str>,
+        max_frame: Option<&str>,
+    ) -> Self {
+        if let Some(raw_rate) = rate.map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = raw_rate.to_ascii_lowercase();
+            match TxRate::parse(&normalized) {
+                Some(parsed) => {
+                    tracing::info!(
+                        env = ENV_AWDL_RATE,
+                        rate = %parsed,
+                        "applying AWDL TX rate override"
+                    );
+                    self.rate = parsed;
+                }
+                None => {
+                    tracing::warn!(
+                        env = ENV_AWDL_RATE,
+                        value = raw_rate,
+                        "ignoring invalid AWDL TX rate override (expected e.g. 12, mcs5, mcs7, mcs7-sgi)"
+                    );
+                }
+            }
+        }
+
+        let mut explicit_max_frame = false;
+        if let Some(raw_max) = max_frame.map(str::trim).filter(|s| !s.is_empty()) {
+            match raw_max.parse::<usize>() {
+                Ok(n) if (1536..=16_384).contains(&n) => {
+                    tracing::info!(
+                        env = ENV_AWDL_MAX_FRAME,
+                        max_frame = n,
+                        "applying AWDL max_frame override"
+                    );
+                    self.max_frame = n;
+                    explicit_max_frame = true;
+                }
+                _ => {
+                    tracing::warn!(
+                        env = ENV_AWDL_MAX_FRAME,
+                        value = raw_max,
+                        "ignoring invalid AWDL max_frame override (expected integer in 1536..=16384)"
+                    );
+                }
+            }
+        }
+
+        if let Some(raw_amsdu) = amsdu.map(str::trim).filter(|s| !s.is_empty()) {
+            match raw_amsdu.to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => {
+                    tracing::info!(
+                        env = ENV_AWDL_AMSDU,
+                        amsdu = false,
+                        "disabling AWDL A-MSDU via override"
+                    );
+                    self.amsdu = false;
+                    if !explicit_max_frame {
+                        self.max_frame = LEGACY_AWDL_MAX_FRAME;
+                    }
+                }
+                "1" | "true" | "on" | "yes" => {
+                    tracing::info!(
+                        env = ENV_AWDL_AMSDU,
+                        amsdu = true,
+                        "enabling AWDL A-MSDU via override"
+                    );
+                    self.amsdu = true;
+                }
+                _ => {
+                    tracing::warn!(
+                        env = ENV_AWDL_AMSDU,
+                        value = raw_amsdu,
+                        "ignoring invalid AWDL A-MSDU override (expected 0/1/true/false)"
+                    );
+                }
+            }
+        }
+
+        self
+    }
+
     /// Converts to an [`owly_awdl::Config`].
     pub fn into_owly_config(self) -> Config {
         let mut cfg = Config::new(
@@ -256,6 +368,13 @@ impl AwdlNodeHandle {
     {
         let local_mac = config.mac;
         let owly_cfg = config.into_owly_config();
+        tracing::info!(
+            channel = owly_cfg.radio.channel.0,
+            rate = %owly_cfg.rate,
+            amsdu = owly_cfg.amsdu,
+            max_frame = owly_cfg.max_frame,
+            "spawning AWDL node"
+        );
         let (peers_tx, peers_rx) = watch::channel(Vec::new());
 
         let running = driver::spawn(
@@ -423,5 +542,47 @@ mod tests {
         assert_eq!(action_meta.rate_mbps, 12);
         assert!(action_meta.flags.contains(FrameFlags::AWDL_ACTION));
         assert!(action_meta.flags.contains(FrameFlags::INJECT_NO_ACK));
+    }
+
+    #[test]
+    fn awdl_node_config_field_fallback_overrides_parse_and_ignore_invalid_values() {
+        let mac = MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x55]);
+
+        // Full legacy fallback: JUSTDROP_AWDL_RATE=12 JUSTDROP_AWDL_AMSDU=0
+        let legacy = AwdlNodeConfig::fixed(mac, "Fallback", 149).apply_overrides(
+            Some("12"),
+            Some("0"),
+            None,
+        );
+        assert_eq!(legacy.rate, TxRate::BASIC);
+        assert!(!legacy.amsdu);
+        assert_eq!(legacy.max_frame, LEGACY_AWDL_MAX_FRAME);
+
+        // Conservative HT MCS5 without SGI, keeping A-MSDU enabled.
+        let mcs5 =
+            AwdlNodeConfig::fixed(mac, "MidRate", 149).apply_overrides(Some(" mcs5 "), None, None);
+        assert_eq!(mcs5.rate, TxRate::Ht { mcs: 5, sgi: false });
+        assert!(mcs5.amsdu);
+        assert_eq!(mcs5.max_frame, DEFAULT_AWDL_MAX_FRAME);
+
+        // Explicit rate + amsdu + max_frame (case-insensitive).
+        let custom = AwdlNodeConfig::fixed(mac, "Custom", 149).apply_overrides(
+            Some("MCS7-SGI"),
+            Some("false"),
+            Some("3072"),
+        );
+        assert_eq!(custom.rate, TxRate::Ht { mcs: 7, sgi: true });
+        assert!(!custom.amsdu);
+        assert_eq!(custom.max_frame, 3072);
+
+        // Invalid values are ignored safely without panicking or corrupting defaults.
+        let invalid = AwdlNodeConfig::fixed(mac, "Safe", 149).apply_overrides(
+            Some("not-a-rate"),
+            Some("maybe"),
+            Some("999999"),
+        );
+        assert_eq!(invalid.rate, DEFAULT_AWDL_TX_RATE);
+        assert!(invalid.amsdu);
+        assert_eq!(invalid.max_frame, DEFAULT_AWDL_MAX_FRAME);
     }
 }
