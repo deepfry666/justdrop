@@ -25,7 +25,7 @@ pub const DEFAULT_PCIE_RADIO_ID: &str = "pcie0";
 pub const REGPROXY_DEVICE_INTERFACE_GUID_STR: &str = "{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}";
 
 /// Default maximum wait for the UMDF 2 `regproxy` device interface to appear after binding.
-pub const DEFAULT_PNP_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_PNP_SETTLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Default polling interval while waiting for the UMDF 2 `regproxy` device interface to settle.
 pub const DEFAULT_PNP_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -927,6 +927,7 @@ impl OsPcieRegproxyBinder {
             driver_dir.to_string_lossy().into_owned(),
             "-HardwareId".to_string(),
             bind_hwid,
+            "-Force".to_string(),
         ])
     }
 }

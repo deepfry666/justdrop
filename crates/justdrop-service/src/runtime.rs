@@ -267,6 +267,45 @@ impl SecretStore for SharedSecretStore {
     }
 }
 
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire_1ms() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: `timeBeginPeriod(1)` requests 1 ms OS scheduler granularity for AWDL's
+        // 16 ms Availability Window timing; paired with `timeEndPeriod(1)` on drop.
+        let rc = unsafe { timeBeginPeriod(1) };
+        if rc != 0 {
+            tracing::warn!(
+                rc,
+                "timeBeginPeriod(1) failed; AWDL timer jitter may be elevated"
+            );
+        }
+        Self(rc == 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            // SAFETY: Paired with a successful `timeBeginPeriod(1)`.
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 struct RuntimeInner {
     state_machine: RadioStateMachine,
     visibility: VisibilityController,
@@ -277,6 +316,10 @@ struct RuntimeInner {
     mdns_browse_task: Option<JoinHandle<()>>,
     mdns_registration: Option<justdrop_core::upstream::owly_airdrop::driver::mdns::Registration>,
     awdl_node: Option<justdrop_core::AwdlNodeHandle>,
+    #[cfg(windows)]
+    ble_advertiser: Option<justdrop_core::WinRtBleAdvertiser>,
+    #[cfg(windows)]
+    high_res_timer: Option<HighResTimerGuard>,
     pending_offers: HashMap<u64, IncomingOffer>,
     active_outbound_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     peers: Vec<PeerInfo>,
@@ -303,6 +346,14 @@ impl RuntimeInner {
         self.mdns_registration = None;
         if let Some(node) = self.awdl_node.take() {
             node.stop();
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ble) = self.ble_advertiser.take() {
+                use justdrop_core::BleAdvertiser;
+                let _ = ble.stop();
+            }
+            self.high_res_timer = None;
         }
         self.pending_offers.clear();
     }
@@ -538,6 +589,10 @@ impl ServiceRuntime {
                 mdns_browse_task: None,
                 mdns_registration: None,
                 awdl_node: None,
+                #[cfg(windows)]
+                ble_advertiser: None,
+                #[cfg(windows)]
+                high_res_timer: None,
                 pending_offers: HashMap::new(),
                 active_outbound_cancels: HashMap::new(),
                 peers: Vec::new(),
@@ -1084,6 +1139,17 @@ impl ServiceRuntime {
             if let Some(engine) = guard.airdrop_engine.as_ref() {
                 engine.set_visibility(guard.visibility.to_core_visibility());
             }
+            #[cfg(windows)]
+            if let Some(ble) = guard.ble_advertiser.as_ref() {
+                use justdrop_core::{BleAdvertiser, build_anonymous_advert};
+                if guard.visibility.mode() == ServiceVisibilityMode::Off {
+                    let _ = ble.stop();
+                } else if let Err(err) = ble.start(build_anonymous_advert([0x4A, 0x44, 0x01])) {
+                    tracing::warn!(
+                        "failed to update WinRT BLE advertiser on visibility change: {err}"
+                    );
+                }
+            }
             (tr, guard.visibility.everyone_timeout().as_secs())
         };
 
@@ -1256,6 +1322,7 @@ impl ServiceRuntime {
                     );
                 }
                 Err(err) => {
+                    tracing::error!(error = %err, "PCIe UMDF 2 regproxy binding failed; rolling back");
                     let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
                     self.rollback_probe_to_idle(&format!(
                         "failed to bind PCIe adapter to regproxy: {err}"
@@ -1467,6 +1534,28 @@ impl ServiceRuntime {
                 guard.mdns_registration = live_mdns_reg;
                 guard.mdns_browse_task = live_mdns_browse_task;
                 guard.awdl_node = live_awdl_node;
+                if self.config.enable_real_radio_dataplane {
+                    guard.high_res_timer = Some(HighResTimerGuard::acquire_1ms());
+                    match justdrop_core::WinRtBleAdvertiser::new() {
+                        Ok(ble) => {
+                            if guard.visibility.mode() != ServiceVisibilityMode::Off {
+                                use justdrop_core::{BleAdvertiser, build_anonymous_advert};
+                                match ble.start(build_anonymous_advert([0x4A, 0x44, 0x01])) {
+                                    Ok(()) => tracing::info!(
+                                        "WinRT Apple AirDrop BLE advertising started"
+                                    ),
+                                    Err(err) => {
+                                        tracing::warn!("WinRT BLE advertising start failed: {err}")
+                                    }
+                                }
+                            }
+                            guard.ble_advertiser = Some(ble);
+                        }
+                        Err(err) => {
+                            tracing::warn!("WinRT BLE advertiser unavailable: {err}");
+                        }
+                    }
+                }
             }
             let reason = format!(
                 "radio active: {} ({})",
@@ -2615,6 +2704,16 @@ fn connect_ral_and_spawn_awdl(
             reason: format!("RAL capability handshake failed: {e}"),
         })?,
     );
+    radio_client
+        .set_mac_address(mac.0)
+        .map_err(|e| ServiceError::Ipc {
+            reason: format!("RAL SetMacAddress failed: {e}"),
+        })?;
+    radio_client
+        .set_channel(149, justdrop_radio_proto::ChannelBandwidth::Mhz80)
+        .map_err(|e| ServiceError::Ipc {
+            reason: format!("RAL SetChannel(149, 80MHz) failed: {e}"),
+        })?;
     radio_client.start().map_err(|e| ServiceError::Ipc {
         reason: format!("RAL StartRadio failed: {e}"),
     })?;

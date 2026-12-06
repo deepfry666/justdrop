@@ -1502,6 +1502,7 @@ fn os_pcie_regproxy_binder_discovers_package_verifies_dll_and_builds_safe_args()
             resolved_dir.to_string_lossy().into_owned(),
             "-HardwareId".to_string(),
             r"PCI\VEN_10EC&DEV_C852".to_string(),
+            "-Force".to_string(),
         ]
     );
 

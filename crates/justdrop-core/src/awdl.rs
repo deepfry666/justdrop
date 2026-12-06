@@ -195,7 +195,7 @@ impl AwdlNodeConfig {
             hostname: hostname.into(),
             channel,
             presence: Presence::Fixed,
-            rssi_threshold: Some(-75),
+            rssi_threshold: None,
         }
     }
 

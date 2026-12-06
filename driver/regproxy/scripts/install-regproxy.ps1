@@ -311,19 +311,46 @@ try {
     Write-Host "[regproxy] Selected adapter: $($target.Device.FriendlyName) ($($target.InstanceId))"
     Write-Host "[regproxy] Matched HWID:     $($target.MatchedHardwareId) (full: $($target.FullHardwareId))"
 
+    # Query live PnP device properties FIRST; WMI Win32_PnPSignedDriver can lag for ~30s after
+    # restore-oem-wifi.ps1 and report stale 'JustDrop Project', falsely triggering the fast-path.
+    $liveInfName = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+    $liveProvider = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue).Data
+    $liveVersion = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+    $liveMatchingId = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_MatchingDeviceId' -ErrorAction SilentlyContinue).Data
+
     $signedDriver = Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
         Where-Object { $_.DeviceID -eq $target.InstanceId } |
         Select-Object -First 1
 
-    $currentInfName = if ($null -ne $signedDriver -and -not [string]::IsNullOrWhiteSpace($signedDriver.InfName)) {
+    $currentInfName = if (-not [string]::IsNullOrWhiteSpace($liveInfName)) {
+        $liveInfName
+    } elseif ($null -ne $signedDriver -and -not [string]::IsNullOrWhiteSpace($signedDriver.InfName)) {
         $signedDriver.InfName
     } else {
-        (Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+        ''
     }
-    $currentProvider   = if ($null -ne $signedDriver) { [string]$signedDriver.DriverProviderName } else { '' }
-    $currentVersion    = if ($null -ne $signedDriver) { [string]$signedDriver.DriverVersion } else { '' }
-    $currentMatchingId = if ($null -ne $signedDriver) { [string]$signedDriver.HardWareID } else { '' }
-    $currentInfFull    = if (-not [string]::IsNullOrWhiteSpace($currentInfName)) {
+    $currentProvider = if (-not [string]::IsNullOrWhiteSpace($liveProvider)) {
+        $liveProvider
+    } elseif ($null -ne $signedDriver) {
+        [string]$signedDriver.DriverProviderName
+    } else {
+        ''
+    }
+    $currentVersion = if (-not [string]::IsNullOrWhiteSpace($liveVersion)) {
+        $liveVersion
+    } elseif ($null -ne $signedDriver) {
+        [string]$signedDriver.DriverVersion
+    } else {
+        ''
+    }
+    $currentMatchingId = if (-not [string]::IsNullOrWhiteSpace($liveMatchingId)) {
+        $liveMatchingId
+    } elseif ($null -ne $signedDriver) {
+        [string]$signedDriver.HardWareID
+    } else {
+        ''
+    }
+    $currentInfFull = if (-not [string]::IsNullOrWhiteSpace($currentInfName)) {
         Join-Path "$env:SystemRoot\INF" $currentInfName
     } else {
         ''
