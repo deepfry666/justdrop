@@ -583,21 +583,6 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         };
     }
 
-    if lower.contains("bound to regproxy") || lower.contains("regproxy") {
-        return RpcError {
-            code,
-            message,
-            what_happened_en:
-                "Built-in PCIe Wi-Fi adapter is not bound to the JustDrop regproxy driver.".into(),
-            why_en: "Your built-in PCIe Wi-Fi card is authorized, but the UMDF 2 regproxy driver (justdrop_regproxy.dll) is not installed/bound on this computer. Built-in PCIe hardware takeover is still experimental in this alpha release and requires a local WDK-built regproxy driver plus verified rtw89 firmware.".into(),
-            how_to_fix_en: "For immediate working AirDrop without interrupting Windows Wi-Fi, plug in a recommended Tier 1 USB Wi-Fi adapter (RTL8812BU / RTL8912AU). Advanced developers testing experimental PCIe mode can follow driver\\regproxy\\README.md.".into(),
-            what_happened_zh:
-                "内置 PCIe 无线网卡尚未绑定 JustDrop 驱动（regproxy），无法启动隔空投送无线电。".into(),
-            why_zh: "已检测到内置 PCIe 网卡并完成接管授权，但当前电脑尚未安装或绑定 UMDF 2 regproxy 驱动（justdrop_regproxy.dll）。当前 Alpha 版本的内置 PCIe 实机接管仍为实验性功能，安装包未预置需 WDK 编译的驱动与 rtw89 固件。".into(),
-            how_to_fix_zh: "如需立即正常使用隔空投送且不中断现有 Wi-Fi，建议接入推荐的 Tier 1 独立 USB 无线网卡（RTL8812BU / RTL8912AU）；如需本地调试实验性内置 PCIe 驱动，请参考安装目录下的 driver\\regproxy\\README.md。".into(),
-        };
-    }
-
     if lower.contains("firmware")
         && (lower.contains("not found")
             || lower.contains("missing")
@@ -614,21 +599,21 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
                         "Required chipset firmware '{rel}' was not found or failed integrity validation before starting the radio backend (your Windows Wi-Fi was not interrupted)."
                     ),
                     format!(
-                        "Place the verified upstream linux-firmware file at C:\\ProgramData\\JustDrop\\firmware\\{win_rel} (with LICENCE.rtlwifi_firmware.txt) and retry."
+                        "Reinstall JustDrop (Full installation) or place the verified upstream linux-firmware file at C:\\ProgramData\\JustDrop\\firmware\\{win_rel} (with LICENCE.rtlwifi_firmware.txt) and retry."
                     ),
                     format!(
                         "在启动无线电后端前未找到所需的 Realtek 固件文件（{rel}），或该文件未通过完整性/安全校验；为保护网络，本次未中断当前 Windows Wi-Fi。"
                     ),
                     format!(
-                        "请将官方 linux-firmware 仓库中对应版本的固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\{win_rel}（建议同时放置 LICENCE.rtlwifi_firmware.txt）后重试。"
+                        "请使用官方完整安装包修复安装，或将官方 linux-firmware 仓库中对应版本的固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\{win_rel}（建议同时放置 LICENCE.rtlwifi_firmware.txt）后重试。"
                     ),
                 )
             }
             None => (
                 format!("Radio backend firmware check failed: {reason}"),
-                "Place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin or rtw88\\rtw8822b_fw.bin) and retry.".into(),
+                "Reinstall JustDrop (Full installation) or place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin or rtw88\\rtw8822b_fw.bin) and retry.".into(),
                 "JustDrop 出于开源许可与安全校验要求，启动无线电后端前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
-                "请将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
+                "请使用官方完整安装包修复安装，或将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
             ),
         };
         return RpcError {
@@ -641,6 +626,27 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
             what_happened_zh: "缺少无线网卡固件或固件校验未通过，无线电后端未能启动。".into(),
             why_zh,
             how_to_fix_zh,
+        };
+    }
+
+    if lower.contains("bound to regproxy")
+        || (lower.contains("regproxy")
+            && (lower.contains("not found")
+                || lower.contains("missing")
+                || lower.contains("not installed")
+                || lower.contains("cannot bind")))
+    {
+        return RpcError {
+            code,
+            message,
+            what_happened_en:
+                "Built-in PCIe Wi-Fi adapter is not bound to the JustDrop regproxy driver.".into(),
+            why_en: "Your built-in PCIe Wi-Fi card is authorized, but the UMDF 2 regproxy driver package (justdrop_regproxy.dll) is missing from the installation directory or has not been bound yet.".into(),
+            how_to_fix_en: "Reinstall JustDrop using the official Full installer (including the built-in PCIe regproxy component) and retry, or plug in a recommended Tier 1 USB Wi-Fi adapter (RTL8812BU / RTL8912AU) for zero Wi-Fi interruption.".into(),
+            what_happened_zh:
+                "内置 PCIe 无线网卡尚未绑定 JustDrop 驱动（regproxy），无法启动隔空投送无线电。".into(),
+            why_zh: "已检测到内置 PCIe 网卡并完成接管授权，但当前安装目录缺少 UMDF 2 regproxy 驱动组件（justdrop_regproxy.dll）或网卡尚未完成绑定。".into(),
+            how_to_fix_zh: "请使用官方完整安装包重新安装（勾选内置 PCIe 网卡驱动代理组件）后重试；如需全程不中断现有 Wi-Fi，也可接入推荐的 Tier 1 独立 USB 无线网卡（RTL8812BU / RTL8912AU）。".into(),
         };
     }
 
@@ -827,5 +833,25 @@ mod tests {
         assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
         assert!(rpc.what_happened_zh.contains("硬件 ID"));
         assert!(!rpc.why_zh.contains("disallowed characters"));
+    }
+
+    #[test]
+    fn pcie_radio_startup_regproxy_transport_error_is_not_misclassified_as_unbound() {
+        let err = ServiceError::Watchdog {
+            reason: "radio backend exited during startup (pcie0): ERROR RTL8852CE PCIe firmware upload failed: regproxy transport error: firmware rejected".into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(
+            rpc.what_happened_en.contains("failed to initialize"),
+            "transport error during startup must map to radio startup failure, got: {}",
+            rpc.what_happened_en
+        );
+        assert!(rpc.what_happened_zh.contains("无线电后端启动失败"));
+        assert!(
+            !rpc.what_happened_zh.contains("尚未绑定"),
+            "must not falsely report regproxy as unbound when transport was already open"
+        );
+        assert!(!rpc.why_zh.contains("regproxy transport error"));
     }
 }
