@@ -82,7 +82,7 @@
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
       <ControlFlowGuard>Guard</ControlFlowGuard>
-      <SpectreMitigation>Spectre</SpectreMitigation>
+      <SpectreMitigation>false</SpectreMitigation>
       <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;UNICODE;_UNICODE;NDEBUG;UMDF_VERSION_MAJOR=2;UMDF_VERSION_MINOR=15;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>

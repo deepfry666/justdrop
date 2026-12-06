@@ -15,10 +15,20 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef WIN32_NO_STATUS
+#define WIN32_NO_STATUS
+#endif
 
+#ifdef _MSC_VER
+#pragma warning(push, 3)
+#endif
 #include <windows.h>
-#include <wdf.h>
+#undef WIN32_NO_STATUS
 #include <ntstatus.h>
+#include <wdf.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 #include "regproxy_ioctl.h"
 #include "regproxy_core.h"

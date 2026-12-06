@@ -284,11 +284,26 @@ void test_dma_kill_switch_and_lifecycle() {
     EXPECT_EQ(model.active_dma_count(), REGPROXY_MAX_DMA_BUFFERS);
     EXPECT_EQ(model.alloc_slot(4096u, 0u, 0x40000000ull, handle, idx), ValidationStatus::PoolExhausted);
 
-    /* Simulate RTL8852CE with live TX/RX HCI DMA enabled, then client crash (EvtFileClose) */
+    /* Simulate RTL8852CE (PCIe V1) with live TX/RX HCI DMA enabled, then client crash (EvtFileClose) */
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_INIT_CFG1, 0x1000u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::B_AX_TXHCI_EN_V1,    0x00000080u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::B_AX_RXHCI_EN_V1,    0x00008000u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::B_AX_STOP_AXI_MST,   0x00020000u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_DMA_STOP1, 0x1010u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_DMA_STOP2, 0x11C0u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_HIMR00,    0x10B0u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00,    0x10B4u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_HIMR10,    0x11E0u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR10,    0x11E4u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR00_V1, 0x30B0u);
+    EXPECT_EQ(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1, 0x30B4u);
+
     std::unordered_map<uint32_t, uint32_t> regs;
-    regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR00]    = 0xFFFFFFFFu;
-    regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR10]    = 0xFFFFFFFFu;
-    regs[regproxy::rtw8852ce_regs::R_AX_PCIE_INIT_CFG1] = 0x000003AAu; /* TXHCI_EN|RXHCI_EN + lower bits */
+    regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR00_V1] = 0xFFFFFFFFu;
+    regs[regproxy::rtw8852ce_regs::R_AX_HAXI_HIMR00]    = 0xFFFFFFFFu;
+    regs[regproxy::rtw8852ce_regs::R_AX_HAXI_HIMR10]    = 0xFFFFFFFFu;
+    /* BIT(7) TXHCI_EN_V1 | BIT(15) RXHCI_EN_V1 | unrelated lower bits 0x0055 */
+    regs[regproxy::rtw8852ce_regs::R_AX_HAXI_INIT_CFG1] = 0x000080D5u;
 
     bool any_buffer_freed    = false;
     bool mmio_after_free_bug = false;
@@ -302,7 +317,7 @@ void test_dma_kill_switch_and_lifecycle() {
             if (any_buffer_freed) {
                 mmio_after_free_bug = true;
             }
-            if (offset == regproxy::rtw8852ce_regs::R_AX_PCIE_INIT_CFG1 && mmio_writes >= 5u) {
+            if (offset == regproxy::rtw8852ce_regs::R_AX_HAXI_INIT_CFG1 && mmio_writes >= 8u) {
                 saw_flush_read = true;
             }
             return regs[offset];
@@ -330,14 +345,16 @@ void test_dma_kill_switch_and_lifecycle() {
     EXPECT_TRUE(!model.client_open());
     EXPECT_EQ(model.kill_switch_invocations(), 1u);
 
-    /* Verify RTL8852CE DMA registers are stopped & interrupts masked/cleared */
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR00], 0x00000000u);
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR10], 0x00000000u);
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_DMA_STOP1], regproxy::rtw8852ce_regs::B_AX_DMA_STOP1_ALL);
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_DMA_STOP2], regproxy::rtw8852ce_regs::B_AX_DMA_STOP2_ALL);
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_INIT_CFG1], 0x000000AAu); /* 0x300 cleared, 0xAA preserved */
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00], 0xFFFFFFFFu);
-    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HISR10], 0xFFFFFFFFu);
+    /* Verify RTL8852CE V1 DMA registers are stopped & interrupts masked/cleared */
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HIMR00_V1], 0x00000000u);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_HIMR00],    0x00000000u);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_HIMR10],    0x00000000u);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_DMA_STOP1], regproxy::rtw8852ce_regs::B_AX_DMA_STOP1_ALL);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_DMA_STOP2], regproxy::rtw8852ce_regs::B_AX_DMA_STOP2_ALL);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_INIT_CFG1], 0x00000055u); /* BIT(7)|BIT(15) cleared, 0x55 preserved */
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1], 0xFFFFFFFFu);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00],    0xFFFFFFFFu);
+    EXPECT_EQ(regs[regproxy::rtw8852ce_regs::R_AX_HAXI_HISR10],    0xFFFFFFFFu);
 
     /* After crash recovery, a new radio daemon process can cleanly re-open */
     EXPECT_EQ(model.on_client_open(), ValidationStatus::Ok);
@@ -357,12 +374,16 @@ void test_dma_kill_switch_and_lifecycle() {
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x100u, ops, regproxy::MAX_KILL_SWITCH_OPS);
     EXPECT_EQ(tinyCount, 0u);
 
-    /* Issue #7: DMA register write deny-list protects ring base & HCI_EN */
-    EXPECT_TRUE(regproxy::is_usermode_write_denied(
-        regproxy::PciChipFamily::RealtekRtw8852ce, regproxy::rtw8852ce_regs::R_AX_PCIE_INIT_CFG1, 4u));
-    EXPECT_TRUE(regproxy::is_usermode_write_denied(
-        regproxy::PciChipFamily::RealtekRtw8852ce, 0x1100u, 4u));
-    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+    /* RTL8852CE V1 exclusive SYSTEM/Admin client is permitted to program V1 DMA
+     * ring/config registers (`0x1000`, `0x1100..0x13FF`); unknown chip families
+     * remain fail-closed and non-8852CE families retain their deny-lists. */
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, regproxy::rtw8852ce_regs::R_AX_HAXI_INIT_CFG1, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, 0x11C0u, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852ce, 0x1230u, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x13FCu, 4u));
     EXPECT_TRUE(!regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x0080u, 4u));

@@ -12,10 +12,10 @@
  */
 
 #include <initguid.h>
+#if !defined(UMDF_VERSION_MAJOR)
 #include <devguid.h>
+#endif
 #include "regproxy_internal.h"
-
-#include <cstdio>
 
 /* -------------------------------------------------------------------------
  * Helpers: Monotonic Microsecond Clock, BAR Length Decode & PCIe HWID Parse
@@ -126,6 +126,7 @@ RegProxyEvtDeviceAdd(
 {
     UNREFERENCED_PARAMETER(Driver);
 
+#if !defined(UMDF_VERSION_MAJOR)
     /* 1. Associate device class (required before unnamed FDO SDDL) and enforce
      *    strict SDDL: NT AUTHORITY\SYSTEM and BUILTIN\Administrators ONLY. */
     WdfDeviceInitSetDeviceClass(DeviceInit, &GUID_DEVCLASS_SYSTEM);
@@ -139,6 +140,12 @@ RegProxyEvtDeviceAdd(
 
     /* 2. OS-enforced exclusive handle ownership (single user-mode radio client). */
     WdfDeviceInitSetExclusive(DeviceInit, TRUE);
+#else
+    /* In UMDF 2, device class, protected SDDL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`),
+     * and OS-level exclusive open (`Exclusive = 1`) are enforced by `regproxy.inf`
+     * (`[JustDropRegProxy_HW_AddReg]`), backed by driver-level `ClientOpen` checks. */
+    NTSTATUS status = STATUS_SUCCESS;
+#endif
 
     /* 3. Buffered I/O for deterministic METHOD_BUFFERED IOCTL framing. */
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
@@ -519,11 +526,15 @@ RegProxyReadAndAckHardwareIsr(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
 
     switch (ctx->ChipFamily) {
     case regproxy::PciChipFamily::RealtekRtw8852ce: {
-        const UINT32 isr = read32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00);
-        if (isr != 0u) {
-            write32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00, isr);
+        const UINT32 pcieIsr = read32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1);
+        if (pcieIsr != 0u) {
+            write32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1, pcieIsr);
         }
-        return isr;
+        const UINT32 haxiIsr = read32(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00);
+        if (haxiIsr != 0u) {
+            write32(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00, haxiIsr);
+        }
+        return pcieIsr | haxiIsr;
     }
     case regproxy::PciChipFamily::RealtekRtw8922ae: {
         const UINT32 isr = read32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR00);
