@@ -1,13 +1,492 @@
-//! Real Windows UMDF 2 `regproxy` transport & SetupAPI enumerator (`#[cfg(windows)]`).
+//! Real Windows UMDF 2 `regproxy` transport & SetupAPI enumerator (`#[cfg(windows)]`),
+//! with Win32 AWE 2 MiB physical DMA slab fallback for UMDF 2.x devices.
 //!
 //! Discovers PCIe Wi-Fi adapters bound to `driver/regproxy` via
 //! `GUID_DEVINTERFACE_JUSTDROP_REGPROXY` (`{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}`),
 //! communicates over buffered `DeviceIoControl` IOCTLs (`0x8000_E000`..=`0x8000_E020`),
-//! and guarantees an `IOCTL_REGPROXY_RESET_DMA` hardware kill-switch in `Drop` before
-//! `CloseHandle`.
+//! and backs `alloc_dma` / `free_dma` / `read_dma` / `write_dma` with a documented
+//! Win32 AWE (`AllocateUserPhysicalPages2` + `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE` +
+//! `VirtualAlloc2` + `MapUserPhysicalPages`) 2 MiB slab whenever the UMDF 2 driver
+//! reports `(flags & REGPROXY_FLAG_DMA_CAPABLE) == 0`.
+//!
+//! Teardown safety: `Drop` and `reset_dma` ALWAYS execute `IOCTL_REGPROXY_RESET_DMA`
+//! (and `CloseHandle` / UMDF `EvtFileCleanup` on `Drop`) **before** zeroing (`write_volatile`),
+//! unmapping, and freeing AWE physical pages so hardware DMA is guaranteed halted first.
+
+/// Cross-platform 2 MiB physical slab sub-allocator used by the Windows AWE DMA backend
+/// and exercised directly by unit tests on all platforms.
+#[cfg(any(windows, test))]
+mod awe_slab {
+    use crate::abi::{
+        REGPROXY_DEFAULT_DMA_ALIGNMENT, REGPROXY_MAX_DMA_ALIGNMENT, REGPROXY_MAX_DMA_BUFFERS,
+        REGPROXY_MAX_DMA_SIZE,
+    };
+    use crate::error::{PcieRadioError, Result};
+    use crate::regproxy::DmaAllocation;
+    use std::collections::HashMap;
+    use std::sync::atomic::{Ordering, fence};
+
+    /// Standard x86_64/ARM64 Windows base page size (4 KiB).
+    pub const AWE_PAGE_BYTES: usize = 4096;
+
+    /// Large-page physical block size returned by `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE` (2 MiB).
+    pub const AWE_LARGE_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Number of 4 KiB base pages per 2 MiB large block (`512`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const AWE_PAGES_PER_LARGE_BLOCK: usize = AWE_LARGE_BLOCK_BYTES / AWE_PAGE_BYTES;
+
+    /// 4 GiB physical address threshold preferred for RTL8852CE TX payload WD buffers.
+    pub const AWE_LIMIT_4GIB: u64 = 1u64 << 32;
+
+    /// 64 GiB physical address ceiling (RTL8852CE 36-bit ring/RX/FWDL bus address reach).
+    pub const AWE_LIMIT_64GIB: u64 = 1u64 << 36;
+
+    /// 1 TiB physical address ceiling (40-bit PCIe descriptor address limit).
+    pub const AWE_LIMIT_1TIB: u64 = 1u64 << 40;
+
+    /// Initial 2 MiB block count requested on first DMA allocation (4 MiB covers all 4 RTL8852CE rings).
+    pub const AWE_INITIAL_BLOCKS: usize = 2;
+
+    /// Maximum number of 2 MiB AWE blocks held simultaneously by one transport (16 MiB).
+    pub const AWE_MAX_SLAB_BLOCKS: usize = 8;
+
+    /// Transient probe batch size used to discover `< 4 GiB` 2 MiB physical blocks (128 MiB).
+    /// Unselected probe blocks are returned immediately via `FreeUserPhysicalPages`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const AWE_PROBE_BATCH_BLOCKS: usize = 64;
+
+    /// One locked, physically contiguous 2 MiB AWE block mapped into process virtual memory.
+    pub struct AweMappedBlock {
+        /// Starting 4 KiB physical page frame number (`phys_base = (pfn as u64) << 12`).
+        pub pfn: usize,
+        /// Physical bus base address of this 2 MiB block (`(pfn as u64) << 12`).
+        pub phys_base: u64,
+        /// Virtual base pointer of the mapped 2 MiB view.
+        pub va_ptr: *mut u8,
+        /// Byte length of the block (`AWE_LARGE_BLOCK_BYTES`).
+        pub len: usize,
+        /// Entry count passed to `MapUserPhysicalPages` (`1` for large-page view, `512` for 4 KiB view).
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub mapped_entries: usize,
+        /// Next bump-allocation offset within this block (reset to `0` when `live_allocs == 0`).
+        pub next_offset: usize,
+        /// Active sub-allocations residing inside this block.
+        pub live_allocs: usize,
+    }
+
+    // SAFETY: `va_ptr` refers to process-global mapped memory exclusively owned by `AweSlabPool`
+    // and accessed only under its owning `Mutex`.
+    unsafe impl Send for AweMappedBlock {}
+
+    impl AweMappedBlock {
+        /// Returns `true` when the entire 2 MiB block lies strictly below 4 GiB.
+        pub fn is_below_4gib(&self) -> bool {
+            self.phys_base
+                .checked_add(self.len as u64)
+                .is_some_and(|end| end <= AWE_LIMIT_4GIB)
+        }
+    }
+
+    /// Low-level physical block allocator/releaser abstracted for cross-platform unit testing.
+    pub trait AweBlockBackend: Send {
+        /// Allocates and maps `needed` physically contiguous 2 MiB blocks, preferring `< 4 GiB`
+        /// physical addresses first and returning blocks ordered by ascending preference.
+        fn allocate_blocks(&mut self, needed: usize) -> Result<Vec<AweMappedBlock>>;
+
+        /// Unmaps and returns a previously allocated 2 MiB block to the OS.
+        /// Caller has already zeroed the mapped bytes with volatile writes.
+        fn release_block(&mut self, block: AweMappedBlock);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SlabAlloc {
+        block_idx: usize,
+        offset: usize,
+        size: u32,
+    }
+
+    /// Selects up to `needed` 2 MiB PFNs from `candidates`, strictly preferring:
+    /// 1. Blocks completely below 4 GiB (required for RTL8852CE TX payload WD entries),
+    /// 2. Blocks completely below 64 GiB (36-bit RTL8852CE ring/RX/FWDL DMA),
+    /// 3. Blocks completely below 1 TiB (40-bit descriptor fallback).
+    ///
+    /// Within each tier, PFNs are sorted ascending by physical address.
+    ///
+    /// Returns `(kept_pfns, excess_pfns)` so the caller can immediately free `excess_pfns`.
+    pub fn choose_awe_pfns(candidates: &[usize], needed: usize) -> (Vec<usize>, Vec<usize>) {
+        let mut below_4g = Vec::new();
+        let mut below_64g = Vec::new();
+        let mut below_1t = Vec::new();
+        let mut rejected = Vec::new();
+
+        for &pfn in candidates {
+            let phys_start = (pfn as u64).checked_mul(AWE_PAGE_BYTES as u64);
+            let phys_end = phys_start.and_then(|s| s.checked_add(AWE_LARGE_BLOCK_BYTES as u64));
+            match phys_end {
+                Some(end) if end <= AWE_LIMIT_4GIB => below_4g.push(pfn),
+                Some(end) if end <= AWE_LIMIT_64GIB => below_64g.push(pfn),
+                Some(end) if end <= AWE_LIMIT_1TIB => below_1t.push(pfn),
+                _ => rejected.push(pfn),
+            }
+        }
+
+        below_4g.sort_unstable();
+        below_64g.sort_unstable();
+        below_1t.sort_unstable();
+
+        let mut kept = Vec::with_capacity(needed.min(candidates.len()));
+        let mut excess = rejected;
+
+        for tier in [below_4g, below_64g, below_1t] {
+            for pfn in tier {
+                if kept.len() < needed {
+                    kept.push(pfn);
+                } else {
+                    excess.push(pfn);
+                }
+            }
+        }
+
+        (kept, excess)
+    }
+
+    /// Volatile-zeroes `[ptr..ptr + len)` so the compiler cannot elide DMA sanitization.
+    ///
+    /// # Safety
+    /// `[ptr..ptr + len)` must be valid for writes and exclusively accessible for the duration.
+    pub unsafe fn zero_volatile(ptr: *mut u8, len: usize) {
+        for i in 0..len {
+            // SAFETY: Caller guarantees `ptr.add(i)` is within the mapped AWE block.
+            unsafe {
+                std::ptr::write_volatile(ptr.add(i), 0u8);
+            }
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Volatile-copies `src` into DMA memory `[dst..dst + src.len())` with a Release fence.
+    ///
+    /// # Safety
+    /// `[dst..dst + src.len())` must be valid for writes within a mapped AWE block.
+    unsafe fn write_volatile_slice(dst: *mut u8, src: &[u8]) {
+        for (i, &byte) in src.iter().enumerate() {
+            // SAFETY: Caller guarantees `dst.add(i)` is in bounds of the allocation.
+            unsafe {
+                std::ptr::write_volatile(dst.add(i), byte);
+            }
+        }
+        fence(Ordering::Release);
+    }
+
+    /// Volatile-copies DMA memory `[src..src + dst.len())` into `dst` with an Acquire fence.
+    ///
+    /// # Safety
+    /// `[src..src + dst.len())` must be valid for reads within a mapped AWE block.
+    unsafe fn read_volatile_slice(src: *const u8, dst: &mut [u8]) {
+        fence(Ordering::Acquire);
+        for (i, out) in dst.iter_mut().enumerate() {
+            // SAFETY: Caller guarantees `src.add(i)` is in bounds of the allocation.
+            *out = unsafe { std::ptr::read_volatile(src.add(i)) };
+        }
+    }
+
+    fn align_up(value: usize, align: usize) -> Option<usize> {
+        debug_assert!(align.is_power_of_two());
+        let mask = align - 1;
+        value.checked_add(mask).map(|v| v & !mask)
+    }
+
+    /// Slab pool carving physically contiguous, aligned DMA buffers out of 2 MiB AWE blocks.
+    ///
+    /// No allocation ever straddles a 2 MiB block boundary, and `< 4 GiB` blocks are ordered
+    /// first so RTL8852CE TX rings and TX payload buffers land below 4 GiB whenever available.
+    pub struct AweSlabPool<B: AweBlockBackend> {
+        backend: B,
+        blocks: Vec<AweMappedBlock>,
+        allocs: HashMap<u32, SlabAlloc>,
+        next_handle: u32,
+    }
+
+    impl<B: AweBlockBackend> AweSlabPool<B> {
+        pub fn new(backend: B) -> Self {
+            Self {
+                backend,
+                blocks: Vec::new(),
+                allocs: HashMap::new(),
+                next_handle: 1,
+            }
+        }
+
+        fn ensure_initial_blocks(&mut self) -> Result<()> {
+            if !self.blocks.is_empty() {
+                return Ok(());
+            }
+            let mut initial = self.backend.allocate_blocks(AWE_INITIAL_BLOCKS)?;
+            if initial.is_empty() {
+                return Err(PcieRadioError::Dma(
+                    "AWE backend returned zero 2 MiB physical blocks".to_string(),
+                ));
+            }
+            initial.sort_by_key(|b| (!b.is_below_4gib(), b.phys_base));
+            let low_count = initial.iter().filter(|b| b.is_below_4gib()).count();
+            if low_count == 0 {
+                tracing::warn!(
+                    blocks = initial.len(),
+                    lowest_phys = format_args!("{:#x}", initial[0].phys_base),
+                    "Win32 AWE allocated 2 MiB blocks but none below 4 GiB; RTL8852CE TX payload buffers prefer <4 GiB"
+                );
+            } else {
+                tracing::info!(
+                    blocks = initial.len(),
+                    below_4gib = low_count,
+                    lowest_phys = format_args!("{:#x}", initial[0].phys_base),
+                    "Win32 AWE 2 MiB DMA slab initialized"
+                );
+            }
+            self.blocks.extend(initial);
+            Ok(())
+        }
+
+        fn allocate_handle(&mut self) -> Result<u32> {
+            for _ in 0..=REGPROXY_MAX_DMA_BUFFERS {
+                let candidate = self.next_handle;
+                self.next_handle = self.next_handle.wrapping_add(1);
+                if self.next_handle == 0 {
+                    self.next_handle = 1;
+                }
+                if candidate != 0 && !self.allocs.contains_key(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+            Err(PcieRadioError::Dma(
+                "AWE DMA handle space exhausted".to_string(),
+            ))
+        }
+
+        pub fn alloc_dma(
+            &mut self,
+            size: u32,
+            alignment: u32,
+            flags: u32,
+        ) -> Result<DmaAllocation> {
+            if size == 0 || (size as usize) > REGPROXY_MAX_DMA_SIZE {
+                return Err(PcieRadioError::Dma(format!(
+                    "invalid DMA allocation size {size} (must be 1..={REGPROXY_MAX_DMA_SIZE})"
+                )));
+            }
+            if (size as usize) > AWE_LARGE_BLOCK_BYTES {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA allocation size {size} exceeds contiguous 2 MiB AWE block size ({AWE_LARGE_BLOCK_BYTES})"
+                )));
+            }
+            if alignment != 0
+                && (!alignment.is_power_of_two() || alignment > REGPROXY_MAX_DMA_ALIGNMENT)
+            {
+                return Err(PcieRadioError::Dma(format!(
+                    "invalid DMA alignment {alignment} (must be 0 or power-of-two <= {REGPROXY_MAX_DMA_ALIGNMENT})"
+                )));
+            }
+            if self.allocs.len() >= REGPROXY_MAX_DMA_BUFFERS {
+                return Err(PcieRadioError::Dma(format!(
+                    "maximum active DMA buffers reached ({REGPROXY_MAX_DMA_BUFFERS})"
+                )));
+            }
+
+            self.ensure_initial_blocks()?;
+
+            let eff_align = if alignment == 0 {
+                REGPROXY_DEFAULT_DMA_ALIGNMENT as usize
+            } else {
+                alignment as usize
+            };
+            let size_usize = size as usize;
+
+            // Scan existing blocks in preference order (< 4 GiB first) so TX rings & payload
+            // buffers always land in low memory without straddling a 2 MiB block boundary.
+            let mut chosen: Option<(usize, usize)> = None;
+            for (idx, block) in self.blocks.iter().enumerate() {
+                if let Some(aligned_off) = align_up(block.next_offset, eff_align)
+                    && aligned_off
+                        .checked_add(size_usize)
+                        .is_some_and(|end| end <= block.len)
+                {
+                    chosen = Some((idx, aligned_off));
+                    break;
+                }
+            }
+
+            let (block_idx, offset) = match chosen {
+                Some(pair) => pair,
+                None => {
+                    if self.blocks.len() >= AWE_MAX_SLAB_BLOCKS {
+                        return Err(PcieRadioError::Dma(format!(
+                            "AWE DMA slab exhausted ({} x 2 MiB blocks in use)",
+                            self.blocks.len()
+                        )));
+                    }
+                    let extra = self.backend.allocate_blocks(1)?;
+                    let Some(new_block) = extra.into_iter().next() else {
+                        return Err(PcieRadioError::Dma(
+                            "AWE backend failed to grow slab by 1 x 2 MiB block".to_string(),
+                        ));
+                    };
+                    if size_usize > new_block.len {
+                        self.backend.release_block(new_block);
+                        return Err(PcieRadioError::Dma(
+                            "allocation exceeds newly mapped AWE block size".to_string(),
+                        ));
+                    }
+                    self.blocks.push(new_block);
+                    (self.blocks.len() - 1, 0usize)
+                }
+            };
+
+            let handle = self.allocate_handle()?;
+            let block = &mut self.blocks[block_idx];
+            // SAFETY: `[offset..offset + size_usize)` is bounds-checked inside `block.len`.
+            unsafe {
+                zero_volatile(block.va_ptr.add(offset), size_usize);
+            }
+            block.next_offset = offset + size_usize;
+            block.live_allocs = block.live_allocs.saturating_add(1);
+            let device_addr = block.phys_base + offset as u64;
+
+            self.allocs.insert(
+                handle,
+                SlabAlloc {
+                    block_idx,
+                    offset,
+                    size,
+                },
+            );
+
+            Ok(DmaAllocation {
+                handle,
+                size,
+                device_addr,
+                flags,
+            })
+        }
+
+        pub fn free_dma(&mut self, handle: u32) -> Result<()> {
+            let alloc = self.allocs.remove(&handle).ok_or_else(|| {
+                PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
+            })?;
+            let block = &mut self.blocks[alloc.block_idx];
+            // SAFETY: `[alloc.offset..alloc.offset + alloc.size)` is a valid subrange of `block`.
+            unsafe {
+                zero_volatile(block.va_ptr.add(alloc.offset), alloc.size as usize);
+            }
+            block.live_allocs = block.live_allocs.saturating_sub(1);
+            if block.live_allocs == 0 {
+                block.next_offset = 0;
+            }
+            Ok(())
+        }
+
+        pub fn read_dma(&self, handle: u32, offset: u32, buf: &mut [u8]) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if buf.len() > REGPROXY_MAX_DMA_SIZE {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA read length {} exceeds maximum {REGPROXY_MAX_DMA_SIZE}",
+                    buf.len()
+                )));
+            }
+            let alloc = self.allocs.get(&handle).ok_or_else(|| {
+                PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
+            })?;
+            let off = offset as usize;
+            let end = off
+                .checked_add(buf.len())
+                .ok_or_else(|| PcieRadioError::Dma("DMA read offset overflow".to_string()))?;
+            if end > alloc.size as usize {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA read [{off}..{end}) exceeds buffer length {}",
+                    alloc.size
+                )));
+            }
+            let block = &self.blocks[alloc.block_idx];
+            // SAFETY: `alloc.offset + off + buf.len() <= alloc.offset + alloc.size <= block.len`.
+            unsafe {
+                read_volatile_slice(block.va_ptr.add(alloc.offset + off), buf);
+            }
+            Ok(buf.len())
+        }
+
+        pub fn write_dma(&mut self, handle: u32, offset: u32, data: &[u8]) -> Result<usize> {
+            if data.is_empty() {
+                return Ok(0);
+            }
+            if data.len() > REGPROXY_MAX_DMA_SIZE {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA write length {} exceeds maximum {REGPROXY_MAX_DMA_SIZE}",
+                    data.len()
+                )));
+            }
+            let alloc = self.allocs.get(&handle).ok_or_else(|| {
+                PcieRadioError::Dma(format!("unknown AWE DMA buffer handle {handle}"))
+            })?;
+            let off = offset as usize;
+            let end = off
+                .checked_add(data.len())
+                .ok_or_else(|| PcieRadioError::Dma("DMA write offset overflow".to_string()))?;
+            if end > alloc.size as usize {
+                return Err(PcieRadioError::Dma(format!(
+                    "DMA write [{off}..{end}) exceeds buffer length {}",
+                    alloc.size
+                )));
+            }
+            let block = &self.blocks[alloc.block_idx];
+            // SAFETY: `alloc.offset + off + data.len() <= alloc.offset + alloc.size <= block.len`.
+            unsafe {
+                write_volatile_slice(block.va_ptr.add(alloc.offset + off), data);
+            }
+            Ok(data.len())
+        }
+
+        /// Zeroes all mapped AWE physical memory via volatile writes, then unmaps and returns
+        /// every 2 MiB block to the OS. Callers MUST halt hardware DMA before invoking this.
+        pub fn zero_and_release_all(&mut self) {
+            self.allocs.clear();
+            let blocks = std::mem::take(&mut self.blocks);
+            for block in blocks {
+                if !block.va_ptr.is_null() && block.len > 0 {
+                    // SAFETY: Hardware DMA has been halted; `[va_ptr..va_ptr + len)` is still mapped.
+                    unsafe {
+                        zero_volatile(block.va_ptr, block.len);
+                    }
+                }
+                self.backend.release_block(block);
+            }
+        }
+
+        #[cfg(test)]
+        pub fn block_count(&self) -> usize {
+            self.blocks.len()
+        }
+
+        #[cfg(test)]
+        pub fn active_alloc_count(&self) -> usize {
+            self.allocs.len()
+        }
+    }
+
+    impl<B: AweBlockBackend> Drop for AweSlabPool<B> {
+        fn drop(&mut self) {
+            self.zero_and_release_all();
+        }
+    }
+}
 
 #[cfg(windows)]
 mod platform {
+    use super::awe_slab::{
+        AWE_LARGE_BLOCK_BYTES, AWE_PAGE_BYTES, AWE_PAGES_PER_LARGE_BLOCK, AWE_PROBE_BATCH_BLOCKS,
+        AweBlockBackend, AweMappedBlock, AweSlabPool, choose_awe_pfns, zero_volatile,
+    };
     use crate::abi::{
         GUID_DEVINTERFACE_JUSTDROP_REGPROXY, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_FREE_DMA,
         IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
@@ -33,8 +512,12 @@ mod platform {
     };
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE, WIN32_ERROR,
+        ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GENERIC_READ,
+        GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, WIN32_ERROR,
+    };
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
@@ -42,19 +525,420 @@ mod platform {
     use windows::Win32::System::IO::{
         CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
     };
-    use windows::Win32::System::Threading::CreateEventW;
-    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::Memory::{
+        FreeUserPhysicalPages, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER,
+        MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1, MEM_LARGE_PAGES, MEM_RELEASE,
+        MEM_RESERVE, MemExtendedParameterAddressRequirements, MemExtendedParameterAttributeFlags,
+        PAGE_READWRITE, VirtualFree,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
+    use windows::core::{PCWSTR, s, w};
 
-    struct EventGuard(HANDLE);
+    /// Win32 AWE reservation flag (`MEM_PHYSICAL`, missing from `windows 0.62` enum constants).
+    const MEM_PHYSICAL_FLAG: u32 = 0x0040_0000;
 
-    impl Drop for EventGuard {
+    /// Win32 `MEM_EXTENDED_PARAMETER` attribute flag requesting 2 MiB non-paged large blocks.
+    const MEM_EXTENDED_PARAMETER_NONPAGED_LARGE: u64 = 0x0000_0008;
+
+    type AllocateUserPhysicalPages2Fn = unsafe extern "system" fn(
+        object_handle: HANDLE,
+        number_of_pages: *mut usize,
+        page_array: *mut usize,
+        extended_parameters: *mut MEM_EXTENDED_PARAMETER,
+        extended_parameter_count: u32,
+    ) -> i32;
+
+    type VirtualAlloc2Fn = unsafe extern "system" fn(
+        process: HANDLE,
+        base_address: *const c_void,
+        size: usize,
+        allocation_type: u32,
+        page_protection: u32,
+        extended_parameters: *mut MEM_EXTENDED_PARAMETER,
+        parameter_count: u32,
+    ) -> *mut c_void;
+
+    // Raw `kernel32!MapUserPhysicalPages` binding: the `windows 0.62` safe wrapper passes
+    // `numberofpages = 0` when `pagearray` is `None`, which fails to unmap pages. Passing the
+    // exact `mapped_entries` count with `page_array = null()` properly unmaps the AWE window.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MapUserPhysicalPages(
+            virtual_address: *const c_void,
+            number_of_pages: usize,
+            page_array: *const usize,
+        ) -> i32;
+    }
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() && !self.0.0.is_null() {
-                // SAFETY: Closing our owned Win32 manual-reset event handle.
+                // SAFETY: Closing our owned Win32 kernel handle (event or process token).
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
             }
+        }
+    }
+
+    /// Enables `SeLockMemoryPrivilege` on the current process token (required for AWE physical
+    /// page allocation; granted automatically to `LocalSystem` under `JustDropService`).
+    fn enable_lock_memory_privilege() -> Result<()> {
+        let mut token = HANDLE::default();
+        // SAFETY: Opening current process token with adjust/query access.
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        }
+        .map_err(|e| PcieRadioError::Dma(format!("OpenProcessToken failed: {e}")))?;
+        let _token_guard = HandleGuard(token);
+
+        let mut luid = LUID::default();
+        // SAFETY: Looking up the documented `SeLockMemoryPrivilege` LUID.
+        unsafe { LookupPrivilegeValueW(PCWSTR::null(), w!("SeLockMemoryPrivilege"), &mut luid) }
+            .map_err(|e| {
+                PcieRadioError::Dma(format!(
+                    "LookupPrivilegeValueW(SeLockMemoryPrivilege) failed: {e}"
+                ))
+            })?;
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+
+        // SAFETY: `token` is valid and `tp` is a well-formed 1-entry `TOKEN_PRIVILEGES`.
+        unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }
+            .map_err(|e| PcieRadioError::Dma(format!("AdjustTokenPrivileges failed: {e}")))?;
+
+        // CRITICAL: `AdjustTokenPrivileges` returns TRUE even when the privilege was not held,
+        // setting LastError to `ERROR_NOT_ALL_ASSIGNED` (1300).
+        // SAFETY: Immediately inspects Win32 last-error from `AdjustTokenPrivileges`.
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_NOT_ALL_ASSIGNED {
+            return Err(PcieRadioError::Dma(
+                "SeLockMemoryPrivilege ('Lock pages in memory') is not held by this process; \
+                 run under LocalSystem (JustDropService) or grant SeLockMemoryPrivilege to the elevated account"
+                    .to_string(),
+            ));
+        }
+        if last_err != ERROR_SUCCESS {
+            return Err(PcieRadioError::Dma(format!(
+                "AdjustTokenPrivileges(SeLockMemoryPrivilege) reported Win32 error {}",
+                last_err.0
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Win32 AWE 2 MiB block backend (`kernelbase.dll` + `kernel32.dll`).
+    struct WinAweBackend {
+        alloc_pages2: AllocateUserPhysicalPages2Fn,
+        virtual_alloc2: VirtualAlloc2Fn,
+    }
+
+    // SAFETY: Function pointers into `kernelbase.dll` are immutable process-wide addresses.
+    unsafe impl Send for WinAweBackend {}
+
+    impl WinAweBackend {
+        fn new() -> Result<Self> {
+            enable_lock_memory_privilege()?;
+
+            // Dynamically resolve `AllocateUserPhysicalPages2` and `VirtualAlloc2` from
+            // `kernelbase.dll` so `justdrop-radio-pcie.exe` starts cleanly on any Windows 10/11
+            // build even for `--probe`/`--mock` without static API-set loader imports.
+            // SAFETY: `kernelbase.dll` is always loaded in every Win32 process.
+            let kernelbase = unsafe { GetModuleHandleW(w!("kernelbase.dll")) }.map_err(|e| {
+                PcieRadioError::Dma(format!("GetModuleHandleW(kernelbase.dll) failed: {e}"))
+            })?;
+
+            // SAFETY: Looking up documented Win32 memory APIs in `kernelbase.dll`.
+            let alloc_sym = unsafe { GetProcAddress(kernelbase, s!("AllocateUserPhysicalPages2")) }
+                .ok_or_else(|| {
+                    PcieRadioError::Dma(
+                        "AllocateUserPhysicalPages2 is unavailable in kernelbase.dll (requires Windows 11 / Server 2022+)"
+                            .to_string(),
+                    )
+                })?;
+            // SAFETY: Looking up `VirtualAlloc2` in `kernelbase.dll`.
+            let valloc_sym = unsafe { GetProcAddress(kernelbase, s!("VirtualAlloc2")) }
+                .ok_or_else(|| {
+                    PcieRadioError::Dma(
+                        "VirtualAlloc2 is unavailable in kernelbase.dll (requires Windows 10 1803+)"
+                            .to_string(),
+                    )
+                })?;
+
+            // SAFETY: Signatures match the exact Win32 ABI for `AllocateUserPhysicalPages2` and `VirtualAlloc2`.
+            let alloc_pages2: AllocateUserPhysicalPages2Fn =
+                unsafe { std::mem::transmute(alloc_sym) };
+            let virtual_alloc2: VirtualAlloc2Fn = unsafe { std::mem::transmute(valloc_sym) };
+
+            Ok(Self {
+                alloc_pages2,
+                virtual_alloc2,
+            })
+        }
+
+        fn free_raw_pfns(pfns: &[usize]) {
+            if pfns.is_empty() {
+                return;
+            }
+            let mut count = pfns.len();
+            // SAFETY: Returning locked AWE large-block PFNs owned by the current process.
+            unsafe {
+                let _ = FreeUserPhysicalPages(GetCurrentProcess(), &mut count, pfns.as_ptr());
+            }
+        }
+
+        /// Reserves a 2 MiB-aligned AWE virtual window and maps `pfn` into it, trying Windows 11's
+        /// large-page AWE reservation modes in order and returning `(va_ptr, mapped_entries)`.
+        fn map_large_block(&self, pfn: usize) -> Result<(*mut u8, usize)> {
+            let proc_handle = unsafe { GetCurrentProcess() };
+            let mut addr_req = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: std::ptr::null_mut(),
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: AWE_LARGE_BLOCK_BYTES,
+            };
+
+            let req_param = MEM_EXTENDED_PARAMETER {
+                Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                    _bitfield: MemExtendedParameterAddressRequirements.0 as u64,
+                },
+                Anonymous2: MEM_EXTENDED_PARAMETER_1 {
+                    Pointer: (&mut addr_req as *mut MEM_ADDRESS_REQUIREMENTS).cast::<c_void>(),
+                },
+            };
+            let large_attr_param = MEM_EXTENDED_PARAMETER {
+                Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                    _bitfield: MemExtendedParameterAttributeFlags.0 as u64,
+                },
+                Anonymous2: MEM_EXTENDED_PARAMETER_1 {
+                    ULong64: MEM_EXTENDED_PARAMETER_NONPAGED_LARGE,
+                },
+            };
+
+            // Strategy 1: `MEM_RESERVE | MEM_PHYSICAL | MEM_LARGE_PAGES` + 1 large-block PFN.
+            {
+                let mut params = [req_param];
+                // SAFETY: Valid `VirtualAlloc2` parameters for a 2 MiB aligned AWE large-page window.
+                let view = unsafe {
+                    (self.virtual_alloc2)(
+                        proc_handle,
+                        std::ptr::null(),
+                        AWE_LARGE_BLOCK_BYTES,
+                        MEM_RESERVE.0 | MEM_PHYSICAL_FLAG | MEM_LARGE_PAGES.0,
+                        PAGE_READWRITE.0,
+                        params.as_mut_ptr(),
+                        params.len() as u32,
+                    )
+                };
+                if !view.is_null() {
+                    // SAFETY: Mapping 1 large 2 MiB PFN into the 2 MiB AWE large-page window.
+                    if unsafe { MapUserPhysicalPages(view, 1, &pfn) } != 0 {
+                        return Ok((view.cast::<u8>(), 1));
+                    }
+                    // SAFETY: Releasing failed reservation before trying fallback strategy.
+                    unsafe {
+                        let _ = VirtualFree(view, 0, MEM_RELEASE);
+                    }
+                }
+            }
+
+            // Strategy 2: `MEM_RESERVE | MEM_PHYSICAL` + `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE` attribute.
+            {
+                let mut params = [req_param, large_attr_param];
+                // SAFETY: Valid `VirtualAlloc2` parameters with large-page extended attribute.
+                let view = unsafe {
+                    (self.virtual_alloc2)(
+                        proc_handle,
+                        std::ptr::null(),
+                        AWE_LARGE_BLOCK_BYTES,
+                        MEM_RESERVE.0 | MEM_PHYSICAL_FLAG,
+                        PAGE_READWRITE.0,
+                        params.as_mut_ptr(),
+                        params.len() as u32,
+                    )
+                };
+                if !view.is_null() {
+                    // SAFETY: Mapping 1 large 2 MiB PFN into the reserved AWE window.
+                    if unsafe { MapUserPhysicalPages(view, 1, &pfn) } != 0 {
+                        return Ok((view.cast::<u8>(), 1));
+                    }
+                    // SAFETY: Releasing failed reservation before trying 4 KiB-array fallback.
+                    unsafe {
+                        let _ = VirtualFree(view, 0, MEM_RELEASE);
+                    }
+                }
+            }
+
+            // Strategy 3: plain `MEM_RESERVE | MEM_PHYSICAL` + explicit 512 contiguous 4 KiB PFNs.
+            {
+                let mut params = [req_param];
+                // SAFETY: Valid `VirtualAlloc2` parameters for a 2 MiB aligned plain AWE window.
+                let view = unsafe {
+                    (self.virtual_alloc2)(
+                        proc_handle,
+                        std::ptr::null(),
+                        AWE_LARGE_BLOCK_BYTES,
+                        MEM_RESERVE.0 | MEM_PHYSICAL_FLAG,
+                        PAGE_READWRITE.0,
+                        params.as_mut_ptr(),
+                        params.len() as u32,
+                    )
+                };
+                if !view.is_null() {
+                    let mut all_4k_pfns = [0usize; AWE_PAGES_PER_LARGE_BLOCK];
+                    for (i, slot) in all_4k_pfns.iter_mut().enumerate() {
+                        *slot = pfn + i;
+                    }
+                    // SAFETY: Mapping 512 contiguous 4 KiB PFNs spanning the 2 MiB AWE block.
+                    if unsafe {
+                        MapUserPhysicalPages(view, AWE_PAGES_PER_LARGE_BLOCK, all_4k_pfns.as_ptr())
+                    } != 0
+                    {
+                        return Ok((view.cast::<u8>(), AWE_PAGES_PER_LARGE_BLOCK));
+                    }
+                    // SAFETY: Releasing failed reservation.
+                    unsafe {
+                        let _ = VirtualFree(view, 0, MEM_RELEASE);
+                    }
+                }
+            }
+
+            // SAFETY: Reads Win32 last-error from the failed `VirtualAlloc2`/`MapUserPhysicalPages`.
+            let err = unsafe { GetLastError() };
+            Err(PcieRadioError::Dma(format!(
+                "failed to map 2 MiB AWE physical block (pfn={pfn:#x}, Win32 error {})",
+                err.0
+            )))
+        }
+    }
+
+    impl AweBlockBackend for WinAweBackend {
+        fn allocate_blocks(&mut self, needed: usize) -> Result<Vec<AweMappedBlock>> {
+            if needed == 0 {
+                return Ok(Vec::new());
+            }
+
+            let proc_handle = unsafe { GetCurrentProcess() };
+            let mut large_param = MEM_EXTENDED_PARAMETER {
+                Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                    _bitfield: MemExtendedParameterAttributeFlags.0 as u64,
+                },
+                Anonymous2: MEM_EXTENDED_PARAMETER_1 {
+                    ULong64: MEM_EXTENDED_PARAMETER_NONPAGED_LARGE,
+                },
+            };
+
+            // Probe a transient batch to find `< 4 GiB` 2 MiB blocks on long-uptime systems,
+            // stepping down if physical RAM is tight, and immediately freeing unkept probes.
+            let probe_sizes = [
+                AWE_PROBE_BATCH_BLOCKS.max(needed),
+                16usize.max(needed),
+                4usize.max(needed),
+                needed,
+            ];
+            let mut obtained_pfns: Vec<usize> = Vec::new();
+            let mut last_err = ERROR_SUCCESS;
+
+            for &batch in &probe_sizes {
+                let mut count = batch;
+                let mut pfns = vec![0usize; batch];
+                // SAFETY: Calling `AllocateUserPhysicalPages2` with valid `count`, `pfns`, and
+                // `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE` (counts are in 2 MiB blocks).
+                let ok = unsafe {
+                    (self.alloc_pages2)(
+                        proc_handle,
+                        &mut count,
+                        pfns.as_mut_ptr(),
+                        &mut large_param,
+                        1,
+                    )
+                };
+                if ok != 0 && count > 0 {
+                    pfns.truncate(count);
+                    obtained_pfns = pfns;
+                    break;
+                }
+                // SAFETY: Captures Win32 last-error from failed `AllocateUserPhysicalPages2`.
+                last_err = unsafe { GetLastError() };
+            }
+
+            if obtained_pfns.is_empty() {
+                return Err(PcieRadioError::Dma(format!(
+                    "AllocateUserPhysicalPages2(NONPAGED_LARGE) failed to allocate {needed} x 2 MiB block(s) (Win32 error {})",
+                    last_err.0
+                )));
+            }
+
+            let (kept_pfns, excess_pfns) = choose_awe_pfns(&obtained_pfns, needed);
+            Self::free_raw_pfns(&excess_pfns);
+
+            if kept_pfns.is_empty() {
+                return Err(PcieRadioError::Dma(
+                    "AllocateUserPhysicalPages2 returned no 2 MiB blocks within 40-bit PCIe DMA reach (< 1 TiB)"
+                        .to_string(),
+                ));
+            }
+
+            let mut mapped = Vec::with_capacity(kept_pfns.len());
+            for (idx, &pfn) in kept_pfns.iter().enumerate() {
+                match self.map_large_block(pfn) {
+                    Ok((va_ptr, mapped_entries)) => {
+                        let phys_base = (pfn as u64) * (AWE_PAGE_BYTES as u64);
+                        // SAFETY: `[va_ptr..va_ptr + AWE_LARGE_BLOCK_BYTES)` was just mapped RW.
+                        unsafe {
+                            zero_volatile(va_ptr, AWE_LARGE_BLOCK_BYTES);
+                        }
+                        mapped.push(AweMappedBlock {
+                            pfn,
+                            phys_base,
+                            va_ptr,
+                            len: AWE_LARGE_BLOCK_BYTES,
+                            mapped_entries,
+                            next_offset: 0,
+                            live_allocs: 0,
+                        });
+                    }
+                    Err(err) => {
+                        // Roll back already-mapped blocks and any remaining unmapped PFNs.
+                        for block in mapped.drain(..) {
+                            self.release_block(block);
+                        }
+                        Self::free_raw_pfns(&kept_pfns[idx..]);
+                        return Err(err);
+                    }
+                }
+            }
+
+            Ok(mapped)
+        }
+
+        fn release_block(&mut self, block: AweMappedBlock) {
+            if !block.va_ptr.is_null() {
+                // SAFETY: Unmaps the exact `mapped_entries` count with `page_array = NULL`
+                // before releasing the virtual address window and returning the PFN to Windows.
+                unsafe {
+                    let _ = MapUserPhysicalPages(
+                        block.va_ptr.cast::<c_void>(),
+                        block.mapped_entries,
+                        std::ptr::null(),
+                    );
+                    let _ = VirtualFree(block.va_ptr.cast::<c_void>(), 0, MEM_RELEASE);
+                }
+            }
+            Self::free_raw_pfns(&[block.pfn]);
         }
     }
 
@@ -94,19 +978,22 @@ mod platform {
         }
     }
 
-    /// Real Windows UMDF 2 `regproxy` transport backed by `CreateFileW` and `DeviceIoControl`.
+    /// Real Windows UMDF 2 `regproxy` transport backed by `CreateFileW`, `DeviceIoControl`,
+    /// and a Win32 AWE 2 MiB physical DMA slab when the UMDF driver does not expose kernel DMA.
     ///
-    /// Guarantees `IOCTL_REGPROXY_RESET_DMA` is issued in [`Drop`] before calling `CloseHandle`,
-    /// providing defense-in-depth alongside the UMDF driver's `EvtFileClose` DMA kill-switch.
+    /// Guarantees `IOCTL_REGPROXY_RESET_DMA` and `CloseHandle` (triggering UMDF `EvtFileCleanup`
+    /// hardware kill-switch + PCIe drain delay) run in [`Drop`] **before** zeroing, unmapping,
+    /// and freeing AWE physical pages.
     pub struct WinRegProxyTransport {
         handle: HANDLE,
         device_path: String,
         info: RegProxyDeviceInfo,
         io_lock: Mutex<()>,
+        awe_slab: Mutex<Option<AweSlabPool<WinAweBackend>>>,
     }
 
     // SAFETY: All `DeviceIoControl` calls on `self.handle` are serialized by `self.io_lock`,
-    // and the handle is exclusively owned until `Drop`.
+    // the AWE slab is serialized by `self.awe_slab`, and the handle is exclusively owned until `Drop`.
     unsafe impl Send for WinRegProxyTransport {}
     unsafe impl Sync for WinRegProxyTransport {}
 
@@ -147,6 +1034,7 @@ mod platform {
                 device_path: device_path.to_string(),
                 info: RegProxyDeviceInfo::default(),
                 io_lock: Mutex::new(()),
+                awe_slab: Mutex::new(None),
             };
 
             let info = transport.query_device_info_locked()?;
@@ -158,6 +1046,11 @@ mod platform {
             }
             transport.info = info;
             Ok(transport)
+        }
+
+        #[inline]
+        fn use_awe_dma(&self) -> bool {
+            (self.info.flags & REGPROXY_FLAG_DMA_CAPABLE) == 0
         }
 
         /// Executes an overlapped `DeviceIoControl` with an isolated per-call manual-reset Event
@@ -174,7 +1067,7 @@ mod platform {
         ) -> Result<u32> {
             let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
                 .map_err(|e| map_win32_error("CreateEventW", e))?;
-            let _ev_guard = EventGuard(ev);
+            let _ev_guard = HandleGuard(ev);
             let mut ov = OVERLAPPED {
                 hEvent: ev,
                 ..Default::default()
@@ -314,17 +1207,28 @@ mod platform {
     impl Drop for WinRegProxyTransport {
         fn drop(&mut self) {
             if !self.handle.is_invalid() && !self.handle.0.is_null() {
-                // Issue #16: Cancel any parked overlapped `WAIT_IRQ` BEFORE issuing `RESET_DMA`.
+                // 1. Cancel any parked overlapped `WAIT_IRQ` BEFORE issuing `RESET_DMA`.
                 // SAFETY: `self.handle` is a valid overlapped handle owned by `self`.
                 unsafe {
                     let _ = CancelIoEx(self.handle, None);
                 }
-                // Mandatory hardware DMA kill-switch BEFORE closing the Win32 device handle.
+                // 2. Mandatory hardware DMA kill-switch via `IOCTL_REGPROXY_RESET_DMA`.
                 let _ = self.reset_dma_raw();
+                // 3. Close the Win32 device handle BEFORE releasing AWE physical pages so
+                //    UMDF `EvtFileCleanup` synchronously runs its hardware DMA kill-switch +
+                //    2 ms PCIe drain delay as a second guarantee even if step 2 returned an error.
                 // SAFETY: Closing our owned Win32 regproxy handle once on drop.
                 unsafe {
                     let _ = CloseHandle(self.handle);
                 }
+                self.handle = INVALID_HANDLE_VALUE;
+            }
+            // 4. Only now that hardware DMA is doubly stopped, volatile-zero, unmap, and free
+            //    all AWE 2 MiB physical pages back to Windows.
+            if let Ok(mut guard) = self.awe_slab.lock()
+                && let Some(slab) = guard.as_mut()
+            {
+                slab.zero_and_release_all();
             }
         }
     }
@@ -359,12 +1263,6 @@ mod platform {
         }
 
         fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {
-            if (self.info.flags & REGPROXY_FLAG_DMA_CAPABLE) == 0 {
-                return Err(PcieRadioError::Dma(
-                    "regproxy device does not report REGPROXY_FLAG_DMA_CAPABLE (common-buffer DMA unavailable)"
-                        .to_string(),
-                ));
-            }
             if size == 0 || (size as usize) > REGPROXY_MAX_DMA_SIZE {
                 return Err(PcieRadioError::Dma(format!(
                     "invalid DMA allocation size {size} (must be 1..={REGPROXY_MAX_DMA_SIZE})"
@@ -377,6 +1275,21 @@ mod platform {
                     "invalid DMA alignment {alignment} (must be 0 or power-of-two <= {REGPROXY_MAX_DMA_ALIGNMENT})"
                 )));
             }
+
+            if self.use_awe_dma() {
+                let mut guard = self.awe_slab.lock().map_err(|_| {
+                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
+                })?;
+                if guard.is_none() {
+                    let backend = WinAweBackend::new()?;
+                    *guard = Some(AweSlabPool::new(backend));
+                }
+                return guard
+                    .as_mut()
+                    .expect("AWE slab initialized above")
+                    .alloc_dma(size, alignment, flags);
+            }
+
             let _guard = self
                 .io_lock
                 .lock()
@@ -422,6 +1335,18 @@ mod platform {
         }
 
         fn free_dma(&self, handle: u32) -> Result<()> {
+            if self.use_awe_dma() {
+                let mut guard = self.awe_slab.lock().map_err(|_| {
+                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
+                })?;
+                let slab = guard.as_mut().ok_or_else(|| {
+                    PcieRadioError::Dma(format!(
+                        "cannot free AWE DMA handle {handle}: slab not initialized"
+                    ))
+                })?;
+                return slab.free_dma(handle);
+            }
+
             let _guard = self
                 .io_lock
                 .lock()
@@ -456,6 +1381,19 @@ mod platform {
                     buf.len()
                 )));
             }
+
+            if self.use_awe_dma() {
+                let guard = self.awe_slab.lock().map_err(|_| {
+                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
+                })?;
+                let slab = guard.as_ref().ok_or_else(|| {
+                    PcieRadioError::Dma(format!(
+                        "cannot read AWE DMA handle {handle}: slab not initialized"
+                    ))
+                })?;
+                return slab.read_dma(handle, offset, buf);
+            }
+
             let _guard = self
                 .io_lock
                 .lock()
@@ -492,6 +1430,19 @@ mod platform {
                     data.len()
                 )));
             }
+
+            if self.use_awe_dma() {
+                let mut guard = self.awe_slab.lock().map_err(|_| {
+                    PcieRadioError::Transport("regproxy AWE slab lock poisoned".to_string())
+                })?;
+                let slab = guard.as_mut().ok_or_else(|| {
+                    PcieRadioError::Dma(format!(
+                        "cannot write AWE DMA handle {handle}: slab not initialized"
+                    ))
+                })?;
+                return slab.write_dma(handle, offset, data);
+            }
+
             let _guard = self
                 .io_lock
                 .lock()
@@ -526,7 +1477,16 @@ mod platform {
                 .io_lock
                 .lock()
                 .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))?;
-            self.reset_dma_raw()
+            // 1. ALWAYS halt hardware DMA first via `IOCTL_REGPROXY_RESET_DMA`.
+            let reset_res = self.reset_dma_raw();
+            // 2. Only AFTER `IOCTL_REGPROXY_RESET_DMA` finishes, volatile-zero and release AWE pages.
+            if self.use_awe_dma()
+                && let Ok(mut slab_guard) = self.awe_slab.lock()
+                && let Some(slab) = slab_guard.as_mut()
+            {
+                slab.zero_and_release_all();
+            }
+            reset_res
         }
 
         fn wait_irq(&self, timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
@@ -734,3 +1694,149 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::WinRegProxyEnumerator;
+
+#[cfg(test)]
+mod tests {
+    use super::awe_slab::{
+        AWE_LARGE_BLOCK_BYTES, AWE_LIMIT_4GIB, AWE_PAGE_BYTES, AweBlockBackend, AweMappedBlock,
+        AweSlabPool, choose_awe_pfns,
+    };
+    use crate::error::{PcieRadioError, Result};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockAweState {
+        available_pfns: Vec<usize>,
+        released_events: Vec<(usize, bool)>, // (pfn, was_zeroed)
+        owned_buffers: HashMap<usize, Vec<u8>>,
+    }
+
+    struct MockAweBackend {
+        state: Arc<Mutex<MockAweState>>,
+    }
+
+    impl AweBlockBackend for MockAweBackend {
+        fn allocate_blocks(&mut self, needed: usize) -> Result<Vec<AweMappedBlock>> {
+            let mut st = self.state.lock().unwrap();
+            let (kept, excess) = choose_awe_pfns(&st.available_pfns, needed);
+            st.available_pfns = excess;
+            if kept.is_empty() {
+                return Err(PcieRadioError::Dma("no mock AWE blocks left".to_string()));
+            }
+            let mut blocks = Vec::with_capacity(kept.len());
+            for pfn in kept {
+                let mut backing = vec![0xAAu8; AWE_LARGE_BLOCK_BYTES];
+                let ptr = backing.as_mut_ptr();
+                st.owned_buffers.insert(pfn, backing);
+                blocks.push(AweMappedBlock {
+                    pfn,
+                    phys_base: (pfn as u64) * (AWE_PAGE_BYTES as u64),
+                    va_ptr: ptr,
+                    len: AWE_LARGE_BLOCK_BYTES,
+                    mapped_entries: 1,
+                    next_offset: 0,
+                    live_allocs: 0,
+                });
+            }
+            Ok(blocks)
+        }
+
+        fn release_block(&mut self, block: AweMappedBlock) {
+            let mut st = self.state.lock().unwrap();
+            let was_zeroed = st
+                .owned_buffers
+                .remove(&block.pfn)
+                .is_some_and(|buf| buf.iter().all(|&b| b == 0));
+            st.released_events.push((block.pfn, was_zeroed));
+        }
+    }
+
+    #[test]
+    fn awe_pfn_selection_prefers_below_4gib_then_below_64gib_and_rejects_above_1tib() {
+        let pfn_18gib = (18usize << 30) / AWE_PAGE_BYTES;
+        let pfn_2gib = (2usize << 30) / AWE_PAGE_BYTES;
+        let pfn_1gib = (1usize << 30) / AWE_PAGE_BYTES;
+        let pfn_500gib = (500usize << 30) / AWE_PAGE_BYTES;
+        let pfn_2tib = (2usize << 40) / AWE_PAGE_BYTES;
+
+        let (kept, excess) =
+            choose_awe_pfns(&[pfn_18gib, pfn_2tib, pfn_2gib, pfn_500gib, pfn_1gib], 3);
+        assert_eq!(kept, vec![pfn_1gib, pfn_2gib, pfn_18gib]);
+        assert!(excess.contains(&pfn_500gib));
+        assert!(excess.contains(&pfn_2tib));
+        assert_eq!(excess.len(), 2);
+    }
+
+    #[test]
+    fn awe_slab_prefers_low_4gib_for_tx_rings_never_straddles_and_zeroes_on_release() {
+        let pfn_high = (20usize << 30) / AWE_PAGE_BYTES; // 20 GiB (< 64 GiB)
+        let pfn_low = (1usize << 30) / AWE_PAGE_BYTES; // 1 GiB (< 4 GiB)
+        let pfn_extra = (24usize << 30) / AWE_PAGE_BYTES; // 24 GiB
+
+        let state = Arc::new(Mutex::new(MockAweState {
+            available_pfns: vec![pfn_high, pfn_low, pfn_extra],
+            ..Default::default()
+        }));
+        let mut pool = AweSlabPool::new(MockAweBackend {
+            state: Arc::clone(&state),
+        });
+
+        // Simulate RTL8852CE's 4 rings (ACH0, CH8, CH12, RXQ): 4 KiB desc + 512 KiB data each.
+        let mut handles = Vec::new();
+        for ring_idx in 0..4u32 {
+            let desc = pool.alloc_dma(4096, 4096, 0).unwrap();
+            let data = pool.alloc_dma(512 * 1024, 4096, 0).unwrap();
+            assert_eq!(desc.device_addr % 4096, 0);
+            assert_eq!(data.device_addr % 4096, 0);
+            // Must never straddle a 2 MiB boundary.
+            assert_eq!(
+                desc.device_addr / (AWE_LARGE_BLOCK_BYTES as u64),
+                (desc.device_addr + desc.size as u64 - 1) / (AWE_LARGE_BLOCK_BYTES as u64)
+            );
+            assert_eq!(
+                data.device_addr / (AWE_LARGE_BLOCK_BYTES as u64),
+                (data.device_addr + data.size as u64 - 1) / (AWE_LARGE_BLOCK_BYTES as u64)
+            );
+            // ACH0, CH8, CH12 (first 3 rings = 1548 KiB) must all sit strictly < 4 GiB.
+            if ring_idx < 3 {
+                assert!(
+                    data.device_addr + data.size as u64 <= AWE_LIMIT_4GIB,
+                    "TX/H2C ring {ring_idx} payload should sit < 4 GiB, got {:#x}",
+                    data.device_addr
+                );
+            }
+            // Verify write_dma / read_dma roundtrip and bounds check.
+            let payload = [0x5Au8, ring_idx as u8, 0xC8, 0x52];
+            assert_eq!(pool.write_dma(data.handle, 128, &payload).unwrap(), 4);
+            let mut readback = [0u8; 4];
+            assert_eq!(pool.read_dma(data.handle, 128, &mut readback).unwrap(), 4);
+            assert_eq!(readback, payload);
+            assert!(
+                pool.read_dma(data.handle, data.size - 2, &mut readback)
+                    .is_err()
+            );
+            handles.push(desc.handle);
+            handles.push(data.handle);
+        }
+
+        assert_eq!(pool.block_count(), 2);
+        assert_eq!(pool.active_alloc_count(), 8);
+
+        // Freeing one handle works and rejects double-free.
+        pool.free_dma(handles[0]).unwrap();
+        assert!(pool.free_dma(handles[0]).is_err());
+
+        // `zero_and_release_all` zeroes every byte via `write_volatile` before releasing blocks.
+        pool.zero_and_release_all();
+        assert_eq!(pool.block_count(), 0);
+        assert_eq!(pool.active_alloc_count(), 0);
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.released_events.len(), 2);
+        assert!(
+            st.released_events.iter().all(|&(_, zeroed)| zeroed),
+            "every released AWE 2 MiB block must be volatile-zeroed before OS release"
+        );
+    }
+}
