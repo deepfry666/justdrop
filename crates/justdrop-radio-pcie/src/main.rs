@@ -4,17 +4,19 @@
 use clap::{Parser, ValueEnum};
 use justdrop_radio_pcie::{
     FirmwareManifest, FirmwareProbeStatus, MockRegProxyTransport, PcieChipset, PcieDeviceInfo,
-    PcieFirmwareStore, PcieRadioDaemon, PcieRadioDriver, RegProxyEnumerator, Rtw89PcieDriver,
-    VerifiedPcieFirmware, WinRegProxyEnumerator, build_synthetic_mfw_image,
+    PcieFirmwareStore, PcieRadioCounters, PcieRadioDaemon, PcieRadioDriver, RegProxyEnumerator,
+    RegProxyTransport, Rtw89PcieDriver, VerifiedPcieFirmware, WinRegProxyEnumerator,
+    build_synthetic_mfw_image,
 };
 use justdrop_radio_proto::{
-    InMemoryControlChannel, IpcRadioClient, RadioBackend, control_pipe_path,
-    create_default_duplex_rings, shm_rx_name, shm_tx_name, validate_radio_id,
+    AWDL_BSSID, ChannelBandwidth, FrameFlags, FrameMeta, InMemoryControlChannel, IpcRadioClient,
+    RadioBackend, build_dot11_frame, control_pipe_path, create_default_duplex_rings, shm_rx_name,
+    shm_tx_name, validate_radio_id,
 };
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Simulated PCIe chipset choice when running with `--mock`.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -67,6 +69,22 @@ struct Cli {
     /// Emit machine-readable JSON output for `--probe` and `--mock` self-check reports.
     #[arg(long)]
     json: bool,
+
+    /// Run a deterministic RF sniff diagnostic for `SECONDS` seconds, print JSON summary, and exit.
+    #[arg(long, value_name = "SECONDS")]
+    sniff: Option<u64>,
+
+    /// Primary Wi-Fi channel used by `--sniff` (default: 149 for 5 GHz AWDL).
+    #[arg(long, default_value_t = 149)]
+    channel: u16,
+
+    /// Channel bandwidth in MHz used by `--sniff` (`20`, `40`, or `80`; default: `80`).
+    #[arg(long, default_value_t = 80)]
+    bw: u16,
+
+    /// When running `--sniff`, inject a test AWDL Action PSF beacon frame on the active channel.
+    #[arg(long)]
+    tx_beacon: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +104,37 @@ struct MockSelfCheckReport {
     chip_name: String,
     backend_kind: String,
     ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SniffReport {
+    chip_name: String,
+    mock_mode: bool,
+    duration_secs: u64,
+    channel: u16,
+    bandwidth_mhz: u16,
+    bar_index: u8,
+    bar_length: u64,
+    batch_ioctl: bool,
+    efuse_mac: Option<String>,
+    station_mac: String,
+    rfe_type: u8,
+    tx_beacon_requested: bool,
+    tx_beacon_sent: bool,
+    rxq_hw_idx: u16,
+    rpq_hw_idx: u16,
+    rx_packets: u64,
+    awdl_action_frames: u64,
+    c2h_packets: u64,
+    ppdu_stat_packets: u64,
+    crc_err_packets: u64,
+    tx_ok: u64,
+    tx_mgmt_ok: u64,
+    tx_be_ok: u64,
+    rpq_reclaimed: u64,
+    rpq_tx_done: u64,
+    rpq_tx_fail: u64,
+    last_rssi_dbm: i8,
 }
 
 fn main() -> ExitCode {
@@ -115,6 +164,10 @@ fn main() -> ExitCode {
 
     if cli.probe {
         return run_probe(&cli, &fw_store);
+    }
+
+    if let Some(secs) = cli.sniff {
+        return run_sniff_mode(&cli, &fw_store, secs);
     }
 
     if cli.mock {
@@ -416,6 +469,302 @@ fn run_live_daemon(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
 fn run_live_daemon(_cli: &Cli, _fw_store: &PcieFirmwareStore) -> ExitCode {
     tracing::error!(
         "live UMDF regproxy PCIe mode is only available on Windows; pass --mock or --probe on this OS"
+    );
+    ExitCode::FAILURE
+}
+
+fn parse_bandwidth_mhz(bw_mhz: u16) -> Result<ChannelBandwidth, String> {
+    match bw_mhz {
+        20 => Ok(ChannelBandwidth::Mhz20),
+        40 => Ok(ChannelBandwidth::Mhz40),
+        80 => Ok(ChannelBandwidth::Mhz80),
+        other => Err(format!("unsupported --bw {other} (expected 20, 40, or 80)")),
+    }
+}
+
+fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Builds a minimal well-formed 802.11 Apple AWDL Vendor-Specific Action (PSF) test beacon
+/// (`FC=0x00D0`, `DA=FF:FF:FF:FF:FF:FF`, `SA=station_mac`, `BSSID=00:25:00:ff:94:73`).
+fn build_test_awdl_action_beacon(station_mac: [u8; 6]) -> Vec<u8> {
+    // 802.11 Action frame body:
+    //   Category: 0x7F (Vendor Specific)
+    //   Apple OUI: 0x00, 0x17, 0xF2
+    //   Type: 0x08 (AWDL)
+    //   AWDL Header (12 bytes):
+    //     type=0x08, version=0x10 (v1.0), subtype=0x00 (PSF), reserved=0x00,
+    //     phy_time=0, target_time=0
+    let body: [u8; 17] = [
+        0x7F, // Vendor Specific Action
+        0x00, 0x17, 0xF2, // Apple OUI
+        0x08, // AWDL type
+        0x08, 0x10, 0x00, 0x00, // AWDL v1.0 PSF header
+        0x00, 0x00, 0x00, 0x00, // phy_time
+        0x00, 0x00, 0x00, 0x00, // target_time
+    ];
+    build_dot11_frame(0x00D0, [0xFF; 6], station_mac, AWDL_BSSID, &body)
+}
+
+fn execute_sniff<T: RegProxyTransport>(
+    driver: &mut Rtw89PcieDriver<T>,
+    fw: &VerifiedPcieFirmware,
+    cli: &Cli,
+    duration_secs: u64,
+    bw: ChannelBandwidth,
+    mock_mode: bool,
+) -> ExitCode {
+    if let Err(err) = driver.init_and_load_firmware(fw) {
+        tracing::error!("sniff firmware/init failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = driver.set_channel(cli.channel, bw) {
+        tracing::error!(
+            channel = cli.channel,
+            bw_mhz = cli.bw,
+            "sniff set_channel failed: {err}"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = driver.start() {
+        tracing::error!("sniff start failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let station_mac = driver.station_mac();
+    let efuse_mac = driver.efuse_mac().map(format_mac);
+    let rfe_type = driver.rfe_type();
+    let bar_index = driver.bar_index();
+    let bar_length = driver.bar_length();
+    let batch_ioctl = driver.supports_batch_ioctl();
+    let chip_name = driver.chip_info().name.to_string();
+
+    tracing::info!(
+        chip = %chip_name,
+        channel = cli.channel,
+        bw_mhz = cli.bw,
+        bar_index,
+        bar_length = format_args!("0x{bar_length:x}"),
+        batch_ioctl,
+        efuse_mac = efuse_mac.as_deref().unwrap_or("none"),
+        station_mac = %format_mac(station_mac),
+        rfe_type,
+        duration_secs,
+        tx_beacon = cli.tx_beacon,
+        "starting RTL8852CE RF sniff"
+    );
+
+    let mut tx_beacon_sent = false;
+    if cli.tx_beacon {
+        let beacon = build_test_awdl_action_beacon(station_mac);
+        let meta = FrameMeta {
+            timestamp_us: 0,
+            channel: cli.channel,
+            bandwidth: bw,
+            rssi_dbm: -30,
+            rate_mbps: 24,
+            flags: FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK,
+            payload_len: beacon.len() as u32,
+            crc32: 0,
+        };
+        match driver.transmit_frame(&meta, &beacon) {
+            Ok(()) => {
+                tx_beacon_sent = true;
+                tracing::info!(
+                    bytes = beacon.len(),
+                    channel = cli.channel,
+                    "injected test AWDL Action PSF beacon"
+                );
+            }
+            Err(err) => {
+                tracing::warn!("test AWDL Action beacon TX failed: {err}");
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(duration_secs);
+    loop {
+        if let Err(err) = driver.receive_frames() {
+            tracing::warn!("sniff receive_frames error: {err}");
+        }
+        if let Err(err) = driver.drain_rpq() {
+            tracing::warn!("sniff drain_rpq error: {err}");
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let counters: PcieRadioCounters = driver.counters();
+    if let Err(err) = driver.stop() {
+        tracing::warn!("sniff stop error: {err}");
+    }
+
+    let report = SniffReport {
+        chip_name,
+        mock_mode,
+        duration_secs,
+        channel: cli.channel,
+        bandwidth_mhz: cli.bw,
+        bar_index,
+        bar_length,
+        batch_ioctl,
+        efuse_mac,
+        station_mac: format_mac(station_mac),
+        rfe_type,
+        tx_beacon_requested: cli.tx_beacon,
+        tx_beacon_sent,
+        rxq_hw_idx: counters.rxq_hw_idx,
+        rpq_hw_idx: counters.rpq_hw_idx,
+        rx_packets: counters.rx_packets,
+        awdl_action_frames: counters.awdl_action_frames,
+        c2h_packets: counters.c2h_packets,
+        ppdu_stat_packets: counters.ppdu_stat_packets,
+        crc_err_packets: counters.crc_err_packets,
+        tx_ok: counters.tx_ok,
+        tx_mgmt_ok: counters.tx_mgmt_ok,
+        tx_be_ok: counters.tx_be_ok,
+        rpq_reclaimed: counters.rpq_reclaimed,
+        rpq_tx_done: counters.rpq_tx_done,
+        rpq_tx_fail: counters.rpq_tx_fail,
+        last_rssi_dbm: counters.last_rssi_dbm,
+    };
+
+    tracing::info!(
+        rxq_hw_idx = report.rxq_hw_idx,
+        rpq_hw_idx = report.rpq_hw_idx,
+        rx_packets = report.rx_packets,
+        awdl_action_frames = report.awdl_action_frames,
+        tx_ok = report.tx_ok,
+        rpq_reclaimed = report.rpq_reclaimed,
+        last_rssi_dbm = report.last_rssi_dbm,
+        "RF sniff complete"
+    );
+
+    match serde_json::to_string_pretty(&report) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            tracing::error!("failed to serialize sniff report: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_sniff_mode(cli: &Cli, fw_store: &PcieFirmwareStore, duration_secs: u64) -> ExitCode {
+    let bw = match parse_bandwidth_mhz(cli.bw) {
+        Ok(bw) => bw,
+        Err(msg) => {
+            tracing::error!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cli.mock {
+        let chipset: PcieChipset = cli.mock_chipset.into();
+        let transport = MockRegProxyTransport::new_for_chipset_with_bar_len(chipset, 0x10_0000);
+        let synthetic_mfw = build_synthetic_mfw_image(
+            (0, 27, 122, 0),
+            &[
+                (0x0010_0000, 2, &[0x5Au8; 2048]),
+                (0x0021_B000, 1, &[0xA5u8; 1024]),
+            ],
+        );
+        let synthetic_fw = match VerifiedPcieFirmware::synthetic_for_mock(chipset, synthetic_mfw) {
+            Ok(fw) => fw,
+            Err(err) => {
+                tracing::error!("failed to build synthetic mock firmware: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut driver = match Rtw89PcieDriver::open(transport) {
+            Ok(drv) => drv,
+            Err(err) => {
+                tracing::error!("mock PCIe driver open failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return execute_sniff(&mut driver, &synthetic_fw, cli, duration_secs, bw, true);
+    }
+
+    run_live_sniff(cli, fw_store, duration_secs, bw)
+}
+
+#[cfg(windows)]
+fn run_live_sniff(
+    cli: &Cli,
+    fw_store: &PcieFirmwareStore,
+    duration_secs: u64,
+    bw: ChannelBandwidth,
+) -> ExitCode {
+    use justdrop_radio_pcie::WinRegProxyTransport;
+
+    let device_path = if let Some(ref explicit) = cli.device_path {
+        explicit.clone()
+    } else {
+        let enumerator = WinRegProxyEnumerator::new();
+        let devices = match enumerator.enumerate() {
+            Ok(devs) => devs,
+            Err(err) => {
+                tracing::error!("regproxy PCIe enumeration failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(target) = devices.into_iter().next() else {
+            tracing::error!(
+                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8922AE) bound to regproxy found"
+            );
+            return ExitCode::FAILURE;
+        };
+        target.device_path
+    };
+
+    let transport = match WinRegProxyTransport::open(&device_path) {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::error!("failed to open regproxy device '{device_path}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut driver = match Rtw89PcieDriver::open(transport) {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::error!("failed to initialize rtw89 PCIe driver: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let chipset = driver.chipset();
+    let fw = match fw_store.load_verified(chipset) {
+        Ok(fw) => fw,
+        Err(err) => {
+            tracing::error!("firmware verification failed for {chipset}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    execute_sniff(&mut driver, &fw, cli, duration_secs, bw, false)
+}
+
+#[cfg(not(windows))]
+fn run_live_sniff(
+    _cli: &Cli,
+    _fw_store: &PcieFirmwareStore,
+    _duration_secs: u64,
+    _bw: ChannelBandwidth,
+) -> ExitCode {
+    tracing::error!(
+        "live --sniff mode requires Windows UMDF regproxy hardware; pass --mock on this OS"
     );
     ExitCode::FAILURE
 }

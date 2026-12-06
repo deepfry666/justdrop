@@ -7,34 +7,45 @@
 //! channel-switch sequences, and 48-byte TXWD / 32-byte long RXD layouts follow Realtek's
 //! `rtw89` wireless driver under its **BSD-3-Clause** license option (see `NOTICE.md`).
 
-use crate::abi::REGPROXY_ABI_VERSION;
+use crate::abi::{REGPROXY_ABI_VERSION, REGPROXY_FLAG_BATCH_IOCTL, RegProxyBatchOp};
 use crate::device::{PcieChipset, lookup_pcie_device};
 use crate::error::{PcieRadioError, Result};
 use crate::firmware::VerifiedPcieFirmware;
 use crate::regproxy::{DmaAllocation, MockRegProxyTransport, RegProxyTransport};
 use crate::rtw89_fw::{RTW89_FW_HDR_V0_SIZE, build_synthetic_fw_subimage_v0, parse_firmware_image};
 use crate::rtw89_h2c::{
-    self, H2C_CAT_MAC, H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_MEDIA_RPT,
-    H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_FWROLE_MAINTAIN,
-    RTW89_RX_TYPE_WIFI, build_fwdl_chunk_packet, build_h2c_addr_cam_v0_payload,
-    build_h2c_ba_cam_payload, build_h2c_fwdl_header_packet, build_h2c_packet,
+    self, H2C_CAT_MAC, H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG,
+    H2C_CL_MAC_FW_OFLD, H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM,
+    H2C_FUNC_MAC_CCTLINFO_UD, H2C_FUNC_MAC_CCTLINFO_UD_V1, H2C_FUNC_MAC_FWROLE_MAINTAIN,
+    H2C_FUNC_MAC_JOININFO, H2C_FUNC_MAC_MACID_PAUSE, H2C_FUNC_USR_EDCA, RTW89_RX_TYPE_C2H,
+    RTW89_RX_TYPE_PPDU_STAT, RTW89_RX_TYPE_WIFI, build_fwdl_chunk_packet,
+    build_h2c_addr_cam_v0_entry_payload, build_h2c_addr_cam_v0_payload, build_h2c_ba_cam_payload,
+    build_h2c_cctlinfo_ud_payload, build_h2c_edca_payload, build_h2c_fwdl_header_packet,
+    build_h2c_join_info_payload, build_h2c_macid_pause_payload, build_h2c_packet,
     build_h2c_role_maintain_payload,
 };
 use crate::rtw8852c_regs;
+use justdrop_radio_proto::rtw89_desc::{
+    RTW89_PCI_RPP_FMT_SIZE, RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE,
+    RTW89_PCI_TXWD_PAGE_SIZE, RTW89_PCI_TXWP_INFO_SIZE, RTW89_RX_DESC_SHORT_SIZE,
+    RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt, Rtw89PciRxbdInfo, Rtw89PciTxAddrInfoV1,
+    Rtw89PciTxWpInfo, Rtw89PhyStsHdr, Rtw89RxDescV1, Rtw89TxWdV1, encode_txaddr_info_v1_list,
+};
 use justdrop_radio_proto::{
     AWDL_BSSID, BackendKind, Band, BlockAckConfig, ChannelBandwidth, DEFAULT_RING_CAPACITY,
     FrameFlags, FrameMeta, MAX_FRAME_PAYLOAD_LEN, RadioCapabilities, RadioFrame,
     validate_unicast_mac,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Fixed size of an `rtw89` TXWD descriptor (24-byte TXWD body + 24-byte TXWD info = 48 bytes).
+/// Fixed size of the legacy V0 `rtw89` TXWD descriptor (`48` bytes).
 pub const RTW89_TX_DESC_SIZE: usize = 48;
 
-/// Fixed size of an `rtw89` long RX descriptor (32 bytes = 8 little-endian `u32` words).
+/// Fixed size of an `rtw89` long RX descriptor (`32` bytes = 8 little-endian `u32` words).
 pub const RTW89_RX_DESC_SIZE: usize = 32;
 
 /// Fixed size of an `rtw89` truncated PCIe TX Buffer Descriptor (`rtw89_pci_tx_bd_32`, 8 bytes).
@@ -54,6 +65,9 @@ pub const TX_FW_RING_LEN: u16 = 32;
 
 /// Number of descriptors in the PCIe `RXQ` RXBD ring.
 pub const RX_RING_LEN: u16 = 64;
+
+/// Number of descriptors in the PCIe `RPQ` (TX Release Packet Queue) RXBD ring.
+pub const RPQ_RING_LEN: u16 = 64;
 
 /// Per-slot DMA buffer size in bytes (4 KiB, accommodates descriptors + max 802.11 / FWDL packet).
 pub const DMA_SLOT_BYTES: usize = 4096;
@@ -95,14 +109,142 @@ pub mod regs {
         R_AX_HAXI_HIMR00 as R_AX_PCIE_HIMR00, R_AX_HAXI_HIMR10,
         R_AX_HAXI_HISR00 as R_AX_PCIE_HISR00, R_AX_HAXI_INIT_CFG1 as R_AX_PCIE_INIT_CFG1,
         R_AX_HIMR0, R_AX_HISR0, R_AX_MGNT_FLTR, R_AX_PCIE_HIMR00_V1, R_AX_PCIE_HISR00_V1,
-        R_AX_PMC_DBG_CTRL2, R_AX_RX_FLTR_OPT, R_AX_RXBD_RWPTR_CLR_V1,
+        R_AX_PMC_DBG_CTRL2, R_AX_PORT_CFG_P0, R_AX_PPDU_STAT, R_AX_RESPBA_CAM_CTRL,
+        R_AX_RPQ_RXBD_DESA_H_V1, R_AX_RPQ_RXBD_DESA_L_V1, R_AX_RPQ_RXBD_IDX_V1,
+        R_AX_RPQ_RXBD_NUM_V1, R_AX_RX_FLTR_OPT, R_AX_RXBD_RWPTR_CLR_V1,
         R_AX_RXQ_RXBD_DESA_H_V1 as R_AX_RXQ_RXBD_DESA_H,
         R_AX_RXQ_RXBD_DESA_L_V1 as R_AX_RXQ_RXBD_DESA_L, R_AX_RXQ_RXBD_IDX_V1 as R_AX_RXQ_RXBD_IDX,
-        R_AX_RXQ_RXBD_NUM_V1 as R_AX_RXQ_RXBD_NUM, R_AX_SYS_CFG1, R_AX_SYS_FUNC_EN,
+        R_AX_RXQ_RXBD_NUM_V1 as R_AX_RXQ_RXBD_NUM, R_AX_SS_CTRL, R_AX_SYS_CFG1, R_AX_SYS_FUNC_EN,
         R_AX_SYS_PW_CTRL, R_AX_TX_SUB_CARRIER_VALUE, R_AX_TXBD_RWPTR_CLR1, R_AX_TXBD_RWPTR_CLR2_V1,
-        R_AX_TXRATE_CHK, R_AX_WCPU_FW_CTRL, R_AX_WLAN_XTAL_SI_CTRL, R_AX_WMAC_RFMOD,
-        RTW89_FWDL_WCPU_FW_INIT_RDY, RX_FLTR_AWDL_MONITOR, RX_FLTR_FRAME_TO_HOST, WCPU_FW_READY,
+        R_AX_TXRATE_CHK, R_AX_WCPU_FW_CTRL, R_AX_WDRLS_CFG, R_AX_WLAN_XTAL_SI_CTRL,
+        R_AX_WMAC_RFMOD, RTW89_FWDL_WCPU_FW_INIT_RDY, RX_FLTR_AWDL_MONITOR, RX_FLTR_FRAME_TO_HOST,
+        WCPU_FW_READY,
     };
+}
+
+/// Live hardware data-plane telemetry snapshot from [`Rtw89PcieDriver::counters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcieRadioCounters {
+    /// Current hardware write index read from `R_AX_RXQ_RXBD_IDX_V1` (`bits [27:16]`).
+    pub rxq_hw_idx: u16,
+    /// Current hardware write index read from `R_AX_RPQ_RXBD_IDX_V1` (`bits [27:16]`).
+    pub rpq_hw_idx: u16,
+    /// Valid Wi-Fi 802.11 frames decoded from `RXQ`.
+    pub rx_packets: u64,
+    /// AWDL Action frames (`0x00D0` + Apple OUI `00:17:F2` or AWDL BSSID) decoded from `RXQ`.
+    pub awdl_action_frames: u64,
+    /// C2H firmware event packets observed on `RXQ`.
+    pub c2h_packets: u64,
+    /// PPDU PHY status reports observed on `RXQ`.
+    pub ppdu_stat_packets: u64,
+    /// Received frames dropped due to CRC-32 or ICV errors.
+    pub crc_err_packets: u64,
+    /// Total 802.11 frames submitted to `ACH0` + `CH8` TXWD rings.
+    pub tx_ok: u64,
+    /// Management / AWDL Action frames submitted to `CH8`.
+    pub tx_mgmt_ok: u64,
+    /// Best-effort data frames submitted to `ACH0`.
+    pub tx_be_ok: u64,
+    /// TX WP sequences reclaimed from `RPQ` release reports.
+    pub rpq_reclaimed: u64,
+    /// RPQ release reports with `TX_STATUS_DONE` (`0`).
+    pub rpq_tx_done: u64,
+    /// RPQ release reports with non-zero TX failure status (retry limit, lifetime, drop).
+    pub rpq_tx_fail: u64,
+    /// Most recent measured RSSI in dBm from `PPDU_STAT` (or `-52` default before first report).
+    pub last_rssi_dbm: i8,
+}
+
+/// Thin MMIO adapter wrapping any [`RegProxyTransport`] with the exact method signatures of
+/// `rtw8852c_rfk::Rtw89Mmio` (uses `IOCTL_REGPROXY_BATCH_REG` for `batch_write32`).
+pub struct TransportMmioAdapter<'a, T: RegProxyTransport + ?Sized> {
+    transport: &'a T,
+    bar_length: u64,
+}
+
+impl<'a, T: RegProxyTransport + ?Sized> TransportMmioAdapter<'a, T> {
+    /// Creates a new MMIO adapter over `transport` with mapped BAR length `bar_length`.
+    pub const fn new(transport: &'a T, bar_length: u64) -> Self {
+        Self {
+            transport,
+            bar_length,
+        }
+    }
+
+    /// Reads a 32-bit BAR register.
+    pub fn read32(&self, off: u32) -> Result<u32> {
+        self.transport.read32(off)
+    }
+
+    /// Writes a 32-bit BAR register.
+    pub fn write32(&self, off: u32, val: u32) -> Result<()> {
+        self.transport.write32(off, val)
+    }
+
+    /// Writes a 16-bit BAR register.
+    pub fn write16(&self, off: u32, val: u16) -> Result<()> {
+        self.transport.write16(off, val)
+    }
+
+    /// Writes an 8-bit BAR register.
+    pub fn write8(&self, off: u32, val: u8) -> Result<()> {
+        self.transport.write8(off, val)
+    }
+
+    /// Reads an 8-bit BAR register.
+    pub fn read8(&self, off: u32) -> Result<u8> {
+        self.transport.read8(off)
+    }
+
+    /// Reads a 16-bit BAR register.
+    pub fn read16(&self, off: u32) -> Result<u16> {
+        self.transport.read16(off)
+    }
+
+    /// Performs a 32-bit masked field write (`(orig & !mask) | ((val << mask.trailing_zeros()) & mask)`).
+    pub fn write32_mask(&self, off: u32, mask: u32, val: u32) -> Result<()> {
+        if mask == 0 {
+            return Ok(());
+        }
+        let shift = mask.trailing_zeros();
+        let shifted = (val.wrapping_shl(shift)) & mask;
+        let mut op = [RegProxyBatchOp::mask_write32(off, mask, shifted)];
+        self.transport.batch_reg(&mut op)
+    }
+
+    /// Writes a slice of `(bar_offset, value)` 32-bit BAR writes via `IOCTL_REGPROXY_BATCH_REG`
+    /// (automatically chunked and falling back to individual `write32` when batch IOCTL is unset).
+    pub fn batch_write32(&self, ops: &[(u32, u32)]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut batch: Vec<RegProxyBatchOp> = ops
+            .iter()
+            .filter(|&&(off, _)| (off as u64).saturating_add(4) <= self.bar_length)
+            .map(|&(off, val)| RegProxyBatchOp::write32(off, val))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.transport.batch_reg(&mut batch)
+    }
+
+    /// Delays for `us` microseconds (no-op in mock mode).
+    pub fn delay_us(&self, us: u32) {
+        if us > 0 && !self.transport.is_mock() {
+            std::thread::sleep(Duration::from_micros(us as u64));
+        }
+    }
+
+    /// Returns the mapped primary BAR length in bytes.
+    pub fn bar_length(&self) -> u64 {
+        self.bar_length
+    }
+
+    /// Returns `true` when backed by [`MockRegProxyTransport`].
+    pub fn is_mock(&self) -> bool {
+        self.transport.is_mock()
+    }
 }
 
 /// Static identity and descriptor metadata for a PCIe Wi-Fi chipset.
@@ -500,14 +642,77 @@ struct DmaRingPair {
     host_idx: u16,
 }
 
+/// Real RTL8852CE PCIe V1 data/mgmt TX ring (`ACH0` / `CH8`):
+/// `bd_ring` (8B TXBDs) -> `wd_pool` (128B WD pages: TXWD V1 + WP_INFO + ADDR_INFO_V1)
+/// -> `data_pool` (separate 4 KiB 802.11 payload DMA buffers), with WP sequence tracking
+/// reclaimed by `RPQ`.
+#[derive(Debug)]
+struct TxWdRing {
+    bd_ring: DmaAllocation,
+    wd_pool: DmaAllocation,
+    data_pool: DmaAllocation,
+    ring_len: u16,
+    host_idx: u16,
+    next_wp_seq: u16,
+    wp_in_use: Vec<bool>,
+}
+
+impl TxWdRing {
+    fn alloc_wp_seq(&mut self) -> u16 {
+        let n = self.ring_len as usize;
+        for step in 0..n {
+            let candidate = ((self.next_wp_seq as usize) + step) % n;
+            if !self.wp_in_use[candidate] {
+                self.wp_in_use[candidate] = true;
+                self.next_wp_seq = ((candidate + 1) % n) as u16;
+                return candidate as u16;
+            }
+        }
+        // Fallback when ring is saturated without RPQ feedback (e.g. mock without RPQ injection):
+        // reuse next_wp_seq cleanly so TX never deadlocks.
+        let seq = self.next_wp_seq % self.ring_len;
+        self.wp_in_use[seq as usize] = true;
+        self.next_wp_seq = (seq + 1) % self.ring_len;
+        seq
+    }
+
+    fn release_wp_seq(&mut self, seq: u16) -> bool {
+        let idx = seq as usize;
+        if idx < self.wp_in_use.len() {
+            let was_used = self.wp_in_use[idx];
+            self.wp_in_use[idx] = false;
+            was_used
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct PcieRings {
-    tx_be: Option<DmaRingPair>,
-    tx_mgmt: Option<DmaRingPair>,
+    tx_be: Option<TxWdRing>,
+    tx_mgmt: Option<TxWdRing>,
     tx_fw: Option<DmaRingPair>,
     rx: Option<DmaRingPair>,
+    rpq: Option<DmaRingPair>,
     sw_seq: u16,
     h2c_seq: u8,
+}
+
+#[derive(Debug, Default)]
+struct AtomicRadioCounters {
+    rx_packets: AtomicU64,
+    awdl_action_frames: AtomicU64,
+    c2h_packets: AtomicU64,
+    ppdu_stat_packets: AtomicU64,
+    crc_err_packets: AtomicU64,
+    tx_ok: AtomicU64,
+    tx_mgmt_ok: AtomicU64,
+    tx_be_ok: AtomicU64,
+    rpq_reclaimed: AtomicU64,
+    rpq_tx_done: AtomicU64,
+    rpq_tx_fail: AtomicU64,
+    last_rssi_dbm: AtomicI8,
 }
 
 /// Realtek `RTL8852CE` (`10EC:C852`) & `RTL8922AE` (`10EC:8922`) user-mode PCIe V1 `rtw89`
@@ -517,13 +722,19 @@ pub struct Rtw89PcieDriver<T: RegProxyTransport> {
     chipset: PcieChipset,
     vendor_id: u16,
     device_id: u16,
+    bar_index: u8,
     bar_length: u64,
+    device_flags: u32,
     initialized: AtomicBool,
     running: AtomicBool,
     channel: AtomicU16,
     bandwidth: AtomicU8,
     mac_address: Mutex<[u8; 6]>,
+    efuse_mac: Mutex<Option<[u8; 6]>>,
+    rfe_type: AtomicU8,
+    peer_macids: Mutex<HashMap<[u8; 6], u8>>,
     rings: Mutex<PcieRings>,
+    counters: AtomicRadioCounters,
     strip_fcs: bool,
 }
 
@@ -546,23 +757,43 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             },
         )?;
 
+        tracing::info!(
+            chip = %entry.chipset,
+            vendor_id = format_args!("{:#06x}", info.vendor_id),
+            device_id = format_args!("{:#06x}", info.device_id),
+            bar_index = info.bar_index,
+            bar_length = format_args!("{:#x}", info.bar_length),
+            flags = format_args!("{:#x}", info.flags),
+            batch_ioctl = (info.flags & REGPROXY_FLAG_BATCH_IOCTL) != 0,
+            "opened Rtw89PcieDriver"
+        );
+
         let default_mac = match entry.chipset {
             PcieChipset::Rtl8852ce => [0x02, 0x00, 0x88, 0x52, 0xCE, 0x01],
             PcieChipset::Rtl8922ae => [0x02, 0x00, 0x89, 0x22, 0xAE, 0x01],
         };
+
+        let counters = AtomicRadioCounters::default();
+        counters.last_rssi_dbm.store(-52, Ordering::Relaxed);
 
         Ok(Self {
             transport,
             chipset: entry.chipset,
             vendor_id: info.vendor_id,
             device_id: info.device_id,
+            bar_index: info.bar_index,
             bar_length: info.bar_length,
+            device_flags: info.flags,
             initialized: AtomicBool::new(false),
             running: AtomicBool::new(false),
             channel: AtomicU16::new(149),
             bandwidth: AtomicU8::new(ChannelBandwidth::Mhz80.to_wire_byte()),
             mac_address: Mutex::new(default_mac),
+            efuse_mac: Mutex::new(None),
+            rfe_type: AtomicU8::new(0x05),
+            peer_macids: Mutex::new(HashMap::new()),
             rings: Mutex::new(PcieRings::default()),
+            counters,
             strip_fcs: true,
         })
     }
@@ -572,9 +803,62 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         &self.transport
     }
 
+    /// Returns a [`TransportMmioAdapter`] matching `rtw8852c_rfk::Rtw89Mmio` for PHY/efuse/RFK modules.
+    pub fn mmio_adapter(&self) -> TransportMmioAdapter<'_, T> {
+        TransportMmioAdapter::new(&self.transport, self.bar_length)
+    }
+
     /// Returns the detected [`PcieChipset`].
     pub fn chipset(&self) -> PcieChipset {
         self.chipset
+    }
+
+    /// Returns the mapped primary BAR index reported by `regproxy`.
+    pub fn bar_index(&self) -> u8 {
+        self.bar_index
+    }
+
+    /// Returns the mapped primary BAR length in bytes reported by `regproxy`.
+    pub fn bar_length(&self) -> u64 {
+        self.bar_length
+    }
+
+    /// Returns `true` when the underlying `regproxy` driver advertises `REGPROXY_FLAG_BATCH_IOCTL`.
+    pub fn supports_batch_ioctl(&self) -> bool {
+        (self.device_flags & REGPROXY_FLAG_BATCH_IOCTL) != 0
+    }
+
+    /// Returns the hardware efuse MAC address if loaded, or `None` when running with fallback MAC.
+    pub fn efuse_mac(&self) -> Option<[u8; 6]> {
+        self.efuse_mac.lock().ok().and_then(|g| *g)
+    }
+
+    /// Returns the currently active station / AWDL MAC address.
+    pub fn station_mac(&self) -> [u8; 6] {
+        self.mac_address
+            .lock()
+            .map(|g| *g)
+            .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])
+    }
+
+    /// Returns the active RFE type (read from efuse on silicon; `0x05` fallback on mock).
+    pub fn rfe_type(&self) -> u8 {
+        self.rfe_type.load(Ordering::Acquire)
+    }
+
+    /// Records hardware efuse identity (`mac_addr` & `rfe_type`) loaded by `rtw8852c_efuse`.
+    pub fn apply_efuse_identity(&self, mac_addr: Option<[u8; 6]>, rfe_type: u8) {
+        self.rfe_type.store(rfe_type, Ordering::Release);
+        if let Some(mac) = mac_addr
+            && validate_unicast_mac(mac).is_ok()
+        {
+            if let Ok(mut g) = self.efuse_mac.lock() {
+                *g = Some(mac);
+            }
+            if let Ok(mut g) = self.mac_address.lock() {
+                *g = mac;
+            }
+        }
     }
 
     /// Returns `true` if DMA rings are allocated and firmware has been loaded.
@@ -582,8 +866,38 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         self.initialized.load(Ordering::Acquire)
     }
 
-    /// Builds a synthetic `rtw89` PCIe RX DMA packet (32-byte long RXD + 802.11 payload
-    /// + optional trailing 4-byte FCS) for testing and simulation.
+    /// Returns a live snapshot of hardware ring indices and TX/RX/RPQ counters.
+    pub fn counters(&self) -> PcieRadioCounters {
+        let rxq_hw_idx = self
+            .transport
+            .read32(rtw8852c_regs::R_AX_RXQ_RXBD_IDX_V1)
+            .map(|v| ((v >> 16) & 0x0FFF) as u16)
+            .unwrap_or(0);
+        let rpq_hw_idx = self
+            .transport
+            .read32(rtw8852c_regs::R_AX_RPQ_RXBD_IDX_V1)
+            .map(|v| ((v >> 16) & 0x0FFF) as u16)
+            .unwrap_or(0);
+        PcieRadioCounters {
+            rxq_hw_idx,
+            rpq_hw_idx,
+            rx_packets: self.counters.rx_packets.load(Ordering::Relaxed),
+            awdl_action_frames: self.counters.awdl_action_frames.load(Ordering::Relaxed),
+            c2h_packets: self.counters.c2h_packets.load(Ordering::Relaxed),
+            ppdu_stat_packets: self.counters.ppdu_stat_packets.load(Ordering::Relaxed),
+            crc_err_packets: self.counters.crc_err_packets.load(Ordering::Relaxed),
+            tx_ok: self.counters.tx_ok.load(Ordering::Relaxed),
+            tx_mgmt_ok: self.counters.tx_mgmt_ok.load(Ordering::Relaxed),
+            tx_be_ok: self.counters.tx_be_ok.load(Ordering::Relaxed),
+            rpq_reclaimed: self.counters.rpq_reclaimed.load(Ordering::Relaxed),
+            rpq_tx_done: self.counters.rpq_tx_done.load(Ordering::Relaxed),
+            rpq_tx_fail: self.counters.rpq_tx_fail.load(Ordering::Relaxed),
+            last_rssi_dbm: self.counters.last_rssi_dbm.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Builds a hardware-accurate RTL8852CE PCIe RXQ DMA packet:
+    /// `[4B Rtw89PciRxbdInfo][32B Rtw89RxDesc (AX long RXD)][802.11 payload][optional 4B FCS]`.
     pub fn build_rx_packet(meta: &FrameMeta, payload: &[u8], append_fcs: bool) -> Vec<u8> {
         let rxd_len = payload.len() + if append_fcs { 4 } else { 0 };
         let desc = Rtw89RxDesc {
@@ -601,7 +915,15 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             rssi_dbm: meta.rssi_dbm,
             channel: meta.channel,
         };
-        let mut out = Vec::with_capacity(RTW89_RX_DESC_SIZE + rxd_len);
+        let total_hw_size = RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SIZE + rxd_len;
+        let rxbd_info = Rtw89PciRxbdInfo {
+            hw_size: total_hw_size as u16,
+            ls: true,
+            fs: true,
+            tag: 1,
+        };
+        let mut out = Vec::with_capacity(total_hw_size);
+        out.extend_from_slice(&rxbd_info.encode());
         out.extend_from_slice(&desc.encode());
         out.extend_from_slice(payload);
         if append_fcs {
@@ -1409,16 +1731,10 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             rtw8852c_regs::B_AX_WD_ITVL_ACT_V1_MASK,
             rtw8852c_regs::MAC_AX_WD_DMA_INTVL_256NS,
         )?;
-        self.write32_set(
-            rtw8852c_regs::R_AX_TX_ADDRESS_INFO_MODE_SETTING,
-            rtw8852c_regs::B_AX_HOST_ADDR_INFO_8B_SEL,
-        )?;
-        self.write32_clr(
-            rtw8852c_regs::R_AX_PKTIN_SETTING,
-            rtw8852c_regs::B_AX_WD_ADDR_INFO_LENGTH,
-        )?;
+        // NOTE: Per upstream `rtw89/pci.c:3253`, RTL8852CE uses 6-byte `tx_addr_info_32_v1`
+        // (NOT 8-byte `B_AX_HOST_ADDR_INFO_8B_SEL`, which is 8852A/8852B only!).
 
-        // 4. Allocate & program V1 TXBD/RXBD rings, BDRAM table, and WP high-addr selectors.
+        // 4. Allocate & program V1 TXBD/RXBD/RPQ rings, BDRAM table, and WP high-addr selectors.
         self.allocate_and_program_rings()?;
 
         // 5. Reset BDRAM and wait for hardware clear.
@@ -1892,6 +2208,649 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
     }
 
     // -----------------------------------------------------------------------
+    // RTL8852CE Complete DMAC / CMAC / Port0 / CCTL / EDCA / Peer MACID Init
+    // -----------------------------------------------------------------------
+
+    /// Upstream BSD-3-Clause `dmac_init_ax` + `set_host_rpr_ax` for RTL8852CE:
+    /// DLE (`RTW89_QTA_SCC`), Band 0 preload, full PCIe HFC, STA scheduler (`R_AX_SS_CTRL` +
+    /// `_patch_ss2f_path`), MPDU processor (`R_AX_MPDU_PROC`), security engine (`R_AX_SEC_ENG_CTRL`),
+    /// and POH WD-release reporting (`R_AX_WDRLS_CFG` + `R_AX_RLSRPT0_CFG0/1`) so RPQ works!
+    fn dmac_init_8852c(&self) -> Result<()> {
+        self.write32_set(
+            rtw8852c_regs::R_AX_DMAC_FUNC_EN,
+            rtw8852c_regs::DMAC_FUNC_EN_8852C,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_DMAC_CLK_EN,
+            rtw8852c_regs::DMAC_CLK_EN_8852C,
+        )?;
+
+        // 1. DLE SCC quotas + Band 0 TX preload (`preload_init_set_ax` for 8852C PCIe POH).
+        self.mac_dle_init_8852c(false)?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TXPKTCTL_B0_PRELD_CFG0,
+            rtw8852c_regs::B_AX_B0_PRELD_USEMAXSZ_MASK,
+            rtw8852c_regs::PRELD_B0_MAX_SIZE_8852C,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_TXPKTCTL_B0_PRELD_CFG0,
+            rtw8852c_regs::B_AX_B0_PRELD_FEN,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TXPKTCTL_B0_PRELD_CFG1,
+            rtw8852c_regs::B_AX_B0_PRELD_NXT_TXENDWIN_MASK,
+            rtw8852c_regs::PRELD_NEXT_WND,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TXPKTCTL_B0_PRELD_CFG1,
+            rtw8852c_regs::B_AX_B0_PRELD_NXT_RSVMINSZ_MASK,
+            rtw8852c_regs::PRELD_AMSDU_SIZE,
+        )?;
+
+        // 2. Full PCIe SCC HCI Flow Control.
+        self.mac_hfc_init_8852c(true, true)?;
+
+        // 3. STA scheduler init (`sta_sch_init_ax` + `_patch_ss2f_path`).
+        self.write8_set(rtw8852c_regs::R_AX_SS_CTRL, rtw8852c_regs::B_AX_SS_EN as u8)?;
+        self.poll_reg32(
+            rtw8852c_regs::R_AX_SS_CTRL,
+            50,
+            "B_AX_SS_INIT_DONE_1",
+            |v| (v & rtw8852c_regs::B_AX_SS_INIT_DONE_1) != 0,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_SS_CTRL,
+            rtw8852c_regs::B_AX_SS_WARM_INIT_FLG,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_SS_CTRL,
+            rtw8852c_regs::B_AX_SS_NONEMPTY_SS2FINFO_EN,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_SS2FINFO_PATH,
+            rtw8852c_regs::B_AX_SS_DEST_QUEUE_MASK,
+            rtw8852c_regs::SS2F_PATH_WLCPU,
+        )?;
+
+        // 4. MPDU processor init (`mpdu_proc_init_ax`).
+        self.transport.write32(
+            rtw8852c_regs::R_AX_ACTION_FWD0,
+            rtw8852c_regs::TRXCFG_MPDU_PROC_ACT_FRWD,
+        )?;
+        self.transport.write32(
+            rtw8852c_regs::R_AX_TF_FWD,
+            rtw8852c_regs::TRXCFG_MPDU_PROC_TF_FRWD,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_MPDU_PROC,
+            rtw8852c_regs::B_AX_APPEND_FCS | rtw8852c_regs::B_AX_A_ICV_ERR,
+        )?;
+        self.transport.write32(
+            rtw8852c_regs::R_AX_CUT_AMSDU_CTRL,
+            rtw8852c_regs::TRXCFG_MPDU_PROC_CUT_CTRL,
+        )?;
+
+        // 5. Security engine init (`sec_eng_init_ax` for 8852C PCIe).
+        self.write32_set(
+            rtw8852c_regs::R_AX_SEC_ENG_CTRL,
+            rtw8852c_regs::B_AX_CLK_EN_CGCMP
+                | rtw8852c_regs::B_AX_CLK_EN_WAPI
+                | rtw8852c_regs::B_AX_CLK_EN_WEP_TKIP
+                | rtw8852c_regs::B_AX_SEC_TX_ENC
+                | rtw8852c_regs::B_AX_SEC_RX_DEC
+                | rtw8852c_regs::B_AX_MC_DEC
+                | rtw8852c_regs::B_AX_BC_DEC
+                | rtw8852c_regs::B_AX_UC_MGNT_DEC,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_SEC_MPDU_PROC,
+            rtw8852c_regs::B_AX_APPEND_ICV | rtw8852c_regs::B_AX_APPEND_MIC,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_SEC_DEBUG1,
+            rtw8852c_regs::B_AX_TX_TIMEOUT_SEL_MASK,
+            rtw8852c_regs::AX_TX_TO_VAL,
+        )?;
+
+        // 6. Enable PCIe POH WD-release reporting (`set_host_rpr_ax`) so hardware posts RPQ entries!
+        self.write32_mask(
+            rtw8852c_regs::R_AX_WDRLS_CFG,
+            rtw8852c_regs::B_AX_WDRLS_MODE_MASK,
+            rtw8852c_regs::RTW89_RPR_MODE_POH,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_RLSRPT0_CFG0,
+            rtw8852c_regs::B_AX_RLSRPT0_FLTR_MAP_MASK,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_RLSRPT0_CFG1,
+            rtw8852c_regs::B_AX_RLSRPT0_AGGNUM_MASK,
+            30,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_RLSRPT0_CFG1,
+            rtw8852c_regs::B_AX_RLSRPT0_TO_MASK,
+            255,
+        )?;
+        Ok(())
+    }
+
+    /// Upstream BSD-3-Clause `cmac_init_ax` for RTL8852CE Band 0:
+    /// scheduler + contention TX enable, Address CAM reset/enable, RX + PLCP filters, CCA/NAV,
+    /// spatial reuse, TMAC, TRXPTCL (16 µs 8852C OFDM SIFS & RRSR), RMAC (BA CAM reset + SSN + RCR),
+    /// and PTCL (CTS2Self + TX mode).
+    fn cmac_init_8852c(&self) -> Result<()> {
+        self.write32_set(
+            rtw8852c_regs::R_AX_CMAC_FUNC_EN,
+            rtw8852c_regs::CMAC_FUNC_EN_8852C,
+        )?;
+        self.write32_set(rtw8852c_regs::R_AX_CK_EN, rtw8852c_regs::CMAC_CLK_EN_ALL)?;
+
+        // 1. Scheduler init (`scheduler_init_ax`) + enable all contention TX queues (`R_AX_CTN_TXEN`).
+        self.write32_mask(
+            rtw8852c_regs::R_AX_PREBKF_CFG_1,
+            rtw8852c_regs::B_AX_SIFS_MACTXEN_T1_MASK,
+            rtw8852c_regs::SIFS_MACTXEN_T1_V1,
+        )?;
+        self.write32_clr(rtw8852c_regs::R_AX_CCA_CFG_0, rtw8852c_regs::B_AX_BTCCA_EN)?;
+        let tx_partial = self.transport.read32(rtw8852c_regs::R_AX_SEC_ENG_CTRL)?
+            & rtw8852c_regs::B_AX_TX_PARTIAL_MODE;
+        if tx_partial == 0 {
+            self.write32_mask(
+                rtw8852c_regs::R_AX_PREBKF_CFG_0,
+                rtw8852c_regs::B_AX_PREBKF_TIME_MASK,
+                rtw8852c_regs::SCH_PREBKF_24US,
+            )?;
+        }
+        self.write32_set(
+            rtw8852c_regs::R_AX_CTN_TXEN,
+            rtw8852c_regs::B_AX_CTN_TXEN_ALL_MASK,
+        )?;
+
+        // 2. Address CAM init (`addr_cam_init_ax`): clear all 128 entries and enable CAM.
+        self.write32_set(
+            rtw8852c_regs::R_AX_ADDR_CAM_CTRL,
+            (0x7Fu32 << 16) | rtw8852c_regs::B_AX_ADDR_CAM_CLR | rtw8852c_regs::B_AX_ADDR_CAM_EN,
+        )?;
+        self.poll_reg32(
+            rtw8852c_regs::R_AX_ADDR_CAM_CTRL,
+            50,
+            "B_AX_ADDR_CAM_CLR",
+            |v| (v & rtw8852c_regs::B_AX_ADDR_CAM_CLR) == 0,
+        )?;
+
+        // 3. RX filter + PLCP header filter + PPDU status reports (`rx_fltr_init_ax`).
+        self.transport.write32(
+            rtw8852c_regs::R_AX_CTRL_FLTR,
+            rtw8852c_regs::RX_FLTR_FRAME_TO_HOST,
+        )?;
+        self.transport.write32(
+            rtw8852c_regs::R_AX_MGNT_FLTR,
+            rtw8852c_regs::RX_FLTR_FRAME_TO_HOST,
+        )?;
+        self.transport.write32(
+            rtw8852c_regs::R_AX_DATA_FLTR,
+            rtw8852c_regs::RX_FLTR_FRAME_TO_HOST,
+        )?;
+        self.transport.write32(
+            rtw8852c_regs::R_AX_RX_FLTR_OPT,
+            rtw8852c_regs::RX_FLTR_AWDL_MONITOR,
+        )?;
+        self.transport.write16(
+            rtw8852c_regs::R_AX_PLCP_HDR_FLTR,
+            rtw8852c_regs::PLCP_HDR_FLTR_8852C,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_PPDU_STAT,
+            rtw8852c_regs::B_AX_PPDU_STAT_RPT_EN_ALL,
+        )?;
+
+        // 4. CCA & response-check init (`cca_ctrl_init_ax` + `_patch_dis_resp_chk` for 8852C).
+        let mut cca = self.transport.read32(rtw8852c_regs::R_AX_CCA_CONTROL)?;
+        cca |= rtw8852c_regs::CCA_CONTROL_SET_AX;
+        cca &= !rtw8852c_regs::CCA_CONTROL_CLR_AX;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_CCA_CONTROL, cca)?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_RSP_CHK_SIG,
+            rtw8852c_regs::B_AX_RSP_CHK_NAV_ALL,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_TRXPTCL_RESP_0,
+            rtw8852c_regs::B_AX_RSP_CHK_CCA_ALL,
+        )?;
+
+        // 5. NAV control (`nav_ctrl_init_ax`) & Spatial Reuse (`spatial_reuse_init_ax`).
+        self.write32_set(
+            rtw8852c_regs::R_AX_WMAC_NAV_CTL,
+            rtw8852c_regs::B_AX_WMAC_NAV_EN_ALL,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_WMAC_NAV_CTL,
+            rtw8852c_regs::B_AX_WMAC_NAV_UPPER_MASK,
+            0xC4,
+        )?;
+        self.write8_clr(rtw8852c_regs::R_AX_RX_SR_CTRL, rtw8852c_regs::B_AX_SR_EN)?;
+        self.write8_set(
+            rtw8852c_regs::R_AX_BSSID_SRC_CTRL,
+            rtw8852c_regs::B_AX_PLCP_SRC_EN,
+        )?;
+
+        // 6. TMAC init (`tmac_init_ax`).
+        self.write32_clr(
+            rtw8852c_regs::R_AX_MAC_LOOPBACK,
+            rtw8852c_regs::B_AX_MACLBK_EN,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TCR0,
+            rtw8852c_regs::B_AX_TCR_UDF_THSD_MASK,
+            6,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TXD_FIFO_CTRL,
+            rtw8852c_regs::B_AX_TXDFIFO_HIGH_MCS_THRE_MASK,
+            7,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TXD_FIFO_CTRL,
+            rtw8852c_regs::B_AX_TXDFIFO_LOW_MCS_THRE_MASK,
+            7,
+        )?;
+
+        // 7. TRXPTCL init (`trxptcl_init_ax`: 8852C SIFS = 0x11 for 16 us OFDM ACK + RRSR).
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TRXPTCL_RESP_0,
+            rtw8852c_regs::B_AX_WMAC_SPEC_SIFS_CCK_MASK,
+            0x0A,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_TRXPTCL_RESP_0,
+            rtw8852c_regs::B_AX_WMAC_SPEC_SIFS_OFDM_MASK,
+            0x11,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_RXTRIG_TEST_USER_2,
+            rtw8852c_regs::B_AX_RXTRIG_FCSCHK_EN,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_TRXPTCL_RRSR_CTL_0,
+            rtw8852c_regs::B_AX_WMAC_RESP_REF_RATE_SEL,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_PTCL_RRSR1,
+            rtw8852c_regs::B_AX_RSC_MASK,
+            2,
+        )?;
+
+        // 8. RMAC init (`rmac_init_ax`: reset Responder BA CAM, enable SSN sel & RX CH0).
+        self.write32_mask(
+            rtw8852c_regs::R_AX_RESPBA_CAM_CTRL,
+            rtw8852c_regs::B_AX_BACAM_RST_MASK,
+            rtw8852c_regs::S_AX_BACAM_RST_ALL,
+        )?;
+        let _ = self.poll_reg32(
+            rtw8852c_regs::R_AX_RESPBA_CAM_CTRL,
+            20,
+            "B_AX_BACAM_RST_MASK",
+            |v| (v & rtw8852c_regs::B_AX_BACAM_RST_MASK) == 0,
+        );
+        self.write8_set(
+            rtw8852c_regs::R_AX_RESPBA_CAM_CTRL,
+            rtw8852c_regs::B_AX_SSN_SEL,
+        )?;
+        let mut dlk = self.transport.read16(rtw8852c_regs::R_AX_DLK_PROTECT_CTL)?;
+        dlk = (dlk & !0xFFF0) | (15u16 << 4) | (32u16 << 8);
+        self.transport
+            .write16(rtw8852c_regs::R_AX_DLK_PROTECT_CTL, dlk)?;
+        self.write8_mask(rtw8852c_regs::R_AX_RCR, rtw8852c_regs::B_AX_CH_EN_MASK, 0x1)?;
+
+        // 9. PTCL init (`ptcl_init_ax`: CTS2Self, arb timeout 2 ms, CMAC TX modes).
+        let mut sifs = self.transport.read32(rtw8852c_regs::R_AX_SIFS_SETTING)?;
+        sifs = (sifs
+            & !(rtw8852c_regs::B_AX_HW_CTS2SELF_PKT_LEN_TH_MASK
+                | rtw8852c_regs::B_AX_HW_CTS2SELF_PKT_LEN_TH_TWW_MASK))
+            | (4u32 << 24)
+            | (1u32 << 18)
+            | rtw8852c_regs::B_AX_HW_CTS2SELF_EN;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_SIFS_SETTING, sifs)?;
+
+        let mut fsm = self.transport.read32(rtw8852c_regs::R_AX_PTCL_FSM_MON)?;
+        fsm = (fsm
+            & !(rtw8852c_regs::B_AX_PTCL_TX_ARB_TO_THR_MASK
+                | rtw8852c_regs::B_AX_PTCL_TX_ARB_TO_MODE))
+            | 0x3F;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_PTCL_FSM_MON, fsm)?;
+
+        self.write8_set(
+            rtw8852c_regs::R_AX_PTCL_COMMON_SETTING_0,
+            rtw8852c_regs::B_AX_CMAC_TX_MODE_0 | rtw8852c_regs::B_AX_CMAC_TX_MODE_1,
+        )?;
+        self.write8_clr(
+            rtw8852c_regs::R_AX_PTCL_COMMON_SETTING_0,
+            rtw8852c_regs::B_AX_PTCL_TRIGGER_SS_ALL,
+        )?;
+        self.write8_mask(
+            rtw8852c_regs::R_AX_PTCLRPT_FULL_HDL,
+            rtw8852c_regs::B_AX_SPE_RPT_PATH_MASK,
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Initializes indirect DMAC/CMAC hardware tables for `mac_id` (`rtw89_mac_dmac_tbl_init` &
+    /// `rtw89_mac_cmac_tbl_init`) when full 1 MiB BAR2 exposes `R_AX_INDIR_ACCESS_ENTRY`.
+    fn mac_dmac_cmac_tbl_init(&self, mac_id: u8) -> Result<()> {
+        if (rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY as u64) + 32 > self.bar_length {
+            return Ok(());
+        }
+        // DMAC table (4 dwords = 16 bytes)
+        for i in 0..4u32 {
+            self.transport.write32(
+                rtw8852c_regs::R_AX_FILTER_MODEL_ADDR,
+                rtw8852c_regs::DMAC_TBL_BASE_ADDR + ((mac_id as u32) << 4) + (i << 2),
+            )?;
+            self.transport
+                .write32(rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY, 0)?;
+        }
+        // CMAC table (8 dwords = 32 bytes, exact upstream `mac.c:4431-4440`)
+        self.transport.write32(
+            rtw8852c_regs::R_AX_FILTER_MODEL_ADDR,
+            rtw8852c_regs::CMAC_TBL_BASE_ADDR + (mac_id as u32) * rtw8852c_regs::CCTL_INFO_SIZE,
+        )?;
+        let cmac_init_vals: [u32; 8] = [
+            0x0000_0004,
+            0x400A_0004,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0E43_000B,
+            0x0000_0000,
+            0x000B_8109,
+        ];
+        for (i, &val) in cmac_init_vals.iter().enumerate() {
+            self.transport
+                .write32(rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY + (i as u32) * 4, val)?;
+        }
+        Ok(())
+    }
+
+    /// Programs Port 0 (`R_AX_PORT_CFG_P0`), unpauses MACID 0, registers Role/Join/ADDR_CAM,
+    /// configures `CCTLINFO_UD_V1` + `CCTLINFO_UD` (2x2 TX path `RF_AB`, `data_rate = OFDM 6M`),
+    /// and configures 5 GHz EDCA queues (`BE`, `BK`, `VI`, `VO`) via H2C.
+    fn mac_vif_init_8852c(&self, station_mac: [u8; 6]) -> Result<()> {
+        // 1. Port 0 bring-up (`R_AX_PORT_CFG_P0`): AD_HOC net_type=1, TSF running, Port enabled.
+        self.write32_clr(
+            rtw8852c_regs::R_AX_PORT_CFG_P0,
+            rtw8852c_regs::B_AX_PORT_FUNC_EN | rtw8852c_regs::B_AX_BRK_SETUP,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_PORT_CFG_P0,
+            rtw8852c_regs::B_AX_TSFTR_RST,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_PORT_CFG_P0,
+            rtw8852c_regs::B_AX_NET_TYPE_MASK,
+            1, // RTW89_NET_TYPE_AD_HOC
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_PORT_CFG_P0,
+            rtw8852c_regs::B_AX_RX_BSSID_FIT_EN
+                | rtw8852c_regs::B_AX_TSF_UDT_EN
+                | rtw8852c_regs::B_AX_PORT_FUNC_EN,
+        )?;
+
+        // 2. Indirect DMAC/CMAC hardware table init for MACID 0.
+        self.mac_dmac_cmac_tbl_init(0)?;
+
+        // 3. Unpause MACID 0 + Role Maintain + Join Info + Address/BSSID CAM.
+        let unpause = build_h2c_macid_pause_payload(0, false);
+        self.send_h2c_cmd(
+            H2C_CAT_MAC,
+            H2C_CL_MAC_FW_OFLD,
+            H2C_FUNC_MAC_MACID_PAUSE,
+            true,
+            false,
+            &unpause,
+        )?;
+
+        let role_payload = build_h2c_role_maintain_payload(0, 0, 0, 1, 0, 0);
+        self.send_h2c_cmd(
+            H2C_CAT_MAC,
+            H2C_CL_MAC_MEDIA_RPT,
+            H2C_FUNC_MAC_FWROLE_MAINTAIN,
+            false,
+            true,
+            &role_payload,
+        )?;
+
+        let join_payload = build_h2c_join_info_payload(0, false, 0, 0, 0, 1, 1, 0);
+        self.send_h2c_cmd(
+            H2C_CAT_MAC,
+            H2C_CL_MAC_MEDIA_RPT,
+            H2C_FUNC_MAC_JOININFO,
+            false,
+            true,
+            &join_payload,
+        )?;
+
+        let cam_payload = build_h2c_addr_cam_v0_payload(station_mac, AWDL_BSSID, 0, 0, true);
+        self.send_h2c_cmd(
+            H2C_CAT_MAC,
+            H2C_CL_MAC_ADDR_CAM_UPDATE,
+            H2C_FUNC_MAC_ADDR_CAM_UPD,
+            false,
+            true,
+            &cam_payload,
+        )?;
+
+        // 4. CCTLINFO_UD_V1 + CCTLINFO_UD for MACID 0 (RF_AB TX path = 0x3, path_map A=0, B=1, OFDM 6M).
+        self.send_cctl_for_macid(0)?;
+
+        // 5. Standard 5 GHz 802.11a/ax EDCA timing for BE/BK/VI/VO (`H2C_FUNC_USR_EDCA`).
+        //    5 GHz slot = 9 us, SIFS = 16 us: aifs = aifsn * 9 + 16.
+        let edca_5g: [(u8, u8, u8, u8, u16); 4] = [
+            (0, 43, 4, 10, 0), // BE: AIFSN=3 -> 43 us, CWmin=15, CWmax=1023
+            (1, 79, 4, 10, 0), // BK: AIFSN=7 -> 79 us
+            (2, 34, 3, 4, 94), // VI: AIFSN=2 -> 34 us, TXOP=3.008 ms
+            (3, 34, 2, 3, 47), // VO: AIFSN=2 -> 34 us, TXOP=1.504 ms
+        ];
+        for (ac, aifs, cwmin, cwmax, txop) in edca_5g {
+            let payload = build_h2c_edca_payload(0, 0, ac, aifs, cwmin, cwmax, txop);
+            self.send_h2c_cmd(
+                H2C_CAT_MAC,
+                H2C_CL_MAC_FW_OFLD,
+                H2C_FUNC_USR_EDCA,
+                false,
+                true,
+                &payload,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn send_cctl_for_macid(&self, mac_id: u8) -> Result<()> {
+        // `ntx_path_en = 0x3` (RF_AB), `path_map_a = 0`, `path_map_b = 1`, OFDM 6 Mbps (`0x004`).
+        let cctl_payload = build_h2c_cctlinfo_ud_payload(mac_id, 0x03, 0, 1, 0x004, 0x004, false);
+        self.send_h2c_cmd(
+            H2C_CAT_MAC,
+            H2C_CL_MAC_FR_EXCHG,
+            H2C_FUNC_MAC_CCTLINFO_UD_V1,
+            false,
+            true,
+            &cctl_payload,
+        )?;
+        self.send_h2c_cmd(
+            H2C_CAT_MAC,
+            H2C_CL_MAC_FR_EXCHG,
+            H2C_FUNC_MAC_CCTLINFO_UD,
+            false,
+            true,
+            &cctl_payload,
+        )?;
+        Ok(())
+    }
+
+    /// Allocates or returns a dedicated per-peer hardware MACID (`1..=31`) and installs its
+    /// `ADDR_CAM` + `CCTLINFO_UD` entries so unicast frames to/from `peer_mac` get 16 µs HW ACKs.
+    pub fn register_peer_macid(&self, peer_mac: [u8; 6]) -> Result<u8> {
+        if validate_unicast_mac(peer_mac).is_err() {
+            return Ok(0);
+        }
+        let assigned = {
+            let mut map = self.peer_macids.lock().map_err(|_| {
+                PcieRadioError::InvalidState("peer_macids lock poisoned".to_string())
+            })?;
+            if let Some(&existing) = map.get(&peer_mac) {
+                return Ok(existing);
+            }
+            if map.len() >= 31 {
+                return Ok(0);
+            }
+            let next = (map.len() as u8) + 1;
+            map.insert(peer_mac, next);
+            next
+        };
+
+        if self.initialized.load(Ordering::Acquire) {
+            let station_mac = self
+                .mac_address
+                .lock()
+                .map(|g| *g)
+                .unwrap_or([0x02, 0x00, 0x88, 0x52, 0xCE, 0x01]);
+            let _ = self.mac_dmac_cmac_tbl_init(assigned);
+            let unpause = build_h2c_macid_pause_payload(assigned, false);
+            let _ = self.send_h2c_cmd(
+                H2C_CAT_MAC,
+                H2C_CL_MAC_FW_OFLD,
+                H2C_FUNC_MAC_MACID_PAUSE,
+                true,
+                false,
+                &unpause,
+            );
+            let role = build_h2c_role_maintain_payload(assigned, 0, 0, 1, 0, 0);
+            let _ = self.send_h2c_cmd(
+                H2C_CAT_MAC,
+                H2C_CL_MAC_MEDIA_RPT,
+                H2C_FUNC_MAC_FWROLE_MAINTAIN,
+                false,
+                true,
+                &role,
+            );
+            let cam = build_h2c_addr_cam_v0_entry_payload(
+                station_mac,
+                peer_mac,
+                AWDL_BSSID,
+                assigned,
+                assigned,
+                0,
+                false,
+                true,
+            );
+            let _ = self.send_h2c_cmd(
+                H2C_CAT_MAC,
+                H2C_CL_MAC_ADDR_CAM_UPDATE,
+                H2C_FUNC_MAC_ADDR_CAM_UPD,
+                false,
+                true,
+                &cam,
+            );
+            let _ = self.send_cctl_for_macid(assigned);
+        }
+        Ok(assigned)
+    }
+
+    /// Post-MAC-init PCIe V1 release (`rtw89_pci_ops_mac_post_init_ax`): releases all TX queues,
+    /// `B_AX_STOP_WPDMA`, and `B_AX_STOP_PCIEIO`.
+    fn pci_mac_post_init_v1(&self) -> Result<()> {
+        self.transport
+            .write32(rtw8852c_regs::R_AX_HAXI_DMA_STOP1, 0)?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_HAXI_DMA_STOP2, 0)?;
+        Ok(())
+    }
+
+    /// Drains all completed TX Release Packet Queue (`RPQ`) buffers (`R_AX_RPQ_RXBD_IDX_V1`),
+    /// reclaiming completed WP sequence slots in `ACH0` and `CH8` and updating RPQ counters.
+    pub fn drain_rpq(&self) -> Result<u64> {
+        let idx_reg = self.transport.read32(rtw8852c_regs::R_AX_RPQ_RXBD_IDX_V1)?;
+        let hw_idx = ((idx_reg >> 16) & 0x0FFF) as u16;
+
+        let mut rings = self
+            .rings
+            .lock()
+            .map_err(|_| PcieRadioError::InvalidState("DMA rings lock poisoned".to_string()))?;
+        let Some(rpq_ring) = rings.rpq.as_ref() else {
+            return Ok(0);
+        };
+        let ring_len = rpq_ring.ring_len;
+        let target_hw = hw_idx % ring_len;
+        if rpq_ring.host_idx == target_hw {
+            return Ok(0);
+        }
+
+        let rpq_handle = rpq_ring.data_pool.handle;
+        let mut cur_host = rpq_ring.host_idx;
+        let mut slot_buf = vec![0u8; DMA_SLOT_BYTES];
+        let mut drained_bds = 0u16;
+        let mut reclaimed_total = 0u64;
+
+        while cur_host != target_hw && drained_bds < ring_len {
+            let slot = cur_host % ring_len;
+            let data_offset = (slot as u32) * (DMA_SLOT_BYTES as u32);
+            self.transport
+                .read_dma(rpq_handle, data_offset, &mut slot_buf)?;
+
+            if let Ok(rxbd_info) = Rtw89PciRxbdInfo::decode(&slot_buf)
+                && rxbd_info.fs
+                && rxbd_info.ls
+            {
+                let hw_end = (rxbd_info.hw_size as usize).min(DMA_SLOT_BYTES);
+                if hw_end >= RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SHORT_SIZE
+                    && let Ok(rxd) = Rtw89RxDescV1::decode(&slot_buf[RTW89_PCI_RXBD_INFO_SIZE..])
+                {
+                    let mut off = RTW89_PCI_RXBD_INFO_SIZE + rxd.payload_offset_from_rxd();
+                    while off + RTW89_PCI_RPP_FMT_SIZE <= hw_end {
+                        if let Ok(rpp) = Rtw89PciRppFmt::decode(&slot_buf[off..])
+                            && !rpp.polluted
+                        {
+                            let txch = rpp.tx_dma_channel();
+                            if txch == Rtw89ChDma::Ch8Mgmt as u8 {
+                                if let Some(ref mut mgmt) = rings.tx_mgmt {
+                                    mgmt.release_wp_seq(rpp.seq);
+                                }
+                            } else if let Some(ref mut be) = rings.tx_be {
+                                be.release_wp_seq(rpp.seq);
+                            }
+                            reclaimed_total += 1;
+                            self.counters.rpq_reclaimed.fetch_add(1, Ordering::Relaxed);
+                            if rpp.tx_status == Rtw89PciRppFmt::TX_STATUS_DONE {
+                                self.counters.rpq_tx_done.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                self.counters.rpq_tx_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        off += RTW89_PCI_RPP_FMT_SIZE;
+                    }
+                }
+            }
+
+            cur_host = (slot + 1) % ring_len;
+            drained_bds += 1;
+        }
+
+        if let Some(ref mut rpq_ring) = rings.rpq {
+            rpq_ring.host_idx = cur_host;
+        }
+        if drained_bds > 0 {
+            self.transport
+                .write16(rtw8852c_regs::R_AX_RPQ_RXBD_IDX_V1, cur_host)?;
+        }
+        Ok(reclaimed_total)
+    }
+
+    // -----------------------------------------------------------------------
     // PCIe V1 DMA Ring Allocation & Teardown
     // -----------------------------------------------------------------------
 
@@ -1904,28 +2863,15 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         // Free any previously allocated rings first.
         self.free_rings_locked(&mut rings);
 
-        let tx_be = self.alloc_ring_pair(TX_BE_RING_LEN, RTW89_PCI_TXBD_SIZE)?;
-        let tx_mgmt = self.alloc_ring_pair(TX_MGMT_RING_LEN, RTW89_PCI_TXBD_SIZE)?;
+        let tx_be = self.alloc_tx_wd_ring(TX_BE_RING_LEN)?;
+        let tx_mgmt = self.alloc_tx_wd_ring(TX_MGMT_RING_LEN)?;
         let tx_fw = self.alloc_ring_pair(TX_FW_RING_LEN, RTW89_PCI_TXBD_SIZE)?;
         let rx = self.alloc_ring_pair(RX_RING_LEN, RTW89_PCI_RXBD_SIZE)?;
+        let rpq = self.alloc_ring_pair(RPQ_RING_LEN, RTW89_PCI_RXBD_SIZE)?;
 
-        // Populate 8-byte RXBD descriptors pointing each entry to its 4 KiB slot in `rx.data_pool`.
-        let mut rxbd_table = Vec::with_capacity((RX_RING_LEN as usize) * RTW89_PCI_RXBD_SIZE);
-        for slot in 0..RX_RING_LEN {
-            let slot_addr = rx
-                .data_pool
-                .device_addr
-                .saturating_add((slot as u64) * (DMA_SLOT_BYTES as u64));
-            let bd = Rtw89PciRxBd {
-                buf_size: DMA_SLOT_BYTES as u16,
-                option: 0,
-                dma_addr: slot_addr,
-                reserved: 0,
-            };
-            rxbd_table.extend_from_slice(&bd.encode());
-        }
-        self.transport
-            .write_dma(rx.bd_ring.handle, 0, &rxbd_table)?;
+        // Populate 8-byte RXBD descriptors for RXQ and RPQ pointing to each 4 KiB buffer slot.
+        self.populate_rxbd_ring(&rx)?;
+        self.populate_rxbd_ring(&rpq)?;
 
         // Program RTL8852CE V1 PCIe BAR DMA ring registers (`NUM` 16-bit, `BDRAM`, `DESA_L/H_V1`, `IDX`).
         self.program_tx_ring_v1(
@@ -1966,6 +2912,14 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             rx.bd_ring.device_addr,
             rx.ring_len,
         )?;
+        self.program_rx_ring_v1(
+            rtw8852c_regs::R_AX_RPQ_RXBD_DESA_L_V1,
+            rtw8852c_regs::R_AX_RPQ_RXBD_DESA_H_V1,
+            rtw8852c_regs::R_AX_RPQ_RXBD_NUM_V1,
+            rtw8852c_regs::R_AX_RPQ_RXBD_IDX_V1,
+            rpq.bd_ring.device_addr,
+            rpq.ring_len,
+        )?;
 
         // Initialize 16-entry WP high-address selector map (`rtw89_pci_init_wp_16sel`).
         for i in (0u32..16u32).step_by(4) {
@@ -1978,7 +2932,59 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         rings.tx_mgmt = Some(tx_mgmt);
         rings.tx_fw = Some(tx_fw);
         rings.rx = Some(rx);
+        rings.rpq = Some(rpq);
         Ok(())
+    }
+
+    fn populate_rxbd_ring(&self, ring: &DmaRingPair) -> Result<()> {
+        let mut rxbd_table = Vec::with_capacity((ring.ring_len as usize) * RTW89_PCI_RXBD_SIZE);
+        for slot in 0..ring.ring_len {
+            let slot_addr = ring
+                .data_pool
+                .device_addr
+                .saturating_add((slot as u64) * (DMA_SLOT_BYTES as u64));
+            let bd = Rtw89PciRxBd {
+                buf_size: DMA_SLOT_BYTES as u16,
+                option: 0,
+                dma_addr: slot_addr,
+                reserved: 0,
+            };
+            rxbd_table.extend_from_slice(&bd.encode());
+        }
+        self.transport
+            .write_dma(ring.bd_ring.handle, 0, &rxbd_table)?;
+        Ok(())
+    }
+
+    fn alloc_tx_wd_ring(&self, ring_len: u16) -> Result<TxWdRing> {
+        let bd_bytes = ((ring_len as usize) * RTW89_PCI_TXBD_SIZE) as u32;
+        let wd_bytes = ((ring_len as usize) * RTW89_PCI_TXWD_PAGE_SIZE) as u32;
+        let data_bytes = ((ring_len as usize) * DMA_SLOT_BYTES) as u32;
+        let bd_ring = self.transport.alloc_dma(bd_bytes, 4096, 0)?;
+        let wd_pool = match self.transport.alloc_dma(wd_bytes, 4096, 0) {
+            Ok(alloc) => alloc,
+            Err(err) => {
+                let _ = self.transport.free_dma(bd_ring.handle);
+                return Err(err);
+            }
+        };
+        let data_pool = match self.transport.alloc_dma(data_bytes, 4096, 0) {
+            Ok(alloc) => alloc,
+            Err(err) => {
+                let _ = self.transport.free_dma(wd_pool.handle);
+                let _ = self.transport.free_dma(bd_ring.handle);
+                return Err(err);
+            }
+        };
+        Ok(TxWdRing {
+            bd_ring,
+            wd_pool,
+            data_pool,
+            ring_len,
+            host_idx: 0,
+            next_wp_seq: 0,
+            wp_in_use: vec![false; ring_len as usize],
+        })
     }
 
     fn alloc_ring_pair(&self, ring_len: u16, bd_size: usize) -> Result<DmaRingPair> {
@@ -2041,14 +3047,17 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
     }
 
     fn free_rings_locked(&self, rings: &mut PcieRings) {
-        for pair in [
-            rings.tx_be.take(),
-            rings.tx_mgmt.take(),
-            rings.tx_fw.take(),
-            rings.rx.take(),
-        ]
-        .into_iter()
-        .flatten()
+        for wd_ring in [rings.tx_be.take(), rings.tx_mgmt.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = self.transport.free_dma(wd_ring.bd_ring.handle);
+            let _ = self.transport.free_dma(wd_ring.wd_pool.handle);
+            let _ = self.transport.free_dma(wd_ring.data_pool.handle);
+        }
+        for pair in [rings.tx_fw.take(), rings.rx.take(), rings.rpq.take()]
+            .into_iter()
+            .flatten()
         {
             let _ = self.transport.free_dma(pair.bd_ring.handle);
             let _ = self.transport.free_dma(pair.data_pool.handle);
@@ -2170,78 +3179,31 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         //    parse MFW/V0 firmware container, and upload header + sections via CH12 with WCPU poll.
         self.upload_firmware_ch12(fw)?;
 
-        // 5. Post-FWDL bring-up (`rtw8852c_mac_enable_bb_rf` + DLE `RTW89_QTA_SCC` + full HFC +
-        //    full DMAC/CMAC clocks + unstop all PCIe TX queues + AWDL RX filter & CAM).
+        // 5. Post-FWDL bring-up (`rtw8852c_mac_enable_bb_rf` + full `dmac_init_8852c` +
+        //    full `cmac_init_8852c` + `pci_mac_post_init_v1` + Port0/DMAC-CMAC tables/CCTL/EDCA).
+        //
+        // PHY_TABLES_WIRE_POINT: once `rtw8852c_efuse`, `rtw8852c_tables`, and `rtw8852c_rfk`
+        // are merged into this crate, call:
+        //   let mmio = self.mmio_adapter();
+        //   let efuse = rtw8852c_efuse::read_efuse_8852c(&mmio)?;
+        //   self.apply_efuse_identity(efuse.valid.then_some(efuse.mac_addr), efuse.rfe_type);
+        //   rtw8852c_rfk::init_bb_and_rf_8852c(&mmio, &efuse)?;
+        //   rtw8852c_rfk::init_5g_min_btc_8852c(&mmio, &efuse)?;
         self.mac_enable_bb_rf_8852c()?;
-        self.write32_set(
-            rtw8852c_regs::R_AX_DMAC_FUNC_EN,
-            rtw8852c_regs::DMAC_FUNC_EN_8852C,
-        )?;
-        self.write32_set(
-            rtw8852c_regs::R_AX_DMAC_CLK_EN,
-            rtw8852c_regs::DMAC_CLK_EN_8852C,
-        )?;
-        self.mac_dle_init_8852c(false)?;
-        self.mac_hfc_init_8852c(true, true)?;
-        self.write32_set(
-            rtw8852c_regs::R_AX_CMAC_FUNC_EN,
-            rtw8852c_regs::CMAC_FUNC_EN_8852C,
-        )?;
-        self.write32_set(rtw8852c_regs::R_AX_CK_EN, rtw8852c_regs::CMAC_CLK_EN_ALL)?;
-        self.transport
-            .write32(rtw8852c_regs::R_AX_HAXI_DMA_STOP1, 0)?;
-        self.transport
-            .write32(rtw8852c_regs::R_AX_HAXI_DMA_STOP2, 0)?;
+        self.dmac_init_8852c()?;
+        self.cmac_init_8852c()?;
+        self.pci_mac_post_init_v1()?;
 
-        self.transport.write32(
-            rtw8852c_regs::R_AX_RX_FLTR_OPT,
-            rtw8852c_regs::RX_FLTR_AWDL_MONITOR,
-        )?;
-        self.transport.write32(
-            rtw8852c_regs::R_AX_CTRL_FLTR,
-            rtw8852c_regs::RX_FLTR_FRAME_TO_HOST,
-        )?;
-        self.transport.write32(
-            rtw8852c_regs::R_AX_MGNT_FLTR,
-            rtw8852c_regs::RX_FLTR_FRAME_TO_HOST,
-        )?;
-        self.transport.write32(
-            rtw8852c_regs::R_AX_DATA_FLTR,
-            rtw8852c_regs::RX_FLTR_FRAME_TO_HOST,
-        )?;
-        self.write32_set(
-            rtw8852c_regs::R_AX_ADDR_CAM_CTRL,
-            rtw8852c_regs::B_AX_ADDR_CAM_EN,
-        )?;
-
-        // 5. Register default MACID 0 role & Address/BSSID CAM with WCPU via H2C.
-        let role_payload = build_h2c_role_maintain_payload(0, 0, 0, 1, 0, 0);
-        self.send_h2c_cmd(
-            H2C_CAT_MAC,
-            H2C_CL_MAC_MEDIA_RPT,
-            H2C_FUNC_MAC_FWROLE_MAINTAIN,
-            false,
-            true,
-            &role_payload,
-        )?;
         let initial_mac = self
             .mac_address
             .lock()
             .map(|g| *g)
             .unwrap_or([0x02, 0x00, 0x88, 0x52, 0xCE, 0x01]);
-        let cam_payload = build_h2c_addr_cam_v0_payload(initial_mac, AWDL_BSSID, 0, 0, true);
-        self.send_h2c_cmd(
-            H2C_CAT_MAC,
-            H2C_CL_MAC_ADDR_CAM_UPDATE,
-            H2C_FUNC_MAC_ADDR_CAM_UPD,
-            false,
-            true,
-            &cam_payload,
-        )?;
+        self.mac_vif_init_8852c(initial_mac)?;
 
         self.initialized.store(true, Ordering::Release);
 
-        // 6. Program initial AWDL rendezvous channel (149 @ 80 MHz).
+        // 6. Program initial AWDL rendezvous channel (149 @ 80 MHz) + RFK hook.
         let ch = self.channel.load(Ordering::Acquire);
         let bw = ChannelBandwidth::from_wire_byte(self.bandwidth.load(Ordering::Acquire))
             .unwrap_or(ChannelBandwidth::Mhz80);
@@ -2255,6 +3217,9 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         self.set_channel_mac_8852c(&ch_cfg)?;
         self.set_channel_bb_8852c(&ch_cfg)?;
         self.set_channel_rf_8852c(&ch_cfg)?;
+        // PHY_TABLES_WIRE_POINT: once `rtw8852c_rfk` is merged, also invoke
+        // `rtw8852c_rfk::tune_channel_8852c(&self.mmio_adapter(), channel as u8, bw, &efuse)`
+        // and `rtw8852c_rfk::run_essential_rfk_8852c(...)` for full 8852C BB/RF/RFK tuning.
 
         self.channel.store(channel, Ordering::Release);
         self.bandwidth.store(bw.to_wire_byte(), Ordering::Release);
@@ -2289,8 +3254,9 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             )));
         }
         if self.initialized.load(Ordering::Acquire) {
+            let mac_id = self.register_peer_macid(config.peer_mac).unwrap_or(0);
             let entry_idx = config.tid & 0x0F;
-            let ba_payload = build_h2c_ba_cam_payload(&config, 0, entry_idx, 0);
+            let ba_payload = build_h2c_ba_cam_payload(&config, mac_id, entry_idx, 0);
             self.send_h2c_cmd(
                 H2C_CAT_MAC,
                 H2C_CL_BA_CAM,
@@ -2362,14 +3328,31 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
 
     fn decode_rx_frame(&self, raw_dma_packet: &[u8]) -> Result<Vec<RadioFrame>> {
         let mut frames = Vec::new();
-        let mut cursor = 0usize;
         let active_channel = self.channel.load(Ordering::Acquire);
         let active_bw = ChannelBandwidth::from_wire_byte(self.bandwidth.load(Ordering::Acquire))
             .unwrap_or(ChannelBandwidth::Mhz80);
 
+        // Real RTL8852CE PCIe RXQ buffers begin with a 4-byte `rtw89_pci_rxbd_info` (`FS`/`LS`/
+        // `hw_size`/`TAG`) BEFORE the 16-byte short or 32-byte long AX RXD.
+        if raw_dma_packet.len() >= RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SHORT_SIZE
+            && let Ok(rxbd_info) = Rtw89PciRxbdInfo::decode(raw_dma_packet)
+            && rxbd_info.fs
+            && rxbd_info.ls
+            && (rxbd_info.hw_size as usize) >= RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SHORT_SIZE
+            && (rxbd_info.hw_size as usize) <= raw_dma_packet.len()
+        {
+            let slice = &raw_dma_packet[RTW89_PCI_RXBD_INFO_SIZE..rxbd_info.hw_size as usize];
+            if let Some(frame) = self.decode_single_rxd_v1(slice, active_channel, active_bw)? {
+                frames.push(frame);
+            }
+            return Ok(frames);
+        }
+
+        // Fallback: bare RXD-prefixed buffer (multiple 8-byte-aligned RXDs without rxbd_info).
+        let mut cursor = 0usize;
         while cursor < raw_dma_packet.len() {
             let remaining = &raw_dma_packet[cursor..];
-            if remaining.len() < RTW89_RX_DESC_SIZE {
+            if remaining.len() < RTW89_RX_DESC_SHORT_SIZE {
                 if frames.is_empty() {
                     return Err(PcieRadioError::Descriptor(format!(
                         "truncated rtw89 PCIe RX buffer: {} bytes remaining",
@@ -2378,84 +3361,36 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
                 }
                 break;
             }
-
-            let desc = Rtw89RxDesc::decode(remaining)?;
-            if desc.rxd_len == 0 && !desc.long_rxd {
+            let rxd = Rtw89RxDescV1::decode(remaining).map_err(PcieRadioError::Descriptor)?;
+            if rxd.pkt_size == 0 && !rxd.long_rxd {
                 break;
             }
-
-            let drv_info_bytes = (desc.drv_info_size as usize) * 8;
-            let shift_bytes = desc.shift as usize;
-            let rxd_len = desc.rxd_len as usize;
-
-            let payload_start = RTW89_RX_DESC_SIZE
-                .checked_add(drv_info_bytes)
-                .and_then(|v| v.checked_add(shift_bytes))
+            let payload_end = rxd
+                .payload_offset_from_rxd()
+                .checked_add(rxd.pkt_size as usize)
                 .ok_or_else(|| {
-                    PcieRadioError::Descriptor("rtw89 RX offset overflow".to_string())
+                    PcieRadioError::Descriptor("rtw89 RX length overflow".to_string())
                 })?;
-            let payload_end = payload_start.checked_add(rxd_len).ok_or_else(|| {
-                PcieRadioError::Descriptor("rtw89 RX length overflow".to_string())
-            })?;
-
             if payload_end > remaining.len() {
                 return Err(PcieRadioError::Descriptor(format!(
                     "rtw89 PCIe RX frame extends past DMA slot ({payload_end} > {})",
                     remaining.len()
                 )));
             }
-
-            // Filter out C2H (10), PPDU_STAT (1), TX_REPORT (6), etc.; emit only clean Wi-Fi frames.
-            if desc.rpkttype == RTW89_RX_TYPE_WIFI
-                && !desc.crc32_err
-                && !desc.icv_err
-                && rxd_len > 0
+            if let Some(frame) =
+                self.decode_single_rxd_v1(&remaining[..payload_end], active_channel, active_bw)?
             {
-                let raw_payload = &remaining[payload_start..payload_end];
-                let clean_payload = strip_fcs_if_present(raw_payload, self.strip_fcs);
-                let bw = ChannelBandwidth::from_wire_byte(desc.bw).unwrap_or(active_bw);
-                let (rate_mbps, mut flags) = rtw89_decode_rate(desc.data_rate, bw);
-                if desc.gi_ltf > 0 {
-                    flags |= FrameFlags::SHORT_GI;
-                }
-                if !self.strip_fcs {
-                    flags |= FrameFlags::HAS_FCS;
-                }
-
-                let meta = FrameMeta {
-                    timestamp_us: desc.freerun_cnt as u64,
-                    channel: if desc.channel != 0 {
-                        desc.channel
-                    } else {
-                        active_channel
-                    },
-                    bandwidth: bw,
-                    rssi_dbm: if desc.rssi_dbm != 0 {
-                        desc.rssi_dbm
-                    } else {
-                        -52
-                    },
-                    rate_mbps,
-                    flags,
-                    payload_len: clean_payload.len() as u32,
-                    crc32: 0,
-                };
-                frames.push(RadioFrame::new(meta, clean_payload.to_vec()));
-            } else if desc.rpkttype == rtw89_h2c::RTW89_RX_TYPE_C2H {
-                tracing::trace!(len = rxd_len, "filtered C2H firmware event packet on RXQ");
+                frames.push(frame);
             }
-
             let next_offset = (payload_end + 7) & !7;
             if next_offset == 0 {
                 break;
             }
             cursor = cursor.saturating_add(next_offset);
-            // Stop scanning zero-padded DMA tail inside a fixed 4 KiB slot.
             if cursor < raw_dma_packet.len() && raw_dma_packet[cursor..].iter().all(|&b| b == 0) {
                 break;
             }
         }
-
         Ok(frames)
     }
 
@@ -2466,31 +3401,62 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
                 self.chipset
             )));
         }
+        if payload.is_empty()
+            || payload.len() > MAX_FRAME_PAYLOAD_LEN
+            || payload.len() > DMA_SLOT_BYTES
+        {
+            return Err(PcieRadioError::Descriptor(format!(
+                "invalid rtw89 PCIe TX payload length: {}",
+                payload.len()
+            )));
+        }
 
-        let is_mgmt = (payload.first().copied().unwrap_or(0) & 0x0C) == 0x00
-            || meta.flags.contains(FrameFlags::AWDL_ACTION);
+        // Reclaim any completed TX WP slots from RPQ before submitting.
+        let _ = self.drain_rpq();
+
+        let is_mgmt = (payload[0] & 0x0C) == 0x00 || meta.flags.contains(FrameFlags::AWDL_ACTION);
+        let is_bmc = payload.len() >= 5 && (payload[4] & 0x01) != 0;
+
+        // Resolve peer MACID for unicast frames if already registered (falls back to 0).
+        let mac_id = if !is_bmc && payload.len() >= 10 {
+            let dst = [
+                payload[4], payload[5], payload[6], payload[7], payload[8], payload[9],
+            ];
+            self.peer_macids
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&dst).copied())
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         let mut rings = self
             .rings
             .lock()
             .map_err(|_| PcieRadioError::InvalidState("DMA rings lock poisoned".to_string()))?;
 
-        let seq = rings.sw_seq & 0x0FFF;
-        rings.sw_seq = rings.sw_seq.wrapping_add(1) & 0x0FFF;
+        let hdr_seq = if payload.len() >= 24 {
+            (u16::from_le_bytes([payload[22], payload[23]]) >> 4) & 0x0FFF
+        } else {
+            0
+        };
+        let sw_seq = if hdr_seq != 0 {
+            hdr_seq
+        } else {
+            let s = rings.sw_seq & 0x0FFF;
+            rings.sw_seq = rings.sw_seq.wrapping_add(1) & 0x0FFF;
+            s
+        };
 
-        let mut desc = Rtw89TxDesc::from_frame_meta(meta, payload)?;
-        desc.sw_seq = seq;
-
-        let mut encoded = Vec::with_capacity(RTW89_TX_DESC_SIZE + payload.len());
-        encoded.extend_from_slice(&desc.encode());
-        encoded.extend_from_slice(payload);
-
-        let (ring, doorbell_reg) = if is_mgmt {
+        let (ring, doorbell_reg, ch_dma, qsel) = if is_mgmt {
             (
                 rings.tx_mgmt.as_mut().ok_or_else(|| {
                     PcieRadioError::Dma("Mgmt TXBD ring is not allocated".to_string())
                 })?,
                 rtw8852c_regs::R_AX_CH8_TXBD_IDX,
+                Rtw89ChDma::Ch8Mgmt as u8,
+                0x12u8, // RTW89_TX_QSEL_B0_MGMT
             )
         } else {
             (
@@ -2498,34 +3464,110 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
                     PcieRadioError::Dma("BE TXBD ring is not allocated".to_string())
                 })?,
                 rtw8852c_regs::R_AX_ACH0_TXBD_IDX,
+                Rtw89ChDma::Ch0Be as u8,
+                0x00u8, // RTW89_TX_QSEL_BE_0
             )
         };
 
-        let slot = ring.host_idx % ring.ring_len;
-        let data_offset = (slot as u32) * (DMA_SLOT_BYTES as u32);
-        let bd_offset = (slot as u32) * (RTW89_PCI_TXBD_SIZE as u32);
-        let slot_device_addr = ring
+        let bd_slot = ring.host_idx % ring.ring_len;
+        let wp_seq = ring.alloc_wp_seq();
+
+        // 1. Copy raw 802.11 payload into its separate DMA data slot (`data_pool`).
+        let data_offset = (wp_seq as u32) * (DMA_SLOT_BYTES as u32);
+        let payload_dma_addr = ring
             .data_pool
             .device_addr
             .saturating_add(data_offset as u64);
-
-        // 1. Write 48-byte TXWD + 802.11 payload into the DMA TX slot.
         self.transport
-            .write_dma(ring.data_pool.handle, data_offset, &encoded)?;
+            .write_dma(ring.data_pool.handle, data_offset, payload)?;
 
-        // 2. Write 8-byte `rtw89_pci_tx_bd_32` (`MAC_AX_BD_TRUNC`) pointing to that DMA slot.
+        // 2. Encode 6-byte `rtw89_pci_tx_addr_info_32_v1` segment(s) pointing to `payload_dma_addr`.
+        let (addr_info_bytes, addr_info_nr) =
+            encode_txaddr_info_v1_list(payload_dma_addr, payload.len())
+                .map_err(PcieRadioError::Descriptor)?;
+
+        // 3. Build 128-byte RTL8852CE WD page:
+        //    `[32B TXWD body v1][24B TXWD info][8B tx_wp_info][6B*N tx_addr_info_32_v1]`
+        let hdr_llc_len = if !is_mgmt && (payload[0] & 0x8C) == 0x88 {
+            13 // 26B QoS Data header / 2
+        } else {
+            12 // 24B 802.11 header / 2
+        };
+        let txwd_v1 = Rtw89TxWdV1 {
+            pkt_size: payload.len() as u16,
+            wp_offset: 0,
+            en_wd_info: true,
+            ch_dma,
+            hdr_llc_len,
+            wd_page: true,
+            fw_dl: false,
+            addr_info_nr,
+            mac_id,
+            tid_indicate: false,
+            qsel,
+            bk: false,
+            agg_en: !is_mgmt && !is_bmc,
+            sw_seq,
+            use_rate: meta.rate_mbps > 0 || is_mgmt,
+            data_bw: if is_mgmt {
+                0
+            } else {
+                meta.bandwidth.to_wire_byte()
+            },
+            gi_ltf: if is_mgmt {
+                0
+            } else {
+                u8::from(meta.flags.contains(FrameFlags::SHORT_GI))
+            },
+            data_rate: rtw89_encode_rate(meta),
+            dis_data_fb: is_mgmt,
+            port: 0,
+            ldpc: false,
+            stbc: false,
+            data_retry_lowest_rate: 0x004, // OFDM 6 Mbps on 5 GHz
+            ampdu_num: if !is_mgmt && !is_bmc { 64 } else { 0 },
+            tx_cnt_lmt_en: false,
+            tx_cnt_lmt: 0,
+            ampdu_density: 0,
+            rts_en: !is_bmc && !is_mgmt,
+            hw_rts_en: true,
+            sw_define: (wp_seq & 0x0F) as u8,
+        };
+        let wp_info = Rtw89PciTxWpInfo::single_valid(wp_seq);
+        let wd_len = RTW89_TXWD_V1_FULL_SIZE + RTW89_PCI_TXWP_INFO_SIZE + addr_info_bytes.len();
+        debug_assert!(wd_len <= RTW89_PCI_TXWD_PAGE_SIZE);
+
+        let mut wd_page = Vec::with_capacity(wd_len);
+        wd_page.extend_from_slice(&txwd_v1.encode());
+        wd_page.extend_from_slice(&wp_info.encode());
+        wd_page.extend_from_slice(&addr_info_bytes);
+
+        let wd_offset = (wp_seq as u32) * (RTW89_PCI_TXWD_PAGE_SIZE as u32);
+        let wd_dma_addr = ring.wd_pool.device_addr.saturating_add(wd_offset as u64);
+        self.transport
+            .write_dma(ring.wd_pool.handle, wd_offset, &wd_page)?;
+
+        // 4. Write 8-byte `rtw89_pci_tx_bd_32` pointing to the WD page (`length = wd_len`).
+        let bd_offset = (bd_slot as u32) * (RTW89_PCI_TXBD_SIZE as u32);
         let txbd = Rtw89PciTxBd {
-            length: encoded.len() as u16,
+            length: wd_len as u16,
             option: Rtw89PciTxBd::OPT_LAST_SEGMENT,
-            dma_addr: slot_device_addr,
+            dma_addr: wd_dma_addr,
             reserved: 0,
         };
         self.transport
             .write_dma(ring.bd_ring.handle, bd_offset, &txbd.encode())?;
 
-        // 3. Advance host index and ring the RTL8852CE PCIe TX doorbell register (16-bit write).
-        ring.host_idx = (slot + 1) % ring.ring_len;
+        // 5. Advance host index and ring the RTL8852CE PCIe TX doorbell register (16-bit write).
+        ring.host_idx = (bd_slot + 1) % ring.ring_len;
         self.transport.write16(doorbell_reg, ring.host_idx)?;
+
+        self.counters.tx_ok.fetch_add(1, Ordering::Relaxed);
+        if is_mgmt {
+            self.counters.tx_mgmt_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters.tx_be_ok.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -2533,6 +3575,9 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         if !self.running.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
+
+        // Always reclaim completed TX WP slots from RPQ alongside RXQ polling.
+        let _ = self.drain_rpq();
 
         let idx_reg = self.transport.read32(rtw8852c_regs::R_AX_RXQ_RXBD_IDX_V1)?;
         let hw_idx = ((idx_reg >> 16) & 0x0FFF) as u16;
@@ -2556,8 +3601,12 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             self.transport
                 .read_dma(rx_ring.data_pool.handle, data_offset, &mut slot_buf)?;
 
-            let decoded = self.decode_rx_frame(&slot_buf)?;
-            all_frames.extend(decoded);
+            match self.decode_rx_frame(&slot_buf) {
+                Ok(decoded) => all_frames.extend(decoded),
+                Err(err) => {
+                    tracing::debug!(slot, "skipped malformed RXQ DMA slot: {err}");
+                }
+            }
 
             rx_ring.host_idx = (slot + 1) % rx_ring.ring_len;
             drained += 1;
@@ -2571,6 +3620,129 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
 
         Ok(all_frames)
     }
+}
+
+impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
+    fn decode_single_rxd_v1(
+        &self,
+        rxd_and_payload: &[u8],
+        active_channel: u16,
+        active_bw: ChannelBandwidth,
+    ) -> Result<Option<RadioFrame>> {
+        let rxd = Rtw89RxDescV1::decode(rxd_and_payload).map_err(PcieRadioError::Descriptor)?;
+        let payload_start = rxd.payload_offset_from_rxd();
+        let pkt_size = rxd.pkt_size as usize;
+        let payload_end = payload_start
+            .checked_add(pkt_size)
+            .ok_or_else(|| PcieRadioError::Descriptor("rtw89 RX length overflow".to_string()))?;
+        if payload_end > rxd_and_payload.len() {
+            return Err(PcieRadioError::Descriptor(format!(
+                "rtw89 PCIe RX frame extends past buffer ({payload_end} > {})",
+                rxd_and_payload.len()
+            )));
+        }
+
+        match rxd.pkt_type {
+            RTW89_RX_TYPE_WIFI => {
+                if rxd.crc32_err || rxd.icv_err {
+                    self.counters
+                        .crc_err_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                if pkt_size == 0 {
+                    return Ok(None);
+                }
+                let raw_payload = &rxd_and_payload[payload_start..payload_end];
+                let clean_payload = strip_fcs_if_present(raw_payload, self.strip_fcs);
+                let bw = ChannelBandwidth::from_wire_byte(rxd.bw).unwrap_or(active_bw);
+                let (rate_mbps, mut flags) = rtw89_decode_rate(rxd.data_rate, bw);
+                if rxd.gi_ltf > 0 {
+                    flags |= FrameFlags::SHORT_GI;
+                }
+                if !self.strip_fcs {
+                    flags |= FrameFlags::HAS_FCS;
+                }
+
+                // In mock mode only, read optional synthetic RSSI/channel from dw6; on real
+                // silicon, dw6 is the TX MAC address so always use `PPDU_STAT` RSSI + active_channel.
+                let (rssi_dbm, channel) = if self.transport.is_mock() && rxd.long_rxd {
+                    let w6 = u32::from_le_bytes([
+                        rxd_and_payload[24],
+                        rxd_and_payload[25],
+                        rxd_and_payload[26],
+                        rxd_and_payload[27],
+                    ]);
+                    let syn_rssi = (w6 & 0xFF) as u8 as i8;
+                    let syn_ch = ((w6 >> 8) & 0xFFFF) as u16;
+                    (
+                        if syn_rssi != 0 {
+                            syn_rssi
+                        } else {
+                            self.counters.last_rssi_dbm.load(Ordering::Relaxed)
+                        },
+                        if syn_ch != 0 { syn_ch } else { active_channel },
+                    )
+                } else {
+                    (
+                        self.counters.last_rssi_dbm.load(Ordering::Relaxed),
+                        active_channel,
+                    )
+                };
+
+                self.counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+                if is_awdl_action_frame(clean_payload) {
+                    flags |= FrameFlags::AWDL_ACTION;
+                    self.counters
+                        .awdl_action_frames
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+
+                let meta = FrameMeta {
+                    timestamp_us: rxd.freerun_cnt as u64,
+                    channel,
+                    bandwidth: bw,
+                    rssi_dbm,
+                    rate_mbps,
+                    flags,
+                    payload_len: clean_payload.len() as u32,
+                    crc32: 0,
+                };
+                Ok(Some(RadioFrame::new(meta, clean_payload.to_vec())))
+            }
+            RTW89_RX_TYPE_PPDU_STAT => {
+                self.counters
+                    .ppdu_stat_packets
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(phy) = Rtw89PhyStsHdr::decode(&rxd_and_payload[payload_start..])
+                    && let Some(dbm) = phy.rssi_dbm()
+                {
+                    self.counters.last_rssi_dbm.store(dbm, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+            RTW89_RX_TYPE_C2H => {
+                self.counters.c2h_packets.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(len = pkt_size, "filtered C2H firmware event packet on RXQ");
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Detects an IEEE 802.11 AWDL Action frame (`subtype = 0xD0` + Apple OUI `00:17:F2` or AWDL BSSID).
+pub fn is_awdl_action_frame(frame: &[u8]) -> bool {
+    if frame.len() < 24 {
+        return false;
+    }
+    let is_action = (frame[0] & 0xFC) == 0xD0;
+    if !is_action {
+        return false;
+    }
+    let has_awdl_bssid = frame[16..22] == AWDL_BSSID;
+    let has_apple_oui = frame.len() >= 28 && frame[25..28] == [0x00, 0x17, 0xF2];
+    has_awdl_bssid || has_apple_oui
 }
 
 /// Resolved RTL8852CE channel/center-frequency/subcarrier parameters for MAC, BB, and RF tuning.
@@ -2763,6 +3935,113 @@ pub fn inject_mock_raw_rx_packet(
     let new_idx = ((next_hw as u32) << 16) | (host_idx as u32);
     mock.poke_reg32(rtw8852c_regs::R_AX_RXQ_RXBD_IDX_V1, new_idx);
     mock.signal_irq(rtw8852c_regs::B_AX_RXDMA_INT_EN, timestamp_us);
+    Ok(())
+}
+
+/// Decoded mock WD-page TXBD entry, TXWD V1 header, WP info, address info list, and 802.11 payload.
+pub type MockTxWdFrame = (
+    Rtw89PciTxBd,
+    Rtw89TxWdV1,
+    Rtw89PciTxWpInfo,
+    Vec<Rtw89PciTxAddrInfoV1>,
+    Vec<u8>,
+);
+
+/// Reads back a transmitted WD-page TXBD entry, decodes `Rtw89TxWdV1`, `Rtw89PciTxWpInfo`,
+/// `Rtw89PciTxAddrInfoV1`, and follows the separate DMA payload pointer(s) to reassemble
+/// the exact transmitted 802.11 payload bytes from a [`MockRegProxyTransport`].
+pub fn read_mock_tx_wd_frame(
+    mock: &MockRegProxyTransport,
+    mgmt_queue: bool,
+    bd_index: u16,
+) -> Result<MockTxWdFrame> {
+    let (txbd, wd_bytes) = read_mock_tx_slot(mock, mgmt_queue, bd_index)?;
+    let txwd = Rtw89TxWdV1::decode(&wd_bytes).map_err(PcieRadioError::Descriptor)?;
+    let wp_off = RTW89_TXWD_V1_FULL_SIZE;
+    let wp_info =
+        Rtw89PciTxWpInfo::decode(&wd_bytes[wp_off..]).map_err(PcieRadioError::Descriptor)?;
+    let mut addr_infos = Vec::with_capacity(txwd.addr_info_nr as usize);
+    let mut payload = Vec::with_capacity(txwd.pkt_size as usize);
+    let mut off = wp_off + RTW89_PCI_TXWP_INFO_SIZE;
+    for _ in 0..txwd.addr_info_nr {
+        let ai =
+            Rtw89PciTxAddrInfoV1::decode(&wd_bytes[off..]).map_err(PcieRadioError::Descriptor)?;
+        let seg = mock
+            .read_dma_phys(ai.dma_addr(), ai.length as usize)
+            .ok_or_else(|| {
+                PcieRadioError::Dma("failed to read separate TX payload DMA segment".to_string())
+            })?;
+        payload.extend_from_slice(&seg);
+        addr_infos.push(ai);
+        off += RTW89_PCI_TXADDR_INFO_V1_SIZE;
+    }
+    Ok((txbd, txwd, wp_info, addr_infos, payload))
+}
+
+/// Simulates hardware delivery of an RPQ TX release packet (`[4B rxbd_info][16B short RXD][4B RPP...]`)
+/// into the programmed RTL8852CE V1 RPQ RXBD ring of a [`MockRegProxyTransport`].
+pub fn inject_mock_rpq_release(
+    mock: &MockRegProxyTransport,
+    entries: &[Rtw89PciRppFmt],
+    timestamp_us: u64,
+) -> Result<()> {
+    let desa_lo = mock.peek_reg32(rtw8852c_regs::R_AX_RPQ_RXBD_DESA_L_V1) as u64;
+    let desa_hi = mock.peek_reg32(rtw8852c_regs::R_AX_RPQ_RXBD_DESA_H_V1) as u64;
+    let ring_base = desa_lo | (desa_hi << 32);
+    let ring_len = mock.peek_reg16(rtw8852c_regs::R_AX_RPQ_RXBD_NUM_V1);
+    if ring_base == 0 || ring_len == 0 {
+        return Err(PcieRadioError::Dma(
+            "mock RPQ RXBD ring is not programmed".to_string(),
+        ));
+    }
+
+    let idx_reg = mock.peek_reg32(rtw8852c_regs::R_AX_RPQ_RXBD_IDX_V1);
+    let host_idx = (idx_reg & 0x0FFF) as u16;
+    let hw_idx = ((idx_reg >> 16) & 0x0FFF) as u16;
+    let next_hw = (hw_idx + 1) % ring_len;
+    if next_hw == host_idx {
+        return Err(PcieRadioError::Dma(
+            "mock RPQ RXBD ring is full".to_string(),
+        ));
+    }
+
+    let bd_addr = ring_base.saturating_add((hw_idx as u64) * (RTW89_PCI_RXBD_SIZE as u64));
+    let bd_bytes = mock
+        .read_dma_phys(bd_addr, RTW89_PCI_RXBD_SIZE)
+        .ok_or_else(|| PcieRadioError::Dma("failed to read RPQ RXBD".to_string()))?;
+    let rxbd = Rtw89PciRxBd::decode(&bd_bytes)?;
+
+    let rpp_bytes_len = entries.len() * RTW89_PCI_RPP_FMT_SIZE;
+    let hw_size = RTW89_PCI_RXBD_INFO_SIZE + RTW89_RX_DESC_SHORT_SIZE + rpp_bytes_len;
+    let rxbd_info = Rtw89PciRxbdInfo {
+        hw_size: hw_size as u16,
+        ls: true,
+        fs: true,
+        tag: 1,
+    };
+    let short_rxd = Rtw89RxDescV1 {
+        pkt_size: rpp_bytes_len as u16,
+        pkt_type: rtw89_h2c::RTW89_RX_TYPE_TX_REPORT,
+        long_rxd: false,
+        ..Default::default()
+    };
+
+    let mut slot_img = vec![0u8; DMA_SLOT_BYTES];
+    slot_img[0..4].copy_from_slice(&rxbd_info.encode());
+    slot_img[4..20].copy_from_slice(&short_rxd.encode_long()[0..RTW89_RX_DESC_SHORT_SIZE]);
+    for (i, rpp) in entries.iter().enumerate() {
+        let off = 20 + i * RTW89_PCI_RPP_FMT_SIZE;
+        slot_img[off..off + RTW89_PCI_RPP_FMT_SIZE].copy_from_slice(&rpp.encode());
+    }
+    if !mock.write_dma_phys(rxbd.dma_addr, &slot_img) {
+        return Err(PcieRadioError::Dma(
+            "failed to write RPQ buffer to mock DMA".to_string(),
+        ));
+    }
+
+    let new_idx = ((next_hw as u32) << 16) | (host_idx as u32);
+    mock.poke_reg32(rtw8852c_regs::R_AX_RPQ_RXBD_IDX_V1, new_idx);
+    mock.signal_irq(rtw8852c_regs::B_AX_RPQDMA_INT_EN, timestamp_us);
     Ok(())
 }
 
