@@ -28,9 +28,9 @@ use crate::rtw8852c_regs as r;
 use justdrop_radio_proto::rtw89_desc::{
     RTW89_PCI_RPP_FMT_SIZE, RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE,
     RTW89_PCI_TXWD_PAGE_SIZE, RTW89_PCI_TXWP_INFO_SIZE, RTW89_RX_DESC_SHORT_SIZE,
-    RTW89_TXADDR_INFO_LEN_V1_MAX, RTW89_TXADDR_INFO_NR_V1, RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt,
-    Rtw89PciRxbdInfo, Rtw89PciTxAddrInfoV1, Rtw89PciTxWpInfo, Rtw89PhyStsHdr, Rtw89RxDescRaw,
-    Rtw89RxDescV1, Rtw89TxDescRaw, Rtw89TxWdV1,
+    RTW89_TXWD_V1_FULL_SIZE, Rtw89PciRppFmt, Rtw89PciRxbdInfo, Rtw89PciTxAddrInfoV1,
+    Rtw89PciTxWpInfo, Rtw89PhyStsHdr, Rtw89RxDescRaw, Rtw89RxDescV1, Rtw89TxDescRaw, Rtw89TxWdV1,
+    encode_txaddr_info_v1_into,
 };
 use justdrop_radio_proto::{
     AWDL_BSSID, BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth,
@@ -434,43 +434,6 @@ fn build_addba_request_frame(
     f[27..29].copy_from_slice(&param.to_le_bytes());
     f[31..33].copy_from_slice(&((ssn & 0x0FFF) << 4).to_le_bytes());
     f
-}
-
-fn encode_txaddr_info_v1_into(
-    dma_addr: u64,
-    total_len: usize,
-    out: &mut [u8; 60],
-) -> Result<(usize, u8)> {
-    if total_len == 0 {
-        return Err(PcieRadioError::Descriptor(
-            "TX payload length cannot be zero".to_string(),
-        ));
-    }
-    let mut off = 0usize;
-    let mut rem = total_len;
-    let mut cur = dma_addr;
-    let mut count = 0u8;
-    while rem > 0 && (count as usize) < RTW89_TXADDR_INFO_NR_V1 {
-        let seg = rem.min(RTW89_TXADDR_INFO_LEN_V1_MAX);
-        rem -= seg;
-        let ai = Rtw89PciTxAddrInfoV1 {
-            length: seg as u16,
-            high_sel: ((cur >> 32) & 0x0F) as u8,
-            last_segment: rem == 0,
-            dma_low: (cur & 0xFFFF_FFFF) as u32,
-        };
-        out[off..off + RTW89_PCI_TXADDR_INFO_V1_SIZE].copy_from_slice(&ai.encode());
-        off += RTW89_PCI_TXADDR_INFO_V1_SIZE;
-        cur = cur.wrapping_add(seg as u64);
-        count += 1;
-    }
-    if rem != 0 {
-        return Err(PcieRadioError::Descriptor(format!(
-            "TX payload length {total_len} exceeds {} x {RTW89_TXADDR_INFO_LEN_V1_MAX}B V1 addr_info limit",
-            RTW89_TXADDR_INFO_NR_V1
-        )));
-    }
-    Ok((off, count))
 }
 
 /// Live hardware data-plane telemetry snapshot from [`Rtw89PcieDriver::counters`].
@@ -3113,7 +3076,8 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                     .write_dma(ring.data_pool.handle, data_off, tx_payload)?;
 
                 let (ai_len, addr_info_nr) =
-                    encode_txaddr_info_v1_into(data_addr, tx_payload.len(), &mut addr_info_buf)?;
+                    encode_txaddr_info_v1_into(data_addr, tx_payload.len(), &mut addr_info_buf)
+                        .map_err(PcieRadioError::Descriptor)?;
                 let txwd_v1 = Rtw89TxWdV1 {
                     pkt_size: tx_payload.len() as u16,
                     wp_offset: 0,

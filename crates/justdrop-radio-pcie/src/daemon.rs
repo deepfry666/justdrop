@@ -80,45 +80,6 @@ impl<D: PcieRadioDriver> PcieRadioAdapter<D> {
         Ok(f(&*self.lock_driver()?))
     }
 
-    /// Submits a batch of raw 802.11 frames to the underlying [`PcieRadioDriver`] in a single
-    /// driver lock + single hardware TX doorbell, updating stats for all frames accepted.
-    pub fn send_frames_batch(
-        &self,
-        frames: &[(FrameMeta, &[u8])],
-    ) -> std::result::Result<usize, (usize, RadioError)> {
-        if frames.is_empty() {
-            return Ok(0);
-        }
-        if !self.is_running() {
-            self.tx_drops.fetch_add(1, Ordering::Relaxed);
-            return Err((0, RadioError::NotRunning));
-        }
-        let driver = self.lock_driver().map_err(|e| (0, e))?;
-        let record_sent = |count: usize| {
-            if count > 0 {
-                let bytes: u64 = frames[..count].iter().map(|(_, p)| p.len() as u64).sum();
-                self.tx_frames.fetch_add(count as u64, Ordering::Relaxed);
-                self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
-            }
-        };
-        match driver.transmit_frames_batch(frames) {
-            Ok(sent) => {
-                record_sent(sent);
-                Ok(sent)
-            }
-            Err((sent, PcieRadioError::RingFull)) => {
-                record_sent(sent);
-                self.tx_ring_overruns.fetch_add(1, Ordering::Relaxed);
-                Err((sent, RadioError::RingFull))
-            }
-            Err((sent, err)) => {
-                record_sent(sent);
-                self.tx_drops.fetch_add(1, Ordering::Relaxed);
-                Err((sent, RadioError::from(err)))
-            }
-        }
-    }
-
     /// Returns a snapshot of the driver's telemetry counters.
     pub fn snapshot_stats(&self) -> RadioStats {
         let uptime_ms = self
@@ -223,6 +184,43 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
         self.send_frames_batch(&[(*meta, payload)])
             .map(|_| ())
             .map_err(|(_, e)| e)
+    }
+
+    fn send_frames_batch(
+        &self,
+        frames: &[(FrameMeta, &[u8])],
+    ) -> std::result::Result<usize, (usize, RadioError)> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        if !self.is_running() {
+            self.tx_drops.fetch_add(1, Ordering::Relaxed);
+            return Err((0, RadioError::NotRunning));
+        }
+        let driver = self.lock_driver().map_err(|e| (0, e))?;
+        let record_sent = |count: usize| {
+            if count > 0 {
+                let bytes: u64 = frames[..count].iter().map(|(_, p)| p.len() as u64).sum();
+                self.tx_frames.fetch_add(count as u64, Ordering::Relaxed);
+                self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+        };
+        match driver.transmit_frames_batch(frames) {
+            Ok(sent) => {
+                record_sent(sent);
+                Ok(sent)
+            }
+            Err((sent, PcieRadioError::RingFull)) => {
+                record_sent(sent);
+                self.tx_ring_overruns.fetch_add(1, Ordering::Relaxed);
+                Err((sent, RadioError::RingFull))
+            }
+            Err((sent, err)) => {
+                record_sent(sent);
+                self.tx_drops.fetch_add(1, Ordering::Relaxed);
+                Err((sent, RadioError::from(err)))
+            }
+        }
     }
 
     fn try_recv_frame(&self) -> ProtoResult<Option<RadioFrame>> {

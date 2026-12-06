@@ -1447,7 +1447,7 @@ fn sustained_500_frame_burst_ipc_pcie_backpressure_fifo_and_rx_ack_delivery() {
             next_ack += 1;
         }
 
-        srv.pump_data(64).unwrap();
+        srv.pump_data(160).unwrap();
         let hw = srv.backend().with_driver(|d| d.counters()).unwrap();
 
         for abs in be_seen..hw.tx_be_ok {
