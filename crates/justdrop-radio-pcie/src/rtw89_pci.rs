@@ -789,7 +789,10 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             |v| (v & rtw8852c_regs::B_AX_APFN_ONMAC) == 0,
         )?;
 
-        // Platform reset toggle sequence required by 8852C before WCPU/AXI access.
+        // Platform reset toggle sequence required by 8852C (`rtw8852c_pwr_on_func`).
+        // CRITICAL: Leave `B_AX_WCPU_EN` cleared here — `mac_enable_cpu_ax()` must enable
+        // `B_AX_CPU_CLK_EN` (`R_AX_SYS_CLK_CTRL`) and arm `R_AX_WCPU_FW_CTRL` BEFORE setting
+        // `B_AX_WCPU_EN` so WCPU ROM boots cleanly into FWDL and asserts `B_AX_H2C_PATH_RDY`.
         self.write8_set(
             rtw8852c_regs::R_AX_PLATFORM_ENABLE,
             rtw8852c_regs::B_AX_PLATFORM_EN,
@@ -808,10 +811,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         )?;
         self.write8_set(
             rtw8852c_regs::R_AX_PLATFORM_ENABLE,
-            rtw8852c_regs::B_AX_PLATFORM_EN
-                | rtw8852c_regs::B_AX_WCPU_EN
-                | rtw8852c_regs::B_AX_APB_WRAP_EN
-                | rtw8852c_regs::B_AX_AXIDMA_EN,
+            rtw8852c_regs::B_AX_PLATFORM_EN,
         )?;
 
         self.write32_clr(
@@ -938,6 +938,393 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             rtw8852c_regs::PINMUX_EESK_FUNC_SEL_BT_LOG,
         )?;
 
+        Ok(())
+    }
+
+    /// Enables/disables RTL8852CE HCI TX/RX DMA via `R_AX_HCI_FUNC_EN_V1` (`0x7880`).
+    fn mac_ctrl_hci_dma_trx(&self, enable: bool) -> Result<()> {
+        let bits = rtw8852c_regs::B_AX_HCI_TXDMA_EN | rtw8852c_regs::B_AX_HCI_RXDMA_EN;
+        if enable {
+            self.write32_set(rtw8852c_regs::R_AX_HCI_FUNC_EN_V1, bits)
+        } else {
+            self.write32_clr(rtw8852c_regs::R_AX_HCI_FUNC_EN_V1, bits)
+        }
+    }
+
+    /// Programs RTL8852CE DLE (WDE + PLE) packet-buffer memory & quotas (`rtw89_mac_dle_init`),
+    /// for either `RTW89_QTA_DLFW` (`dlfw_mode = true`) or `RTW89_QTA_SCC` (`dlfw_mode = false`).
+    fn mac_dle_init_8852c(&self, dlfw_mode: bool) -> Result<()> {
+        self.write32_clr(
+            rtw8852c_regs::R_AX_DMAC_FUNC_EN,
+            rtw8852c_regs::B_AX_DLE_WDE_PLE_EN,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_DMAC_CLK_EN,
+            rtw8852c_regs::B_AX_DLE_WDE_PLE_CLK_EN,
+        )?;
+
+        if dlfw_mode {
+            // `wde_size18` = {64B, lnk=0, unlnk=2048}, `ple_size18` = {128B, lnk=2544, unlnk=16}.
+            let wde_cfg =
+                rtw8852c_regs::encode_dle_pktbuf_cfg(rtw8852c_regs::S_AX_WDE_PAGE_SEL_64, 0, 0);
+            let ple_bound = (2048u32 * 64) / rtw8852c_regs::DLE_BOUND_UNIT; // 16
+            let ple_cfg = rtw8852c_regs::encode_dle_pktbuf_cfg(
+                rtw8852c_regs::S_AX_PLE_PAGE_SEL_128,
+                ple_bound,
+                2544,
+            );
+            self.transport
+                .write32(rtw8852c_regs::R_AX_WDE_PKTBUF_CFG, wde_cfg)?;
+            self.transport
+                .write32(rtw8852c_regs::R_AX_PLE_PKTBUF_CFG, ple_cfg)?;
+
+            let wde_regs = [
+                rtw8852c_regs::R_AX_WDE_QTA0_CFG,
+                rtw8852c_regs::R_AX_WDE_QTA1_CFG,
+                rtw8852c_regs::R_AX_WDE_QTA3_CFG,
+                rtw8852c_regs::R_AX_WDE_QTA4_CFG,
+            ];
+            for (idx, &reg) in wde_regs.iter().enumerate() {
+                let val = rtw8852c_regs::encode_dle_quota(
+                    rtw8852c_regs::WDE_QT_DLFW_8852C_MIN[idx],
+                    rtw8852c_regs::WDE_QT_DLFW_8852C_MAX[idx],
+                );
+                self.transport.write32(reg, val)?;
+            }
+            for i in 0..12usize {
+                let val = rtw8852c_regs::encode_dle_quota(
+                    rtw8852c_regs::PLE_QT_DLFW_8852C_MIN[i],
+                    rtw8852c_regs::PLE_QT_DLFW_8852C_MAX[i],
+                );
+                self.transport
+                    .write32(rtw8852c_regs::R_AX_PLE_QTA0_CFG + (i as u32) * 4, val)?;
+            }
+        } else {
+            // `wde_size19` = {64B, lnk=3328, unlnk=0}, `ple_size19` = {128B, lnk=1904, unlnk=16}.
+            let wde_cfg =
+                rtw8852c_regs::encode_dle_pktbuf_cfg(rtw8852c_regs::S_AX_WDE_PAGE_SEL_64, 0, 3328);
+            let ple_bound = (3328u32 * 64) / rtw8852c_regs::DLE_BOUND_UNIT; // 26
+            let ple_cfg = rtw8852c_regs::encode_dle_pktbuf_cfg(
+                rtw8852c_regs::S_AX_PLE_PAGE_SEL_128,
+                ple_bound,
+                1904,
+            );
+            self.transport
+                .write32(rtw8852c_regs::R_AX_WDE_PKTBUF_CFG, wde_cfg)?;
+            self.transport
+                .write32(rtw8852c_regs::R_AX_PLE_PKTBUF_CFG, ple_cfg)?;
+
+            let wde_regs = [
+                rtw8852c_regs::R_AX_WDE_QTA0_CFG,
+                rtw8852c_regs::R_AX_WDE_QTA1_CFG,
+                rtw8852c_regs::R_AX_WDE_QTA3_CFG,
+                rtw8852c_regs::R_AX_WDE_QTA4_CFG,
+            ];
+            for (idx, &reg) in wde_regs.iter().enumerate() {
+                let qt = rtw8852c_regs::WDE_QT_SCC_8852C[idx];
+                self.transport
+                    .write32(reg, rtw8852c_regs::encode_dle_quota(qt, qt))?;
+            }
+            for i in 0..12usize {
+                let val = rtw8852c_regs::encode_dle_quota(
+                    rtw8852c_regs::PLE_QT_SCC_8852C_MIN[i],
+                    rtw8852c_regs::PLE_QT_SCC_8852C_MAX[i],
+                );
+                self.transport
+                    .write32(rtw8852c_regs::R_AX_PLE_QTA0_CFG + (i as u32) * 4, val)?;
+            }
+        }
+
+        self.write32_set(
+            rtw8852c_regs::R_AX_DMAC_FUNC_EN,
+            rtw8852c_regs::B_AX_DLE_WDE_PLE_EN,
+        )?;
+        self.poll_reg32(
+            rtw8852c_regs::R_AX_WDE_INI_STATUS,
+            20,
+            "WDE_MGN_INI_RDY",
+            |v| (v & rtw8852c_regs::WDE_MGN_INI_RDY) == rtw8852c_regs::WDE_MGN_INI_RDY,
+        )?;
+        self.poll_reg32(
+            rtw8852c_regs::R_AX_PLE_INI_STATUS,
+            20,
+            "PLE_MGN_INI_RDY",
+            |v| (v & rtw8852c_regs::PLE_MGN_INI_RDY) == rtw8852c_regs::PLE_MGN_INI_RDY,
+        )?;
+        Ok(())
+    }
+
+    /// Programs RTL8852CE V1 HCI Flow Control (`rtw89_mac_hfc_init` on `0x1700..0x17A4`).
+    fn mac_hfc_init_8852c(&self, en: bool, h2c_en: bool) -> Result<()> {
+        self.write32_clr(
+            rtw8852c_regs::R_AX_HCI_FC_CTRL_V1,
+            rtw8852c_regs::B_AX_HCI_FC_EN | rtw8852c_regs::B_AX_HCI_FC_CH12_EN,
+        )?;
+
+        if !en && h2c_en {
+            // DLFW pre-init: only CH12 H2C/FWDL precaution (`h2c_prec = 40`) is armed.
+            self.transport
+                .write32(rtw8852c_regs::R_AX_CH_PAGE_CTRL_V1, 40u32 << 16)?;
+            self.write32_mask(
+                rtw8852c_regs::R_AX_HCI_FC_CTRL_V1,
+                rtw8852c_regs::B_AX_HCI_FC_CH12_FULL_COND_MASK,
+                0,
+            )?;
+            self.write32_set(
+                rtw8852c_regs::R_AX_HCI_FC_CTRL_V1,
+                rtw8852c_regs::B_AX_HCI_FC_CH12_EN,
+            )?;
+            return Ok(());
+        }
+
+        // Full PCIe SCC HFC init (`rtw8852c_hfc_chcfg_pcie` + `rtw8852c_hfc_pubcfg_pcie`).
+        for (ch, &(min_pg, max_pg, grp1)) in rtw8852c_regs::HFC_CHCFG_PCIE_8852C.iter().enumerate()
+        {
+            let val = ((min_pg as u32) & 0x1FFF)
+                | (((max_pg as u32) & 0x1FFF) << 16)
+                | if grp1 {
+                    rtw8852c_regs::B_AX_HFC_GRP1
+                } else {
+                    0
+                };
+            self.transport
+                .write32(rtw8852c_regs::R_AX_ACH0_PAGE_CTRL_V1 + (ch as u32) * 4, val)?;
+        }
+        self.transport.write32(
+            rtw8852c_regs::R_AX_PUB_PAGE_CTRL1_V1,
+            1614u32 | (1614u32 << 16),
+        )?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_PUB_PAGE_CTRL2_V1, 3228)?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_WP_PAGE_CTRL1_V1, 0)?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_WP_PAGE_CTRL2_V1, 0)?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_CH_PAGE_CTRL_V1, 2u32 | (40u32 << 16))?;
+
+        let mut fc_ctrl = self.transport.read32(rtw8852c_regs::R_AX_HCI_FC_CTRL_V1)?;
+        fc_ctrl &= !(rtw8852c_regs::B_AX_HCI_FC_MODE_MASK
+            | rtw8852c_regs::B_AX_HCI_FC_WD_FULL_COND_MASK
+            | rtw8852c_regs::B_AX_HCI_FC_CH12_FULL_COND_MASK
+            | rtw8852c_regs::B_AX_HCI_FC_WP_CH07_FULL_COND_MASK
+            | rtw8852c_regs::B_AX_HCI_FC_WP_CH811_FULL_COND_MASK
+            | rtw8852c_regs::B_AX_HCI_FC_EN
+            | rtw8852c_regs::B_AX_HCI_FC_CH12_EN);
+        // `mode = RTW89_HCIFC_POH (0)`, `ch011_full_cond = 1` (`hfc_preccfg_pcie`).
+        fc_ctrl |= 1u32 << 4;
+        if en {
+            fc_ctrl |= rtw8852c_regs::B_AX_HCI_FC_EN;
+        }
+        if h2c_en {
+            fc_ctrl |= rtw8852c_regs::B_AX_HCI_FC_CH12_EN;
+        }
+        self.transport
+            .write32(rtw8852c_regs::R_AX_HCI_FC_CTRL_V1, fc_ctrl)?;
+        Ok(())
+    }
+
+    /// Real BSD-3-Clause `rtw89_mac_dmac_pre_init` for RTL8852CE: enables DMAC + `H_AXIDMA`,
+    /// programs PCIe 1B DMA mode + `B_AX_AXIDMA_EN`, initializes DLE (`RTW89_QTA_DLFW`),
+    /// and enables CH12 HCI flow control before `pci_mac_pre_init_v1` & FWDL.
+    fn mac_dmac_pre_init_8852c(&self) -> Result<()> {
+        self.transport.write32(
+            rtw8852c_regs::R_AX_DMAC_FUNC_EN,
+            rtw8852c_regs::DMAC_FUNC_PRE_EN_8852C,
+        )?;
+        self.transport.write32(
+            rtw8852c_regs::R_AX_DMAC_CLK_EN,
+            rtw8852c_regs::B_AX_DISPATCHER_CLK_EN,
+        )?;
+
+        let mut haxi = self.transport.read32(rtw8852c_regs::R_AX_HAXI_INIT_CFG1)?;
+        haxi &= !(rtw8852c_regs::B_AX_DMA_MODE_MASK | rtw8852c_regs::B_AX_STOP_AXI_MST);
+        haxi |= rtw8852c_regs::B_AX_TXHCI_EN_V1
+            | rtw8852c_regs::B_AX_RXHCI_EN_V1
+            | (rtw8852c_regs::DMA_MOD_PCIE_1B << 18);
+        self.transport
+            .write32(rtw8852c_regs::R_AX_HAXI_INIT_CFG1, haxi)?;
+
+        self.write32_clr(
+            rtw8852c_regs::R_AX_HAXI_DMA_STOP1,
+            rtw8852c_regs::B_AX_TX_STOP1_ALL,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_HAXI_DMA_STOP2,
+            rtw8852c_regs::B_AX_TX_STOP2_ALL,
+        )?;
+        self.write8_set(
+            rtw8852c_regs::R_AX_PLATFORM_ENABLE,
+            rtw8852c_regs::B_AX_AXIDMA_EN,
+        )?;
+
+        self.mac_dle_init_8852c(true)?;
+        self.mac_hfc_init_8852c(false, true)?;
+        Ok(())
+    }
+
+    /// Indirect MAC memory write (`rtw89_mac_mem_write`) via `R_AX_FILTER_MODEL_ADDR` /
+    /// `R_AX_INDIR_ACCESS_ENTRY` (`0x40000`), skipped cleanly when BAR2 is smaller than 256 KiB.
+    fn mac_mem_write_cpu_local(&self, offset: u32, val: u32) -> Result<()> {
+        if (rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY as u64) + 4 > self.bar_length {
+            return Ok(());
+        }
+        self.transport.write32(
+            rtw8852c_regs::R_AX_FILTER_MODEL_ADDR,
+            rtw8852c_regs::CPU_LOCAL_BASE_ADDR + offset,
+        )?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY, val)
+    }
+
+    /// Indirect MAC memory read (`rtw89_mac_mem_read`) from `CPU_LOCAL`.
+    fn mac_mem_read_cpu_local(&self, offset: u32) -> Result<Option<u32>> {
+        if (rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY as u64) + 4 > self.bar_length {
+            return Ok(None);
+        }
+        self.transport.write32(
+            rtw8852c_regs::R_AX_FILTER_MODEL_ADDR,
+            rtw8852c_regs::CPU_LOCAL_BASE_ADDR + offset,
+        )?;
+        self.transport
+            .read32(rtw8852c_regs::R_AX_INDIR_ACCESS_ENTRY)
+            .map(Some)
+    }
+
+    /// Real BSD-3-Clause `rtw89_mac_disable_cpu_ax`: stops WCPU, clears FWDL status bits,
+    /// disables `B_AX_CPU_CLK_EN`, disables the WCPU watchdog, and pulses `B_AX_PLATFORM_EN`.
+    fn mac_disable_cpu_ax(&self) -> Result<()> {
+        self.write8_clr(
+            rtw8852c_regs::R_AX_PLATFORM_ENABLE,
+            rtw8852c_regs::B_AX_WCPU_EN,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_WCPU_FW_CTRL,
+            rtw8852c_regs::B_AX_WCPU_FWDL_EN
+                | rtw8852c_regs::B_AX_H2C_PATH_RDY
+                | rtw8852c_regs::B_AX_FWDL_PATH_RDY,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_SYS_CLK_CTRL,
+            rtw8852c_regs::B_AX_CPU_CLK_EN,
+        )?;
+
+        // Disable WCPU watchdog (`rtw89_disable_fw_watchdog`) on full 1 MiB hardware BAR2.
+        self.mac_mem_write_cpu_local(rtw8852c_regs::R_AX_WDT_CTRL, 0)?;
+        if let Some(mut wdt_sts) = self.mac_mem_read_cpu_local(rtw8852c_regs::R_AX_WDT_STATUS)? {
+            wdt_sts |= rtw8852c_regs::B_AX_FS_WDT_INT;
+            wdt_sts &= !rtw8852c_regs::B_AX_FS_WDT_INT_MSK;
+            self.mac_mem_write_cpu_local(rtw8852c_regs::R_AX_WDT_STATUS, wdt_sts)?;
+        }
+
+        self.write8_clr(
+            rtw8852c_regs::R_AX_PLATFORM_ENABLE,
+            rtw8852c_regs::B_AX_PLATFORM_EN,
+        )?;
+        self.write8_set(
+            rtw8852c_regs::R_AX_PLATFORM_ENABLE,
+            rtw8852c_regs::B_AX_PLATFORM_EN,
+        )?;
+        Ok(())
+    }
+
+    /// Real BSD-3-Clause `rtw89_mac_enable_cpu_ax`: clears UDM/HALT regs, enables
+    /// `B_AX_CPU_CLK_EN` (`R_AX_SYS_CLK_CTRL`), arms `R_AX_WCPU_FW_CTRL` for FWDL,
+    /// writes `R_AX_BOOT_REASON`, and finally sets `B_AX_WCPU_EN` (`R_AX_PLATFORM_ENABLE`).
+    fn mac_enable_cpu_ax(&self, boot_reason: u16, dlfw: bool) -> Result<()> {
+        let plat = self.transport.read8(rtw8852c_regs::R_AX_PLATFORM_ENABLE)?;
+        if (plat & rtw8852c_regs::B_AX_WCPU_EN) != 0 {
+            return Err(PcieRadioError::InvalidState(
+                "B_AX_WCPU_EN unexpectedly still set before mac_enable_cpu_ax".to_string(),
+            ));
+        }
+
+        self.transport.write32(rtw8852c_regs::R_AX_UDM1, 0)?;
+        self.transport.write32(rtw8852c_regs::R_AX_UDM2, 0)?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_HALT_H2C_CTRL, 0)?;
+        self.transport
+            .write32(rtw8852c_regs::R_AX_HALT_C2H_CTRL, 0)?;
+        self.transport.write32(rtw8852c_regs::R_AX_HALT_H2C, 0)?;
+        self.transport.write32(rtw8852c_regs::R_AX_HALT_C2H, 0)?;
+
+        // CRITICAL: Enable WCPU clock BEFORE releasing WCPU reset (`B_AX_WCPU_EN`).
+        self.write32_set(
+            rtw8852c_regs::R_AX_SYS_CLK_CTRL,
+            rtw8852c_regs::B_AX_CPU_CLK_EN,
+        )?;
+
+        let mut fw_ctrl = self.transport.read32(rtw8852c_regs::R_AX_WCPU_FW_CTRL)?;
+        fw_ctrl &= !(rtw8852c_regs::B_AX_WCPU_FWDL_EN
+            | rtw8852c_regs::B_AX_H2C_PATH_RDY
+            | rtw8852c_regs::B_AX_FWDL_PATH_RDY
+            | rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK);
+        if dlfw {
+            fw_ctrl |= rtw8852c_regs::B_AX_WCPU_FWDL_EN;
+        }
+        self.transport
+            .write32(rtw8852c_regs::R_AX_WCPU_FW_CTRL, fw_ctrl)?;
+
+        let mut br = self.transport.read16(rtw8852c_regs::R_AX_BOOT_REASON)?;
+        br = (br & !rtw8852c_regs::B_AX_BOOT_REASON_MASK)
+            | (boot_reason & rtw8852c_regs::B_AX_BOOT_REASON_MASK);
+        self.transport
+            .write16(rtw8852c_regs::R_AX_BOOT_REASON, br)?;
+
+        // Release WCPU reset last — ROM now boots with CPU clock active and sets `B_AX_H2C_PATH_RDY`.
+        self.write8_set(
+            rtw8852c_regs::R_AX_PLATFORM_ENABLE,
+            rtw8852c_regs::B_AX_WCPU_EN,
+        )?;
+        Ok(())
+    }
+
+    /// Real BSD-3-Clause `rtw8852c_mac_enable_bb_rf`: releases BB resets, pulses `B_AX_AFC_AFEDIG`,
+    /// configures S0/S1 AFE LDOs, enables PHY register cycles, and runs XTAL-SI RF bring-up.
+    fn mac_enable_bb_rf_8852c(&self) -> Result<()> {
+        let func_en = self.transport.read16(rtw8852c_regs::R_AX_SYS_FUNC_EN)?;
+        self.transport.write16(
+            rtw8852c_regs::R_AX_SYS_FUNC_EN,
+            func_en | rtw8852c_regs::B_AX_FEN_BB_GLB_RSTN | rtw8852c_regs::B_AX_FEN_BBRSTB,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_SYS_ISO_CTRL_EXTEND,
+            rtw8852c_regs::B_AX_R_SYM_FEN_WLBBGLB_1 | rtw8852c_regs::B_AX_R_SYM_FEN_WLBBFUN_1,
+        )?;
+
+        self.write32_set(
+            rtw8852c_regs::R_AX_WLRF_CTRL,
+            rtw8852c_regs::B_AX_AFC_AFEDIG,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_WLRF_CTRL,
+            rtw8852c_regs::B_AX_AFC_AFEDIG,
+        )?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_WLRF_CTRL,
+            rtw8852c_regs::B_AX_AFC_AFEDIG,
+        )?;
+
+        self.write32_mask(
+            rtw8852c_regs::R_AX_AFE_OFF_CTRL1,
+            rtw8852c_regs::B_AX_S0_LDO_VSEL_F_MASK,
+            0x1,
+        )?;
+        self.write32_mask(
+            rtw8852c_regs::R_AX_AFE_OFF_CTRL1,
+            rtw8852c_regs::B_AX_S1_LDO_VSEL_F_MASK,
+            0x1,
+        )?;
+        self.write8_set(
+            rtw8852c_regs::R_AX_PHYREG_SET,
+            rtw8852c_regs::PHYREG_SET_ALL_CYCLE,
+        )?;
+
+        self.write_xtal_si(rtw8852c_regs::XTAL_SI_XTAL0, 0x07, 0xFF)?;
+        self.write_xtal_si(rtw8852c_regs::XTAL_SI_ANAPAR_WL, 0x6C, 0xFF)?;
+        self.write_xtal_si(rtw8852c_regs::XTAL_SI_WL_RFC_S0, 0xC7, 0xFF)?;
+        self.write_xtal_si(rtw8852c_regs::XTAL_SI_WL_RFC_S1, 0xC7, 0xFF)?;
+        self.write_xtal_si(rtw8852c_regs::XTAL_SI_XTAL3, 0x0D, 0xFF)?;
         Ok(())
     }
 
@@ -1164,18 +1551,63 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         let parsed = parse_firmware_image(effective_bytes, chip_cv)?;
         let ax_chip = matches!(self.chipset, PcieChipset::Rtl8852ce);
 
-        // 1. Enable WCPU FWDL and poll `B_AX_H2C_PATH_RDY`.
-        self.write32_clr(
-            rtw8852c_regs::R_AX_WCPU_FW_CTRL,
-            rtw8852c_regs::B_AX_WCPU_FWDL_EN
-                | rtw8852c_regs::B_AX_H2C_PATH_RDY
-                | rtw8852c_regs::B_AX_FWDL_PATH_RDY
-                | rtw8852c_regs::B_AX_WCPU_FWDL_STS_MASK,
-        )?;
-        self.write32_set(
-            rtw8852c_regs::R_AX_WCPU_FW_CTRL,
-            rtw8852c_regs::B_AX_WCPU_FWDL_EN,
-        )?;
+        // 1. Upstream `__rtw89_fw_download`: reset WCPU (`disable_cpu`) -> enable CPU clock +
+        //    arm FWDL + release WCPU reset (`enable_cpu(boot_reason=0, dlfw=true)`) -> poll
+        //    `B_AX_H2C_PATH_RDY`, download header + sections, and poll `WCPU_FW_INIT_RDY (7)`.
+        let mut last_err: Option<PcieRadioError> = None;
+        for attempt in 0..2u8 {
+            if attempt > 0 {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    "retrying RTL8852CE WCPU firmware download"
+                );
+            }
+            match self.try_upload_firmware_once(fw, &parsed, ax_chip) {
+                Ok(()) => {
+                    tracing::info!(
+                        chip = %self.chipset,
+                        fw_ver = ?parsed.header.version,
+                        sections = parsed.header.sections.len(),
+                        cv = chip_cv,
+                        "RTL8852CE WCPU firmware download ready"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    let fw_ctrl = self
+                        .transport
+                        .read32(rtw8852c_regs::R_AX_WCPU_FW_CTRL)
+                        .unwrap_or(0);
+                    let udm1 = self.transport.read32(rtw8852c_regs::R_AX_UDM1).unwrap_or(0);
+                    let udm2 = self.transport.read32(rtw8852c_regs::R_AX_UDM2).unwrap_or(0);
+                    let ch12_idx = self
+                        .transport
+                        .read32(rtw8852c_regs::R_AX_CH12_TXBD_IDX)
+                        .unwrap_or(0);
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        fw_ctrl = format_args!("{fw_ctrl:#010x}"),
+                        udm1 = format_args!("{udm1:#010x}"),
+                        udm2 = format_args!("{udm2:#010x}"),
+                        ch12_idx = format_args!("{ch12_idx:#010x}"),
+                        "RTL8852CE FWDL attempt failed: {err}"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.expect("at least one FWDL attempt executed"))
+    }
+
+    fn try_upload_firmware_once(
+        &self,
+        fw: &VerifiedPcieFirmware,
+        parsed: &crate::rtw89_fw::ParsedRtw89Firmware<'_>,
+        ax_chip: bool,
+    ) -> Result<()> {
+        self.mac_disable_cpu_ax()?;
+        self.mac_enable_cpu_ax(0, true)?;
+
         self.poll_reg32(
             rtw8852c_regs::R_AX_WCPU_FW_CTRL,
             500,
@@ -1235,14 +1667,6 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                 ),
             });
         }
-
-        tracing::info!(
-            chip = %self.chipset,
-            fw_ver = ?parsed.header.version,
-            sections = parsed.header.sections.len(),
-            cv = chip_cv,
-            "RTL8852CE WCPU firmware download ready"
-        );
         Ok(())
     }
 
@@ -1705,25 +2129,39 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             });
         }
 
-        // 1. Power on RTL8852CE AON/XTAL/DMAC/CMAC subsystems.
+        // 1. Power on RTL8852CE AON/XTAL/DMAC/CMAC subsystems (`rtw8852c_pwr_on_func`).
         self.pwr_on_8852c()?;
 
-        // 2. Quiesce DMA, allocate & program V1 rings, reset BDRAM, arm CH12 + HCI DMA.
+        // 2. Enable HCI TX/RX DMA (`R_AX_HCI_FUNC_EN_V1 = 0x7880`) and run `mac_dmac_pre_init`
+        //    (DMAC + `H_AXIDMA` + DLE `RTW89_QTA_DLFW` + V1 HFC CH12 flow control).
+        self.mac_ctrl_hci_dma_trx(true)?;
+        self.mac_dmac_pre_init_8852c()?;
+
+        // 3. Quiesce DMA, allocate & program V1 64-bit rings, reset BDRAM, arm CH12 + HCI DMA.
         self.pci_mac_pre_init_v1()?;
 
-        // 3. Parse MFW/V0 firmware container and upload header + sections via CH12 with WCPU poll.
+        // 4. Disable/enable WCPU with `B_AX_CPU_CLK_EN` + `R_AX_WCPU_FW_CTRL` + `B_AX_WCPU_EN`,
+        //    parse MFW/V0 firmware container, and upload header + sections via CH12 with WCPU poll.
         self.upload_firmware_ch12(fw)?;
 
-        // 4. Release BB resets, unstop all TX DMA channels, and configure AWDL RX filter + CAM.
-        let func_en = self.transport.read16(rtw8852c_regs::R_AX_SYS_FUNC_EN)?;
-        self.transport.write16(
-            rtw8852c_regs::R_AX_SYS_FUNC_EN,
-            func_en | rtw8852c_regs::B_AX_FEN_BB_GLB_RSTN | rtw8852c_regs::B_AX_FEN_BBRSTB,
+        // 5. Post-FWDL bring-up (`rtw8852c_mac_enable_bb_rf` + DLE `RTW89_QTA_SCC` + full HFC +
+        //    full DMAC/CMAC clocks + unstop all PCIe TX queues + AWDL RX filter & CAM).
+        self.mac_enable_bb_rf_8852c()?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_DMAC_FUNC_EN,
+            rtw8852c_regs::DMAC_FUNC_EN_8852C,
         )?;
         self.write32_set(
-            rtw8852c_regs::R_AX_SYS_ISO_CTRL_EXTEND,
-            rtw8852c_regs::B_AX_R_SYM_FEN_WLBBGLB_1 | rtw8852c_regs::B_AX_R_SYM_FEN_WLBBFUN_1,
+            rtw8852c_regs::R_AX_DMAC_CLK_EN,
+            rtw8852c_regs::DMAC_CLK_EN_8852C,
         )?;
+        self.mac_dle_init_8852c(false)?;
+        self.mac_hfc_init_8852c(true, true)?;
+        self.write32_set(
+            rtw8852c_regs::R_AX_CMAC_FUNC_EN,
+            rtw8852c_regs::CMAC_FUNC_EN_8852C,
+        )?;
+        self.write32_set(rtw8852c_regs::R_AX_CK_EN, rtw8852c_regs::CMAC_CLK_EN_ALL)?;
         self.transport
             .write32(rtw8852c_regs::R_AX_HAXI_DMA_STOP1, 0)?;
         self.transport

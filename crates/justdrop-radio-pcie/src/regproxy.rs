@@ -530,14 +530,46 @@ impl MockRegProxyTransport {
                     write_bar32(&mut guard.bar, rtw8852c_regs::R_AX_HAXI_INIT_CFG1, cleared);
                 }
             }
-            rtw8852c_regs::R_AX_WCPU_FW_CTRL if width == 4 => {
-                if (value & rtw8852c_regs::B_AX_WCPU_FWDL_EN) != 0
-                    && (value & rtw8852c_regs::B_AX_H2C_PATH_RDY) == 0
+            rtw8852c_regs::R_AX_DMAC_FUNC_EN if width == 4 => {
+                let wde_en = (value & (1 << 26)) != 0;
+                let ple_en = (value & (1 << 23)) != 0;
+                write_bar32(
+                    &mut guard.bar,
+                    rtw8852c_regs::R_AX_WDE_INI_STATUS,
+                    if wde_en {
+                        rtw8852c_regs::WDE_MGN_INI_RDY
+                    } else {
+                        0
+                    },
+                );
+                write_bar32(
+                    &mut guard.bar,
+                    rtw8852c_regs::R_AX_PLE_INI_STATUS,
+                    if ple_en {
+                        rtw8852c_regs::PLE_MGN_INI_RDY
+                    } else {
+                        0
+                    },
+                );
+            }
+            rtw8852c_regs::R_AX_PLATFORM_ENABLE if width == 1 || width == 4 => {
+                // Real RTL8852CE WCPU ROM only boots and asserts `B_AX_H2C_PATH_RDY` when
+                // `B_AX_CPU_CLK_EN` (`0x0008`), `B_AX_WCPU_FWDL_EN` (`0x01E0`), and
+                // `B_AX_WCPU_EN` (`0x0088`) are ALL enabled in proper order.
+                let wcpu_en = (value as u8 & rtw8852c_regs::B_AX_WCPU_EN) != 0;
+                let cpu_clk_en = (read_bar32(&guard.bar, rtw8852c_regs::R_AX_SYS_CLK_CTRL)
+                    & rtw8852c_regs::B_AX_CPU_CLK_EN)
+                    != 0;
+                let fw_ctrl = read_bar32(&guard.bar, rtw8852c_regs::R_AX_WCPU_FW_CTRL);
+                if wcpu_en
+                    && cpu_clk_en
+                    && (fw_ctrl & rtw8852c_regs::B_AX_WCPU_FWDL_EN) != 0
+                    && (fw_ctrl & rtw8852c_regs::B_AX_H2C_PATH_RDY) == 0
                 {
                     write_bar32(
                         &mut guard.bar,
                         rtw8852c_regs::R_AX_WCPU_FW_CTRL,
-                        value | rtw8852c_regs::B_AX_H2C_PATH_RDY,
+                        fw_ctrl | rtw8852c_regs::B_AX_H2C_PATH_RDY,
                     );
                 }
             }
@@ -607,6 +639,7 @@ impl RegProxyTransport for MockRegProxyTransport {
             width: 1,
             value: value as u32,
         });
+        Self::emulate_hw_write(&mut guard, offset, 1, value as u32);
         Ok(())
     }
 
