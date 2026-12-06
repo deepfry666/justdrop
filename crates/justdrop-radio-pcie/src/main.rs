@@ -372,10 +372,43 @@ fn run_mock_daemon(cli: &Cli) -> ExitCode {
 }
 
 #[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        // SAFETY: Requests 1 ms Windows scheduler tick so the RAL TX/RX pump wakes within
+        // 1 ms instead of the 15.625 ms default timer quantum. Paired with `timeEndPeriod(1)` in Drop.
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(uperiod: u32) -> u32;
+            }
+            // SAFETY: Paired 1:1 with `timeBeginPeriod(1)` in `acquire()`.
+            let _ = unsafe { timeEndPeriod(1) };
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_live_daemon(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
     use justdrop_radio_pcie::WinRegProxyTransport;
     use justdrop_radio_pcie::daemon::windows_pipe::NamedPipeControlServer;
     use justdrop_radio_proto::{DEFAULT_RING_CAPACITY, DuplexRingEndpoint, ShmRegion};
+
+    let _high_res_timer = HighResTimerGuard::acquire();
 
     let device_path = if let Some(ref explicit) = cli.device_path {
         explicit.clone()
@@ -568,7 +601,7 @@ fn execute_sniff<T: RegProxyTransport>(
             channel: cli.channel,
             bandwidth: bw,
             rssi_dbm: -30,
-            rate_mbps: 24,
+            rate_mbps: 12,
             flags: FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK,
             payload_len: beacon.len() as u32,
             crc32: 0,
@@ -588,10 +621,39 @@ fn execute_sniff<T: RegProxyTransport>(
         }
     }
 
+    let mut logged_awdl = 0usize;
     let deadline = Instant::now() + Duration::from_secs(duration_secs);
     loop {
-        if let Err(err) = driver.receive_frames() {
-            tracing::warn!("sniff receive_frames error: {err}");
+        match driver.receive_frames() {
+            Ok(frames) => {
+                for frame in frames {
+                    if frame.meta.flags.contains(FrameFlags::AWDL_ACTION) && logged_awdl < 8 {
+                        logged_awdl += 1;
+                        let sa = if frame.payload.len() >= 16 {
+                            format_mac([
+                                frame.payload[10],
+                                frame.payload[11],
+                                frame.payload[12],
+                                frame.payload[13],
+                                frame.payload[14],
+                                frame.payload[15],
+                            ])
+                        } else {
+                            "short".to_string()
+                        };
+                        tracing::info!(
+                            sa = %sa,
+                            rssi_dbm = frame.meta.rssi_dbm,
+                            rate_mbps = frame.meta.rate_mbps,
+                            len = frame.payload.len(),
+                            "rx AWDL Action frame"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("sniff receive_frames error: {err}");
+            }
         }
         if let Err(err) = driver.drain_rpq() {
             tracing::warn!("sniff drain_rpq error: {err}");
@@ -599,7 +661,7 @@ fn execute_sniff<T: RegProxyTransport>(
         if Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let counters: PcieRadioCounters = driver.counters();

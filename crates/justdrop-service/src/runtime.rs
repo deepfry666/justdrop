@@ -746,6 +746,18 @@ impl ServiceRuntime {
         Ok(())
     }
 
+    /// Removes a peer that withdrew or expired from mDNS discovery.
+    pub fn remove_peer(&self, peer_id: &str) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        let before = guard.peers.len();
+        guard.peers.retain(|p| p.peer_id != peer_id);
+        if guard.peers.len() != before {
+            let snapshot = guard.peers.clone();
+            self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
+        }
+        Ok(())
+    }
+
     /// Returns the number of currently pending/active AirDrop transfers (used by the M4
     /// auto-updater's idle-only install guard).
     pub fn active_transfer_count(&self) -> Result<usize> {
@@ -1482,32 +1494,65 @@ impl ServiceRuntime {
                 }
             }
             if let (Some(scope_id), Some((engine, _))) = (live_scope_id, started_engine.as_ref()) {
-                match engine.register_mdns(scope_id, None).await {
-                    Ok(reg) => live_mdns_reg = Some(reg),
+                let burst = justdrop_core::upstream::owly_airdrop::proto::mdns::Burst {
+                    count: 2,
+                    interval: Duration::from_millis(500),
+                    pause: Duration::from_secs(3),
+                };
+                match engine.register_mdns(scope_id, Some(burst)).await {
+                    Ok(reg) => {
+                        tracing::info!(
+                            scope_id,
+                            "mDNS _airdrop._tcp responder registered on awdl0"
+                        );
+                        live_mdns_reg = Some(reg);
+                    }
                     Err(err) => {
                         tracing::warn!("mDNS registration on awdl0 scope {scope_id} failed: {err}");
                     }
                 }
                 match engine.browse_mdns(scope_id).await {
-                    Ok(mut browse) => {
+                    Ok(browse) => {
+                        tracing::info!(scope_id, "mDNS _airdrop._tcp browser started on awdl0");
                         let rt_browse = Arc::clone(self);
                         live_mdns_browse_task = Some(tokio::spawn(async move {
+                            // Keep the ENTIRE `Browse` struct alive in this task; Rust 2024
+                            // disjoint field capture of `browse.events` alone would drop
+                            // `browse._stop` immediately and terminate the mDNS browser loop!
+                            let mut browse = browse;
                             while let Some(ev) = browse.events.recv().await {
-                                if let justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Found(svc) = ev {
-                                    // Never admit non-link-local mDNS advertisements (prevents global IPv6 pivot).
-                                    if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 {
-                                        tracing::warn!(addr = %svc.addr, "ignoring non-link-local mDNS peer advertisement");
-                                        continue;
+                                match ev {
+                                    justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Found(svc) => {
+                                        // Never admit non-link-local mDNS advertisements (prevents global IPv6 pivot).
+                                        if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 {
+                                            tracing::warn!(addr = %svc.addr, "ignoring non-link-local mDNS peer advertisement");
+                                            continue;
+                                        }
+                                        let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
+                                        tracing::info!(
+                                            peer_id = %svc.instance,
+                                            host = %svc.host,
+                                            addr = %addr,
+                                            flags = format_args!("0x{:x}", svc.flags),
+                                            "discovered AirDrop peer via mDNS on awdl0"
+                                        );
+                                        let _ = rt_browse.upsert_peer(PeerInfo {
+                                            peer_id: svc.instance.clone(),
+                                            computer_name: svc.host.clone(),
+                                            model_name: None,
+                                            address: addr.to_string(),
+                                        });
                                     }
-                                    let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
-                                    let _ = rt_browse.upsert_peer(PeerInfo {
-                                        peer_id: svc.instance.clone(),
-                                        computer_name: svc.host.clone(),
-                                        model_name: None,
-                                        address: addr.to_string(),
-                                    });
+                                    justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Lost(instance) => {
+                                        tracing::info!(
+                                            peer_id = %instance,
+                                            "AirDrop peer lost via mDNS on awdl0"
+                                        );
+                                        let _ = rt_browse.remove_peer(&instance);
+                                    }
                                 }
                             }
+                            drop(browse);
                         }));
                     }
                     Err(err) => {

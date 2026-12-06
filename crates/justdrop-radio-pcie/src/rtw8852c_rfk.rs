@@ -1931,9 +1931,9 @@ fn compute_chan_info(channel: u16, bw: ChannelBandwidth) -> Result<Rtw8852cChanI
             ChannelBandwidth::Mhz20 => (true, ch, 0u8, 0u8),
             ChannelBandwidth::Mhz40 => {
                 if ch <= 7 {
-                    (true, ch + 2, 1, 1) // primary is LOWER (`RTW89_SC_20_LOWER = 1`)
+                    (true, ch + 2, 2, 1) // primary is LOWER (`RTW89_SC_20_LOWER = 2`)
                 } else if ch <= 13 {
-                    (true, ch - 2, 2, 1) // primary is UPPER (`RTW89_SC_20_UPPER = 2`)
+                    (true, ch - 2, 1, 1) // primary is UPPER (`RTW89_SC_20_UPPER = 1`)
                 } else {
                     return Err(invalid());
                 }
@@ -1976,9 +1976,9 @@ fn compute_chan_info(channel: u16, bw: ChannelBandwidth) -> Result<Rtw8852cChanI
             ChannelBandwidth::Mhz40 => {
                 let (c, pri) = match ch {
                     36 | 44 | 52 | 60 | 100 | 108 | 116 | 124 | 132 | 140 | 149 | 157 | 165
-                    | 173 => (ch + 2, 1),
+                    | 173 => (ch + 2, 2), // RTW89_SC_20_LOWER = 2
                     40 | 48 | 56 | 64 | 104 | 112 | 120 | 128 | 136 | 144 | 153 | 161 | 169
-                    | 177 => (ch - 2, 2),
+                    | 177 => (ch - 2, 1), // RTW89_SC_20_UPPER = 1
                     _ => return Err(invalid()),
                 };
                 (false, c, pri, 1)
@@ -1994,13 +1994,14 @@ fn compute_chan_info(channel: u16, bw: ChannelBandwidth) -> Result<Rtw8852cChanI
                     165..=177 => 171,
                     _ => return Err(invalid()),
                 };
-                // Upstream `rtw89` primary subchannel index within 80 MHz:
-                // 3 = LOWEST (-6), 1 = LOWER (-2), 2 = UPPER (+2), 4 = UPMOST (+6).
+                // Upstream `rtw89` `enum rtw89_sc_offset` (`rtw89_get_primary_chan_idx`):
+                // 4 = RTW89_SC_20_LOWEST (-6), 2 = RTW89_SC_20_LOWER (-2),
+                // 1 = RTW89_SC_20_UPPER  (+2), 3 = RTW89_SC_20_UPMOST (+6).
                 let pri = match i16::from(ch) - i16::from(base) {
-                    -6 => 3,
-                    -2 => 1,
-                    2 => 2,
-                    6 => 4,
+                    -6 => 4,
+                    -2 => 2,
+                    2 => 1,
+                    6 => 3,
                     _ => return Err(invalid()),
                 };
                 (false, base, pri, 2)
@@ -2276,10 +2277,10 @@ fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
     ctrl_btg_bt_rx_8852c(io, info.is_2g)?;
 
     let (mask_5m_en, mask_5m_low) = match info.bw_code {
-        1 => (true, info.pri_ch_idx == 1),
+        1 => (true, info.pri_ch_idx == 2), // RTW89_SC_20_LOWER = 2
         2 => (
-            info.pri_ch_idx == 4 || info.pri_ch_idx == 3,
-            info.pri_ch_idx == 3,
+            info.pri_ch_idx == 3 || info.pri_ch_idx == 4, // UPMOST=3, LOWEST=4
+            info.pri_ch_idx == 4,                         // RTW89_SC_20_LOWEST = 4
         ),
         _ => (false, false),
     };
@@ -3426,6 +3427,51 @@ mod tests {
         assert_eq!(
             io.read32(BB_CR_BASE + R_FC0_V1).unwrap() & B_FC0_MSK_V1,
             5775
+        );
+        // Verify ch149@80MHz uses RTW89_SC_20_LOWEST (4) in R_CHBW_MOD B_CHBW_MOD_PRICH!
+        let chbw = io.read32(BB_CR_BASE + R_CHBW_MOD).unwrap();
+        assert_eq!((chbw & B_CHBW_MOD_PRICH) >> 8, 4);
+        assert_eq!(
+            compute_chan_info(149, ChannelBandwidth::Mhz80)
+                .unwrap()
+                .pri_ch_idx,
+            4
+        );
+        assert_eq!(
+            compute_chan_info(153, ChannelBandwidth::Mhz80)
+                .unwrap()
+                .pri_ch_idx,
+            2
+        );
+        assert_eq!(
+            compute_chan_info(157, ChannelBandwidth::Mhz80)
+                .unwrap()
+                .pri_ch_idx,
+            1
+        );
+        assert_eq!(
+            compute_chan_info(161, ChannelBandwidth::Mhz80)
+                .unwrap()
+                .pri_ch_idx,
+            3
+        );
+        assert_eq!(
+            compute_chan_info(44, ChannelBandwidth::Mhz80)
+                .unwrap()
+                .pri_ch_idx,
+            1
+        );
+        assert_eq!(
+            compute_chan_info(36, ChannelBandwidth::Mhz40)
+                .unwrap()
+                .pri_ch_idx,
+            2
+        );
+        assert_eq!(
+            compute_chan_info(40, ChannelBandwidth::Mhz40)
+                .unwrap()
+                .pri_ch_idx,
+            1
         );
         assert_eq!(encode_chan_idx_8852c(149, false), 0x50);
         assert_eq!(encode_chan_idx_8852c(44, false), 0x24);

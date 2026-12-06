@@ -420,13 +420,16 @@ impl Netif for WintunNetif {
     }
 }
 
-/// Assigns `local_ipv6/64` to the Wintun adapter LUID without touching any default gateway.
+/// Assigns `local_ipv6/64` to the Wintun adapter LUID without touching any default gateway,
+/// and removes any auto-generated Windows link-local IPv6 address on `awdl0` so every
+/// outgoing mDNS / AirDrop packet uses the AWDL EUI-64 source address matching our MAC.
 #[cfg(windows)]
 fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32> {
     use windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry,
-        MIB_UNICASTIPADDRESS_ROW,
+        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry,
+        FreeMibTable, GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry,
+        MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::{
@@ -453,6 +456,7 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
     row.InterfaceIndex = if_index;
     row.OnLinkPrefixLength = AWDL_LINK_LOCAL_PREFIX_LEN;
     row.DadState = IpDadStatePreferred;
+    row.SkipAsSource = false;
     row.Address.Ipv6 = SOCKADDR_IN6 {
         sin6_family: AF_INET6,
         sin6_port: 0,
@@ -471,6 +475,42 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
         return Err(CoreError::WintunError {
             reason: "unable to assign fe80::/64 link-local IPv6 address to awdl0".to_string(),
         });
+    }
+
+    // Remove any non-matching IPv6 addresses (e.g., Windows's auto-generated random
+    // WellKnown `fe80::...`) on `awdl0` so outgoing mDNS & TCP packets always originate
+    // from our AWDL EUI-64 `local_ipv6`.
+    let mut table_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    // SAFETY: `table_ptr` is a valid out-pointer freed via `FreeMibTable` below.
+    let tbl_err = unsafe { GetUnicastIpAddressTable(AF_INET6, &mut table_ptr) };
+    if tbl_err == NO_ERROR && !table_ptr.is_null() {
+        // SAFETY: `table_ptr` points to a valid `MIB_UNICASTIPADDRESS_TABLE` allocated by IP Helper.
+        unsafe {
+            let count = (*table_ptr).NumEntries as usize;
+            let entries = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+            for entry in entries {
+                if entry.InterfaceLuid.Value == luid_raw {
+                    let entry_ip = Ipv6Addr::from(entry.Address.Ipv6.sin6_addr.u.Byte);
+                    if entry_ip != local_ipv6 {
+                        let del_err = DeleteUnicastIpAddressEntry(entry);
+                        if del_err == NO_ERROR {
+                            tracing::info!(
+                                removed = %entry_ip,
+                                kept = %local_ipv6,
+                                "removed extra auto-generated IPv6 address from awdl0"
+                            );
+                        } else {
+                            tracing::debug!(
+                                addr = %entry_ip,
+                                err = ?del_err,
+                                "unable to remove extra IPv6 address from awdl0"
+                            );
+                        }
+                    }
+                }
+            }
+            FreeMibTable(table_ptr.cast());
+        }
     }
 
     Ok(if_index)

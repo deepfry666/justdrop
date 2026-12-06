@@ -237,9 +237,25 @@ impl BleAdvertiser for WinRtBleAdvertiser {
             let _ = prev.Stop();
         }
         let publisher = Self::build_publisher(&advert)?;
-        publisher.Start().map_err(|_| CoreError::BleError {
-            reason: "failed to start WinRT BLE advertisement publisher (check Bluetooth peripheral support)".to_string(),
+        publisher.Start().map_err(|err| CoreError::BleError {
+            reason: format!(
+                "failed to start WinRT BLE advertisement publisher (check Bluetooth peripheral support): {err}"
+            ),
         })?;
+        // Brief check so logs immediately reveal whether Windows Bluetooth accepted the
+        // advertisement (`Started` / `Waiting`) or rejected it (`Aborted`, e.g. Session 0 / radio off).
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        match publisher.Status() {
+            Ok(status) => {
+                tracing::info!(
+                    ble_status = ?status,
+                    "WinRT BLE advertisement publisher status after Start()"
+                );
+            }
+            Err(err) => {
+                tracing::warn!("failed to query WinRT BLE publisher status: {err}");
+            }
+        }
         *guard = Some(publisher);
         self.active.store(true, Ordering::Release);
         Ok(())

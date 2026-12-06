@@ -38172,10 +38172,10 @@ pub const TXPWR_BYRATE_8852C: &[TxPwrByRateCfg] = &[
     },
 ];
 
-/// Default 5 GHz 1TX TX power limit in MAC half-dBm units (`34` = 17.0 dBm, safe across ch36..ch177).
-pub const TXPWR_LMT_5G_1TX_MAC_DEFAULT: i8 = 34;
-/// Default 5 GHz 2TX TX power limit in MAC half-dBm units (`28` = 14.0 dBm per chain, 17.0 dBm combined).
-pub const TXPWR_LMT_5G_2TX_MAC_DEFAULT: i8 = 28;
+/// Default 5 GHz 1TX TX power limit in MAC half-dBm units (`44` = 22.0 dBm, within FCC/SRRC 5 GHz limits).
+pub const TXPWR_LMT_5G_1TX_MAC_DEFAULT: i8 = 44;
+/// Default 5 GHz 2TX TX power limit in MAC half-dBm units (`40` = 20.0 dBm per chain, unclamping 18 dBm OFDM by-rate).
+pub const TXPWR_LMT_5G_2TX_MAC_DEFAULT: i8 = 40;
 /// Default 2.4 GHz 1TX TX power limit in MAC half-dBm units (`34` = 17.0 dBm).
 pub const TXPWR_LMT_2G_1TX_MAC_DEFAULT: i8 = 34;
 /// Default 2.4 GHz 2TX TX power limit in MAC half-dBm units (`28` = 14.0 dBm).

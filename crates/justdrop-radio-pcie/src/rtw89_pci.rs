@@ -1742,8 +1742,18 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             rtw8852c_regs::B_AX_WD_ITVL_ACT_V1_MASK,
             rtw8852c_regs::MAC_AX_WD_DMA_INTVL_256NS,
         )?;
-        // NOTE: Per upstream `rtw89/pci.c:3253`, RTL8852CE uses 6-byte `tx_addr_info_32_v1`
-        // (NOT 8-byte `B_AX_HOST_ADDR_INFO_8B_SEL`, which is 8852A/8852B only!).
+        // Upstream `rtw89_pci_mode_op` (`pci.c:3029-3033`) for `MAC_AX_BD_TRUNC` (used by
+        // RTL8852CE): set `B_AX_HOST_ADDR_INFO_8B_SEL` and clear `B_AX_WD_ADDR_INFO_LENGTH`
+        // so the hardware parses truncated 6-byte `tx_addr_info_32_v1` entries instead of
+        // 12-byte full 64-bit entries.
+        self.write32_set(
+            rtw8852c_regs::R_AX_TX_ADDRESS_INFO_MODE_SETTING,
+            rtw8852c_regs::B_AX_HOST_ADDR_INFO_8B_SEL,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_PKTIN_SETTING,
+            rtw8852c_regs::B_AX_WD_ADDR_INFO_LENGTH,
+        )?;
 
         // 4. Allocate & program V1 TXBD/RXBD/RPQ rings, BDRAM table, and WP high-addr selectors.
         self.allocate_and_program_rings()?;
@@ -2577,9 +2587,23 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         Ok(assigned)
     }
 
-    /// Post-MAC-init PCIe V1 release (`rtw89_pci_ops_mac_post_init_ax`): releases all TX queues,
-    /// `B_AX_STOP_WPDMA`, and `B_AX_STOP_PCIEIO`.
+    /// Post-MAC-init PCIe V1 release (`rtw89_pci_ops_mac_post_init_ax`): re-applies truncated
+    /// `tx_addr_info_32_v1` mode + 16-entry WP high-address selector map after DMAC init, then
+    /// releases all TX queues, `B_AX_STOP_WPDMA`, and `B_AX_STOP_PCIEIO`.
     fn pci_mac_post_init_v1(&self) -> Result<()> {
+        self.write32_set(
+            rtw8852c_regs::R_AX_TX_ADDRESS_INFO_MODE_SETTING,
+            rtw8852c_regs::B_AX_HOST_ADDR_INFO_8B_SEL,
+        )?;
+        self.write32_clr(
+            rtw8852c_regs::R_AX_PKTIN_SETTING,
+            rtw8852c_regs::B_AX_WD_ADDR_INFO_LENGTH,
+        )?;
+        for i in (0u32..16u32).step_by(4) {
+            let val = i | ((i + 1) << 8) | ((i + 2) << 16) | ((i + 3) << 24);
+            self.transport
+                .write32(rtw8852c_regs::R_AX_WP_ADDR_H_SEL0_3 + i, val)?;
+        }
         self.transport
             .write32(rtw8852c_regs::R_AX_HAXI_DMA_STOP1, 0)?;
         self.transport
@@ -3334,6 +3358,17 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         } else {
             12 // 24B 802.11 header / 2
         };
+        // Legacy OFDM (802.11a) and `owly-awdl`'s 20 MHz HT frames MUST use `data_bw = 0`
+        // (20 MHz); sending a legacy OFDM rate with `data_bw = 2` (80 MHz) corrupts/stalls
+        // hardware TX on RTL8852CE. Also never force A-MPDU (`agg_en = true`) without a
+        // negotiated 802.11 ADDBA Block Ack session.
+        let is_wide_vht_he = !is_mgmt
+            && (meta.flags.contains(FrameFlags::VHT) || meta.flags.contains(FrameFlags::HE));
+        let tx_data_bw = if is_wide_vht_he {
+            meta.bandwidth.to_wire_byte()
+        } else {
+            0
+        };
         let txwd_v1 = Rtw89TxWdV1 {
             pkt_size: payload.len() as u16,
             wp_offset: 0,
@@ -3347,14 +3382,10 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             tid_indicate: false,
             qsel,
             bk: false,
-            agg_en: !is_mgmt && !is_bmc,
+            agg_en: false,
             sw_seq,
             use_rate: meta.rate_mbps > 0 || is_mgmt,
-            data_bw: if is_mgmt {
-                0
-            } else {
-                meta.bandwidth.to_wire_byte()
-            },
+            data_bw: tx_data_bw,
             gi_ltf: if is_mgmt {
                 0
             } else {
@@ -3366,11 +3397,11 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
             ldpc: false,
             stbc: false,
             data_retry_lowest_rate: 0x004, // OFDM 6 Mbps on 5 GHz
-            ampdu_num: if !is_mgmt && !is_bmc { 64 } else { 0 },
+            ampdu_num: 0,
             tx_cnt_lmt_en: false,
             tx_cnt_lmt: 0,
             ampdu_density: 0,
-            rts_en: !is_bmc && !is_mgmt,
+            rts_en: !is_bmc && !is_mgmt && payload.len() >= 512,
             hw_rts_en: true,
             sw_define: (wp_seq & 0x0F) as u8,
         };

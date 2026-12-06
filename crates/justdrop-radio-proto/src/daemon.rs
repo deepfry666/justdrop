@@ -97,7 +97,16 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
 
     /// Processes at most one control RPC request and pumps up to `max_batch` TX/RX frames.
     pub fn pump_once(&mut self, control_timeout: Duration, max_batch: usize) -> Result<DaemonTick> {
-        let control_handled = match self.server.poll_control(control_timeout) {
+        let is_running = self.server.backend().is_running();
+        // When the radio data plane is active, poll control non-blocking first so TX/RX frames
+        // are pumped immediately with sub-millisecond latency instead of stalling behind
+        // `control_timeout`. Only sleep briefly at the end if both control and data were idle.
+        let effective_ctrl_timeout = if is_running {
+            Duration::ZERO
+        } else {
+            control_timeout
+        };
+        let control_handled = match self.server.poll_control(effective_ctrl_timeout) {
             Ok(handled) => {
                 if handled {
                     self.summary.control_requests += 1;
@@ -134,6 +143,13 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
                     self.summary.pump_errors += 1;
                     self.log.on_data_pump_error(&err);
                 }
+            }
+            if !control_handled
+                && tx_forwarded == 0
+                && rx_forwarded == 0
+                && !control_timeout.is_zero()
+            {
+                std::thread::sleep(control_timeout.min(Duration::from_millis(1)));
             }
         }
 

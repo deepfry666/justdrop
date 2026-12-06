@@ -823,7 +823,8 @@ fn rtw89_pcie_descriptors_and_dma_ring_framing_roundtrip() {
     assert_eq!(be_bd.length, expected_wd_len);
     assert!(be_txwd.wd_page);
     assert_eq!(be_txwd.ch_dma, Rtw89ChDma::Ch0Be as u8);
-    assert!(be_txwd.agg_en);
+    assert!(!be_txwd.agg_en);
+    assert_eq!(be_txwd.data_bw, ChannelBandwidth::Mhz80.to_wire_byte());
     assert!(be_wp.is_valid());
     assert_eq!(be_addrs.len(), 1);
     assert!(be_addrs[0].last_segment);
@@ -1298,12 +1299,20 @@ fn dmac_cmac_port0_cctl_respba_and_mmio_adapter_verification() {
         0,
         "RMAC RCR must enable CH0 RX"
     );
-    // Verify RTL8852CE MUST NOT set B_AX_HOST_ADDR_INFO_8B_SEL (uses 6-byte tx_addr_info_32_v1).
-    assert_eq!(
+    // Verify RTL8852CE programs `rtw89_pci_mode_op` for `MAC_AX_BD_TRUNC`:
+    // `B_AX_HOST_ADDR_INFO_8B_SEL` set in `R_AX_TX_ADDRESS_INFO_MODE_SETTING` (`0x8810`)
+    // and `B_AX_WD_ADDR_INFO_LENGTH` cleared in `R_AX_PKTIN_SETTING` (`0x9A14`).
+    assert_ne!(
         mock.peek_reg32(rtw8852c_regs::R_AX_TX_ADDRESS_INFO_MODE_SETTING)
             & rtw8852c_regs::B_AX_HOST_ADDR_INFO_8B_SEL,
         0,
-        "RTL8852CE must keep 6-byte TX addr info mode (B_AX_HOST_ADDR_INFO_8B_SEL = 0)"
+        "RTL8852CE must set B_AX_HOST_ADDR_INFO_8B_SEL per rtw89_pci_mode_op (MAC_AX_BD_TRUNC)"
+    );
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_PKTIN_SETTING)
+            & rtw8852c_regs::B_AX_WD_ADDR_INFO_LENGTH,
+        0,
+        "RTL8852CE must clear B_AX_WD_ADDR_INFO_LENGTH in R_AX_PKTIN_SETTING"
     );
 
     // Verify `TransportMmioAdapter::write32_mask` uses Linux `rtw89_write32_mask` UNSHIFTED val semantics!
