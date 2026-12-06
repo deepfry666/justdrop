@@ -510,3 +510,16 @@ impl FirewallManager for WindowsFirewallManager {
         Ok(guard.clone())
     }
 }
+
+/// Returns the platform-appropriate default [`FirewallManager`] (`WindowsFirewallManager` on
+/// Windows, [`MockFirewallManager`] on non-Windows hosts).
+pub fn default_firewall() -> std::sync::Arc<dyn FirewallManager> {
+    #[cfg(windows)]
+    {
+        std::sync::Arc::new(WindowsFirewallManager::new())
+    }
+    #[cfg(not(windows))]
+    {
+        std::sync::Arc::new(MockFirewallManager::new())
+    }
+}

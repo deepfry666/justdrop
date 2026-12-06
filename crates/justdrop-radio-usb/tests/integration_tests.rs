@@ -3,21 +3,42 @@
 use justdrop_radio_proto::{
     AWDL_BSSID, BROADCAST_MAC, BackendKind, Band, BlockAckConfig, BlockAckDirection,
     ChannelBandwidth, DEFAULT_RING_CAPACITY, FrameFlags, FrameMeta, InMemoryControlChannel,
-    IpcRadioClient, RadioBackend, RadioError, build_dot11_frame, create_default_duplex_rings,
+    InMemoryControlClient, IpcRadioClient, RadioBackend, RadioError, build_dot11_frame,
+    create_default_duplex_rings,
 };
 use justdrop_radio_usb::{
-    CBW_SIGNATURE, CBW_SIZE, CSW_SIGNATURE, CSW_SIZE, FirmwareManifest, FirmwareSpec,
-    FirmwareStore, MockUsbTransport, REALTEK_FIRMWARE_LICENSE_FILE, RTW88_8822B_FW_PATH,
-    RTW88_RX_DESC_SIZE, RTW88_TX_DESC_SIZE, RTW89_8922A_FW_PATH, RTW89_RX_DESC_SIZE,
-    RTW89_TX_DESC_SIZE, Rtl8812buDriver, Rtl8912auDriver, Rtw88RxDesc, Rtw88TxDesc, Rtw89RxDesc,
-    Rtw89TxDesc, UsbChipset, UsbRadioDaemon, UsbRadioDriver, UsbRadioError, UsbTransport,
-    VerifiedFirmware, build_realtek_modeswitch_cbw, build_scsi_eject_cbw, compute_sha256_hex,
-    lookup_usb_device, modeswitch_device, parse_vid_pid_from_path, rtw88, rtw89,
+    CBW_SIGNATURE, CBW_SIZE, CSW_SIGNATURE, CSW_SIZE, DaemonSummary, FirmwareManifest,
+    FirmwareSpec, FirmwareStore, MockUsbTransport, REALTEK_FIRMWARE_LICENSE_FILE,
+    RTW88_8822B_FW_PATH, RTW88_RX_DESC_SIZE, RTW88_TX_DESC_SIZE, RTW89_8922A_FW_PATH,
+    RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, Rtl8812buDriver, Rtl8912auDriver, Rtw88RxDesc,
+    Rtw88TxDesc, Rtw89RxDesc, Rtw89TxDesc, UsbChipset, UsbRadioDaemon, UsbRadioDriver,
+    UsbRadioError, VerifiedFirmware, build_realtek_modeswitch_cbw, build_scsi_eject_cbw,
+    compute_sha256_hex, lookup_usb_device, modeswitch_device, parse_vid_pid_from_path, rtw88,
+    rtw89,
 };
 use std::fs;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+
+fn test_meta(
+    timestamp_us: u64,
+    channel: u16,
+    rssi_dbm: i8,
+    rate_mbps: u16,
+    flags: FrameFlags,
+    payload: &[u8],
+) -> FrameMeta {
+    FrameMeta {
+        timestamp_us,
+        channel,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm,
+        rate_mbps,
+        flags,
+        payload_len: payload.len() as u32,
+        crc32: 0,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. Tier 1 VID/PID Catalog & Pre-Modeswitch CBW Tests
@@ -220,16 +241,14 @@ fn rtw88_tx_and_rx_descriptor_roundtrip_and_aggregation() {
         AWDL_BSSID,
         b"AWDL-PSF-88",
     );
-    let meta = FrameMeta {
-        timestamp_us: 123_456,
-        channel: 149,
-        bandwidth: ChannelBandwidth::Mhz80,
-        rssi_dbm: -42,
-        rate_mbps: 433,
-        flags: FrameFlags::VHT | FrameFlags::SHORT_GI | FrameFlags::AWDL_ACTION,
-        payload_len: payload.len() as u32,
-        crc32: 0,
-    };
+    let meta = test_meta(
+        123_456,
+        149,
+        -42,
+        433,
+        FrameFlags::VHT | FrameFlags::SHORT_GI | FrameFlags::AWDL_ACTION,
+        &payload,
+    );
 
     let tx_desc = Rtw88TxDesc::from_frame_meta(&meta, &payload).unwrap();
     let encoded_desc = tx_desc.encode();
@@ -326,16 +345,14 @@ fn rtw89_tx_and_rx_descriptor_roundtrip_with_he_rates() {
         AWDL_BSSID,
         b"AWDL-HE-DATA-89",
     );
-    let meta = FrameMeta {
-        timestamp_us: 555_000,
-        channel: 44,
-        bandwidth: ChannelBandwidth::Mhz80,
-        rssi_dbm: -38,
-        rate_mbps: 600,
-        flags: FrameFlags::HE | FrameFlags::SHORT_GI,
-        payload_len: payload.len() as u32,
-        crc32: 0,
-    };
+    let meta = test_meta(
+        555_000,
+        44,
+        -38,
+        600,
+        FrameFlags::HE | FrameFlags::SHORT_GI,
+        &payload,
+    );
 
     let tx_desc = Rtw89TxDesc::from_frame_meta(&meta, &payload).unwrap();
     let encoded_desc = tx_desc.encode();
@@ -499,300 +516,230 @@ fn rtw88_and_rtw89_register_programming_over_mock_usb() {
 // 5. Full UsbRadioDaemon <-> IpcRadioClient Loopback Over justdrop-radio-proto
 // ---------------------------------------------------------------------------
 
-/// Shared-handle wrapper so the integration test can inspect MockUsbTransport while
-/// `UsbRadioDaemon` runs on a background thread.
-struct SharedMockTransport(Arc<MockUsbTransport>);
+fn spawn_usb_daemon<D: UsbRadioDriver + 'static>(
+    chipset: UsbChipset,
+    make_driver: impl FnOnce(MockUsbTransport) -> D,
+    fw_fill: u8,
+    clear_fw_tx: bool,
+    batch: usize,
+) -> (
+    MockUsbTransport,
+    IpcRadioClient<InMemoryControlClient>,
+    std::thread::JoinHandle<DaemonSummary>,
+) {
+    let mock = MockUsbTransport::new_for_chipset(chipset);
+    let mut driver = make_driver(mock.clone());
+    let fw = VerifiedFirmware::synthetic_for_mock(chipset, vec![fw_fill; 4096]).unwrap();
+    driver.init_and_load_firmware(&fw).unwrap();
+    if clear_fw_tx {
+        mock.take_bulk_out_transfers();
+    }
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (host_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let mut daemon = UsbRadioDaemon::new(ctrl_server, radio_rings, driver);
+    let thread = std::thread::spawn(move || daemon.run(Duration::from_millis(2), batch));
+    let client = IpcRadioClient::connect(ctrl_client, host_rings).unwrap();
+    (mock, client, thread)
+}
 
-impl UsbTransport for SharedMockTransport {
-    fn vendor_read(
-        &self,
-        request: u8,
-        value: u16,
-        index: u16,
-        buf: &mut [u8],
-    ) -> justdrop_radio_usb::Result<usize> {
-        self.0.vendor_read(request, value, index, buf)
+#[allow(clippy::too_many_arguments)]
+fn run_usb_daemon_loopback(
+    chipset: UsbChipset,
+    fw_fill: u8,
+    ch: u16,
+    tx: (&[u8], &FrameMeta),
+    rx: (&[u8], &FrameMeta),
+    corrupt_rx: bool,
+    pre_start: impl FnOnce(&IpcRadioClient<InMemoryControlClient>),
+    post_rx: impl FnOnce(&IpcRadioClient<InMemoryControlClient>),
+) -> DaemonSummary {
+    let is_89 = chipset == UsbChipset::Rtl8912au;
+    let (mock, client, thread) = if is_89 {
+        spawn_usb_daemon(chipset, Rtl8912auDriver::new, fw_fill, true, 32)
+    } else {
+        spawn_usb_daemon(chipset, Rtl8812buDriver::new, fw_fill, true, 32)
+    };
+    let (chip_name, desc_sz, rx_reg) = if is_89 {
+        (
+            "RTL8912AU",
+            RTW89_TX_DESC_SIZE,
+            rtw89::regs::R_AX_RX_FLTR_OPT,
+        )
+    } else {
+        ("RTL8812BU", RTW88_TX_DESC_SIZE, rtw88::regs::REG_RCR)
+    };
+
+    let caps = client.capabilities().unwrap();
+    assert_eq!(
+        (caps.chip_name.as_str(), caps.backend_kind),
+        (chip_name, BackendKind::Usb)
+    );
+    assert!(caps.supports_vht && caps.supports_he == is_89);
+    assert!(caps.supported_bands.contains(&Band::Band5Ghz));
+    assert!(caps.supported_channels.contains(&ch));
+    assert_eq!(caps.tx_ring_capacity as usize, DEFAULT_RING_CAPACITY);
+    assert_eq!(caps.rx_ring_capacity as usize, DEFAULT_RING_CAPACITY);
+
+    pre_start(&client);
+    client.start().unwrap();
+    assert!(client.is_running());
+    client.send_frame(tx.1, tx.0).unwrap();
+
+    let observed_tx = (0..100)
+        .find_map(|_| {
+            let t = mock.bulk_out_transfers();
+            if t.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+                None
+            } else {
+                Some(t)
+            }
+        })
+        .unwrap_or_default();
+    assert_eq!(observed_tx.len(), 1);
+    assert_eq!(observed_tx[0].data.len(), desc_sz + tx.0.len());
+    let decoded_len = if is_89 {
+        Rtw89TxDesc::decode(&observed_tx[0].data[..desc_sz])
+            .unwrap()
+            .txpktsize as usize
+    } else {
+        Rtw88TxDesc::decode(&observed_tx[0].data[..desc_sz])
+            .unwrap()
+            .pkt_size as usize
+    };
+    assert_eq!(decoded_len, tx.0.len());
+    assert_eq!(&observed_tx[0].data[desc_sz..], tx.0);
+
+    let rx_pkt = if is_89 {
+        Rtl8912auDriver::<MockUsbTransport>::build_rx_packet(rx.1, rx.0, true)
+    } else {
+        Rtl8812buDriver::<MockUsbTransport>::build_rx_packet(rx.1, rx.0, true)
+    };
+    mock.push_bulk_in(rx_pkt);
+    if corrupt_rx {
+        mock.push_bulk_in(vec![0xFF; 5]);
     }
-    fn vendor_write(
-        &self,
-        request: u8,
-        value: u16,
-        index: u16,
-        data: &[u8],
-    ) -> justdrop_radio_usb::Result<usize> {
-        self.0.vendor_write(request, value, index, data)
+    let got = client
+        .recv_frame_timeout(Duration::from_secs(2))
+        .unwrap()
+        .expect("expected RX frame");
+    assert_eq!(got.payload, rx.0);
+    assert_eq!(
+        (got.meta.channel, got.meta.bandwidth, got.meta.rssi_dbm),
+        (ch, ChannelBandwidth::Mhz80, rx.1.rssi_dbm)
+    );
+    if is_89 {
+        assert!(got.meta.flags.contains(FrameFlags::HE));
     }
-    fn bulk_in(&self, pipe_id: u8, buf: &mut [u8]) -> justdrop_radio_usb::Result<usize> {
-        self.0.bulk_in(pipe_id, buf)
-    }
-    fn bulk_out(&self, pipe_id: u8, data: &[u8]) -> justdrop_radio_usb::Result<usize> {
-        self.0.bulk_out(pipe_id, data)
-    }
-    fn reset_pipe(&self, pipe_id: u8) -> justdrop_radio_usb::Result<()> {
-        self.0.reset_pipe(pipe_id)
-    }
-    fn endpoints(&self) -> justdrop_radio_usb::UsbEndpointInfo {
-        self.0.endpoints()
-    }
-    fn device_info(&self) -> &justdrop_radio_usb::UsbDeviceInfo {
-        self.0.device_info()
-    }
+
+    post_rx(&client);
+    client.stop().unwrap();
+    assert!(!client.is_running());
+    assert_eq!(mock.read_register_u32(rx_reg, 0), 0);
+
+    drop(client);
+    let summary = thread.join().expect("daemon thread exited cleanly");
+    assert_eq!((summary.tx_forwarded, summary.rx_forwarded), (1, 1));
+    summary
 }
 
 #[test]
 fn full_ral_daemon_ipc_loopback_rtl8912au() {
-    let mock = Arc::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au));
-    let mut driver = Rtl8912auDriver::new(SharedMockTransport(Arc::clone(&mock)));
-    let fw = VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0xAB; 4096]).unwrap();
-    driver.init_and_load_firmware(&fw).unwrap();
-    mock.take_bulk_out_transfers(); // clear firmware download chunks
-
-    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
-    let (host_rings, radio_rings) = create_default_duplex_rings().unwrap();
-
-    let mut daemon = UsbRadioDaemon::new(ctrl_server, radio_rings, driver);
-    let server_thread = std::thread::spawn(move || daemon.run(Duration::from_millis(2), 32));
-
-    // 1. ProbeCapabilities (triggered inside connect + explicit call)
-    let client = IpcRadioClient::connect(ctrl_client, host_rings).unwrap();
-    let caps = client.capabilities().unwrap();
-    assert_eq!(caps.chip_name, "RTL8912AU");
-    assert_eq!(caps.backend_kind, BackendKind::Usb);
-    assert!(caps.supports_he);
-    assert!(caps.supported_bands.contains(&Band::Band5Ghz));
-    assert!(caps.supported_channels.contains(&149));
-    assert_eq!(caps.tx_ring_capacity as usize, DEFAULT_RING_CAPACITY);
-    assert_eq!(caps.rx_ring_capacity as usize, DEFAULT_RING_CAPACITY);
-
-    // 2. Heartbeat
-    let (seq, _server_ts) = client.heartbeat(42, 1000).unwrap();
-    assert_eq!(seq, 42);
-
-    // 3. SetMacAddress
-    let local_mac = [0x02, 0x4A, 0x55, 0x53, 0x54, 0x01];
-    client.set_mac_address(local_mac).unwrap();
-    assert_eq!(client.mac_address(), local_mac);
-
-    // 4. SetChannel (AWDL ch 6 -> ch 44 -> ch 149)
-    client.set_channel(6, ChannelBandwidth::Mhz20).unwrap();
-    client.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
-    client.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
-    assert_eq!(client.current_channel(), (149, ChannelBandwidth::Mhz80));
-
-    // 5. ConfigureBlockAck
-    client
-        .configure_block_ack(BlockAckConfig {
-            peer_mac: [0x02, 0x99, 0x88, 0x77, 0x66, 0x55],
-            tid: 3,
-            window_size: 256,
-            start_seq: 1,
-            direction: BlockAckDirection::Rx,
-            enabled: true,
-        })
-        .unwrap();
-
-    // Sending before StartRadio must fail with NotRunning
-    let tx_payload = build_dot11_frame(
+    let mac = [0x02, 0x4A, 0x55, 0x53, 0x54, 0x01];
+    let tx_p = build_dot11_frame(0x00D0, BROADCAST_MAC, mac, AWDL_BSSID, b"AWDL-HELLO-8912");
+    let tx_m = test_meta(
+        777,
+        149,
+        0,
+        600,
+        FrameFlags::HE | FrameFlags::AWDL_ACTION,
+        &tx_p,
+    );
+    let rx_p = build_dot11_frame(
         0x00D0,
-        BROADCAST_MAC,
-        local_mac,
-        AWDL_BSSID,
-        b"AWDL-HELLO-8912",
-    );
-    let tx_meta = FrameMeta {
-        timestamp_us: 777,
-        channel: 149,
-        bandwidth: ChannelBandwidth::Mhz80,
-        rssi_dbm: 0,
-        rate_mbps: 600,
-        flags: FrameFlags::HE | FrameFlags::AWDL_ACTION,
-        payload_len: tx_payload.len() as u32,
-        crc32: 0,
-    };
-    assert!(matches!(
-        client.send_frame(&tx_meta, &tx_payload),
-        Err(RadioError::NotRunning)
-    ));
-
-    // 6. StartRadio
-    client.start().unwrap();
-    assert!(client.is_running());
-
-    // TX path: Host SPSC ring -> UsbRadioDaemon -> Rtl8912auDriver -> MockUsbTransport Bulk OUT
-    client.send_frame(&tx_meta, &tx_payload).unwrap();
-
-    let mut observed_tx = Vec::new();
-    for _ in 0..100 {
-        observed_tx = mock.bulk_out_transfers();
-        if !observed_tx.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(observed_tx.len(), 1);
-    assert_eq!(
-        observed_tx[0].data.len(),
-        RTW89_TX_DESC_SIZE + tx_payload.len()
-    );
-    let tx_desc = Rtw89TxDesc::decode(&observed_tx[0].data[..RTW89_TX_DESC_SIZE]).unwrap();
-    assert_eq!(tx_desc.txpktsize as usize, tx_payload.len());
-    assert_eq!(
-        &observed_tx[0].data[RTW89_TX_DESC_SIZE..],
-        tx_payload.as_slice()
-    );
-
-    // RX path: MockUsbTransport Bulk IN -> Rtl8912auDriver -> UsbRadioDaemon -> Host SPSC ring
-    let rx_payload = build_dot11_frame(
-        0x00D0,
-        local_mac,
+        mac,
         [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
         AWDL_BSSID,
         b"IPHONE-AWDL-REPLY",
     );
-    let rx_meta = FrameMeta {
-        timestamp_us: 99_001,
-        channel: 149,
-        bandwidth: ChannelBandwidth::Mhz80,
-        rssi_dbm: -41,
-        rate_mbps: 600,
-        flags: FrameFlags::HE | FrameFlags::SHORT_GI,
-        payload_len: rx_payload.len() as u32,
-        crc32: 0,
-    };
-    let rx_usb_pkt =
-        Rtl8912auDriver::<MockUsbTransport>::build_rx_packet(&rx_meta, &rx_payload, true);
-    mock.push_bulk_in(rx_usb_pkt);
+    let rx_m = test_meta(
+        99_001,
+        149,
+        -41,
+        600,
+        FrameFlags::HE | FrameFlags::SHORT_GI,
+        &rx_p,
+    );
 
-    // Also inject a truncated/corrupt RX buffer to verify drop telemetry does not crash daemon
-    mock.push_bulk_in(vec![0xFF; 5]);
-
-    let received = client
-        .recv_frame_timeout(Duration::from_secs(2))
-        .unwrap()
-        .expect("expected RX frame over SPSC ring");
-    assert_eq!(received.payload, rx_payload);
-    assert_eq!(received.meta.channel, 149);
-    assert_eq!(received.meta.bandwidth, ChannelBandwidth::Mhz80);
-    assert_eq!(received.meta.rssi_dbm, -41);
-    assert!(received.meta.flags.contains(FrameFlags::HE));
-
-    // Wait briefly so the malformed RX packet is processed and counted
-    std::thread::sleep(Duration::from_millis(30));
-
-    // 7. GetStats
-    let stats = client.stats().unwrap();
-    assert_eq!(stats.tx_frames, 1);
-    assert_eq!(stats.tx_bytes, tx_payload.len() as u64);
-    assert_eq!(stats.rx_frames, 1);
-    assert_eq!(stats.rx_bytes, rx_payload.len() as u64);
-    assert_eq!(stats.rx_drops, 1);
-    assert_eq!(stats.channel_switches, 3);
-
-    // 8. StopRadio + clean disconnect shutdown
-    client.stop().unwrap();
-    assert!(!client.is_running());
-    // Stop must mask hardware RX filter
-    assert_eq!(mock.read_register_u32(rtw89::regs::R_AX_RX_FLTR_OPT, 0), 0);
-
-    drop(client);
-    let summary = server_thread.join().expect("daemon thread exited cleanly");
+    let summary = run_usb_daemon_loopback(
+        UsbChipset::Rtl8912au,
+        0xAB,
+        149,
+        (&tx_p, &tx_m),
+        (&rx_p, &rx_m),
+        true,
+        |c| {
+            assert_eq!(c.heartbeat(42, 1000).unwrap().0, 42);
+            c.set_mac_address(mac).unwrap();
+            assert_eq!(c.mac_address(), mac);
+            c.set_channel(6, ChannelBandwidth::Mhz20).unwrap();
+            c.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
+            c.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+            assert_eq!(c.current_channel(), (149, ChannelBandwidth::Mhz80));
+            c.configure_block_ack(BlockAckConfig {
+                peer_mac: [0x02, 0x99, 0x88, 0x77, 0x66, 0x55],
+                tid: 3,
+                window_size: 256,
+                start_seq: 1,
+                direction: BlockAckDirection::Rx,
+                enabled: true,
+            })
+            .unwrap();
+            assert!(matches!(
+                c.send_frame(&tx_m, &tx_p),
+                Err(RadioError::NotRunning)
+            ));
+        },
+        |c| {
+            std::thread::sleep(Duration::from_millis(30));
+            let s = c.stats().unwrap();
+            assert_eq!(s.tx_frames, 1);
+            assert_eq!(s.tx_bytes, tx_p.len() as u64);
+            assert_eq!(s.rx_frames, 1);
+            assert_eq!(s.rx_bytes, rx_p.len() as u64);
+            assert_eq!(s.rx_drops, 1);
+            assert_eq!(s.channel_switches, 3);
+        },
+    );
     assert!(summary.control_requests >= 9);
-    assert_eq!(summary.tx_forwarded, 1);
-    assert_eq!(summary.rx_forwarded, 1);
 }
 
 #[test]
 fn full_ral_daemon_ipc_loopback_rtl8812bu() {
-    let mock = Arc::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8812bu));
-    let mut driver = Rtl8812buDriver::new(SharedMockTransport(Arc::clone(&mock)));
-    let fw = VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8812bu, vec![0x77; 4096]).unwrap();
-    driver.init_and_load_firmware(&fw).unwrap();
-    mock.take_bulk_out_transfers();
-
-    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
-    let (host_rings, radio_rings) = create_default_duplex_rings().unwrap();
-
-    let mut daemon = UsbRadioDaemon::new(ctrl_server, radio_rings, driver);
-    let server_thread = std::thread::spawn(move || daemon.run(Duration::from_millis(2), 32));
-
-    let client = IpcRadioClient::connect(ctrl_client, host_rings).unwrap();
-    let caps = client.capabilities().unwrap();
-    assert_eq!(caps.chip_name, "RTL8812BU");
-    assert!(caps.supports_vht);
-    assert!(!caps.supports_he);
-
-    client.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
-    client.start().unwrap();
-
-    let tx_payload = build_dot11_frame(
+    let tx_p = build_dot11_frame(
         0x0008,
         BROADCAST_MAC,
         [0x02, 0x01, 0x02, 0x03, 0x04, 0x05],
         AWDL_BSSID,
         b"RTL8812BU-FRAME",
     );
-    let meta = FrameMeta {
-        timestamp_us: 1234,
-        channel: 44,
-        bandwidth: ChannelBandwidth::Mhz80,
-        rssi_dbm: -47,
-        rate_mbps: 433,
-        flags: FrameFlags::VHT,
-        payload_len: tx_payload.len() as u32,
-        crc32: 0,
-    };
-    client.send_frame(&meta, &tx_payload).unwrap();
-
-    let mut observed_tx = Vec::new();
-    for _ in 0..100 {
-        observed_tx = mock.bulk_out_transfers();
-        if !observed_tx.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(observed_tx.len(), 1);
-    assert_eq!(
-        observed_tx[0].data.len(),
-        RTW88_TX_DESC_SIZE + tx_payload.len()
+    let m = test_meta(1234, 44, -47, 433, FrameFlags::VHT, &tx_p);
+    run_usb_daemon_loopback(
+        UsbChipset::Rtl8812bu,
+        0x77,
+        44,
+        (&tx_p, &m),
+        (&tx_p, &m),
+        false,
+        |c| c.set_channel(44, ChannelBandwidth::Mhz80).unwrap(),
+        |_| {},
     );
-    let tx_desc = Rtw88TxDesc::decode(&observed_tx[0].data[..RTW88_TX_DESC_SIZE]).unwrap();
-    assert_eq!(tx_desc.pkt_size as usize, tx_payload.len());
-
-    // Inject RX frame into mock bulk IN
-    let rx_usb = Rtl8812buDriver::<MockUsbTransport>::build_rx_packet(&meta, &tx_payload, true);
-    mock.push_bulk_in(rx_usb);
-
-    let rx = client
-        .recv_frame_timeout(Duration::from_secs(2))
-        .unwrap()
-        .expect("expected RTL8812BU RX frame");
-    assert_eq!(rx.payload, tx_payload);
-    assert_eq!(rx.meta.channel, 44);
-    assert_eq!(rx.meta.rssi_dbm, -47);
-
-    client.stop().unwrap();
-    assert_eq!(mock.read_register_u32(rtw88::regs::REG_RCR, 0), 0);
-
-    drop(client);
-    let summary = server_thread.join().expect("daemon exited cleanly");
-    assert_eq!(summary.tx_forwarded, 1);
-    assert_eq!(summary.rx_forwarded, 1);
 }
 
 #[test]
 fn usb_disconnect_stops_daemon_cleanly() {
-    let mock = Arc::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au));
-    let mut driver = Rtl8912auDriver::new(SharedMockTransport(Arc::clone(&mock)));
-    let fw = VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0x33; 4096]).unwrap();
-    driver.init_and_load_firmware(&fw).unwrap();
-
-    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
-    let (host_rings, radio_rings) = create_default_duplex_rings().unwrap();
-    let mut daemon = UsbRadioDaemon::new(ctrl_server, radio_rings, driver);
-    let server_thread = std::thread::spawn(move || daemon.run(Duration::from_millis(2), 16));
-
-    let client = IpcRadioClient::connect(ctrl_client, host_rings).unwrap();
+    let (mock, client, server_thread) =
+        spawn_usb_daemon(UsbChipset::Rtl8912au, Rtl8912auDriver::new, 0x33, false, 16);
     client.start().unwrap();
 
     // Simulate physical USB unplug; daemon must exit its loop cleanly without panicking.

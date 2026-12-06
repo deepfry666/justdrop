@@ -3,13 +3,13 @@
 use crate::error::Result;
 use clap::Args;
 use justdrop_radio_pcie::{
-    FirmwareProbeStatus as PcieFirmwareProbeStatus, MockRegProxyTransport, PcieChipInfo,
-    PcieChipset, PcieDeviceInfo, PcieFirmwareStore, PcieRadioDriver, RegProxyEnumerator,
-    Rtw89PcieDriver, TIER2_PCIE_CATALOG, WinRegProxyEnumerator, lookup_pcie_device,
+    FirmwareProbeStatus as PcieFirmwareProbeStatus, MockRegProxyTransport, PcieChipset,
+    PcieDeviceInfo, PcieFirmwareStore, PcieRadioDriver, RegProxyEnumerator, Rtw89PcieDriver,
+    TIER2_PCIE_CATALOG, WinRegProxyEnumerator, lookup_pcie_device,
 };
 use justdrop_radio_proto::{ChannelBandwidth, RadioCapabilities};
 use justdrop_radio_usb::{
-    AWDL_CHANNELS, ChipInfo, FirmwareProbeStatus, FirmwareStore, MockUsbTransport, Rtl8812buDriver,
+    AWDL_CHANNELS, FirmwareProbeStatus, FirmwareStore, MockUsbTransport, Rtl8812buDriver,
     Rtl8912auDriver, TIER1_USB_CATALOG, UsbChipset, UsbDeviceInfo, UsbEnumerator, UsbRadioDriver,
     UsbTransport, WinUsbEnumerator, lookup_usb_device,
 };
@@ -197,26 +197,25 @@ fn enrich_device(dev: UsbDeviceInfo, fw_store: &FirmwareStore) -> ProbedUsbAdapt
         .map(|c| c.product_name.to_string())
         .unwrap_or_else(|| dev.chipset.name().to_string());
 
+    let usb_caps = |d: &dyn UsbRadioDriver| {
+        let info = d.chip_info();
+        build_caps(
+            info.family,
+            info.tx_desc_size,
+            info.rx_desc_size,
+            &d.capabilities(),
+            ChannelBandwidth::Mhz20,
+            dev.chipset.firmware_rel_path(),
+        )
+    };
     let (capabilities, firmware_status) = match dev.chipset {
         UsbChipset::Rtl8812bu => {
-            let driver =
-                Rtl8812buDriver::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8812bu));
-            let info = driver.chip_info();
-            let caps = driver.capabilities();
-            (
-                build_caps(&info, &caps, dev.chipset),
-                Some(fw_store.probe(UsbChipset::Rtl8812bu)),
-            )
+            let d = Rtl8812buDriver::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8812bu));
+            (usb_caps(&d), Some(fw_store.probe(UsbChipset::Rtl8812bu)))
         }
         UsbChipset::Rtl8912au => {
-            let driver =
-                Rtl8912auDriver::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au));
-            let info = driver.chip_info();
-            let caps = driver.capabilities();
-            (
-                build_caps(&info, &caps, dev.chipset),
-                Some(fw_store.probe(UsbChipset::Rtl8912au)),
-            )
+            let d = Rtl8912auDriver::new(MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au));
+            (usb_caps(&d), Some(fw_store.probe(UsbChipset::Rtl8912au)))
         }
         UsbChipset::PreModeswitchCdrom => (
             ProbedChipCapabilities {
@@ -253,11 +252,14 @@ fn enrich_device(dev: UsbDeviceInfo, fw_store: &FirmwareStore) -> ProbedUsbAdapt
 }
 
 fn build_caps(
-    info: &ChipInfo,
+    family: &str,
+    tx_desc_size: usize,
+    rx_desc_size: usize,
     caps: &RadioCapabilities,
-    chipset: UsbChipset,
+    default_bw: ChannelBandwidth,
+    firmware_rel_path: Option<&str>,
 ) -> ProbedChipCapabilities {
-    let awdl_channels: Vec<u16> = AWDL_CHANNELS
+    let awdl_channels = AWDL_CHANNELS
         .iter()
         .copied()
         .filter(|ch| caps.supported_channels.contains(ch))
@@ -267,18 +269,18 @@ fn build_caps(
         .iter()
         .copied()
         .max_by_key(|bw| bw.as_mhz())
-        .unwrap_or(ChannelBandwidth::Mhz20);
+        .unwrap_or(default_bw);
     ProbedChipCapabilities {
-        family: info.family.to_string(),
-        tx_desc_size: info.tx_desc_size,
-        rx_desc_size: info.rx_desc_size,
+        family: family.to_string(),
+        tx_desc_size,
+        rx_desc_size,
         supports_ht: caps.supports_ht,
         supports_vht: caps.supports_vht,
         supports_he: caps.supports_he,
         max_bandwidth,
         supported_channel_count: caps.supported_channels.len(),
         awdl_channels,
-        firmware_rel_path: chipset.firmware_rel_path().map(str::to_string),
+        firmware_rel_path: firmware_rel_path.map(str::to_string),
     }
 }
 
@@ -298,32 +300,15 @@ fn enrich_pcie_device(
         .unwrap_or_else(|| "Wi-Fi 6E".to_string());
 
     let driver = Rtw89PcieDriver::open(MockRegProxyTransport::new_for_chipset(dev.chipset))?;
-    let info: PcieChipInfo = driver.chip_info();
-    let caps: RadioCapabilities = driver.capabilities();
-    let awdl_channels: Vec<u16> = AWDL_CHANNELS
-        .iter()
-        .copied()
-        .filter(|ch| caps.supported_channels.contains(ch))
-        .collect();
-    let max_bandwidth = caps
-        .supported_bandwidths
-        .iter()
-        .copied()
-        .max_by_key(|bw| bw.as_mhz())
-        .unwrap_or(ChannelBandwidth::Mhz80);
-
-    let capabilities = ProbedChipCapabilities {
-        family: info.family.to_string(),
-        tx_desc_size: info.tx_desc_size,
-        rx_desc_size: info.rx_desc_size,
-        supports_ht: caps.supports_ht,
-        supports_vht: caps.supports_vht,
-        supports_he: caps.supports_he,
-        max_bandwidth,
-        supported_channel_count: caps.supported_channels.len(),
-        awdl_channels,
-        firmware_rel_path: Some(dev.chipset.firmware_rel_path().to_string()),
-    };
+    let info = driver.chip_info();
+    let capabilities = build_caps(
+        info.family,
+        info.tx_desc_size,
+        info.rx_desc_size,
+        &driver.capabilities(),
+        ChannelBandwidth::Mhz80,
+        Some(dev.chipset.firmware_rel_path()),
+    );
 
     Ok(ProbedPcieAdapter {
         pci_id: dev.pci_id_string(),
@@ -338,6 +323,31 @@ fn enrich_pcie_device(
         capabilities,
         firmware_status: fw_store.probe(dev.chipset),
     })
+}
+
+fn format_standards(c: &ProbedChipCapabilities) -> String {
+    [
+        c.supports_ht.then_some("HT"),
+        c.supports_vht.then_some("VHT"),
+        c.supports_he.then_some("HE"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("/")
+}
+
+fn write_caps_detail(out: &mut String, c: &ProbedChipCapabilities) {
+    let _ = writeln!(
+        out,
+        "             family={} desc=({}B TX/{}B RX) channels={} awdl={:?} fw={}",
+        c.family,
+        c.tx_desc_size,
+        c.rx_desc_size,
+        c.supported_channel_count,
+        c.awdl_channels,
+        c.firmware_rel_path.as_deref().unwrap_or("none")
+    );
 }
 
 fn render_human_report(report: &RadioProbeReport) -> String {
@@ -376,17 +386,7 @@ fn render_human_report(report: &RadioProbeReport) -> String {
             let standards = if a.needs_modeswitch {
                 "CD-ROM (eject)".to_string()
             } else {
-                let mut s = Vec::new();
-                if a.capabilities.supports_ht {
-                    s.push("HT");
-                }
-                if a.capabilities.supports_vht {
-                    s.push("VHT");
-                }
-                if a.capabilities.supports_he {
-                    s.push("HE");
-                }
-                s.join("/")
+                format_standards(&a.capabilities)
             };
             let bw = if a.needs_modeswitch {
                 "-".to_string()
@@ -399,19 +399,7 @@ fn render_human_report(report: &RadioProbeReport) -> String {
                 "  {:<10} {:<24} {:<11} {:<16} {:<10} {}",
                 a.vid_pid, a.chipset_name, ms, standards, bw, a.product_name
             );
-            let _ = writeln!(
-                out,
-                "             family={} desc=({}B TX/{}B RX) channels={} awdl={:?} fw={}",
-                a.capabilities.family,
-                a.capabilities.tx_desc_size,
-                a.capabilities.rx_desc_size,
-                a.capabilities.supported_channel_count,
-                a.capabilities.awdl_channels,
-                a.capabilities
-                    .firmware_rel_path
-                    .as_deref()
-                    .unwrap_or("none")
-            );
+            write_caps_detail(&mut out, &a.capabilities);
         }
     }
 
@@ -430,39 +418,17 @@ fn render_human_report(report: &RadioProbeReport) -> String {
         );
         let _ = writeln!(out, "  {}", "-".repeat(104));
         for p in &report.pcie_adapters {
-            let mut s = Vec::new();
-            if p.capabilities.supports_ht {
-                s.push("HT");
-            }
-            if p.capabilities.supports_vht {
-                s.push("VHT");
-            }
-            if p.capabilities.supports_he {
-                s.push("HE");
-            }
             let _ = writeln!(
                 out,
                 "  {:<10} {:<16} {:<11} {:<16} {:<10} {}",
                 p.pci_id,
                 p.chipset_name,
                 p.wifi_generation,
-                s.join("/"),
+                format_standards(&p.capabilities),
                 format!("{:?}", p.capabilities.max_bandwidth),
                 p.product_name
             );
-            let _ = writeln!(
-                out,
-                "             family={} desc=({}B TX/{}B RX) channels={} awdl={:?} fw={}",
-                p.capabilities.family,
-                p.capabilities.tx_desc_size,
-                p.capabilities.rx_desc_size,
-                p.capabilities.supported_channel_count,
-                p.capabilities.awdl_channels,
-                p.capabilities
-                    .firmware_rel_path
-                    .as_deref()
-                    .unwrap_or("none")
-            );
+            write_caps_detail(&mut out, &p.capabilities);
         }
     }
 

@@ -12,6 +12,18 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn watchdog_err(reason: impl Into<String>) -> ServiceError {
+    ServiceError::Watchdog {
+        reason: reason.into(),
+    }
+}
+
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
 /// Current schema version for the persisted [`CrashMarker`] JSON file.
 pub const CRASH_MARKER_SCHEMA_VERSION: u32 = 1;
 
@@ -137,9 +149,8 @@ impl CrashMarkerStore {
             justdrop_core::verify_no_reparse_or_symlink(parent, &self.path)?;
         }
 
-        let payload = serde_json::to_vec_pretty(marker).map_err(|e| ServiceError::Watchdog {
-            reason: format!("failed to serialize crash marker: {e}"),
-        })?;
+        let payload = serde_json::to_vec_pretty(marker)
+            .map_err(|e| watchdog_err(format!("failed to serialize crash marker: {e}")))?;
 
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
@@ -199,9 +210,7 @@ impl CrashMarkerStore {
             }
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
-                ServiceError::Watchdog {
-                    reason: format!("MoveFileExW commit crash marker failed: {e}"),
-                }
+                watchdog_err(format!("MoveFileExW commit crash marker failed: {e}"))
             })?;
         }
 
@@ -221,10 +230,12 @@ impl CrashMarkerStore {
             return Ok(None);
         }
         let bytes = fs::read(&self.path).map_err(|e| ServiceError::io("read crash marker", e))?;
-        let marker: CrashMarker =
-            serde_json::from_slice(&bytes).map_err(|e| ServiceError::Watchdog {
-                reason: format!("corrupt crash marker at {}: {e}", self.path.display()),
-            })?;
+        let marker: CrashMarker = serde_json::from_slice(&bytes).map_err(|e| {
+            watchdog_err(format!(
+                "corrupt crash marker at {}: {e}",
+                self.path.display()
+            ))
+        })?;
         Ok(Some(marker))
     }
 
@@ -319,9 +330,10 @@ impl MockRadioProcessController {
 
 impl RadioProcessController for MockRadioProcessController {
     fn spawn_radio(&self, _kind: RadioTakeoverKind, _hardware_id: &str) -> Result<Option<u32>> {
-        let mut g = self.inner.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "mock process controller mutex poisoned".into(),
-        })?;
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| watchdog_err("mock process controller mutex poisoned"))?;
         g.next_pid = g.next_pid.saturating_add(1);
         let pid = g.next_pid;
         g.running_pid = Some(pid);
@@ -331,9 +343,10 @@ impl RadioProcessController for MockRadioProcessController {
     }
 
     fn terminate_radio(&self) -> Result<bool> {
-        let mut g = self.inner.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "mock process controller mutex poisoned".into(),
-        })?;
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| watchdog_err("mock process controller mutex poisoned"))?;
         if g.running_pid.take().is_some() {
             g.terminate_count += 1;
             Ok(true)
@@ -350,9 +363,10 @@ impl RadioProcessController for MockRadioProcessController {
     }
 
     fn teardown_virtual_adapter(&self, _alias: &str) -> Result<bool> {
-        let mut g = self.inner.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "mock process controller mutex poisoned".into(),
-        })?;
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| watchdog_err("mock process controller mutex poisoned"))?;
         if g.virtual_adapter_active {
             g.virtual_adapter_active = false;
             g.teardown_count += 1;
@@ -469,98 +483,75 @@ impl OsRadioProcessController {
     /// Discovers sibling `justdrop-radio-usb` and `justdrop-radio-pcie` binaries relative to
     /// `std::env::current_exe().parent()` so production services actually launch radio daemons (Issue #3).
     pub fn discover_from_current_exe() -> Result<Self> {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let exe_dir = current_exe_dir();
         let (usb_name, pcie_name) = if cfg!(windows) {
             ("justdrop-radio-usb.exe", "justdrop-radio-pcie.exe")
         } else {
             ("justdrop-radio-usb", "justdrop-radio-pcie")
         };
-        let usb_bin = exe_dir
-            .as_ref()
-            .map(|d| d.join(usb_name))
-            .filter(|p| p.is_file());
-        let pcie_bin = exe_dir
-            .as_ref()
-            .map(|d| d.join(pcie_name))
-            .filter(|p| p.is_file());
-        Self::with_binaries(usb_bin, pcie_bin)
+        let find = |name| {
+            exe_dir
+                .as_ref()
+                .map(|d| d.join(name))
+                .filter(|p| p.is_file())
+        };
+        Self::with_binaries(find(usb_name), find(pcie_name))
     }
 }
 
 /// Discovers the installed `restore-oem-wifi.ps1` script relative to `current_exe().parent()` (Issue #11).
 pub fn discover_installed_oem_wifi_script() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))?;
-    for rel in [
+    let exe_dir = current_exe_dir()?;
+    [
         r"driver\regproxy\scripts\restore-oem-wifi.ps1",
         "driver/regproxy/scripts/restore-oem-wifi.ps1",
         r"scripts\restore-oem-wifi.ps1",
         "scripts/restore-oem-wifi.ps1",
         "restore-oem-wifi.ps1",
-    ] {
-        let candidate = exe_dir.join(rel);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .map(|rel| exe_dir.join(rel))
+    .find(|p| p.is_file())
 }
 
 /// Discovers `install-regproxy.ps1` relative to `base_dir` (e.g. `current_exe().parent()`).
 pub fn discover_regproxy_script_in_dir(base_dir: &Path) -> Option<PathBuf> {
-    for rel in [
+    [
         Path::new("driver")
             .join("regproxy")
             .join("scripts")
             .join("install-regproxy.ps1"),
         Path::new("scripts").join("install-regproxy.ps1"),
         PathBuf::from("install-regproxy.ps1"),
-    ] {
-        let candidate = base_dir.join(rel);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .map(|rel| base_dir.join(rel))
+    .find(|p| p.is_file())
 }
 
 /// Discovers the installed `install-regproxy.ps1` script relative to `current_exe().parent()`.
 pub fn discover_installed_regproxy_script() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))?;
-    discover_regproxy_script_in_dir(&exe_dir)
+    discover_regproxy_script_in_dir(&current_exe_dir()?)
 }
 
 /// Discovers the `regproxy` driver directory relative to `base_dir`, preferring a directory
 /// containing `justdrop_regproxy.dll` and falling back to `driver/regproxy` if present.
 pub fn discover_regproxy_driver_dir_in_dir(base_dir: &Path) -> Option<PathBuf> {
+    let regproxy = base_dir.join("driver").join("regproxy");
     let candidates = [
-        base_dir.join("driver").join("regproxy"),
-        base_dir
-            .join("driver")
-            .join("regproxy")
-            .join("build")
-            .join("x64")
-            .join("Release"),
+        regproxy.clone(),
+        regproxy.join("build").join("x64").join("Release"),
     ];
-    for dir in &candidates {
-        if dir.join("justdrop_regproxy.dll").is_file() {
-            return Some(dir.clone());
-        }
-    }
-    candidates.into_iter().find(|dir| dir.is_dir())
+    candidates
+        .iter()
+        .find(|dir| dir.join("justdrop_regproxy.dll").is_file())
+        .cloned()
+        .or_else(|| candidates.into_iter().find(|dir| dir.is_dir()))
 }
 
 /// Discovers the installed `driver\regproxy` directory relative to `current_exe().parent()`.
 pub fn discover_installed_regproxy_driver_dir() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))?;
-    discover_regproxy_driver_dir_in_dir(&exe_dir)
+    discover_regproxy_driver_dir_in_dir(&current_exe_dir()?)
 }
 
 /// Strictly validates a PCIe hardware ID string against injection attacks before it is ever
@@ -570,46 +561,36 @@ pub fn discover_installed_regproxy_driver_dir() -> Option<PathBuf> {
 /// prefix (case-insensitive, with 4-hex-digit vendor and device IDs).
 pub fn validate_pci_hardware_id(hardware_id: &str) -> Result<&str> {
     if hardware_id.is_empty() || hardware_id.len() > 128 {
-        return Err(ServiceError::Watchdog {
-            reason: format!(
-                "invalid PCIe hardware_id length {} (must be 1..=128)",
-                hardware_id.len()
-            ),
-        });
+        return Err(watchdog_err(format!(
+            "invalid PCIe hardware_id length {} (must be 1..=128)",
+            hardware_id.len()
+        )));
     }
     if !hardware_id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'_' | b'&' | b'-'))
     {
-        return Err(ServiceError::Watchdog {
-            reason: "invalid PCIe hardware_id: contains disallowed characters outside [A-Za-z0-9\\\\_&-]"
-                .to_string(),
-        });
+        return Err(watchdog_err(
+            "invalid PCIe hardware_id: contains disallowed characters outside [A-Za-z0-9\\\\_&-]",
+        ));
     }
     let upper = hardware_id.to_ascii_uppercase();
-    let Some(rest) = upper.strip_prefix("PCI\\VEN_") else {
-        return Err(ServiceError::Watchdog {
-            reason: format!(
-                "invalid PCIe hardware_id '{hardware_id}': must start with 'PCI\\VEN_'"
-            ),
-        });
-    };
-    let Some((ven, after_ven)) = rest.split_once("&DEV_") else {
-        return Err(ServiceError::Watchdog {
-            reason: format!("invalid PCIe hardware_id '{hardware_id}': missing '&DEV_' segment"),
-        });
-    };
+    let rest = upper.strip_prefix("PCI\\VEN_").ok_or_else(|| {
+        watchdog_err(format!(
+            "invalid PCIe hardware_id '{hardware_id}': must start with 'PCI\\VEN_'"
+        ))
+    })?;
+    let (ven, after_ven) = rest.split_once("&DEV_").ok_or_else(|| {
+        watchdog_err(format!(
+            "invalid PCIe hardware_id '{hardware_id}': missing '&DEV_' segment"
+        ))
+    })?;
     let dev = after_ven.split('&').next().unwrap_or("");
-    if ven.len() != 4
-        || !ven.bytes().all(|b| b.is_ascii_hexdigit())
-        || dev.len() != 4
-        || !dev.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(ServiceError::Watchdog {
-            reason: format!(
-                "invalid PCIe hardware_id '{hardware_id}': VEN and DEV must be 4-digit hex IDs"
-            ),
-        });
+    let is_hex4 = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex4(ven) || !is_hex4(dev) {
+        return Err(watchdog_err(format!(
+            "invalid PCIe hardware_id '{hardware_id}': VEN and DEV must be 4-digit hex IDs"
+        )));
     }
     Ok(hardware_id)
 }
@@ -739,9 +720,10 @@ impl MockPcieRegproxyBinder {
 impl PcieRegproxyBinder for MockPcieRegproxyBinder {
     fn is_regproxy_bound(&self, hardware_id: &str) -> Result<bool> {
         let _ = normalize_pci_bind_hardware_id(hardware_id)?;
-        let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "mock PCIe regproxy binder mutex poisoned".into(),
-        })?;
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| watchdog_err("mock PCIe regproxy binder mutex poisoned"))?;
         g.is_bound_check_count += 1;
         Ok(g.already_bound)
     }
@@ -749,9 +731,10 @@ impl PcieRegproxyBinder for MockPcieRegproxyBinder {
     fn bind_regproxy(&self, hardware_id: &str) -> Result<PcieRegproxyBindResult> {
         let bind_hwid = normalize_pci_bind_hardware_id(hardware_id)?;
         let hook = {
-            let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
-                reason: "mock PCIe regproxy binder mutex poisoned".into(),
-            })?;
+            let mut g = self
+                .state
+                .lock()
+                .map_err(|_| watchdog_err("mock PCIe regproxy binder mutex poisoned"))?;
             g.bind_call_count += 1;
             g.recorded_hardware_ids.push(bind_hwid.clone());
             g.on_bind_hook.clone()
@@ -760,13 +743,12 @@ impl PcieRegproxyBinder for MockPcieRegproxyBinder {
             cb(&bind_hwid);
         }
 
-        let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "mock PCIe regproxy binder mutex poisoned".into(),
-        })?;
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| watchdog_err("mock PCIe regproxy binder mutex poisoned"))?;
         if let Some(err_reason) = &g.fail_with {
-            return Err(ServiceError::Watchdog {
-                reason: err_reason.clone(),
-            });
+            return Err(watchdog_err(err_reason.clone()));
         }
         if g.already_bound {
             return Ok(PcieRegproxyBindResult {
@@ -869,41 +851,37 @@ impl OsPcieRegproxyBinder {
     /// Verifies that `justdrop_regproxy.dll`, `regproxy.inf`, and `install-regproxy.ps1` all
     /// exist as regular files before invoking PowerShell.
     pub fn verify_driver_package(&self) -> Result<(PathBuf, PathBuf)> {
-        let Some(driver_dir) = &self.driver_dir else {
-            return Err(ServiceError::Watchdog {
-                reason: "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found in installation directory; cannot bind built-in PCIe adapter to regproxy".to_string(),
-            });
-        };
-        let dll_path = driver_dir.join("justdrop_regproxy.dll");
-        if !dll_path.is_file() {
-            return Err(ServiceError::Watchdog {
-                reason: format!(
-                    "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found at {}; cannot bind built-in PCIe adapter to regproxy",
-                    dll_path.display()
-                ),
-            });
+        const SUFFIX: &str = "; cannot bind built-in PCIe adapter to regproxy";
+        let driver_dir = self.driver_dir.as_ref().ok_or_else(|| {
+            watchdog_err(format!(
+                "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found in installation directory{SUFFIX}"
+            ))
+        })?;
+        for (label, file) in [
+            (
+                "driver binary (justdrop_regproxy.dll)",
+                "justdrop_regproxy.dll",
+            ),
+            ("driver INF (regproxy.inf)", "regproxy.inf"),
+        ] {
+            let p = driver_dir.join(file);
+            if !p.is_file() {
+                return Err(watchdog_err(format!(
+                    "UMDF 2 regproxy {label} not found at {}{SUFFIX}",
+                    p.display()
+                )));
+            }
         }
-        let inf_path = driver_dir.join("regproxy.inf");
-        if !inf_path.is_file() {
-            return Err(ServiceError::Watchdog {
-                reason: format!(
-                    "UMDF 2 regproxy driver INF (regproxy.inf) not found at {}; cannot bind built-in PCIe adapter to regproxy",
-                    inf_path.display()
-                ),
-            });
-        }
-        let Some(script_path) = &self.script_path else {
-            return Err(ServiceError::Watchdog {
-                reason: "UMDF 2 regproxy install script (install-regproxy.ps1) not found; cannot bind built-in PCIe adapter to regproxy".to_string(),
-            });
-        };
+        let script_path = self.script_path.as_ref().ok_or_else(|| {
+            watchdog_err(format!(
+                "UMDF 2 regproxy install script (install-regproxy.ps1) not found{SUFFIX}"
+            ))
+        })?;
         if !script_path.is_file() {
-            return Err(ServiceError::Watchdog {
-                reason: format!(
-                    "UMDF 2 regproxy install script (install-regproxy.ps1) not found at {}; cannot bind built-in PCIe adapter to regproxy",
-                    script_path.display()
-                ),
-            });
+            return Err(watchdog_err(format!(
+                "UMDF 2 regproxy install script (install-regproxy.ps1) not found at {}{SUFFIX}",
+                script_path.display()
+            )));
         }
         Ok((script_path.clone(), driver_dir.clone()))
     }
@@ -916,19 +894,15 @@ impl OsPcieRegproxyBinder {
         hardware_id: &str,
     ) -> Result<Vec<String>> {
         let bind_hwid = normalize_pci_bind_hardware_id(hardware_id)?;
-        Ok(vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-File".to_string(),
-            script_path.to_string_lossy().into_owned(),
-            "-DriverDir".to_string(),
+        let mut args = OsOemWifiDriverRestorer::build_powershell_args(script_path);
+        args.extend([
+            "-DriverDir".into(),
             driver_dir.to_string_lossy().into_owned(),
-            "-HardwareId".to_string(),
+            "-HardwareId".into(),
             bind_hwid,
-            "-Force".to_string(),
-        ])
+            "-Force".into(),
+        ]);
+        Ok(args)
     }
 }
 
@@ -975,9 +949,7 @@ fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> 
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         )
     }
-    .map_err(|e| ServiceError::Watchdog {
-        reason: format!("SetupDiGetClassDevsW(regproxy) failed: {e}"),
-    })?;
+    .map_err(|e| watchdog_err(format!("SetupDiGetClassDevsW(regproxy) failed: {e}")))?;
     let dev_info = DevInfoGuard(dev_info_raw);
 
     let mut index = 0u32;
@@ -1000,9 +972,9 @@ fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> 
             if err.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
                 break;
             }
-            return Err(ServiceError::Watchdog {
-                reason: format!("SetupDiEnumDeviceInterfaces(regproxy) failed: {err}"),
-            });
+            return Err(watchdog_err(format!(
+                "SetupDiEnumDeviceInterfaces(regproxy) failed: {err}"
+            )));
         }
         index = index.saturating_add(1);
 
@@ -1128,12 +1100,10 @@ impl PcieRegproxyBinder for OsPcieRegproxyBinder {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let raw_diag = if !stderr.is_empty() { stderr } else { stdout };
                 let snippet: String = raw_diag.chars().take(512).collect();
-                return Err(ServiceError::Watchdog {
-                    reason: format!(
-                        "install-regproxy.ps1 failed for {bind_hwid} (exit {}): {snippet}",
-                        output.status
-                    ),
-                });
+                return Err(watchdog_err(format!(
+                    "install-regproxy.ps1 failed for {bind_hwid} (exit {}): {snippet}",
+                    output.status
+                )));
             }
 
             // Bounded PnP settle wait for UMDF device interface {8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}.
@@ -1152,12 +1122,10 @@ impl PcieRegproxyBinder for OsPcieRegproxyBinder {
                     });
                 }
                 if Instant::now() >= deadline {
-                    return Err(ServiceError::Watchdog {
-                        reason: format!(
-                            "install-regproxy.ps1 succeeded for {bind_hwid}, but UMDF 2 regproxy device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR} did not appear within {}ms",
-                            self.pnp_settle_timeout.as_millis()
-                        ),
-                    });
+                    return Err(watchdog_err(format!(
+                        "install-regproxy.ps1 succeeded for {bind_hwid}, but UMDF 2 regproxy device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR} did not appear within {}ms",
+                        self.pnp_settle_timeout.as_millis()
+                    )));
                 }
                 std::thread::sleep(self.pnp_poll_interval);
             }
@@ -1207,9 +1175,7 @@ pub fn expected_pcie_firmware_rel_path(hardware_id: &str) -> Option<&'static str
 /// (`<data_dir>/firmware` and `<current_exe_dir>/firmware`).
 pub fn default_pcie_firmware_search_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![data_dir.join("firmware")];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
+    if let Some(parent) = current_exe_dir() {
         let sibling = parent.join("firmware");
         if !dirs.contains(&sibling) {
             dirs.push(sibling);
@@ -1239,20 +1205,13 @@ pub fn verify_pcie_firmware_present(
             if let Component::Normal(seg) = comp {
                 walk.push(seg);
                 match fs::symlink_metadata(&walk) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(ServiceError::Watchdog {
-                                reason: format!(
-                                    "firmware '{rel_path}' at {} is invalid: symbolic links are rejected",
-                                    walk.display()
-                                ),
-                            });
-                        }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(watchdog_err(format!(
+                            "firmware '{rel_path}' at {} is invalid: symbolic links are rejected",
+                            walk.display()
+                        )));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        missing = true;
-                        break;
-                    }
+                    Ok(_) => {}
                     Err(_) => {
                         missing = true;
                         break;
@@ -1263,26 +1222,21 @@ pub fn verify_pcie_firmware_present(
         if missing {
             continue;
         }
-        let meta = match fs::symlink_metadata(&walk) {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Ok(meta) = fs::symlink_metadata(&walk) else {
+            continue;
         };
         if !meta.file_type().is_file() {
-            return Err(ServiceError::Watchdog {
-                reason: format!(
-                    "firmware '{rel_path}' at {} is invalid: not a regular file",
-                    walk.display()
-                ),
-            });
+            return Err(watchdog_err(format!(
+                "firmware '{rel_path}' at {} is invalid: not a regular file",
+                walk.display()
+            )));
         }
         if meta.len() < MIN_PCIE_FIRMWARE_BYTES {
-            return Err(ServiceError::Watchdog {
-                reason: format!(
-                    "firmware '{rel_path}' at {} is invalid: size {} bytes is below minimum {MIN_PCIE_FIRMWARE_BYTES} bytes",
-                    walk.display(),
-                    meta.len()
-                ),
-            });
+            return Err(watchdog_err(format!(
+                "firmware '{rel_path}' at {} is invalid: size {} bytes is below minimum {MIN_PCIE_FIRMWARE_BYTES} bytes",
+                walk.display(),
+                meta.len()
+            )));
         }
         return Ok(Some(PcieFirmwarePresence {
             relative_path: rel_path.to_string(),
@@ -1296,11 +1250,9 @@ pub fn verify_pcie_firmware_present(
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    Err(ServiceError::Watchdog {
-        reason: format!(
-            "required Realtek PCIe firmware '{rel_path}' not found in [{searched_display}]"
-        ),
-    })
+    Err(watchdog_err(format!(
+        "required Realtek PCIe firmware '{rel_path}' not found in [{searched_display}]"
+    )))
 }
 
 impl RadioProcessController for OsRadioProcessController {
@@ -1314,11 +1266,9 @@ impl RadioProcessController for OsRadioProcessController {
                 RadioTakeoverKind::Usb => "justdrop-radio-usb",
                 RadioTakeoverKind::Pcie => "justdrop-radio-pcie",
             };
-            return Err(ServiceError::Watchdog {
-                reason: format!(
-                    "radio backend binary '{expected}' was not found beside justdrop-service; refusing to report active radio without a live backend"
-                ),
-            });
+            return Err(watchdog_err(format!(
+                "radio backend binary '{expected}' was not found beside justdrop-service; refusing to report active radio without a live backend"
+            )));
         };
 
         let args = self.build_radio_args(kind)?;
@@ -1390,9 +1340,10 @@ impl RadioProcessController for OsRadioProcessController {
     }
 
     fn terminate_radio(&self) -> Result<bool> {
-        let mut guard = self.child.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "OS radio process mutex poisoned".into(),
-        })?;
+        let mut guard = self
+            .child
+            .lock()
+            .map_err(|_| watchdog_err("OS radio process mutex poisoned"))?;
         let Some(mut child) = guard.take() else {
             return Ok(false);
         };
@@ -1431,9 +1382,7 @@ impl RadioProcessController for OsRadioProcessController {
         let mut guard = self
             .virtual_adapter_open
             .lock()
-            .map_err(|_| ServiceError::Watchdog {
-                reason: "virtual adapter state mutex poisoned".into(),
-            })?;
+            .map_err(|_| watchdog_err("virtual adapter state mutex poisoned"))?;
         if *guard {
             *guard = false;
             Ok(true)
@@ -1511,9 +1460,10 @@ impl MockOemWifiDriverRestorer {
 
 impl OemWifiDriverRestorer for MockOemWifiDriverRestorer {
     fn restore_oem_driver(&self, hardware_id: Option<&str>) -> Result<OemDriverRestoreResult> {
-        let mut g = self.state.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "mock OEM driver restorer mutex poisoned".into(),
-        })?;
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| watchdog_err("mock OEM driver restorer mutex poisoned"))?;
         g.call_count += 1;
         g.last_hardware_id = hardware_id.map(ToOwned::to_owned);
         Ok(OemDriverRestoreResult {
@@ -1796,6 +1746,101 @@ impl WifiRestorer {
     }
 }
 
+/// Returns the default OS data directory shared by `justdrop-service` and recovery tools
+/// (`%ProgramData%\JustDrop` on Windows, `$TMPDIR/justdrop-service` elsewhere).
+pub fn default_service_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            return PathBuf::from(pd).join("JustDrop");
+        }
+        PathBuf::from(r"C:\ProgramData\JustDrop")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::temp_dir().join("justdrop-service")
+    }
+}
+
+/// Renders a bilingual human-readable summary of a [`RestoreReport`] for CLI and standalone
+/// `justdrop-restore-wifi` output.
+pub fn render_restore_report(
+    report: &RestoreReport,
+    locale: justdrop_diag::Locale,
+    dry_run: bool,
+    real_marker_present: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    let zh = matches!(locale, justdrop_diag::Locale::ZhCn);
+    let yn = |v: bool| match (v, zh) {
+        (true, true) => "是",
+        (false, true) => "否",
+        (true, false) => "Yes",
+        (false, false) => "No",
+    };
+    let (hdr, summary, mut body) = if zh {
+        let mode = if dry_run {
+            "预演模式 (--dry-run)"
+        } else {
+            "实机恢复"
+        };
+        (
+            format!("=== JustDrop Wi-Fi 一键恢复 ({mode}) ==="),
+            report.summary_zh.as_str(),
+            format!(
+                "  触发原因:           {:?}\n  检测到异常标记:     {} (宿主机磁盘标记={})\n  停止无线电子进程:   {}\n  清理 awdl0 防火墙:  {} 条\n  回收虚拟网卡 awdl0: {}\n  清除崩溃恢复标记:   {}\n",
+                report.triggered_by,
+                yn(report.stale_marker_found),
+                yn(real_marker_present),
+                yn(report.radio_process_terminated),
+                report.removed_firewall_rules.len(),
+                yn(report.virtual_adapter_torn_down),
+                yn(report.crash_marker_cleared),
+            ),
+        )
+    } else {
+        let mode = if dry_run { "DRY-RUN" } else { "LIVE" };
+        (
+            format!("=== JustDrop Wi-Fi Recovery ({mode}) ==="),
+            report.summary_en.as_str(),
+            format!(
+                "  Trigger:                {:?}\n  Stale Marker Found:     {} (host marker present={})\n  Radio Process Stopped:  {}\n  Firewall Rules Removed: {}\n  awdl0 Torn Down:        {}\n  Crash Marker Cleared:   {}\n",
+                report.triggered_by,
+                yn(report.stale_marker_found),
+                yn(real_marker_present),
+                yn(report.radio_process_terminated),
+                report.removed_firewall_rules.len(),
+                yn(report.virtual_adapter_torn_down),
+                yn(report.crash_marker_cleared),
+            ),
+        )
+    };
+    if let Some(oem) = &report.oem_driver_rollback {
+        let lbl = if zh {
+            "原厂 Wi-Fi 驱动回滚"
+        } else {
+            "OEM Wi-Fi Driver Rollback"
+        };
+        let _ = writeln!(
+            body,
+            "  {lbl}: {} [{}] ({})",
+            yn(oem.restored),
+            oem.method,
+            oem.detail
+        );
+    }
+    if dry_run {
+        let note = if zh {
+            "提示：当前为 --dry-run 模式，未对系统防火墙或磁盘标记执行写入操作。"
+        } else {
+            "Note: --dry-run mode active; no OS firewall rules or host crash markers were modified."
+        };
+        let _ = writeln!(body, "\n{note}");
+    }
+    format!("{hdr}\n{summary}\n\n{body}")
+}
+
 /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that
 /// spawned child radio processes (`justdrop-radio-usb.exe`) are guaranteed by the OS
 /// kernel to terminate if `justdrop-service` ever crashes or is killed.
@@ -1815,10 +1860,8 @@ impl WindowsJobObject {
         };
 
         // SAFETY: Creating an anonymous Job Object with default security attributes.
-        let handle =
-            unsafe { CreateJobObjectW(None, None) }.map_err(|e| ServiceError::Watchdog {
-                reason: format!("CreateJobObjectW failed: {e}"),
-            })?;
+        let handle = unsafe { CreateJobObjectW(None, None) }
+            .map_err(|e| watchdog_err(format!("CreateJobObjectW failed: {e}")))?;
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1833,9 +1876,9 @@ impl WindowsJobObject {
             )
             .map_err(|e| {
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
-                ServiceError::Watchdog {
-                    reason: format!("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {e}"),
-                }
+                watchdog_err(format!(
+                    "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {e}"
+                ))
             })?;
         }
 
@@ -1849,11 +1892,8 @@ impl WindowsJobObject {
 
         // SAFETY: `self.handle` is a valid Job Object and `raw_handle` is a live process handle.
         unsafe {
-            AssignProcessToJobObject(self.handle, HANDLE(raw_handle)).map_err(|e| {
-                ServiceError::Watchdog {
-                    reason: format!("AssignProcessToJobObject failed: {e}"),
-                }
-            })
+            AssignProcessToJobObject(self.handle, HANDLE(raw_handle))
+                .map_err(|e| watchdog_err(format!("AssignProcessToJobObject failed: {e}")))
         }
     }
 }

@@ -9,6 +9,71 @@ use justdrop_diag::{
 };
 use tempfile::tempdir;
 
+fn sample_adapter(
+    name: &str,
+    hwids: &[&str],
+    bus: BusType,
+    mfr: Option<&str>,
+    drv: Option<&str>,
+) -> RawAdapter {
+    RawAdapter {
+        friendly_name: name.into(),
+        description: Some(name.into()),
+        manufacturer: mfr.map(Into::into),
+        hardware_ids: hwids.iter().map(|s| (*s).into()).collect(),
+        driver_version: drv.map(Into::into),
+        driver_provider: mfr.map(Into::into),
+        bus_hint: bus,
+        is_present: true,
+        is_enabled: true,
+        is_wireless: true,
+        mac_address: None,
+        ipv4_addresses: vec![],
+        ipv6_addresses: vec![],
+        connected_ssid: None,
+    }
+}
+
+fn sample_snapshot(
+    ts: &str,
+    build: u32,
+    ver: &str,
+    adapters: Vec<RawAdapter>,
+    ble_name: &str,
+) -> RawSystemSnapshot {
+    RawSystemSnapshot {
+        collected_at_utc: ts.into(),
+        os: OsInfo {
+            platform: "windows".into(),
+            product_name: "Windows 11 Pro".into(),
+            major: 10,
+            minor: 0,
+            build,
+            display_version: Some(ver.into()),
+            arch: "x86_64".into(),
+        },
+        adapters,
+        ble: BleCapabilities {
+            adapter_present: true,
+            adapter_name: Some(ble_name.into()),
+            is_low_energy_supported: true,
+            is_peripheral_role_supported: true,
+            is_advertisement_offload_supported: true,
+            is_radio_on: true,
+            bluetooth_service_running: Some(true),
+            probe_error: None,
+        },
+        conflicting_virtual_adapters: vec![],
+        security: SecurityEnvironment::default(),
+        host: HostMetadata::default(),
+        telemetry: TelemetrySnapshot::default(),
+    }
+}
+
+fn has_guidance(report: &DiagnosticReport, locale: Locale, code: GuidanceCode) -> bool {
+    report.guidance(locale).iter().any(|g| g.code == code)
+}
+
 // =============================================================================
 // 1. Hardware ID Parsing Tests
 // =============================================================================
@@ -172,68 +237,71 @@ fn classify_tier3_experimental_exact_and_heuristics() {
         assert_eq!(class.match_kind, MatchKind::ExactId);
     }
 
-    // Unlisted Intel Wi-Fi 7 variant triggers family heuristic -> Tier 3
-    let unlisted_intel = HardwareId::parse("PCI\\VEN_8086&DEV_9999").unwrap();
-    let heuristic = classify_adapter(Some(&unlisted_intel), Some("Intel(R) Wi-Fi 7 BE202 160MHz"));
-    assert_eq!(heuristic.tier, SupportTier::Tier3);
-    assert_eq!(heuristic.match_kind, MatchKind::FamilyHeuristic);
-
-    // Unlisted MediaTek MT79xx variant triggers family heuristic -> Tier 3
-    let unlisted_mtk = HardwareId::parse("PCI\\VEN_14C3&DEV_7988").unwrap();
-    let heuristic_mtk = classify_adapter(Some(&unlisted_mtk), Some("MediaTek Wi-Fi 7 MT7988"));
-    assert_eq!(heuristic_mtk.tier, SupportTier::Tier3);
-    assert_eq!(heuristic_mtk.match_kind, MatchKind::FamilyHeuristic);
-
-    // Wired Intel Ethernet NIC must NEVER falsely match Tier 3 heuristic
-    let intel_eth = HardwareId::parse("PCI\\VEN_8086&DEV_15F3").unwrap();
-    let eth_class = classify_adapter(
-        Some(&intel_eth),
-        Some("Intel(R) Ethernet Controller (3) I225-V"),
-    );
-    assert_eq!(eth_class.tier, SupportTier::Tier4);
-    assert_eq!(eth_class.match_kind, MatchKind::Unmatched);
+    // Unlisted Intel/MediaTek Wi-Fi 7 variants trigger Tier 3 heuristic; wired Ethernet must NOT.
+    use {MatchKind::*, SupportTier::*};
+    for (raw, name, tier, mk) in [
+        (
+            "PCI\\VEN_8086&DEV_9999",
+            "Intel(R) Wi-Fi 7 BE202 160MHz",
+            Tier3,
+            FamilyHeuristic,
+        ),
+        (
+            "PCI\\VEN_14C3&DEV_7988",
+            "MediaTek Wi-Fi 7 MT7988",
+            Tier3,
+            FamilyHeuristic,
+        ),
+        (
+            "PCI\\VEN_8086&DEV_15F3",
+            "Intel(R) Ethernet Controller (3) I225-V",
+            Tier4,
+            Unmatched,
+        ),
+    ] {
+        let hwid = HardwareId::parse(raw).unwrap();
+        let c = classify_adapter(Some(&hwid), Some(name));
+        assert_eq!((c.tier, c.match_kind), (tier, mk));
+    }
 }
 
 #[test]
 fn classify_tier4_unsupported_vendors_and_legacy() {
-    // Qualcomm / Killer 1750
-    let qcom = HardwareId::parse("PCI\\VEN_17CB&DEV_1107").unwrap();
-    let class = classify_adapter(Some(&qcom), Some("Killer(R) Wi-Fi 7 BE1750x 320MHz"));
-    assert_eq!(class.tier, SupportTier::Tier4);
-    assert_eq!(class.match_kind, MatchKind::VendorWildcard);
-    assert_eq!(
-        class.unsupported_reason,
-        Some(UnsupportedReason::QualcommNoUserspaceDriver)
-    );
-
-    // Broadcom
-    let bcm = HardwareId::parse("PCI\\VEN_14E4&DEV_43A0").unwrap();
-    let class_bcm = classify_adapter(Some(&bcm), Some("Broadcom 802.11ac Network Adapter"));
-    assert_eq!(class_bcm.tier, SupportTier::Tier4);
-    assert_eq!(class_bcm.match_kind, MatchKind::VendorWildcard);
-    assert_eq!(
-        class_bcm.unsupported_reason,
-        Some(UnsupportedReason::BroadcomNoUserspaceDriver)
-    );
-
-    // Legacy 802.11n
-    let legacy = HardwareId::parse("PCI\\VEN_8086&DEV_0888").unwrap();
-    let class_legacy =
-        classify_adapter(Some(&legacy), Some("Intel(R) Centrino(R) Wireless-N 2230"));
-    assert_eq!(class_legacy.tier, SupportTier::Tier4);
-    assert_eq!(
-        class_legacy.unsupported_reason,
-        Some(UnsupportedReason::LegacyWifiStandard)
-    );
-
-    // Unknown vendor/device
-    let unknown = HardwareId::parse("USB\\VID_1234&PID_5678").unwrap();
-    let class_unknown = classify_adapter(Some(&unknown), Some("Mystery Wireless Dongle"));
-    assert_eq!(class_unknown.tier, SupportTier::Tier4);
-    assert_eq!(
-        class_unknown.unsupported_reason,
-        Some(UnsupportedReason::UnknownAdapter)
-    );
+    use {MatchKind::VendorWildcard, UnsupportedReason::*};
+    for (raw, name, mk, reason) in [
+        (
+            "PCI\\VEN_17CB&DEV_1107",
+            "Killer(R) Wi-Fi 7 BE1750x 320MHz",
+            Some(VendorWildcard),
+            QualcommNoUserspaceDriver,
+        ),
+        (
+            "PCI\\VEN_14E4&DEV_43A0",
+            "Broadcom 802.11ac Network Adapter",
+            Some(VendorWildcard),
+            BroadcomNoUserspaceDriver,
+        ),
+        (
+            "PCI\\VEN_8086&DEV_0888",
+            "Intel(R) Centrino(R) Wireless-N 2230",
+            None,
+            LegacyWifiStandard,
+        ),
+        (
+            "USB\\VID_1234&PID_5678",
+            "Mystery Wireless Dongle",
+            None,
+            UnknownAdapter,
+        ),
+    ] {
+        let hwid = HardwareId::parse(raw).unwrap();
+        let class = classify_adapter(Some(&hwid), Some(name));
+        assert_eq!(class.tier, SupportTier::Tier4);
+        if let Some(m) = mk {
+            assert_eq!(class.match_kind, m);
+        }
+        assert_eq!(class.unsupported_reason, Some(reason));
+    }
 }
 
 // =============================================================================
@@ -256,13 +324,16 @@ fn verdict_ready_with_tier1_and_full_ble() {
     assert_eq!(report.verdict_badge(Locale::EnUs), "Ready");
 
     // SeLockMemoryPrivilege notice should NOT appear for USB-only Tier 1 setup
-    let guidance = report.guidance(Locale::ZhCn);
-    assert!(guidance
-        .iter()
-        .any(|g| g.code == GuidanceCode::Tier1DedicatedUsbReady));
-    assert!(!guidance
-        .iter()
-        .any(|g| g.code == GuidanceCode::MissingLockMemoryPrivilege));
+    assert!(has_guidance(
+        &report,
+        Locale::ZhCn,
+        GuidanceCode::Tier1DedicatedUsbReady
+    ));
+    assert!(!has_guidance(
+        &report,
+        Locale::ZhCn,
+        GuidanceCode::MissingLockMemoryPrivilege
+    ));
 }
 
 #[test]
@@ -273,50 +344,49 @@ fn verdict_receive_only_when_ble_off_or_peripheral_unsupported() {
     assert!(report_off
         .next_actions
         .contains(&NextAction::TurnOnBluetooth));
-    assert!(report_off
-        .guidance(Locale::EnUs)
-        .iter()
-        .any(|g| g.code == GuidanceCode::BleRadioOff));
+    assert!(has_guidance(
+        &report_off,
+        Locale::EnUs,
+        GuidanceCode::BleRadioOff
+    ));
 
     // BLE peripheral role unsupported
     let mut probe = MockProbe::tier1_ready();
     probe.snapshot_mut().ble.is_peripheral_role_supported = false;
     let report_no_periph = run_diagnostics(&probe).unwrap();
     assert_eq!(report_no_periph.verdict, OverallVerdict::ReceiveOnly);
-    assert!(report_no_periph
-        .guidance(Locale::ZhCn)
-        .iter()
-        .any(|g| g.code == GuidanceCode::BlePeripheralUnsupported));
+    assert!(has_guidance(
+        &report_no_periph,
+        Locale::ZhCn,
+        GuidanceCode::BlePeripheralUnsupported
+    ));
 
     // BLE service stopped
     let mut probe_svc = MockProbe::tier1_ready();
     probe_svc.snapshot_mut().ble.bluetooth_service_running = Some(false);
     let report_svc = run_diagnostics(&probe_svc).unwrap();
     assert_eq!(report_svc.verdict, OverallVerdict::ReceiveOnly);
-    assert!(report_svc
-        .guidance(Locale::EnUs)
-        .iter()
-        .any(|g| g.code == GuidanceCode::BleServiceStopped));
+    assert!(has_guidance(
+        &report_svc,
+        Locale::EnUs,
+        GuidanceCode::BleServiceStopped
+    ));
 }
 
 #[test]
 fn verdict_modeswitch_required_when_only_cdrom_usb_detected() {
     let mut probe = MockProbe::tier1_ready();
     probe.snapshot_mut().adapters = vec![RawAdapter {
-        friendly_name: "Realtek USB Storage".into(),
         description: Some("USB Mass Storage Device".into()),
-        manufacturer: Some("Realtek".into()),
-        hardware_ids: vec!["USB\\VID_0BDA&PID_1A2B".into()],
-        driver_version: None,
         driver_provider: None,
-        bus_hint: BusType::Usb,
-        is_present: true,
-        is_enabled: true,
         is_wireless: false,
-        mac_address: None,
-        ipv4_addresses: vec![],
-        ipv6_addresses: vec![],
-        connected_ssid: None,
+        ..sample_adapter(
+            "Realtek USB Storage",
+            &["USB\\VID_0BDA&PID_1A2B"],
+            BusType::Usb,
+            Some("Realtek"),
+            None,
+        )
     }];
 
     let report = run_diagnostics(&probe).unwrap();
@@ -326,10 +396,11 @@ fn verdict_modeswitch_required_when_only_cdrom_usb_detected() {
     assert!(report
         .next_actions
         .contains(&NextAction::SwitchUsbAdapterMode));
-    assert!(report
-        .guidance(Locale::ZhCn)
-        .iter()
-        .any(|g| g.code == GuidanceCode::Tier1NeedsModeSwitch));
+    assert!(has_guidance(
+        &report,
+        Locale::ZhCn,
+        GuidanceCode::Tier1NeedsModeSwitch
+    ));
 }
 
 #[test]
@@ -342,10 +413,11 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
     assert!(report_default
         .next_actions
         .contains(&NextAction::EnableBuiltInOnDemand));
-    assert!(report_default
-        .guidance(Locale::EnUs)
-        .iter()
-        .any(|g| g.code == GuidanceCode::MissingLockMemoryPrivilege));
+    assert!(has_guidance(
+        &report_default,
+        Locale::EnUs,
+        GuidanceCode::MissingLockMemoryPrivilege
+    ));
 
     // Strict M1 USB-only mode flags Tier 2 as NeedsCompatibleAdapter + recommends Tier 1 USB specs
     let report_m1 = run_diagnostics_with_options(&probe_t2, EvalOptions::m1_usb_only()).unwrap();
@@ -355,20 +427,14 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
     // Tier 3 BE200: NeedsCompatibleAdapter by default, Ready when experimental opt-in enabled
     let mut probe_t3 = MockProbe::tier1_ready();
     probe_t3.snapshot_mut().adapters = vec![RawAdapter {
-        friendly_name: "Intel(R) Wi-Fi 7 BE200 320MHz".into(),
         description: None,
-        manufacturer: Some("Intel".into()),
-        hardware_ids: vec!["PCI\\VEN_8086&DEV_272B".into()],
-        driver_version: Some("23.80.0.1".into()),
-        driver_provider: Some("Intel".into()),
-        bus_hint: BusType::Pci,
-        is_present: true,
-        is_enabled: true,
-        is_wireless: true,
-        mac_address: None,
-        ipv4_addresses: vec![],
-        ipv6_addresses: vec![],
-        connected_ssid: None,
+        ..sample_adapter(
+            "Intel(R) Wi-Fi 7 BE200 320MHz",
+            &["PCI\\VEN_8086&DEV_272B"],
+            BusType::Pci,
+            Some("Intel"),
+            Some("23.80.0.1"),
+        )
     }];
     let report_t3_default = run_diagnostics(&probe_t3).unwrap();
     assert_eq!(
@@ -427,10 +493,11 @@ fn verdict_unsupported_os_and_win10_notice_and_conflicts() {
     assert!(report_old
         .next_actions
         .contains(&NextAction::UpgradeWindows));
-    assert!(report_old
-        .guidance(Locale::ZhCn)
-        .iter()
-        .any(|g| g.code == GuidanceCode::UnsupportedOs));
+    assert!(has_guidance(
+        &report_old,
+        Locale::ZhCn,
+        GuidanceCode::UnsupportedOs
+    ));
 
     // Windows 10 2004 (19041) -> Ready with Win10LegacyUiNotice + conflict warning
     let mut probe_w10 = MockProbe::tier1_ready();
@@ -451,13 +518,16 @@ fn verdict_unsupported_os_and_win10_notice_and_conflicts() {
     assert!(report_w10
         .next_actions
         .contains(&NextAction::CleanConflictingVirtualAdapters));
-    let guidance_en = report_w10.guidance(Locale::EnUs);
-    assert!(guidance_en
-        .iter()
-        .any(|g| g.code == GuidanceCode::Win10LegacyUiNotice));
-    assert!(guidance_en
-        .iter()
-        .any(|g| g.code == GuidanceCode::ConflictingVirtualAdapter));
+    assert!(has_guidance(
+        &report_w10,
+        Locale::EnUs,
+        GuidanceCode::Win10LegacyUiNotice
+    ));
+    assert!(has_guidance(
+        &report_w10,
+        Locale::EnUs,
+        GuidanceCode::ConflictingVirtualAdapter
+    ));
 
     // Non-Windows NativeProbe fallback never panics and yields UnsupportedOs on macOS/Linux
     #[cfg(not(windows))]
@@ -490,101 +560,63 @@ fn redaction_eliminates_all_sensitive_fields_consistently_across_json_markdown_a
     let raw_ssid_1 = "MyHome_5G_Private";
     let raw_ssid_2 = "CoffeeShopSecretNet";
 
-    let mut error_lines = Vec::new();
     // Create 520 log lines so we also test tail-500 truncation
-    for i in 0..515 {
-        error_lines.push(format!("12:34:56 INFO justdrop::awdl::beef frame #{i} ok"));
-    }
-    error_lines.push(format!(
-        "12:35:01 WARN host={raw_hostname} connected via {raw_mac_1_dash} ip={raw_ipv6_1_zone} ipv4={raw_ipv4_1}"
-    ));
-    error_lines.push(format!(
-        "12:35:02 ERROR path=C:\\Users\\{raw_username}\\Downloads\\{raw_file_1} unc=\\\\{raw_hostname}\\Share"
-    ));
-    error_lines.push(format!(
-        "12:35:03 INFO peer=\"{raw_peer_1}\" sent file=\"{raw_file_2}\" over ssid=\"{raw_ssid_1}\""
-    ));
-    error_lines.push(format!(
-        "12:35:04 INFO peer_name=\"{raw_peer_2}\" extra_ssid={raw_ssid_2} unix=/Users/{raw_username}/tmp"
-    ));
-    error_lines.push(format!(
-        "12:35:05 DEBUG peer mac={raw_mac_2} unchanged_path=justdrop::awdl::dead::beef"
-    ));
+    let mut error_lines: Vec<String> = (0..515)
+        .map(|i| format!("12:34:56 INFO justdrop::awdl::beef frame #{i} ok"))
+        .collect();
+    error_lines.extend([
+        format!("12:35:01 WARN host={raw_hostname} connected via {raw_mac_1_dash} ip={raw_ipv6_1_zone} ipv4={raw_ipv4_1}"),
+        format!("12:35:02 ERROR path=C:\\Users\\{raw_username}\\Downloads\\{raw_file_1} unc=\\\\{raw_hostname}\\Share"),
+        format!("12:35:03 INFO peer=\"{raw_peer_1}\" sent file=\"{raw_file_2}\" over ssid=\"{raw_ssid_1}\""),
+        format!("12:35:04 INFO peer_name=\"{raw_peer_2}\" extra_ssid={raw_ssid_2} unix=/Users/{raw_username}/tmp"),
+        format!("12:35:05 DEBUG peer mac={raw_mac_2} unchanged_path=justdrop::awdl::dead::beef"),
+    ]);
 
-    let snapshot = RawSystemSnapshot {
-        collected_at_utc: "2026-12-05T23:59:59Z".into(),
-        os: OsInfo {
-            platform: "windows".into(),
-            product_name: "Windows 11 Pro".into(),
-            major: 10,
-            minor: 0,
-            build: 22631,
-            display_version: Some("23H2".into()),
-            arch: "x86_64".into(),
-        },
-        adapters: vec![
+    let mut snapshot = sample_snapshot(
+        "2026-12-05T23:59:59Z",
+        22631,
+        "23H2",
+        vec![
             RawAdapter {
-                friendly_name: format!("TP-Link Archer T3U Plus on {raw_hostname}"),
                 description: Some("Realtek 8812BU USB NIC".into()),
-                manufacturer: Some("Realtek".into()),
-                hardware_ids: vec!["USB\\VID_2357&PID_012E&REV_0210".into()],
-                driver_version: Some("1030.44.1014.2024".into()),
                 driver_provider: Some("Microsoft".into()),
-                bus_hint: BusType::Usb,
-                is_present: true,
-                is_enabled: true,
-                is_wireless: true,
                 mac_address: Some(raw_mac_1_colon.into()),
                 ipv4_addresses: vec![raw_ipv4_1.into()],
                 ipv6_addresses: vec![raw_ipv6_1.into()],
                 connected_ssid: Some(raw_ssid_1.into()),
+                ..sample_adapter(
+                    &format!("TP-Link Archer T3U Plus on {raw_hostname}"),
+                    &["USB\\VID_2357&PID_012E&REV_0210"],
+                    BusType::Usb,
+                    Some("Realtek"),
+                    Some("1030.44.1014.2024"),
+                )
             },
             RawAdapter {
-                friendly_name: "Intel(R) Wi-Fi 6E AX210 160MHz".into(),
                 description: None,
-                manufacturer: Some("Intel".into()),
-                hardware_ids: vec!["PCI\\VEN_8086&DEV_2725&SUBSYS_00248086".into()],
-                driver_version: Some("23.60.1.2".into()),
-                driver_provider: Some("Intel".into()),
-                bus_hint: BusType::Pci,
-                is_present: true,
-                is_enabled: true,
-                is_wireless: true,
                 mac_address: Some(raw_mac_2.into()),
-                ipv4_addresses: vec![],
-                ipv6_addresses: vec![],
-                connected_ssid: None,
+                ..sample_adapter(
+                    "Intel(R) Wi-Fi 6E AX210 160MHz",
+                    &["PCI\\VEN_8086&DEV_2725&SUBSYS_00248086"],
+                    BusType::Pci,
+                    Some("Intel"),
+                    Some("23.60.1.2"),
+                )
             },
         ],
-        ble: BleCapabilities {
-            adapter_present: true,
-            adapter_name: Some(format!(
-                "\\\\?\\BTH#Bluetooth#Bluetooth{raw_bt_mac_hex}-112233445566"
-            )),
-            is_low_energy_supported: true,
-            is_peripheral_role_supported: true,
-            is_advertisement_offload_supported: true,
-            is_radio_on: true,
-            bluetooth_service_running: Some(true),
-            probe_error: None,
-        },
-        conflicting_virtual_adapters: vec![],
-        security: SecurityEnvironment {
-            se_lock_memory_privilege: false,
-            is_elevated: false,
-        },
-        host: HostMetadata {
-            hostname: Some(raw_hostname.into()),
-            username: Some(raw_username.into()),
-            known_peers: vec![raw_peer_1.into(), raw_peer_2.into()],
-            recent_files: vec![raw_file_1.into(), raw_file_2.into()],
-            recent_ssids: vec![raw_ssid_1.into()],
-        },
-        telemetry: TelemetrySnapshot {
-            awdl_channel: Some(149),
-            throughput_mbps: Some(54.25),
-            recent_error_lines: error_lines,
-        },
+        &format!("\\\\?\\BTH#Bluetooth#Bluetooth{raw_bt_mac_hex}-112233445566"),
+    );
+    snapshot.host = HostMetadata {
+        hostname: Some(raw_hostname.into()),
+        username: Some(raw_username.into()),
+        known_peers: vec![raw_peer_1.into(), raw_peer_2.into()],
+        recent_files: vec![raw_file_1.into(), raw_file_2.into()],
+        recent_ssids: vec![raw_ssid_1.into()],
+    };
+    snapshot.telemetry = TelemetrySnapshot {
+        awdl_channel: Some(149),
+        throughput_mbps: Some(54.25),
+        recent_error_lines: error_lines,
     };
 
     let report = DiagnosticReport::evaluate(&snapshot);
@@ -663,42 +695,42 @@ fn redaction_eliminates_all_sensitive_fields_consistently_across_json_markdown_a
     );
 
     let tail_logs = &redacted.telemetry.recent_error_lines[495..];
-    assert!(
-        tail_logs[0].contains("host=[HOST-1]")
-            && tail_logs[0].contains("[MAC-1]")
-            && tail_logs[0].contains("[IP-2]")
-            && tail_logs[0].contains("[IP-1]"),
-        "unexpected scrubbed log[0]: {}",
-        tail_logs[0]
-    );
-    assert!(
-        tail_logs[1].contains("C:\\Users\\[USER-1]\\Downloads\\[FILE-1]")
-            && tail_logs[1].contains("\\\\[HOST-1]\\Share"),
-        "unexpected scrubbed log[1]: {}",
-        tail_logs[1]
-    );
-    assert!(
-        tail_logs[2].contains("peer=\"[PEER-1]\"")
-            && tail_logs[2].contains("file=\"[FILE-2]\"")
-            && tail_logs[2].contains("ssid=\"[SSID-1]\""),
-        "unexpected scrubbed log[2]: {}",
-        tail_logs[2]
-    );
-    assert!(
-        tail_logs[3].contains("peer_name=\"[PEER-2]\"")
-            && tail_logs[3].contains("extra_ssid=[SSID-2]")
-            && tail_logs[3].contains("/Users/[USER-1]/tmp"),
-        "unexpected scrubbed log[3]: {}",
-        tail_logs[3]
-    );
-    // Timestamps and Rust paths must NOT be corrupted as IPv6
-    assert!(
-        tail_logs[4].contains("12:35:05")
-            && tail_logs[4].contains("justdrop::awdl::dead::beef")
-            && tail_logs[4].contains("[MAC-2]"),
-        "unexpected scrubbed log[4]: {}",
-        tail_logs[4]
-    );
+    for (idx, expected_tokens) in [
+        (0, &["host=[HOST-1]", "[MAC-1]", "[IP-2]", "[IP-1]"][..]),
+        (
+            1,
+            &[
+                "C:\\Users\\[USER-1]\\Downloads\\[FILE-1]",
+                "\\\\[HOST-1]\\Share",
+            ],
+        ),
+        (
+            2,
+            &[
+                "peer=\"[PEER-1]\"",
+                "file=\"[FILE-2]\"",
+                "ssid=\"[SSID-1]\"",
+            ],
+        ),
+        (
+            3,
+            &[
+                "peer_name=\"[PEER-2]\"",
+                "extra_ssid=[SSID-2]",
+                "/Users/[USER-1]/tmp",
+            ],
+        ),
+        // Timestamps and Rust paths must NOT be corrupted as IPv6
+        (4, &["12:35:05", "justdrop::awdl::dead::beef", "[MAC-2]"]),
+    ] {
+        for tok in expected_tokens {
+            assert!(
+                tail_logs[idx].contains(tok),
+                "unexpected scrubbed log[{idx}] missing '{tok}': {}",
+                tail_logs[idx]
+            );
+        }
+    }
 
     // PRESERVED NON-SENSITIVE HARDWARE DIAGNOSTICS
     assert!(json.contains("22631"));
@@ -741,61 +773,55 @@ fn redaction_session_normalizes_ipv6_and_mac_variants_consistently() {
 fn real_world_desktop_rtl8852ce_with_vpn_wintun_adapters_has_zero_false_conflicts() {
     // Verify common VPN Wintun adapters are NEVER flagged as conflicting AWDL adapters.
     let benign_vpn_cases = [
-        ("Tailscale", "Tailscale Tunnel"),
-        ("Tailscale Tunnel", "Wintun Userspace Tunnel"),
-        ("Meta", "Meta Tunnel"),
-        ("Meta Tunnel", "Wintun Userspace Tunnel"),
-        ("wg0", "WireGuard Tunnel"),
-        ("Clash", "Wintun Userspace Tunnel"),
-        ("Mihomo", "Wintun Userspace Tunnel"),
-        ("sing-box", "Sing-Box Wintun Adapter"),
-        ("ZeroTier One [8056c2e21c000001]", "ZeroTier Virtual Port"),
-        ("Corporate VPN", "Wintun Userspace Tunnel"),
+        ("Tailscale", "Tailscale Tunnel", false),
+        ("Tailscale Tunnel", "Wintun Userspace Tunnel", true),
+        ("Meta", "Meta Tunnel", false),
+        ("Meta Tunnel", "Wintun Userspace Tunnel", true),
+        ("wg0", "WireGuard Tunnel", true),
+        ("Clash", "Wintun Userspace Tunnel", true),
+        ("Mihomo", "Wintun Userspace Tunnel", true),
+        ("sing-box", "Sing-Box Wintun Adapter", false),
+        ("Sing-Box", "Wintun Userspace Tunnel", true),
+        (
+            "ZeroTier One [8056c2e21c000001]",
+            "ZeroTier Virtual Port",
+            false,
+        ),
+        ("ZeroTier One", "ZeroTier Virtual Port", true),
+        ("Corporate VPN", "Wintun Userspace Tunnel", false),
     ];
-
-    for (name, desc) in benign_vpn_cases {
+    for (name, desc, check_helper) in benign_vpn_cases {
         assert_eq!(
             classify_virtual_adapter_conflict(name, desc, true),
             None,
             "benign VPN adapter ('{name}' / '{desc}') must NEVER be flagged as AWDL conflict"
         );
-    }
-
-    for (name, desc) in [
-        ("Tailscale Tunnel", "Wintun Userspace Tunnel"),
-        ("Meta Tunnel", "Wintun Userspace Tunnel"),
-        ("wg0", "WireGuard Tunnel"),
-        ("Clash", "Wintun Userspace Tunnel"),
-        ("Mihomo", "Wintun Userspace Tunnel"),
-        ("Sing-Box", "Wintun Userspace Tunnel"),
-        ("ZeroTier One", "ZeroTier Virtual Port"),
-    ] {
-        assert!(
-            is_benign_vpn_virtual_adapter(name, desc),
-            "expected benign VPN classification for '{name}' / '{desc}'"
-        );
+        if check_helper {
+            assert!(
+                is_benign_vpn_virtual_adapter(name, desc),
+                "expected benign VPN classification for '{name}' / '{desc}'"
+            );
+        }
     }
 
     // Verify genuine residual AWDL / AirDrop virtual adapters ARE still flagged.
-    let awdl = classify_virtual_adapter_conflict("awdl0", "Wintun Userspace Tunnel", true)
-        .expect("awdl0 must be flagged");
-    assert_eq!(awdl.kind, ConflictKind::ResidualAwdl);
-
-    let winawdl = classify_virtual_adapter_conflict("WinAWDL Virtual", "WinAWDL Tunnel", true)
-        .expect("WinAWDL must be flagged");
-    assert_eq!(winawdl.kind, ConflictKind::ResidualAwdl);
-
-    let justdrop_wt = classify_virtual_adapter_conflict("JustDrop", "JustDrop Wintun Tunnel", true)
-        .expect("JustDrop Wintun must be flagged");
-    assert_eq!(justdrop_wt.kind, ConflictKind::WintunTunnel);
-
-    let nekodrop = classify_virtual_adapter_conflict("NekoDrop", "NekoDrop Virtual Adapter", false)
-        .expect("NekoDrop must be flagged");
-    assert_eq!(nekodrop.kind, ConflictKind::OtherVirtualRadio);
-
-    let wirdrop = classify_virtual_adapter_conflict("WirDrop", "WirDrop Wintun Tunnel", true)
-        .expect("WirDrop must be flagged");
-    assert_eq!(wirdrop.kind, ConflictKind::WintunTunnel);
+    use ConflictKind::*;
+    for (name, desc, active, kind) in [
+        ("awdl0", "Wintun Userspace Tunnel", true, ResidualAwdl),
+        ("WinAWDL Virtual", "WinAWDL Tunnel", true, ResidualAwdl),
+        ("JustDrop", "JustDrop Wintun Tunnel", true, WintunTunnel),
+        (
+            "NekoDrop",
+            "NekoDrop Virtual Adapter",
+            false,
+            OtherVirtualRadio,
+        ),
+        ("WirDrop", "WirDrop Wintun Tunnel", true, WintunTunnel),
+    ] {
+        let found = classify_virtual_adapter_conflict(name, desc, active)
+            .unwrap_or_else(|| panic!("{name} must be flagged"));
+        assert_eq!(found.kind, kind);
+    }
 
     // Model a real Windows 11 desktop with:
     // - Realtek 8852CE WiFi 6E PCI-E NIC (PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01)
@@ -812,103 +838,63 @@ fn real_world_desktop_rtl8852ce_with_vpn_wintun_adapters_has_zero_false_conflict
         .collect();
     assert!(detected_conflicts.is_empty());
 
-    let snapshot = RawSystemSnapshot {
-        collected_at_utc: "2026-12-06T00:00:00Z".into(),
-        os: OsInfo {
-            platform: "windows".into(),
-            product_name: "Windows 11 Pro".into(),
-            major: 10,
-            minor: 0,
-            build: 26100,
-            display_version: Some("24H2".into()),
-            arch: "x86_64".into(),
-        },
-        adapters: vec![
+    let mut snapshot = sample_snapshot(
+        "2026-12-06T00:00:00Z",
+        26100,
+        "24H2",
+        vec![
             RawAdapter {
-                friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
-                description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
-                manufacturer: Some("Realtek Semiconductor Corp.".into()),
-                hardware_ids: vec![
-                    "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into(),
-                    "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC".into(),
-                    "PCI\\VEN_10EC&DEV_C852".into(),
-                ],
-                driver_version: Some("6001.16.156.1000".into()),
-                driver_provider: Some("Realtek Semiconductor Corp.".into()),
-                bus_hint: BusType::Pci,
-                is_present: true,
-                is_enabled: true,
-                is_wireless: true,
                 mac_address: Some("A4:B1:C2:D3:E4:F5".into()),
                 ipv4_addresses: vec!["192.168.10.22".into()],
                 ipv6_addresses: vec!["fe80::a4b1:c2ff:fed3:e4f5".into()],
                 connected_ssid: Some("Studio5G".into()),
+                ..sample_adapter(
+                    "Realtek 8852CE WiFi 6E PCI-E NIC",
+                    &[
+                        "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01",
+                        "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC",
+                        "PCI\\VEN_10EC&DEV_C852",
+                    ],
+                    BusType::Pci,
+                    Some("Realtek Semiconductor Corp."),
+                    Some("6001.16.156.1000"),
+                )
             },
             RawAdapter {
-                friendly_name: "Realtek Gaming 2.5GbE Family Controller".into(),
-                description: Some("Realtek Gaming 2.5GbE Family Controller".into()),
-                manufacturer: Some("Realtek".into()),
-                hardware_ids: vec!["PCI\\VEN_10EC&DEV_8125&SUBSYS_812510EC&REV_05".into()],
-                driver_version: Some("1125.18.420.2024".into()),
-                driver_provider: Some("Realtek".into()),
-                bus_hint: BusType::Pci,
-                is_present: true,
-                is_enabled: true,
                 is_wireless: false,
                 mac_address: Some("10:20:30:40:50:61".into()),
                 ipv4_addresses: vec!["192.168.10.10".into()],
-                ipv6_addresses: vec![],
-                connected_ssid: None,
+                ..sample_adapter(
+                    "Realtek Gaming 2.5GbE Family Controller",
+                    &["PCI\\VEN_10EC&DEV_8125&SUBSYS_812510EC&REV_05"],
+                    BusType::Pci,
+                    Some("Realtek"),
+                    Some("1125.18.420.2024"),
+                )
             },
             RawAdapter {
-                friendly_name: "Realtek Bluetooth Adapter".into(),
-                description: Some("Realtek Bluetooth Adapter".into()),
-                manufacturer: Some("Realtek Semiconductor Corp.".into()),
-                hardware_ids: vec!["USB\\VID_0BDA&PID_0852&REV_0000".into()],
-                driver_version: Some("1.10.1069.3001".into()),
-                driver_provider: Some("Realtek Semiconductor Corp.".into()),
-                bus_hint: BusType::Usb,
-                is_present: true,
-                is_enabled: true,
                 is_wireless: false,
-                mac_address: None,
-                ipv4_addresses: vec![],
-                ipv6_addresses: vec![],
-                connected_ssid: None,
+                ..sample_adapter(
+                    "Realtek Bluetooth Adapter",
+                    &["USB\\VID_0BDA&PID_0852&REV_0000"],
+                    BusType::Usb,
+                    Some("Realtek Semiconductor Corp."),
+                    Some("1.10.1069.3001"),
+                )
             },
         ],
-        ble: BleCapabilities {
-            adapter_present: true,
-            adapter_name: Some("Realtek Bluetooth Adapter".into()),
-            is_low_energy_supported: true,
-            is_peripheral_role_supported: true,
-            is_advertisement_offload_supported: true,
-            is_radio_on: true,
-            bluetooth_service_running: Some(true),
-            probe_error: None,
-        },
-        // Even if a caller injects raw VPN Wintun entries, evaluate() must filter them out.
-        conflicting_virtual_adapters: vec![
-            VirtualAdapterConflict {
-                name: "Tailscale Tunnel".into(),
-                description: "Wintun Userspace Tunnel".into(),
-                kind: ConflictKind::WintunTunnel,
-                is_active: true,
-            },
-            VirtualAdapterConflict {
-                name: "Meta Tunnel".into(),
-                description: "Wintun Userspace Tunnel".into(),
-                kind: ConflictKind::WintunTunnel,
-                is_active: true,
-            },
-        ],
-        security: SecurityEnvironment {
-            se_lock_memory_privilege: true,
-            is_elevated: false,
-        },
-        host: HostMetadata::default(),
-        telemetry: TelemetrySnapshot::default(),
-    };
+        "Realtek Bluetooth Adapter",
+    );
+    // Even if a caller injects raw VPN Wintun entries, evaluate() must filter them out.
+    snapshot.conflicting_virtual_adapters = ["Tailscale Tunnel", "Meta Tunnel"]
+        .map(|name| VirtualAdapterConflict {
+            name: name.into(),
+            description: "Wintun Userspace Tunnel".into(),
+            kind: ConflictKind::WintunTunnel,
+            is_active: true,
+        })
+        .into();
+    snapshot.security.se_lock_memory_privilege = true;
 
     let report = DiagnosticReport::evaluate(&snapshot);
     assert_eq!(report.verdict, OverallVerdict::Ready);
@@ -922,10 +908,11 @@ fn real_world_desktop_rtl8852ce_with_vpn_wintun_adapters_has_zero_false_conflict
     assert!(!report
         .next_actions
         .contains(&NextAction::CleanConflictingVirtualAdapters));
-    assert!(!report
-        .guidance(Locale::EnUs)
-        .iter()
-        .any(|g| g.code == GuidanceCode::ConflictingVirtualAdapter));
+    assert!(!has_guidance(
+        &report,
+        Locale::EnUs,
+        GuidanceCode::ConflictingVirtualAdapter
+    ));
 
     // Only the wireless RTL8852CE adapter should appear in evaluated wireless adapters
     // (Realtek 2.5GbE and Realtek Bluetooth must not appear or misclassify).
@@ -942,56 +929,28 @@ fn real_world_desktop_rtl8852ce_with_vpn_wintun_adapters_has_zero_false_conflict
 
 #[test]
 fn regproxy_bound_rtl8852ce_is_classified_tier2_ready_and_deduplicated() {
-    let regproxy_nic = RawAdapter {
-        friendly_name: "JustDrop PCIe RegProxy (Realtek RTL8852CE)".into(),
-        description: Some("JustDrop PCIe RegProxy (Realtek RTL8852CE)".into()),
-        manufacturer: Some("JustDrop Project".into()),
-        hardware_ids: vec![
-            "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into(),
-            "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC".into(),
+    let regproxy_nic = sample_adapter(
+        "JustDrop PCIe RegProxy (Realtek RTL8852CE)",
+        &[
+            "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01",
+            "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC",
         ],
-        driver_version: Some("1.0.0.0".into()),
-        driver_provider: Some("JustDrop Project".into()),
-        bus_hint: BusType::Pci,
-        is_present: true,
-        is_enabled: true,
-        is_wireless: true,
-        mac_address: None,
-        ipv4_addresses: vec![],
-        ipv6_addresses: vec![],
-        connected_ssid: None,
-    };
+        BusType::Pci,
+        Some("JustDrop Project"),
+        Some("1.0.0.0"),
+    );
 
     // 1. Standalone regproxy-bound RTL8852CE (not in GUID_DEVCLASS_NET) evaluates as Tier2 Ready.
-    let mut snap = RawSystemSnapshot {
-        collected_at_utc: "2026-12-06T17:35:00Z".into(),
-        os: OsInfo {
-            platform: "windows".into(),
-            product_name: "Windows 11 Pro".into(),
-            major: 10,
-            minor: 0,
-            build: 26220,
-            display_version: Some("25H2".into()),
-            arch: "x86_64".into(),
-        },
-        adapters: vec![regproxy_nic.clone()],
-        ble: BleCapabilities {
-            adapter_present: true,
-            adapter_name: Some("Realtek Bluetooth Adapter".into()),
-            is_low_energy_supported: true,
-            is_peripheral_role_supported: true,
-            is_advertisement_offload_supported: true,
-            is_radio_on: true,
-            bluetooth_service_running: Some(true),
-            probe_error: None,
-        },
-        conflicting_virtual_adapters: vec![],
-        security: SecurityEnvironment {
-            is_elevated: true,
-            se_lock_memory_privilege: true,
-        },
-        host: HostMetadata::default(),
-        telemetry: TelemetrySnapshot::default(),
+    let mut snap = sample_snapshot(
+        "2026-12-06T17:35:00Z",
+        26220,
+        "25H2",
+        vec![regproxy_nic.clone()],
+        "Realtek Bluetooth Adapter",
+    );
+    snap.security = SecurityEnvironment {
+        is_elevated: true,
+        se_lock_memory_privilege: true,
     };
     let report = DiagnosticReport::evaluate_with_options(
         &snap,
@@ -1010,22 +969,13 @@ fn regproxy_bound_rtl8852ce_is_classified_tier2_ready_and_deduplicated() {
     );
 
     // 2. Deduplication collapses duplicate entries if the same PCI card appears under both NET and RegProxy.
-    let oem_nic = RawAdapter {
-        friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
-        description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
-        manufacturer: Some("Realtek Semiconductor Corp.".into()),
-        hardware_ids: vec!["PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into()],
-        driver_version: Some("6001.16.172.0".into()),
-        driver_provider: Some("Realtek Semiconductor Corp.".into()),
-        bus_hint: BusType::Pci,
-        is_present: true,
-        is_enabled: true,
-        is_wireless: true,
-        mac_address: None,
-        ipv4_addresses: vec![],
-        ipv6_addresses: vec![],
-        connected_ssid: None,
-    };
+    let oem_nic = sample_adapter(
+        "Realtek 8852CE WiFi 6E PCI-E NIC",
+        &["PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01"],
+        BusType::Pci,
+        Some("Realtek Semiconductor Corp."),
+        Some("6001.16.172.0"),
+    );
     snap.adapters = vec![oem_nic, regproxy_nic.clone(), regproxy_nic];
     justdrop_diag::dedup_raw_adapters(&mut snap.adapters);
     assert_eq!(snap.adapters.len(), 1);

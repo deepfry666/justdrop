@@ -9,12 +9,12 @@
 use clap::{Parser, ValueEnum};
 use justdrop_diag::Locale;
 use justdrop_service::{
-    CrashMarkerStore, FirewallManager, MockFirewallManager, MockOemWifiDriverRestorer,
-    MockRadioProcessController, OemWifiDriverRestorer, OsOemWifiDriverRestorer,
-    OsRadioProcessController, RadioProcessController, RestoreReport, RestoreTrigger, WifiRestorer,
+    CrashMarkerStore, MockFirewallManager, MockOemWifiDriverRestorer, MockRadioProcessController,
+    OsOemWifiDriverRestorer, OsRadioProcessController, RestoreReport, RestoreTrigger, WifiRestorer,
+    default_firewall, default_service_data_dir, discover_installed_oem_wifi_script,
+    render_restore_report,
 };
 use serde::Serialize;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -85,79 +85,46 @@ struct RestoreJsonPayload {
     report: RestoreReport,
 }
 
-fn default_crash_marker_path() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            return PathBuf::from(pd)
-                .join("JustDrop")
-                .join("radio_takeover.marker.json");
-        }
-        PathBuf::from(r"C:\ProgramData\JustDrop\radio_takeover.marker.json")
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::temp_dir()
-            .join("justdrop-service")
-            .join("radio_takeover.marker.json")
-    }
-}
-
-fn default_firewall() -> Arc<dyn FirewallManager> {
-    #[cfg(windows)]
-    {
-        Arc::new(justdrop_service::WindowsFirewallManager::new())
-    }
-    #[cfg(not(windows))]
-    {
-        Arc::new(MockFirewallManager::new())
-    }
-}
-
-fn discover_oem_script(explicit: Option<PathBuf>) -> Option<PathBuf> {
-    if explicit.is_some() {
-        return explicit;
-    }
-    justdrop_service::discover_installed_oem_wifi_script()
-}
-
 fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
     let locale: Locale = cli.lang.into();
     let real_marker_path = cli
         .crash_marker
         .clone()
-        .unwrap_or_else(default_crash_marker_path);
+        .unwrap_or_else(|| default_service_data_dir().join("radio_takeover.marker.json"));
     let real_crash_marker_present = real_marker_path.exists();
 
-    let report = if cli.dry_run {
+    let restorer = if cli.dry_run {
         let dry_marker_path = std::env::temp_dir().join(format!(
             "justdrop-restore-wifi-dry-run-{}.json",
             std::process::id()
         ));
-        let marker_store = CrashMarkerStore::new(&dry_marker_path);
-        let firewall: Arc<dyn FirewallManager> = Arc::new(MockFirewallManager::new());
-        let proc_ctrl: Arc<dyn RadioProcessController> =
-            Arc::new(MockRadioProcessController::new());
-        let mut restorer = WifiRestorer::new(marker_store, firewall, proc_ctrl);
-        if !cli.skip_oem_rollback {
-            let oem: Arc<dyn OemWifiDriverRestorer> = Arc::new(MockOemWifiDriverRestorer::new());
-            restorer = restorer.with_oem_restorer(oem);
+        let r = WifiRestorer::new(
+            CrashMarkerStore::new(&dry_marker_path),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+        );
+        if cli.skip_oem_rollback {
+            r
+        } else {
+            r.with_oem_restorer(Arc::new(MockOemWifiDriverRestorer::new()))
         }
-        restorer.restore_wifi(RestoreTrigger::ManualRequest)?
     } else {
-        let marker_store = CrashMarkerStore::new(&real_marker_path);
-        let firewall = default_firewall();
-        let proc_ctrl: Arc<dyn RadioProcessController> =
-            Arc::new(OsRadioProcessController::new(None)?);
-        let mut restorer = WifiRestorer::new(marker_store, firewall, proc_ctrl);
-        if !cli.skip_oem_rollback {
-            let oem_script = discover_oem_script(cli.oem_script.clone());
-            let oem: Arc<dyn OemWifiDriverRestorer> =
-                Arc::new(OsOemWifiDriverRestorer::new(oem_script));
-            restorer = restorer.with_oem_restorer(oem);
+        let oem_script = cli
+            .oem_script
+            .clone()
+            .or_else(discover_installed_oem_wifi_script);
+        let r = WifiRestorer::new(
+            CrashMarkerStore::new(&real_marker_path),
+            default_firewall(),
+            Arc::new(OsRadioProcessController::new(None)?),
+        );
+        if cli.skip_oem_rollback {
+            r
+        } else {
+            r.with_oem_restorer(Arc::new(OsOemWifiDriverRestorer::new(oem_script)))
         }
-        restorer.restore_wifi(RestoreTrigger::ManualRequest)?
     };
+    let report = restorer.restore_wifi(RestoreTrigger::ManualRequest)?;
 
     if cli.json {
         let payload = RestoreJsonPayload {
@@ -169,121 +136,12 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         return Ok(serde_json::to_string_pretty(&payload)?);
     }
 
-    Ok(render_bilingual(
+    Ok(render_restore_report(
         &report,
         locale,
         cli.dry_run,
         real_crash_marker_present,
     ))
-}
-
-fn render_bilingual(
-    report: &RestoreReport,
-    locale: Locale,
-    dry_run: bool,
-    real_marker_present: bool,
-) -> String {
-    let mut out = String::new();
-    match locale {
-        Locale::ZhCn => {
-            let mode = if dry_run {
-                "预演模式 (--dry-run)"
-            } else {
-                "实机恢复"
-            };
-            let _ = writeln!(out, "=== JustDrop 独立 Wi-Fi 一键恢复工具 ({mode}) ===");
-            let _ = writeln!(out, "中文摘要: {}", report.summary_zh);
-            let _ = writeln!(out, "Summary:  {}", report.summary_en);
-            let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "  异常标记检测:      {} (宿主机磁盘标记={})",
-                yn(report.stale_marker_found, locale),
-                yn(real_marker_present, locale)
-            );
-            let _ = writeln!(
-                out,
-                "  无线电子进程停止:  {}",
-                yn(report.radio_process_terminated, locale)
-            );
-            let _ = writeln!(
-                out,
-                "  清理 awdl0 防火墙: {} 条",
-                report.removed_firewall_rules.len()
-            );
-            let _ = writeln!(
-                out,
-                "  回收虚拟网卡:      {}",
-                yn(report.virtual_adapter_torn_down, locale)
-            );
-            let _ = writeln!(
-                out,
-                "  清除崩溃标记:      {}",
-                yn(report.crash_marker_cleared, locale)
-            );
-            if let Some(oem) = &report.oem_driver_rollback {
-                let _ = writeln!(
-                    out,
-                    "  原厂 Wi-Fi 驱动回滚: {} [{}] ({})",
-                    yn(oem.restored, locale),
-                    oem.method,
-                    oem.detail
-                );
-            }
-        }
-        Locale::EnUs => {
-            let mode = if dry_run { "DRY-RUN" } else { "LIVE" };
-            let _ = writeln!(out, "=== JustDrop Standalone Wi-Fi Recovery ({mode}) ===");
-            let _ = writeln!(out, "Summary:  {}", report.summary_en);
-            let _ = writeln!(out, "中文摘要: {}", report.summary_zh);
-            let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "  Stale Marker Found:     {} (host marker present={})",
-                yn(report.stale_marker_found, locale),
-                yn(real_marker_present, locale)
-            );
-            let _ = writeln!(
-                out,
-                "  Radio Process Stopped:  {}",
-                yn(report.radio_process_terminated, locale)
-            );
-            let _ = writeln!(
-                out,
-                "  Firewall Rules Removed: {}",
-                report.removed_firewall_rules.len()
-            );
-            let _ = writeln!(
-                out,
-                "  awdl0 Torn Down:        {}",
-                yn(report.virtual_adapter_torn_down, locale)
-            );
-            let _ = writeln!(
-                out,
-                "  Crash Marker Cleared:   {}",
-                yn(report.crash_marker_cleared, locale)
-            );
-            if let Some(oem) = &report.oem_driver_rollback {
-                let _ = writeln!(
-                    out,
-                    "  OEM Wi-Fi Driver Rollback: {} [{}] ({})",
-                    yn(oem.restored, locale),
-                    oem.method,
-                    oem.detail
-                );
-            }
-        }
-    }
-    out
-}
-
-const fn yn(v: bool, locale: Locale) -> &'static str {
-    match (v, locale) {
-        (true, Locale::ZhCn) => "是",
-        (false, Locale::ZhCn) => "否",
-        (true, Locale::EnUs) => "Yes",
-        (false, Locale::EnUs) => "No",
-    }
 }
 
 fn main() -> ExitCode {

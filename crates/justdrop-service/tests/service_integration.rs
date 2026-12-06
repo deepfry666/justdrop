@@ -11,20 +11,23 @@ use justdrop_identity::{
     cert_sha256_fingerprint, unix_now,
 };
 use justdrop_service::{
-    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcRequest, CrashMarker,
-    CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult, DuplexRpcTransport,
-    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
-    FirewallProtocol, FirewallRuleSpec, MockFirewallManager, MockOemWifiDriverRestorer,
-    MockPcieRegproxyBinder, MockRadioProcessController, OsOemWifiDriverRestorer,
-    OsPcieRegproxyBinder, OsRadioProcessController, PcieRegproxyBinder, PeerInfo, PreflightPolicy,
-    RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState,
-    RadioProcessController, RadioStateMachine, RadioTakeoverKind, RestoreReport, RestoreTrigger,
-    RpcMethod, ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime,
-    ServiceStartType, ServiceStatus, ServiceVisibilityMode, SignOutIdentityResult,
-    VisibilityConfig, VisibilityController, VisibilityStatusResult, WifiRestorer,
-    WindowsServiceConfig, expected_pcie_firmware_rel_path, normalize_pci_bind_hardware_id,
-    validate_control_pipe_sddl, validate_pci_hardware_id, verify_pcie_firmware_present,
+    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL, ControlRpcClient, ControlRpcRequest,
+    ControlRpcResponse, CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult,
+    DuplexRpcTransport, ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection,
+    FirewallManager, FirewallProtocol, FirewallRuleSpec, MockFirewallManager,
+    MockOemWifiDriverRestorer, MockPcieRegproxyBinder, MockRadioProcessController,
+    OemWifiDriverRestorer, OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
+    PcieRegproxyBinder, PeerInfo, PreflightPolicy, RTW89_8852C_FIRMWARE_REL_PATH,
+    RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState, RadioProcessController, RadioStateMachine,
+    RadioTakeoverKind, RestoreReport, RestoreTrigger, RpcError, RpcMethod, ServiceConfig,
+    ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus,
+    ServiceVisibilityMode, SignOutIdentityResult, VisibilityConfig, VisibilityController,
+    VisibilityStatusResult, WifiRestorer, WindowsServiceConfig, expected_pcie_firmware_rel_path,
+    normalize_pci_bind_hardware_id, validate_control_pipe_sddl, validate_pci_hardware_id,
+    verify_pcie_firmware_present,
 };
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -99,20 +102,27 @@ fn tier1_usb_snapshot() -> RawSystemSnapshot {
     }
 }
 
-fn tier2_pcie_snapshot() -> RawSystemSnapshot {
+fn pci_snapshot(
+    name: &str,
+    desc: &str,
+    mfr: &str,
+    hwids: &[&str],
+    drv_ver: &str,
+    mac: Option<&str>,
+) -> RawSystemSnapshot {
     let mut snap = tier1_usb_snapshot();
     snap.adapters = vec![RawAdapter {
-        friendly_name: "Intel(R) Wi-Fi 6E AX210 160MHz".into(),
-        description: Some("Intel Wi-Fi 6E AX210".into()),
-        manufacturer: Some("Intel".into()),
-        hardware_ids: vec![r"PCI\VEN_8086&DEV_2725&SUBSYS_00248086".into()],
-        driver_version: Some("23.60.1.2".into()),
-        driver_provider: Some("Intel".into()),
+        friendly_name: name.into(),
+        description: Some(desc.into()),
+        manufacturer: Some(mfr.into()),
+        hardware_ids: hwids.iter().map(|s| (*s).into()).collect(),
+        driver_version: Some(drv_ver.into()),
+        driver_provider: Some(mfr.into()),
         bus_hint: BusType::Pci,
         is_present: true,
         is_enabled: true,
         is_wireless: true,
-        mac_address: Some("11:22:33:44:55:66".into()),
+        mac_address: mac.map(Into::into),
         ipv4_addresses: Vec::new(),
         ipv6_addresses: Vec::new(),
         connected_ssid: None,
@@ -120,25 +130,40 @@ fn tier2_pcie_snapshot() -> RawSystemSnapshot {
     snap
 }
 
+fn tier2_pcie_snapshot() -> RawSystemSnapshot {
+    pci_snapshot(
+        "Intel(R) Wi-Fi 6E AX210 160MHz",
+        "Intel Wi-Fi 6E AX210",
+        "Intel",
+        &[r"PCI\VEN_8086&DEV_2725&SUBSYS_00248086"],
+        "23.60.1.2",
+        Some("11:22:33:44:55:66"),
+    )
+}
+
 fn tier4_unsupported_snapshot() -> RawSystemSnapshot {
-    let mut snap = tier1_usb_snapshot();
-    snap.adapters = vec![RawAdapter {
-        friendly_name: "Qualcomm FastConnect 7800 Wi-Fi 7".into(),
-        description: Some("Qualcomm Wi-Fi 7".into()),
-        manufacturer: Some("Qualcomm".into()),
-        hardware_ids: vec![r"PCI\VEN_17CB&DEV_1107".into()],
-        driver_version: Some("3.0.0.1".into()),
-        driver_provider: Some("Qualcomm".into()),
-        bus_hint: BusType::Pci,
-        is_present: true,
-        is_enabled: true,
-        is_wireless: true,
-        mac_address: None,
-        ipv4_addresses: Vec::new(),
-        ipv6_addresses: Vec::new(),
-        connected_ssid: None,
-    }];
-    snap
+    pci_snapshot(
+        "Qualcomm FastConnect 7800 Wi-Fi 7",
+        "Qualcomm Wi-Fi 7",
+        "Qualcomm",
+        &[r"PCI\VEN_17CB&DEV_1107"],
+        "3.0.0.1",
+        None,
+    )
+}
+
+fn realtek_8852ce_snapshot() -> RawSystemSnapshot {
+    pci_snapshot(
+        "Realtek 8852CE WiFi 6E PCI-E NIC",
+        "Realtek 8852CE WiFi 6E PCI-E NIC",
+        "Realtek Semiconductor Corp.",
+        &[
+            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01",
+            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC",
+        ],
+        "6001.16.172.0",
+        Some("BC:C7:46:A3:19:30"),
+    )
 }
 
 fn make_runtime(
@@ -160,68 +185,127 @@ fn make_runtime(
         cfg,
         probe,
         Arc::clone(&fw) as Arc<dyn FirewallManager>,
-        Arc::clone(&proc_ctrl) as Arc<dyn justdrop_service::RadioProcessController>,
+        Arc::clone(&proc_ctrl) as Arc<dyn RadioProcessController>,
         motw,
     )
     .expect("ServiceRuntime::with_motw should succeed");
     (rt, fw, proc_ctrl)
 }
 
+struct PcieTestHarness {
+    _tmp: TempDir,
+    rt: Arc<ServiceRuntime>,
+    fw: Arc<MockFirewallManager>,
+    oem: Arc<MockOemWifiDriverRestorer>,
+    binder: Arc<MockPcieRegproxyBinder>,
+}
+
+fn make_pcie_runtime(
+    snapshot: RawSystemSnapshot,
+    proc_ctrl: Arc<dyn RadioProcessController>,
+    configure: impl FnOnce(&TempDir, &mut ServiceConfig, &Arc<MockPcieRegproxyBinder>),
+) -> PcieTestHarness {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+    let binder = Arc::new(MockPcieRegproxyBinder::new());
+    configure(&tmp, &mut cfg, &binder);
+    let fw = Arc::new(MockFirewallManager::new());
+    let oem = Arc::new(MockOemWifiDriverRestorer::new());
+    let rt = ServiceRuntime::with_pcie_backends(
+        cfg,
+        Arc::new(MockProbe::new(snapshot)),
+        Arc::clone(&fw) as Arc<dyn FirewallManager>,
+        proc_ctrl,
+        Some(Arc::clone(&oem) as Arc<dyn OemWifiDriverRestorer>),
+        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
+    )
+    .unwrap();
+    PcieTestHarness {
+        _tmp: tmp,
+        rt,
+        fw,
+        oem,
+        binder,
+    }
+}
+
+async fn rpc_call(
+    rt: &Arc<ServiceRuntime>,
+    method: RpcMethod,
+    params: Value,
+) -> ControlRpcResponse {
+    rt.handle_rpc(ControlRpcRequest::new(1, method, params))
+        .await
+}
+
+async fn rpc_ok<T: DeserializeOwned>(
+    rt: &Arc<ServiceRuntime>,
+    method: RpcMethod,
+    params: Value,
+) -> T {
+    let resp = rpc_call(rt, method, params).await;
+    assert!(resp.ok, "{method:?} failed: {:?}", resp.error);
+    serde_json::from_value(resp.result.expect("missing RPC result")).unwrap()
+}
+
+async fn rpc_err(
+    rt: &Arc<ServiceRuntime>,
+    method: RpcMethod,
+    params: Value,
+    expected: ServiceErrorCode,
+) -> RpcError {
+    let resp = rpc_call(rt, method, params).await;
+    assert!(!resp.ok, "{method:?} unexpectedly succeeded");
+    let err = resp.error.expect("structured error must be present");
+    assert_eq!(err.code, expected);
+    err
+}
+
+async fn client_ok<T: DeserializeOwned>(
+    client: &mut ControlRpcClient<tokio::io::DuplexStream>,
+    method: RpcMethod,
+    params: Value,
+) -> T {
+    let resp = client.call(method, params).await.unwrap();
+    assert!(resp.ok, "{method:?} failed: {:?}", resp.error);
+    serde_json::from_value(resp.result.expect("missing RPC result")).unwrap()
+}
+
 #[test]
 fn state_machine_enforces_valid_and_invalid_transitions() {
+    use RadioLifecycleState::*;
     let mut sm = RadioStateMachine::new();
-    assert_eq!(sm.state(), RadioLifecycleState::Idle);
+    assert_eq!(sm.state(), Idle);
 
     // Illegal: cannot jump directly from Idle to RunningUsb or RunningPcie without Probing.
-    let err = sm
-        .transition(RadioLifecycleState::RunningUsb, "skip probe")
-        .unwrap_err();
-    assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
-
-    let err = sm
-        .transition(RadioLifecycleState::RunningPcie, "skip probe")
-        .unwrap_err();
-    assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
+    for target in [RunningUsb, RunningPcie] {
+        let err = sm.transition(target, "skip probe").unwrap_err();
+        assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
+    }
 
     // Valid USB cycle: Idle -> Probing -> RunningUsb -> Idle
-    sm.transition(RadioLifecycleState::Probing, "probe")
-        .unwrap();
-    sm.transition(RadioLifecycleState::RunningUsb, "usb ok")
-        .unwrap();
-    // Illegal: RunningUsb -> RunningPcie
-    assert!(
-        sm.transition(RadioLifecycleState::RunningPcie, "switch")
-            .is_err()
-    );
-    sm.transition(RadioLifecycleState::Idle, "stop usb")
-        .unwrap();
+    sm.transition(Probing, "probe").unwrap();
+    sm.transition(RunningUsb, "usb ok").unwrap();
+    assert!(sm.transition(RunningPcie, "switch").is_err());
+    sm.transition(Idle, "stop usb").unwrap();
 
     // Valid PCIe cycle: Idle -> Probing -> RunningPcie -> Restoring -> Idle
-    sm.transition(RadioLifecycleState::Probing, "probe")
-        .unwrap();
-    sm.transition(RadioLifecycleState::RunningPcie, "pcie ok")
-        .unwrap();
+    sm.transition(Probing, "probe").unwrap();
+    sm.transition(RunningPcie, "pcie ok").unwrap();
     // Illegal: RunningPcie MUST go through Restoring, NEVER straight to Idle.
-    let err = sm
-        .transition(RadioLifecycleState::Idle, "skip restore")
-        .unwrap_err();
-    assert_eq!(err.code(), ServiceErrorCode::InvalidStateTransition);
-    sm.transition(RadioLifecycleState::Restoring, "restore")
-        .unwrap();
-    sm.transition(RadioLifecycleState::Idle, "restored")
-        .unwrap();
+    assert_eq!(
+        sm.transition(Idle, "skip restore").unwrap_err().code(),
+        ServiceErrorCode::InvalidStateTransition
+    );
+    sm.transition(Restoring, "restore").unwrap();
+    sm.transition(Idle, "restored").unwrap();
 
     // Unsupported cycle: Idle -> Probing -> Unsupported -> Idle
-    sm.transition(RadioLifecycleState::Probing, "probe")
-        .unwrap();
-    sm.transition(RadioLifecycleState::Unsupported, "tier4 only")
-        .unwrap();
-    assert!(
-        sm.transition(RadioLifecycleState::RunningUsb, "force")
-            .is_err()
-    );
-    sm.transition(RadioLifecycleState::Idle, "user ack")
-        .unwrap();
+    sm.transition(Probing, "probe").unwrap();
+    sm.transition(Unsupported, "tier4 only").unwrap();
+    assert!(sm.transition(RunningUsb, "force").is_err());
+    sm.transition(Idle, "user ack").unwrap();
 }
 
 #[test]
@@ -334,33 +418,22 @@ fn firewall_scope_strictly_enforces_awdl0_and_fe80_link_local() {
         );
     }
 
-    // Reject disallowed local_address outside fe80::/64
-    let mut bad_local = defaults[0].clone();
-    bad_local.local_address = Some("2001:db8::1".parse::<Ipv6Addr>().unwrap());
-    assert!(bad_local.validate().is_err());
+    // Reject disallowed local_address, wrong port/protocol/direction, and command-injection names
+    let assert_rejected = |mutate: fn(&mut FirewallRuleSpec)| {
+        let mut bad = defaults[0].clone();
+        mutate(&mut bad);
+        assert!(bad.validate().is_err());
+    };
+    assert_rejected(|r| r.local_address = Some("2001:db8::1".parse::<Ipv6Addr>().unwrap()));
+    assert_rejected(|r| r.local_port = 445);
+    assert_rejected(|r| r.protocol = FirewallProtocol::Udp); // UDP 8771 disallowed
+    assert_rejected(|r| r.direction = FirewallDirection::Outbound);
+    assert_rejected(|r| r.name = "JustDrop; calc.exe".into());
 
     // Accept valid fe80::/64 local_address
     let mut good_local = defaults[0].clone();
     good_local.local_address = Some("fe80::abcd:1234".parse::<Ipv6Addr>().unwrap());
     assert!(good_local.validate().is_ok());
-
-    // Reject wrong port/protocol combinations & outbound direction
-    let mut wrong_port = defaults[0].clone();
-    wrong_port.local_port = 445;
-    assert!(wrong_port.validate().is_err());
-
-    let mut wrong_proto = defaults[0].clone();
-    wrong_proto.protocol = FirewallProtocol::Udp; // UDP 8771 disallowed
-    assert!(wrong_proto.validate().is_err());
-
-    let mut wrong_dir = defaults[0].clone();
-    wrong_dir.direction = FirewallDirection::Outbound;
-    assert!(wrong_dir.validate().is_err());
-
-    // Reject command-injection characters in rule name
-    let mut bad_name = defaults[0].clone();
-    bad_name.name = "JustDrop; calc.exe".into();
-    assert!(bad_name.validate().is_err());
 }
 
 #[test]
@@ -405,16 +478,13 @@ async fn preflight_rejects_tier4_adapter_and_transitions_to_unsupported() {
         cfg.bind_airdrop_engine = false;
     });
 
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(!resp.ok, "EnableAirDrop must fail on Tier 4 adapter");
-    let err = resp.error.expect("structured error must be present");
-    assert_eq!(err.code, ServiceErrorCode::PreflightRejected);
+    let err = rpc_err(
+        &rt,
+        RpcMethod::EnableAirDrop,
+        Value::Null,
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
     assert!(!err.what_happened_zh.is_empty());
     assert!(!err.how_to_fix_en.is_empty());
 
@@ -427,14 +497,11 @@ async fn preflight_rejects_tier4_adapter_and_transitions_to_unsupported() {
     assert_eq!(proc_ctrl.spawn_count(), 0);
 
     // DisableAirDrop acknowledges Unsupported -> Idle.
-    let ack = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::DisableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(ack.ok);
+    assert!(
+        rpc_call(&rt, RpcMethod::DisableAirDrop, Value::Null)
+            .await
+            .ok
+    );
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
 }
 
@@ -451,14 +518,15 @@ async fn short_duration_everyone_auto_fallback_emits_service_event() {
     let watchdog = rt.spawn_visibility_watchdog();
 
     // Request Everyone with excessive client duration (9999s) -> capped to 80ms.
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
+    assert!(
+        rpc_call(
+            &rt,
             RpcMethod::SetVisibility,
-            serde_json::json!({ "mode": "everyone", "duration_secs": 9999 }),
-        ))
-        .await;
-    assert!(resp.ok);
+            json!({ "mode": "everyone", "duration_secs": 9999 }),
+        )
+        .await
+        .ok
+    );
     assert_eq!(
         rt.status().unwrap().visibility,
         ServiceVisibilityMode::Everyone
@@ -633,33 +701,22 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
     );
 
     // 3. RunDiagnostics
-    let diag_resp = client
-        .call(
-            RpcMethod::RunDiagnostics,
-            serde_json::json!({"m1_usb_only": true, "locale": "zh-CN"}),
-        )
-        .await
-        .unwrap();
-    assert!(diag_resp.ok);
-    let diag: DiagnosticsRpcResult = serde_json::from_value(diag_resp.result.unwrap()).unwrap();
+    let diag: DiagnosticsRpcResult = client_ok(
+        &mut client,
+        RpcMethod::RunDiagnostics,
+        json!({"m1_usb_only": true, "locale": "zh-CN"}),
+    )
+    .await;
     assert_eq!(diag.report.verdict, justdrop_diag::OverallVerdict::Ready);
     assert!(!diag.verdict_badge.is_empty());
 
     // 4. ExportRedactedDiagnostics (confined under service diagnostics_export_dir; verify zero raw secret leak!)
-    let exp_resp = client
-        .call(
-            RpcMethod::ExportRedactedDiagnostics,
-            serde_json::json!({"locale": "en-US", "output_dir": "diag-bundle"}),
-        )
-        .await
-        .unwrap();
-    assert!(
-        exp_resp.ok,
-        "ExportRedactedDiagnostics failed: {:?}",
-        exp_resp.error
-    );
-    let exported: ExportedDiagnosticsResult =
-        serde_json::from_value(exp_resp.result.unwrap()).unwrap();
+    let exported: ExportedDiagnosticsResult = client_ok(
+        &mut client,
+        RpcMethod::ExportRedactedDiagnostics,
+        json!({"locale": "en-US", "output_dir": "diag-bundle"}),
+    )
+    .await;
     let written_json = exported.written_json_path.as_ref().unwrap();
     assert!(written_json.exists());
     assert!(
@@ -688,16 +745,7 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
     }
 
     // 5. EnableAirDrop -> RunningUsb, crash marker written, awdl0 firewall rules applied, AirDropEngine bound.
-    let enable_resp = client
-        .call(RpcMethod::EnableAirDrop, serde_json::Value::Null)
-        .await
-        .unwrap();
-    assert!(
-        enable_resp.ok,
-        "EnableAirDrop failed: {:?}",
-        enable_resp.error
-    );
-    let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
+    let status: ServiceStatus = client_ok(&mut client, RpcMethod::EnableAirDrop, Value::Null).await;
     assert_eq!(status.state, RadioLifecycleState::RunningUsb);
     assert!(status.crash_marker_present);
     assert!(status.airdrop_local_addr.is_some());
@@ -705,15 +753,12 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
     assert!(proc_ctrl.is_radio_alive());
 
     // 6. SetVisibility(Everyone)
-    let vis_resp = client
-        .call(
-            RpcMethod::SetVisibility,
-            serde_json::json!({"mode": "everyone"}),
-        )
-        .await
-        .unwrap();
-    assert!(vis_resp.ok);
-    let vis: VisibilityStatusResult = serde_json::from_value(vis_resp.result.unwrap()).unwrap();
+    let vis: VisibilityStatusResult = client_ok(
+        &mut client,
+        RpcMethod::SetVisibility,
+        json!({"mode": "everyone"}),
+    )
+    .await;
     assert_eq!(vis.mode, ServiceVisibilityMode::Everyone);
     assert!(vis.expires_at_unix_ms.is_some());
     assert_eq!(vis.max_everyone_timeout_secs, 600);
@@ -726,44 +771,32 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         address: "[fe80::1%12]:8771".into(),
     })
     .unwrap();
-    let peers_resp = client
-        .call(RpcMethod::ListPeers, serde_json::Value::Null)
-        .await
-        .unwrap();
-    assert!(peers_resp.ok);
-    let peers: Vec<PeerInfo> = serde_json::from_value(peers_resp.result.unwrap()).unwrap();
+    let peers: Vec<PeerInfo> = client_ok(&mut client, RpcMethod::ListPeers, Value::Null).await;
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].peer_id, "iphone-16");
 
     // 8. RestoreWifi -> cleans up radio, firewall rules, virtual adapter, crash marker, and returns Idle.
-    let restore_resp = client
-        .call(RpcMethod::RestoreWifi, serde_json::Value::Null)
-        .await
-        .unwrap();
-    assert!(restore_resp.ok);
-    let report: RestoreReport = serde_json::from_value(restore_resp.result.unwrap()).unwrap();
+    let report: RestoreReport = client_ok(&mut client, RpcMethod::RestoreWifi, Value::Null).await;
     assert_eq!(report.triggered_by, RestoreTrigger::ManualRequest);
     assert!(report.radio_process_terminated);
     assert_eq!(report.removed_firewall_rules.len(), 2);
     assert!(report.virtual_adapter_torn_down);
     assert!(report.crash_marker_cleared);
 
-    let post_status_resp = client
-        .call(RpcMethod::GetStatus, serde_json::Value::Null)
-        .await
-        .unwrap();
     let post_status: ServiceStatus =
-        serde_json::from_value(post_status_resp.result.unwrap()).unwrap();
+        client_ok(&mut client, RpcMethod::GetStatus, Value::Null).await;
     assert_eq!(post_status.state, RadioLifecycleState::Idle);
     assert!(!post_status.crash_marker_present);
     assert!(post_status.airdrop_local_addr.is_none());
 
     // 9. Shutdown
-    let shutdown_resp = client
-        .call(RpcMethod::Shutdown, serde_json::Value::Null)
-        .await
-        .unwrap();
-    assert!(shutdown_resp.ok);
+    assert!(
+        client
+            .call(RpcMethod::Shutdown, Value::Null)
+            .await
+            .unwrap()
+            .ok
+    );
 
     // Verify we observed StateChanged and WifiRestored events on the broadcast channel.
     let mut saw_running_usb = false;
@@ -794,52 +827,41 @@ async fn pcie_takeover_requires_authorization_and_always_exits_via_restoring() {
     });
 
     // Without authorization, Tier 2 PCIe is rejected in M1 USB-only mode.
-    let denied = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(!denied.ok);
-    assert_eq!(
-        denied.error.unwrap().code,
-        ServiceErrorCode::PreflightRejected
-    );
+    rpc_err(
+        &rt,
+        RpcMethod::EnableAirDrop,
+        Value::Null,
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Unsupported);
 
     // Acknowledge Unsupported -> Idle.
     assert!(
-        rt.handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::DisableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await
-        .ok
+        rpc_call(&rt, RpcMethod::DisableAirDrop, Value::Null)
+            .await
+            .ok
     );
 
     let mut events = rt.subscribe_events();
     // With explicit authorization, enters RunningPcie.
-    let ok_pcie = rt
-        .handle_rpc(ControlRpcRequest::new(
-            3,
+    assert!(
+        rpc_call(
+            &rt,
             RpcMethod::EnableAirDrop,
-            serde_json::json!({ "allow_pcie_takeover": true }),
-        ))
-        .await;
-    assert!(ok_pcie.ok);
+            json!({ "allow_pcie_takeover": true }),
+        )
+        .await
+        .ok
+    );
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
 
     // Disabling RunningPcie MUST transition RunningPcie -> Restoring -> Idle.
-    let stopped = rt
-        .handle_rpc(ControlRpcRequest::new(
-            4,
-            RpcMethod::DisableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(stopped.ok);
+    assert!(
+        rpc_call(&rt, RpcMethod::DisableAirDrop, Value::Null)
+            .await
+            .ok
+    );
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
 
     let mut transitions = Vec::new();
@@ -880,39 +902,20 @@ async fn export_redacted_diagnostics_rejects_escape_and_symlink_lpe() {
         cfg.bind_airdrop_engine = false;
     });
 
-    // 1. Absolute path outside diagnostics_export_dir MUST be rejected.
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
+    // 1. Absolute outside path, relative traversal, Windows reserved name & ADS colon MUST fail.
+    for bad in [
+        json!(outside_dir.path()),
+        json!("../escape"),
+        json!("CON"),
+        json!("bundle:stream"),
+    ] {
+        rpc_err(
+            &rt,
             RpcMethod::ExportRedactedDiagnostics,
-            serde_json::json!({ "output_dir": outside_dir.path() }),
-        ))
+            json!({ "output_dir": bad }),
+            ServiceErrorCode::InvalidParams,
+        )
         .await;
-    assert!(!resp.ok, "external absolute output_dir MUST be rejected");
-    assert_eq!(resp.error.unwrap().code, ServiceErrorCode::InvalidParams);
-
-    // 2. Relative traversal ('../escape') MUST be rejected.
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::ExportRedactedDiagnostics,
-            serde_json::json!({ "output_dir": "../escape" }),
-        ))
-        .await;
-    assert!(!resp.ok, "parent traversal output_dir MUST be rejected");
-    assert_eq!(resp.error.unwrap().code, ServiceErrorCode::InvalidParams);
-
-    // 3. Windows reserved device name & ADS colon MUST be rejected.
-    for bad in ["CON", "bundle:stream"] {
-        let resp = rt
-            .handle_rpc(ControlRpcRequest::new(
-                3,
-                RpcMethod::ExportRedactedDiagnostics,
-                serde_json::json!({ "output_dir": bad }),
-            ))
-            .await;
-        assert!(!resp.ok, "unsafe output_dir '{bad}' MUST be rejected");
-        assert_eq!(resp.error.unwrap().code, ServiceErrorCode::InvalidParams);
     }
 
     // 4. Symlink inside diagnostics_export_dir pointing to outside_dir MUST be rejected.
@@ -922,37 +925,25 @@ async fn export_redacted_diagnostics_rejects_escape_and_symlink_lpe() {
         let symlink_path = rt.config().diagnostics_export_dir.join("evil-link");
         std::os::unix::fs::symlink(outside_dir.path(), &symlink_path).unwrap();
 
-        let resp = rt
-            .handle_rpc(ControlRpcRequest::new(
-                4,
-                RpcMethod::ExportRedactedDiagnostics,
-                serde_json::json!({ "output_dir": "evil-link" }),
-            ))
-            .await;
-        assert!(
-            !resp.ok,
-            "symlink escape inside export root MUST be rejected"
-        );
-        assert_eq!(resp.error.unwrap().code, ServiceErrorCode::CoreError);
+        rpc_err(
+            &rt,
+            RpcMethod::ExportRedactedDiagnostics,
+            json!({ "output_dir": "evil-link" }),
+            ServiceErrorCode::CoreError,
+        )
+        .await;
         // Verify nothing was written to outside_dir.
         assert_eq!(std::fs::read_dir(outside_dir.path()).unwrap().count(), 0);
     }
 
     // 5. Valid absolute path strictly inside diagnostics_export_dir succeeds.
     let valid_inside = rt.config().diagnostics_export_dir.join("session-1");
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            5,
-            RpcMethod::ExportRedactedDiagnostics,
-            serde_json::json!({ "output_dir": valid_inside }),
-        ))
-        .await;
-    assert!(
-        resp.ok,
-        "confined absolute path should succeed: {:?}",
-        resp.error
-    );
-    let exported: ExportedDiagnosticsResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+    let exported: ExportedDiagnosticsResult = rpc_ok(
+        &rt,
+        RpcMethod::ExportRedactedDiagnostics,
+        json!({ "output_dir": valid_inside }),
+    )
+    .await;
     assert!(exported.written_json_path.unwrap().exists());
 }
 
@@ -1024,26 +1015,19 @@ async fn identity_rpc_and_contacts_only_cryptographic_peer_evaluation() {
     .unwrap();
 
     // 1. Initially SignedOut via GetIdentityStatus RPC.
-    let status_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::GetIdentityStatus,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(status_resp.ok);
-    let st: IdentityStatus = serde_json::from_value(status_resp.result.unwrap()).unwrap();
+    let st: IdentityStatus = rpc_ok(&rt, RpcMethod::GetIdentityStatus, Value::Null).await;
     assert_eq!(st, IdentityStatus::SignedOut);
 
     // 2. Switch to ContactsOnly while signed out -> rejects peers with IdentitySignedOut.
-    let vis_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
+    assert!(
+        rpc_call(
+            &rt,
             RpcMethod::SetVisibility,
-            serde_json::json!({ "mode": "contacts_only" }),
-        ))
-        .await;
-    assert!(vis_resp.ok);
+            json!({ "mode": "contacts_only" })
+        )
+        .await
+        .ok
+    );
     let spoofed = PeerIdentityClaim::unauthenticated("Alice's iPhone 16 Pro");
     assert_eq!(
         rt.evaluate_incoming_peer(&spoofed).unwrap(),
@@ -1080,16 +1064,8 @@ async fn identity_rpc_and_contacts_only_cryptographic_peer_evaluation() {
     assert!(matches!(signed_in, IdentityStatus::Active { .. }));
 
     // 4. GetIdentityStatus RPC returns Active with redacted hint (no raw email).
-    let active_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            3,
-            RpcMethod::GetIdentityStatus,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(active_resp.ok);
     let active_status: IdentityStatus =
-        serde_json::from_value(active_resp.result.unwrap()).unwrap();
+        rpc_ok(&rt, RpcMethod::GetIdentityStatus, Value::Null).await;
     match active_status {
         IdentityStatus::Active {
             account_hint_redacted,
@@ -1131,15 +1107,7 @@ async fn identity_rpc_and_contacts_only_cryptographic_peer_evaluation() {
     );
 
     // 6. SignOutIdentity RPC wipes session and restores SignedOut.
-    let out_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            4,
-            RpcMethod::SignOutIdentity,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(out_resp.ok);
-    let out: SignOutIdentityResult = serde_json::from_value(out_resp.result.unwrap()).unwrap();
+    let out: SignOutIdentityResult = rpc_ok(&rt, RpcMethod::SignOutIdentity, Value::Null).await;
     assert!(out.signed_out);
     assert_eq!(out.status, IdentityStatus::SignedOut);
     assert_eq!(rt.identity_status().unwrap(), IdentityStatus::SignedOut);
@@ -1228,165 +1196,81 @@ async fn security_hardening_blocks_global_ipv6_send_system_paths_and_streams_wai
     });
 
     // Enable AirDrop so SendFiles validation executes.
-    let enable = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(enable.ok);
+    assert!(
+        rpc_call(&rt, RpcMethod::EnableAirDrop, Value::Null)
+            .await
+            .ok
+    );
 
     // Issue #5: WaitEvents immediately returns recorded StateChanged events since seq 0.
-    let ev_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::WaitEvents,
-            serde_json::json!({ "since_seq": 0, "timeout_ms": 0 }),
-        ))
-        .await;
-    assert!(ev_resp.ok);
-    let ev_batch: WaitEventsResult = serde_json::from_value(ev_resp.result.unwrap()).unwrap();
+    let ev_batch: WaitEventsResult = rpc_ok(
+        &rt,
+        RpcMethod::WaitEvents,
+        json!({ "since_seq": 0, "timeout_ms": 0 }),
+    )
+    .await;
     assert!(
         !ev_batch.events.is_empty() && ev_batch.latest_seq >= 1,
         "WaitEvents must return sequenced ServiceEvents"
     );
 
     // Issue #5: ListPendingTransfers returns empty list cleanly when idle.
-    let pend_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            3,
-            RpcMethod::ListPendingTransfers,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(pend_resp.ok);
     let pending: Vec<PendingOfferSummary> =
-        serde_json::from_value(pend_resp.result.unwrap()).unwrap();
+        rpc_ok(&rt, RpcMethod::ListPendingTransfers, Value::Null).await;
     assert!(pending.is_empty());
 
-    // Issue #1: SendFiles rejects global IPv6 exfiltration target [2001:db8::1]:8771.
+    // Issue #1: SendFiles rejects global IPv6 exfiltration target and restricted OS/system paths.
     let sample = tmp.path().join("photo.jpg");
     std::fs::write(&sample, b"jpeg-bytes").unwrap();
-    let bad_target = rt
-        .handle_rpc(ControlRpcRequest::new(
-            4,
+    for bad_send in [
+        json!({ "target": "[2001:db8::1]:8771", "paths": [sample] }),
+        json!({ "target": "[fe80::1%12]:8771", "paths": ["C:\\Windows\\System32\\config\\SAM"] }),
+    ] {
+        rpc_err(
+            &rt,
             RpcMethod::SendFiles,
-            serde_json::json!({
-                "target": "[2001:db8::1]:8771",
-                "paths": [sample]
-            }),
-        ))
+            bad_send,
+            ServiceErrorCode::InvalidParams,
+        )
         .await;
-    assert!(
-        !bad_target.ok,
-        "global IPv6 SendFiles target MUST be rejected"
-    );
-    assert_eq!(
-        bad_target.error.unwrap().code,
-        ServiceErrorCode::InvalidParams
-    );
-
-    // Issue #1: SendFiles rejects restricted OS/system paths (C:\Windows\System32\config\SAM).
-    let bad_sys_path = rt
-        .handle_rpc(ControlRpcRequest::new(
-            5,
-            RpcMethod::SendFiles,
-            serde_json::json!({
-                "target": "[fe80::1%12]:8771",
-                "paths": ["C:\\Windows\\System32\\config\\SAM"]
-            }),
-        ))
-        .await;
-    assert!(
-        !bad_sys_path.ok,
-        "restricted Windows system path MUST be rejected"
-    );
-    assert_eq!(
-        bad_sys_path.error.unwrap().code,
-        ServiceErrorCode::InvalidParams
-    );
+    }
 
     // Issue #15: SetReceiveDirectory updates live receive_dir and rejects restricted system dirs.
-    let bad_recv = rt
-        .handle_rpc(ControlRpcRequest::new(
-            6,
-            RpcMethod::SetReceiveDirectory,
-            serde_json::json!({ "path": "C:\\Windows\\Temp" }),
-        ))
-        .await;
     assert!(
-        !bad_recv.ok,
-        "restricted system receive_dir MUST be rejected"
+        !rpc_call(
+            &rt,
+            RpcMethod::SetReceiveDirectory,
+            json!({ "path": "C:\\Windows\\Temp" }),
+        )
+        .await
+        .ok
     );
 
     let custom_recv = tmp.path().join("user-downloads");
-    let ok_recv = rt
-        .handle_rpc(ControlRpcRequest::new(
-            7,
-            RpcMethod::SetReceiveDirectory,
-            serde_json::json!({ "path": custom_recv }),
-        ))
-        .await;
-    assert!(
-        ok_recv.ok,
-        "SetReceiveDirectory failed: {:?}",
-        ok_recv.error
-    );
-    let set_res: SetReceiveDirectoryResult =
-        serde_json::from_value(ok_recv.result.unwrap()).unwrap();
+    let set_res: SetReceiveDirectoryResult = rpc_ok(
+        &rt,
+        RpcMethod::SetReceiveDirectory,
+        json!({ "path": custom_recv }),
+    )
+    .await;
     assert_eq!(set_res.receive_dir, custom_recv);
     assert_eq!(rt.status().unwrap().receive_dir, Some(custom_recv));
 
     // Issue #19: Per-SID identity scoping isolates two distinct Windows user SIDs.
-    let alice = CallerIdentity {
-        sid: Some("S-1-5-21-1001".into()),
-        is_privileged: true,
-        ..CallerIdentity::default()
-    };
-    let bob = CallerIdentity {
-        sid: Some("S-1-5-21-1002".into()),
-        is_privileged: true,
-        ..CallerIdentity::default()
-    };
-    let alice_st = rt
-        .handle_rpc_with_caller(
-            ControlRpcRequest::new(8, RpcMethod::GetIdentityStatus, serde_json::Value::Null),
-            alice,
-        )
-        .await;
-    assert!(alice_st.ok);
-    let bob_st = rt
-        .handle_rpc_with_caller(
-            ControlRpcRequest::new(9, RpcMethod::GetIdentityStatus, serde_json::Value::Null),
-            bob,
-        )
-        .await;
-    assert!(bob_st.ok);
-}
-
-fn realtek_8852ce_snapshot() -> RawSystemSnapshot {
-    let mut snap = tier1_usb_snapshot();
-    snap.adapters = vec![RawAdapter {
-        friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
-        description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
-        manufacturer: Some("Realtek Semiconductor Corp.".into()),
-        hardware_ids: vec![
-            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into(),
-            r"PCI\VEN_10EC&DEV_C852&SUBSYS_C85210EC".into(),
-        ],
-        driver_version: Some("6001.16.172.0".into()),
-        driver_provider: Some("Realtek Semiconductor Corp.".into()),
-        bus_hint: BusType::Pci,
-        is_present: true,
-        is_enabled: true,
-        is_wireless: true,
-        mac_address: Some("BC:C7:46:A3:19:30".into()),
-        ipv4_addresses: Vec::new(),
-        ipv6_addresses: Vec::new(),
-        connected_ssid: None,
-    }];
-    snap
+    for sid in ["S-1-5-21-1001", "S-1-5-21-1002"] {
+        let caller = CallerIdentity {
+            sid: Some(sid.into()),
+            is_privileged: true,
+            ..CallerIdentity::default()
+        };
+        let st = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(8, RpcMethod::GetIdentityStatus, Value::Null),
+                caller,
+            )
+            .await;
+        assert!(st.ok);
+    }
 }
 
 struct FailingSpawnRadioController;
@@ -1491,19 +1375,20 @@ fn os_pcie_regproxy_binder_discovers_package_verifies_dll_and_builds_safe_args()
     .unwrap();
     assert_eq!(
         args,
-        vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-File".to_string(),
-            resolved_script.to_string_lossy().into_owned(),
-            "-DriverDir".to_string(),
-            resolved_dir.to_string_lossy().into_owned(),
-            "-HardwareId".to_string(),
-            r"PCI\VEN_10EC&DEV_C852".to_string(),
-            "-Force".to_string(),
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &resolved_script.to_string_lossy(),
+            "-DriverDir",
+            &resolved_dir.to_string_lossy(),
+            "-HardwareId",
+            r"PCI\VEN_10EC&DEV_C852",
+            "-Force",
         ]
+        .map(str::to_string)
     );
 
     // Injection attempt through build_powershell_args is rejected.
@@ -1583,95 +1468,56 @@ fn pcie_firmware_presence_helper_validates_rtw89_blobs_and_rejects_invalid_files
 #[tokio::test]
 async fn pcie_enable_persists_crash_marker_before_binding_regproxy_and_skips_for_usb() {
     // 1. PCIe path: CrashMarker MUST already exist on disk when bind_regproxy is invoked.
-    let tmp = TempDir::new().unwrap();
-    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
-    cfg.bind_airdrop_engine = false;
-    let marker_path = cfg.crash_marker_path.clone();
-
-    let binder = Arc::new(MockPcieRegproxyBinder::new());
     let marker_seen_before_bind = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let marker_seen = Arc::clone(&marker_seen_before_bind);
-        let marker_path_hook = marker_path.clone();
-        binder.set_on_bind_hook(move |_hwid| {
-            if marker_path_hook.exists() {
-                marker_seen.store(true, std::sync::atomic::Ordering::Release);
-            }
-        });
-    }
-    let oem_restorer = Arc::new(MockOemWifiDriverRestorer::new());
-    let rt = ServiceRuntime::with_pcie_backends(
-        cfg,
-        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
-        Arc::new(MockFirewallManager::new()),
+    let pcie = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
         Arc::new(MockRadioProcessController::new()),
-        Some(Arc::clone(&oem_restorer) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
-        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
-    )
-    .unwrap();
+        |_, cfg, binder| {
+            let marker_seen = Arc::clone(&marker_seen_before_bind);
+            let marker_path_hook = cfg.crash_marker_path.clone();
+            binder.set_on_bind_hook(move |_hwid| {
+                if marker_path_hook.exists() {
+                    marker_seen.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        },
+    );
 
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::json!({ "allow_pcie_takeover": true }),
-        ))
-        .await;
-    assert!(resp.ok, "PCIe EnableAirDrop failed: {:?}", resp.error);
-    let status: ServiceStatus = serde_json::from_value(resp.result.unwrap()).unwrap();
+    let status: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
     assert_eq!(status.state, RadioLifecycleState::RunningPcie);
     assert!(
         marker_seen_before_bind.load(std::sync::atomic::Ordering::Acquire),
         "CrashMarker MUST be persisted on disk BEFORE PcieRegproxyBinder::bind_regproxy runs"
     );
-    assert_eq!(binder.bind_call_count(), 1);
-    assert_eq!(binder.script_exec_count(), 1);
+    assert_eq!(pcie.binder.bind_call_count(), 1);
+    assert_eq!(pcie.binder.script_exec_count(), 1);
     assert_eq!(
-        binder.recorded_hardware_ids(),
+        pcie.binder.recorded_hardware_ids(),
         vec![r"PCI\VEN_10EC&DEV_C852".to_string()]
     );
-    assert_eq!(oem_restorer.call_count(), 0);
+    assert_eq!(pcie.oem.call_count(), 0);
 
     // Disabling PCIe MUST route through Restoring -> Idle and invoke OEM Wi-Fi rollback.
-    let dis = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::DisableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(dis.ok);
-    let dis_status: ServiceStatus = serde_json::from_value(dis.result.unwrap()).unwrap();
+    let dis_status: ServiceStatus = rpc_ok(&pcie.rt, RpcMethod::DisableAirDrop, Value::Null).await;
     assert_eq!(dis_status.state, RadioLifecycleState::Idle);
     assert!(!dis_status.crash_marker_present);
-    assert_eq!(oem_restorer.call_count(), 1);
+    assert_eq!(pcie.oem.call_count(), 1);
 
     // 2. USB path: PcieRegproxyBinder MUST NOT be invoked for Tier 1 USB takeover.
-    let usb_tmp = TempDir::new().unwrap();
-    let mut usb_cfg = ServiceConfig::with_data_dir(usb_tmp.path());
-    usb_cfg.bind_airdrop_engine = false;
-    let usb_binder = Arc::new(MockPcieRegproxyBinder::new());
-    let usb_rt = ServiceRuntime::with_pcie_backends(
-        usb_cfg,
-        Arc::new(MockProbe::new(tier1_usb_snapshot())),
-        Arc::new(MockFirewallManager::new()),
+    let usb = make_pcie_runtime(
+        tier1_usb_snapshot(),
         Arc::new(MockRadioProcessController::new()),
-        Some(Arc::new(MockOemWifiDriverRestorer::new())),
-        Some(Arc::clone(&usb_binder) as Arc<dyn PcieRegproxyBinder>),
-    )
-    .unwrap();
-    let usb_resp = usb_rt
-        .handle_rpc(ControlRpcRequest::new(
-            3,
-            RpcMethod::EnableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(usb_resp.ok);
-    let usb_status: ServiceStatus = serde_json::from_value(usb_resp.result.unwrap()).unwrap();
+        |_, _, _| {},
+    );
+    let usb_status: ServiceStatus = rpc_ok(&usb.rt, RpcMethod::EnableAirDrop, Value::Null).await;
     assert_eq!(usb_status.state, RadioLifecycleState::RunningUsb);
     assert_eq!(
-        usb_binder.bind_call_count(),
+        usb.binder.bind_call_count(),
         0,
         "Tier 1 USB takeover must NEVER invoke PCIe regproxy binder"
     );
@@ -1679,34 +1525,21 @@ async fn pcie_enable_persists_crash_marker_before_binding_regproxy_and_skips_for
 
 #[tokio::test]
 async fn pcie_enable_skips_rebind_when_regproxy_already_bound() {
-    let tmp = TempDir::new().unwrap();
-    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
-    cfg.bind_airdrop_engine = false;
-
-    let binder = Arc::new(MockPcieRegproxyBinder::new());
-    binder.set_already_bound(true);
-
-    let rt = ServiceRuntime::with_pcie_backends(
-        cfg,
-        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
-        Arc::new(MockFirewallManager::new()),
+    let pcie = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
         Arc::new(MockRadioProcessController::new()),
-        Some(Arc::new(MockOemWifiDriverRestorer::new())),
-        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
-    )
-    .unwrap();
+        |_, _, binder| binder.set_already_bound(true),
+    );
 
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::json!({ "allow_pcie_takeover": true }),
-        ))
-        .await;
-    assert!(resp.ok, "EnableAirDrop failed: {:?}", resp.error);
-    assert_eq!(binder.bind_call_count(), 1);
+    let _: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    assert_eq!(pcie.binder.bind_call_count(), 1);
     assert_eq!(
-        binder.script_exec_count(),
+        pcie.binder.script_exec_count(),
         0,
         "already-bound regproxy must skip re-running install-regproxy.ps1"
     );
@@ -1715,126 +1548,88 @@ async fn pcie_enable_skips_rebind_when_regproxy_already_bound() {
 #[tokio::test]
 async fn pcie_enable_rolls_back_oem_wifi_when_regproxy_bind_or_spawn_fails() {
     // Case A: bind_regproxy fails (e.g. missing justdrop_regproxy.dll).
-    let tmp_a = TempDir::new().unwrap();
-    let mut cfg_a = ServiceConfig::with_data_dir(tmp_a.path());
-    cfg_a.bind_airdrop_engine = false;
-
-    let binder_a = Arc::new(MockPcieRegproxyBinder::new());
-    binder_a.set_failure(Some(
-        "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found; cannot bind built-in PCIe adapter to regproxy"
-            .into(),
-    ));
-    let oem_a = Arc::new(MockOemWifiDriverRestorer::new());
-    let rt_a = ServiceRuntime::with_pcie_backends(
-        cfg_a,
-        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
-        Arc::new(MockFirewallManager::new()),
+    let a = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
         Arc::new(MockRadioProcessController::new()),
-        Some(Arc::clone(&oem_a) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
-        Some(Arc::clone(&binder_a) as Arc<dyn PcieRegproxyBinder>),
+        |_, _, binder| {
+            binder.set_failure(Some(
+                "UMDF 2 regproxy driver binary (justdrop_regproxy.dll) not found; cannot bind built-in PCIe adapter to regproxy"
+                    .into(),
+            ));
+        },
+    );
+    let rpc_err_a = rpc_err(
+        &a.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+        ServiceErrorCode::WatchdogError,
     )
-    .unwrap();
-
-    let resp_a = rt_a
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::json!({ "allow_pcie_takeover": true }),
-        ))
-        .await;
-    assert!(!resp_a.ok);
-    let rpc_err = resp_a.error.unwrap();
-    assert_eq!(rpc_err.code, ServiceErrorCode::WatchdogError);
-    assert!(rpc_err.why_zh.contains("justdrop_regproxy.dll"));
-    assert_eq!(oem_a.call_count(), 1);
-    let st_a = rt_a.status().unwrap();
+    .await;
+    assert!(rpc_err_a.why_zh.contains("justdrop_regproxy.dll"));
+    assert_eq!(a.oem.call_count(), 1);
+    let st_a = a.rt.status().unwrap();
     assert_eq!(st_a.state, RadioLifecycleState::Idle);
     assert!(!st_a.crash_marker_present);
 
     // Case B: bind_regproxy succeeds, then radio spawn fails -> MUST roll back OEM Wi-Fi + return Idle.
-    let tmp_b = TempDir::new().unwrap();
-    let mut cfg_b = ServiceConfig::with_data_dir(tmp_b.path());
-    cfg_b.bind_airdrop_engine = false;
-
-    let binder_b = Arc::new(MockPcieRegproxyBinder::new());
-    let oem_b = Arc::new(MockOemWifiDriverRestorer::new());
-    let fw_b = Arc::new(MockFirewallManager::new());
-    let rt_b = ServiceRuntime::with_pcie_backends(
-        cfg_b,
-        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
-        Arc::clone(&fw_b) as Arc<dyn FirewallManager>,
+    let b = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
         Arc::new(FailingSpawnRadioController),
-        Some(Arc::clone(&oem_b) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
-        Some(Arc::clone(&binder_b) as Arc<dyn PcieRegproxyBinder>),
+        |_, _, _| {},
+    );
+    let resp_b = rpc_call(
+        &b.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
     )
-    .unwrap();
-
-    let resp_b = rt_b
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::EnableAirDrop,
-            serde_json::json!({ "allow_pcie_takeover": true }),
-        ))
-        .await;
+    .await;
     assert!(!resp_b.ok);
-    assert_eq!(binder_b.bind_call_count(), 1);
+    assert_eq!(b.binder.bind_call_count(), 1);
     assert_eq!(
-        oem_b.call_count(),
+        b.oem.call_count(),
         1,
         "post-bind radio failure MUST roll back regproxy -> OEM Wi-Fi"
     );
     assert!(
-        oem_b
+        b.oem
             .last_hardware_id()
             .as_deref()
             .is_some_and(|h| h.contains("VEN_10EC") && h.contains("DEV_C852")),
         "OEM rollback should receive the PCIe adapter HWID from CrashMarker"
     );
-    assert!(fw_b.list_active_rules().unwrap().is_empty());
-    let st_b = rt_b.status().unwrap();
+    assert!(b.fw.list_active_rules().unwrap().is_empty());
+    let st_b = b.rt.status().unwrap();
     assert_eq!(st_b.state, RadioLifecycleState::Idle);
     assert!(!st_b.crash_marker_present);
 }
 
 #[tokio::test]
 async fn pcie_real_radio_mode_rejects_missing_rtw89_firmware_before_binding_regproxy() {
-    let tmp = TempDir::new().unwrap();
-    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
-    cfg.bind_airdrop_engine = false;
-    cfg.enable_real_radio_dataplane = true;
-    cfg.firmware_search_dirs = vec![tmp.path().join("empty-firmware")];
-
-    let binder = Arc::new(MockPcieRegproxyBinder::new());
-    let oem = Arc::new(MockOemWifiDriverRestorer::new());
-    let rt = ServiceRuntime::with_pcie_backends(
-        cfg,
-        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
-        Arc::new(MockFirewallManager::new()),
+    let pcie = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
         Arc::new(MockRadioProcessController::new()),
-        Some(Arc::clone(&oem) as Arc<dyn justdrop_service::OemWifiDriverRestorer>),
-        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
-    )
-    .unwrap();
+        |tmp, cfg, _| {
+            cfg.enable_real_radio_dataplane = true;
+            cfg.firmware_search_dirs = vec![tmp.path().join("empty-firmware")];
+        },
+    );
 
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::json!({ "allow_pcie_takeover": true }),
-        ))
-        .await;
-    assert!(!resp.ok);
-    let err = resp.error.unwrap();
-    assert_eq!(err.code, ServiceErrorCode::WatchdogError);
+    let err = rpc_err(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+        ServiceErrorCode::WatchdogError,
+    )
+    .await;
     assert!(err.why_en.contains("rtw89/rtw8852c_fw-1.bin"));
     assert!(err.why_zh.contains("rtw89/rtw8852c_fw-1.bin"));
     assert_eq!(
-        binder.bind_call_count(),
+        pcie.binder.bind_call_count(),
         0,
         "missing firmware MUST abort BEFORE touching regproxy or OEM Wi-Fi"
     );
-    assert_eq!(oem.call_count(), 0);
-    let st = rt.status().unwrap();
+    assert_eq!(pcie.oem.call_count(), 0);
+    let st = pcie.rt.status().unwrap();
     assert_eq!(st.state, RadioLifecycleState::Idle);
     assert!(!st.crash_marker_present);
 }
@@ -1842,14 +1637,7 @@ async fn pcie_real_radio_mode_rejects_missing_rtw89_firmware_before_binding_regp
 #[tokio::test]
 async fn discovered_peers_deduplicate_by_ipv6_and_never_pollute_with_inbound_discover() {
     let tmp = TempDir::new().unwrap();
-    let cfg = ServiceConfig::with_data_dir(tmp.path());
-    let rt = ServiceRuntime::new(
-        cfg,
-        Arc::new(MockProbe::new(tier1_usb_snapshot())),
-        Arc::new(MockFirewallManager::new()),
-        Arc::new(MockRadioProcessController::new()),
-    )
-    .unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |_| {});
 
     // Upserting the same iPhone IPv6 via AWDL probe and then via mDNS must deduplicate
     // cleanly into a single peer entry rather than duplicating the device in the radar UI.
@@ -1874,15 +1662,7 @@ async fn discovered_peers_deduplicate_by_ipv6_and_never_pollute_with_inbound_dis
     )
     .unwrap();
 
-    let resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::ListPeers,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(resp.ok);
-    let peers: Vec<PeerInfo> = serde_json::from_value(resp.result.unwrap()).unwrap();
+    let peers: Vec<PeerInfo> = rpc_ok(&rt, RpcMethod::ListPeers, Value::Null).await;
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].peer_id, "6f9481c269ca");
     assert_eq!(peers[0].computer_name, "w1nter");
@@ -1891,14 +1671,7 @@ async fn discovered_peers_deduplicate_by_ipv6_and_never_pollute_with_inbound_dis
 
     // Removing by peer_id cleans up the entry.
     rt.remove_peer("6f9481c269ca").unwrap();
-    let resp2 = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::ListPeers,
-            serde_json::Value::Null,
-        ))
-        .await;
-    let peers2: Vec<PeerInfo> = serde_json::from_value(resp2.result.unwrap()).unwrap();
+    let peers2: Vec<PeerInfo> = rpc_ok(&rt, RpcMethod::ListPeers, Value::Null).await;
     assert!(peers2.is_empty());
 }
 
@@ -1945,51 +1718,29 @@ async fn active_outbound_transfer_ip_tracking_refcounts_and_cleans_up_on_drop_an
     assert_eq!(rt.active_outbound_transfer_count(ip_b), 0);
 
     // 2. End-to-end SendFiles RPC holds active_outbound_ips while in flight and releases it on finish.
-    let enable_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            1,
-            RpcMethod::EnableAirDrop,
-            serde_json::Value::Null,
-        ))
-        .await;
-    assert!(
-        enable_resp.ok,
-        "EnableAirDrop failed: {:?}",
-        enable_resp.error
-    );
-    let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
+    let status: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
     let target_addr = status
         .airdrop_local_addr
         .expect("airdrop_local_addr must be bound");
 
     // Set visibility to Everyone so our own local receiver accepts the /Ask and holds an IncomingOffer
     // pending while we assert `is_outbound_transfer_active(Ipv6Addr::LOCALHOST) == true`.
-    let vis_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            2,
-            RpcMethod::SetVisibility,
-            serde_json::json!({ "mode": "everyone" }),
-        ))
-        .await;
-    assert!(vis_resp.ok);
+    assert!(
+        rpc_call(&rt, RpcMethod::SetVisibility, json!({ "mode": "everyone" }))
+            .await
+            .ok
+    );
 
     let sample = tmp.path().join("outbound-guard-test.bin");
     std::fs::write(&sample, vec![0x42u8; 4096]).unwrap();
 
     let mut events = rt.subscribe_events();
-    let send_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            3,
-            RpcMethod::SendFiles,
-            serde_json::json!({
-                "target": target_addr,
-                "paths": [sample]
-            }),
-        ))
-        .await;
-    assert!(send_resp.ok, "SendFiles failed: {:?}", send_resp.error);
-    let send_res: justdrop_service::SendFilesResult =
-        serde_json::from_value(send_resp.result.unwrap()).unwrap();
+    let send_res: justdrop_service::SendFilesResult = rpc_ok(
+        &rt,
+        RpcMethod::SendFiles,
+        json!({ "target": target_addr, "paths": [sample] }),
+    )
+    .await;
     let outbound_tid = send_res.transfer_id.expect("expected transfer_id");
 
     // Immediately after SendFiles queues the upload, Ipv6Addr::LOCALHOST must be tracked active!
@@ -2000,14 +1751,15 @@ async fn active_outbound_transfer_ip_tracking_refcounts_and_cleans_up_on_drop_an
     assert_eq!(rt.active_outbound_transfer_count(Ipv6Addr::LOCALHOST), 1);
 
     // Cancel the outbound transfer and wait for the terminal TransferFailed event.
-    let cancel_resp = rt
-        .handle_rpc(ControlRpcRequest::new(
-            4,
+    assert!(
+        rpc_call(
+            &rt,
             RpcMethod::CancelTransfer,
-            serde_json::json!({ "transfer_id": outbound_tid }),
-        ))
-        .await;
-    assert!(cancel_resp.ok);
+            json!({ "transfer_id": outbound_tid }),
+        )
+        .await
+        .ok
+    );
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

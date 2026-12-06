@@ -5,16 +5,17 @@
 
 use crate::device::UsbChipset;
 use crate::driver::{
-    ChipInfo, UsbRadioDriver, all_dual_band_channels, strip_fcs_if_present,
+    ChipInfo, HT_BASE_MBPS, LEGACY_RATES_MBPS, RxParsedDesc, UsbRadioDriver, VHT_BASE_MBPS,
+    build_usb_capabilities, bw_multiplier, decode_rx_packets, encode_block_ack_regs,
+    encode_legacy_ofdm_rate, receive_usb_frames, split_mac_le, transmit_usb_frame,
     validate_channel_bandwidth,
 };
 use crate::error::{Result, UsbRadioError};
 use crate::firmware::VerifiedFirmware;
 use crate::usb::UsbTransport;
 use justdrop_radio_proto::{
-    BackendKind, Band, BlockAckConfig, BlockAckDirection, ChannelBandwidth, DEFAULT_RING_CAPACITY,
-    FrameFlags, FrameMeta, MAX_FRAME_PAYLOAD_LEN, RadioCapabilities, RadioFrame,
-    validate_unicast_mac,
+    BlockAckConfig, ChannelBandwidth, FrameFlags, FrameMeta, MAX_FRAME_PAYLOAD_LEN,
+    RadioCapabilities, RadioFrame,
 };
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
@@ -387,26 +388,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
             .lock()
             .map(|g| *g)
             .unwrap_or([0x02, 0x00, 0x89, 0x12, 0xA0, 0x01]);
-        RadioCapabilities {
-            chip_name: "RTL8912AU".to_string(),
-            backend_kind: BackendKind::Usb,
-            driver_version: env!("CARGO_PKG_VERSION").to_string(),
-            supported_bands: vec![Band::Band2_4Ghz, Band::Band5Ghz],
-            supported_channels: all_dual_band_channels(),
-            supported_bandwidths: vec![
-                ChannelBandwidth::Mhz20,
-                ChannelBandwidth::Mhz40,
-                ChannelBandwidth::Mhz80,
-            ],
-            supports_ht: true,
-            supports_vht: true,
-            supports_he: true,
-            max_ampdu_len: 4_194_303,
-            max_frame_size: MAX_FRAME_PAYLOAD_LEN as u32,
-            tx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
-            rx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
-            mac_address: mac,
-        }
+        build_usb_capabilities("RTL8912AU", true, 4_194_303, mac)
     }
 
     fn init_and_load_firmware(&mut self, fw: &VerifiedFirmware) -> Result<()> {
@@ -475,15 +457,11 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
     }
 
     fn set_mac_address(&mut self, mac: [u8; 6]) -> Result<()> {
-        validate_unicast_mac(mac).map_err(|_| UsbRadioError::InvalidMacAddress)?;
-        let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-        let hi = u16::from_le_bytes([mac[4], mac[5]]);
-
+        let (lo, hi) = split_mac_le(mac)?;
         self.write32(regs::R_AX_A1_L1, lo)?;
         self.write16(regs::R_AX_A1_H1, hi)?;
         self.write32(regs::R_AX_BSSID_L1, lo)?;
         self.write16(regs::R_AX_BSSID_H1, hi)?;
-
         if let Ok(mut guard) = self.mac_address.lock() {
             *guard = mac;
         }
@@ -491,28 +469,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
     }
 
     fn configure_block_ack(&mut self, config: BlockAckConfig) -> Result<()> {
-        if config.tid > 15 {
-            return Err(UsbRadioError::InvalidState(format!(
-                "invalid Block Ack TID {} (expected 0..=15)",
-                config.tid
-            )));
-        }
-        let dir_bit: u32 = match config.direction {
-            BlockAckDirection::Tx => 0,
-            BlockAckDirection::Rx => 1 << 30,
-        };
-        let en_bit: u32 = if config.enabled { 1 << 31 } else { 0 };
-        let ctrl = en_bit
-            | dir_bit
-            | (((config.tid as u32) & 0x0F) << 24)
-            | (((config.window_size as u32) & 0x0FFF) << 12)
-            | ((config.start_seq as u32) & 0x0FFF);
-        let peer_lo = u32::from_le_bytes([
-            config.peer_mac[0],
-            config.peer_mac[1],
-            config.peer_mac[2],
-            config.peer_mac[3],
-        ]);
+        let (peer_lo, ctrl) = encode_block_ack_regs(&config)?;
         self.write32(regs::R_AX_BA_CAM_PARAM, peer_lo)?;
         self.write32(regs::R_AX_BA_CAM_CTRL, ctrl)?;
         Ok(())
@@ -540,126 +497,69 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
     }
 
     fn decode_rx_frame(&self, raw_usb_packet: &[u8]) -> Result<Vec<RadioFrame>> {
-        let mut frames = Vec::new();
-        let mut cursor = 0usize;
         let active_channel = self.channel.load(Ordering::Acquire);
         let active_bw = ChannelBandwidth::from_wire_byte(self.bandwidth.load(Ordering::Acquire))
             .unwrap_or(ChannelBandwidth::Mhz80);
-
-        while cursor < raw_usb_packet.len() {
-            let remaining = &raw_usb_packet[cursor..];
-            if remaining.len() < RTW89_RX_DESC_SIZE {
-                if frames.is_empty() {
-                    return Err(UsbRadioError::Descriptor(format!(
-                        "truncated rtw89 RX buffer: {} bytes remaining",
-                        remaining.len()
-                    )));
-                }
-                break;
-            }
-
-            let desc = Rtw89RxDesc::decode(remaining)?;
-            let drv_info_bytes = (desc.drv_info_size as usize) * 8;
-            let shift_bytes = desc.shift as usize;
-            let rxd_len = desc.rxd_len as usize;
-
-            let payload_start = RTW89_RX_DESC_SIZE
-                .checked_add(drv_info_bytes)
-                .and_then(|v| v.checked_add(shift_bytes))
-                .ok_or_else(|| UsbRadioError::Descriptor("rtw89 RX offset overflow".to_string()))?;
-            let payload_end = payload_start
-                .checked_add(rxd_len)
-                .ok_or_else(|| UsbRadioError::Descriptor("rtw89 RX length overflow".to_string()))?;
-
-            if payload_end > remaining.len() {
-                return Err(UsbRadioError::Descriptor(format!(
-                    "rtw89 RX frame extends past USB transfer ({payload_end} > {})",
-                    remaining.len()
-                )));
-            }
-
-            // rpkttype == 0 denotes an 802.11 Wi-Fi frame (non-zero is C2H / PPDU status).
-            if desc.rpkttype == 0 && !desc.crc32_err && !desc.icv_err && rxd_len > 0 {
-                let raw_payload = &remaining[payload_start..payload_end];
-                let clean_payload = strip_fcs_if_present(raw_payload, self.strip_fcs);
-                let bw = ChannelBandwidth::from_wire_byte(desc.bw).unwrap_or(active_bw);
-                let (rate_mbps, mut flags) = rtw89_decode_rate(desc.data_rate, bw);
-                if desc.gi_ltf > 0 {
-                    flags |= FrameFlags::SHORT_GI;
-                }
-                if !self.strip_fcs {
-                    flags |= FrameFlags::HAS_FCS;
-                }
-
-                let meta = FrameMeta {
-                    timestamp_us: desc.freerun_cnt as u64,
-                    channel: if desc.channel != 0 {
-                        desc.channel
-                    } else {
-                        active_channel
-                    },
-                    bandwidth: bw,
-                    rssi_dbm: if desc.rssi_dbm != 0 {
-                        desc.rssi_dbm
-                    } else {
-                        -55
-                    },
-                    rate_mbps,
-                    flags,
-                    payload_len: clean_payload.len() as u32,
-                    crc32: 0,
-                };
-                frames.push(RadioFrame::new(meta, clean_payload.to_vec()));
-            }
-
-            let next_offset = (payload_end + 7) & !7;
-            if next_offset == 0 {
-                break;
-            }
-            cursor = cursor.saturating_add(next_offset);
-        }
-
-        Ok(frames)
+        decode_rx_packets(
+            RTW89_RX_DESC_SIZE,
+            "rtw89",
+            self.strip_fcs,
+            raw_usb_packet,
+            |remaining| {
+                let desc = Rtw89RxDesc::decode(remaining)?;
+                // rpkttype == 0 denotes an 802.11 Wi-Fi frame (non-zero is C2H / PPDU status).
+                let meta = (desc.rpkttype == 0 && !desc.crc32_err && !desc.icv_err).then(|| {
+                    let bw = ChannelBandwidth::from_wire_byte(desc.bw).unwrap_or(active_bw);
+                    let (rate_mbps, mut flags) = rtw89_decode_rate(desc.data_rate, bw);
+                    if desc.gi_ltf > 0 {
+                        flags |= FrameFlags::SHORT_GI;
+                    }
+                    FrameMeta {
+                        timestamp_us: desc.freerun_cnt as u64,
+                        channel: if desc.channel != 0 {
+                            desc.channel
+                        } else {
+                            active_channel
+                        },
+                        bandwidth: bw,
+                        rssi_dbm: if desc.rssi_dbm != 0 {
+                            desc.rssi_dbm
+                        } else {
+                            -55
+                        },
+                        rate_mbps,
+                        flags,
+                        payload_len: 0,
+                        crc32: 0,
+                    }
+                });
+                Ok(RxParsedDesc {
+                    drv_info_bytes: (desc.drv_info_size as usize) * 8,
+                    shift_bytes: desc.shift as usize,
+                    pkt_len: desc.rxd_len as usize,
+                    meta,
+                })
+            },
+        )
     }
 
     fn transmit_frame(&self, meta: &FrameMeta, payload: &[u8]) -> Result<()> {
-        if !self.running.load(Ordering::Acquire) {
-            return Err(UsbRadioError::InvalidState(
-                "RTL8912AU driver is not running".to_string(),
-            ));
-        }
-        let encoded = self.encode_tx_frame(meta, payload)?;
-        let eps = self.transport.endpoints();
-        let is_mgmt = (payload[0] & 0x0C) == 0x00 || meta.flags.contains(FrameFlags::AWDL_ACTION);
-        let pipe = if is_mgmt {
-            eps.bulk_out_hi.unwrap_or(eps.bulk_out_be)
-        } else {
-            eps.bulk_out_be
-        };
-        let written = self.transport.bulk_out(pipe, &encoded)?;
-        if written != encoded.len() {
-            return Err(UsbRadioError::Transport(format!(
-                "short RTL8912AU Bulk OUT write: {written}/{} bytes",
-                encoded.len()
-            )));
-        }
-        Ok(())
+        transmit_usb_frame(
+            self,
+            &self.transport,
+            &self.running,
+            "RTL8912AU",
+            meta,
+            payload,
+        )
     }
 
     fn receive_frames(&self) -> Result<Vec<RadioFrame>> {
-        if !self.running.load(Ordering::Acquire) {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; RTW89_RX_BUF_SIZE];
-        let n = self
-            .transport
-            .bulk_in(self.transport.endpoints().bulk_in, &mut buf)?;
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        self.decode_rx_frame(&buf[..n])
+        receive_usb_frames(self, &self.transport, &self.running, RTW89_RX_BUF_SIZE)
     }
 }
+
+const HE_BASE_MBPS: [u16; 12] = [9, 17, 26, 34, 52, 69, 77, 86, 103, 115, 129, 143];
 
 /// Maps RAL [`FrameMeta`] onto a 9-bit Realtek `rtw89` hardware rate code.
 ///
@@ -695,92 +595,29 @@ pub fn rtw89_encode_rate(meta: &FrameMeta) -> u16 {
         };
         0x080 | mcs
     } else {
-        match meta.rate_mbps {
-            0..=6 => 0x004,
-            7..=12 => 0x006,
-            13..=24 => 0x008,
-            25..=36 => 0x009,
-            37..=48 => 0x00A,
-            _ => 0x00B,
-        }
+        encode_legacy_ofdm_rate(meta.rate_mbps) as u16
     }
 }
 
 /// Decodes a 9-bit Realtek `rtw89` hardware RX rate code into `(rate_mbps, FrameFlags)`.
 pub fn rtw89_decode_rate(hw_rate: u16, bw: ChannelBandwidth) -> (u16, FrameFlags) {
-    let bw_mult: u16 = match bw {
-        ChannelBandwidth::Mhz20 => 1,
-        ChannelBandwidth::Mhz40 => 2,
-        ChannelBandwidth::Mhz80 => 4,
-    };
+    let bw_mult = bw_multiplier(bw);
     match hw_rate {
-        0x000..=0x00B => {
-            let mbps = match hw_rate {
-                0x000 => 1,
-                0x001 => 2,
-                0x002 => 5,
-                0x003 => 11,
-                0x004 => 6,
-                0x005 => 9,
-                0x006 => 12,
-                0x007 => 18,
-                0x008 => 24,
-                0x009 => 36,
-                0x00A => 48,
-                _ => 54,
-            };
-            (mbps, FrameFlags::NONE)
-        }
+        0x000..=0x00B => (LEGACY_RATES_MBPS[hw_rate as usize], FrameFlags::NONE),
         0x080..=0x09F => {
-            let mcs = (hw_rate - 0x080) % 8;
             let streams = if hw_rate >= 0x088 { 2 } else { 1 };
-            let base = match mcs {
-                0 => 7,
-                1 => 14,
-                2 => 22,
-                3 => 29,
-                4 => 43,
-                5 => 58,
-                6 => 65,
-                _ => 72,
-            };
+            let base = HT_BASE_MBPS[((hw_rate - 0x080) % 8) as usize];
             (base * streams * bw_mult.min(2), FrameFlags::HT)
         }
         0x100..=0x11F => {
-            let mcs = (hw_rate - 0x100) & 0x0F;
+            let mcs = ((hw_rate - 0x100) & 0x0F).min(9) as usize;
             let streams = if ((hw_rate - 0x100) >> 4) >= 1 { 2 } else { 1 };
-            let base = match mcs {
-                0 => 8,
-                1 => 17,
-                2 => 26,
-                3 => 34,
-                4 => 52,
-                5 => 69,
-                6 => 78,
-                7 => 86,
-                8 => 104,
-                _ => 108,
-            };
-            (base * streams * bw_mult, FrameFlags::VHT)
+            (VHT_BASE_MBPS[mcs] * streams * bw_mult, FrameFlags::VHT)
         }
         0x180..=0x1BF => {
-            let mcs = (hw_rate - 0x180) & 0x0F;
+            let mcs = ((hw_rate - 0x180) & 0x0F).min(11) as usize;
             let streams = if ((hw_rate - 0x180) >> 4) >= 1 { 2 } else { 1 };
-            let base = match mcs {
-                0 => 9,
-                1 => 17,
-                2 => 26,
-                3 => 34,
-                4 => 52,
-                5 => 69,
-                6 => 77,
-                7 => 86,
-                8 => 103,
-                9 => 115,
-                10 => 129,
-                _ => 143,
-            };
-            (base * streams * bw_mult, FrameFlags::HE)
+            (HE_BASE_MBPS[mcs] * streams * bw_mult, FrameFlags::HE)
         }
         _ => (6, FrameFlags::NONE),
     }

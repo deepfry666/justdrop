@@ -4,8 +4,8 @@ use crate::device::{UsbChipset, lookup_usb_device};
 use crate::error::{Result, UsbRadioError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Discovered USB bulk endpoint addresses for a Realtek Wi-Fi adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,11 +188,12 @@ struct MockUsbState {
 /// Maintains a virtual byte-addressable register map (keyed by `(index << 16) | value` so
 /// 1/2/4-byte little-endian register reads reflect previous writes), logs every vendor and
 /// bulk OUT transfer, and serves test-injected Bulk IN buffers.
+#[derive(Clone)]
 pub struct MockUsbTransport {
     info: UsbDeviceInfo,
     endpoints: UsbEndpointInfo,
-    disconnected: AtomicBool,
-    state: Mutex<MockUsbState>,
+    disconnected: Arc<AtomicBool>,
+    state: Arc<Mutex<MockUsbState>>,
 }
 
 impl MockUsbTransport {
@@ -221,8 +222,8 @@ impl MockUsbTransport {
         Self {
             info,
             endpoints,
-            disconnected: AtomicBool::new(false),
-            state: Mutex::new(MockUsbState::default()),
+            disconnected: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(MockUsbState::default())),
         }
     }
 

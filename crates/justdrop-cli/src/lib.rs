@@ -127,15 +127,5 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
 
 /// Returns the default OS data directory shared with `justdrop-service` for crash markers.
 pub fn default_service_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            return PathBuf::from(pd).join("JustDrop");
-        }
-        PathBuf::from(r"C:\ProgramData\JustDrop")
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::temp_dir().join("justdrop-service")
-    }
+    justdrop_service::default_service_data_dir()
 }

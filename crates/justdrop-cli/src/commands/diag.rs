@@ -224,69 +224,47 @@ fn export_and_verify_bundle(
 }
 
 fn verify_zero_pii_leaked(report: &DiagnosticReport, files: &[&Path]) -> Result<()> {
-    let mut raw_secrets: Vec<String> = Vec::new();
-    if let Some(h) = &report.host.hostname
-        && h.trim().len() >= 2
+    let mut raw_secrets = Vec::new();
+    let mut push = |s: &str, min_len: usize| {
+        let trimmed = s.trim();
+        if trimmed.len() >= min_len {
+            raw_secrets.push(trimmed.to_ascii_lowercase());
+        }
+    };
+    for s in report
+        .host
+        .hostname
+        .iter()
+        .chain(&report.host.username)
+        .chain(&report.host.known_peers)
+        .chain(&report.host.recent_files)
+        .chain(&report.host.recent_ssids)
     {
-        raw_secrets.push(h.trim().to_string());
-    }
-    if let Some(u) = &report.host.username
-        && u.trim().len() >= 2
-    {
-        raw_secrets.push(u.trim().to_string());
-    }
-    for peer in &report.host.known_peers {
-        if peer.trim().len() >= 2 {
-            raw_secrets.push(peer.trim().to_string());
-        }
-    }
-    for file in &report.host.recent_files {
-        if file.trim().len() >= 2 {
-            raw_secrets.push(file.trim().to_string());
-        }
-    }
-    for ssid in &report.host.recent_ssids {
-        if ssid.trim().len() >= 2 {
-            raw_secrets.push(ssid.trim().to_string());
-        }
+        push(s, 2);
     }
     for adapter in &report.adapters {
-        if let Some(mac) = &adapter.mac_address
-            && !mac.trim().is_empty()
+        for s in adapter
+            .mac_address
+            .iter()
+            .chain(&adapter.ipv4_addresses)
+            .chain(&adapter.ipv6_addresses)
         {
-            raw_secrets.push(mac.trim().to_string());
+            push(s, 1);
         }
-        for ip in &adapter.ipv4_addresses {
-            if !ip.trim().is_empty() {
-                raw_secrets.push(ip.trim().to_string());
-            }
-        }
-        for ip in &adapter.ipv6_addresses {
-            if !ip.trim().is_empty() {
-                raw_secrets.push(ip.trim().to_string());
-            }
-        }
-        if let Some(ssid) = &adapter.connected_ssid
-            && ssid.trim().len() >= 2
-        {
-            raw_secrets.push(ssid.trim().to_string());
+        if let Some(ssid) = &adapter.connected_ssid {
+            push(ssid, 2);
         }
     }
-
     for path in files {
-        let content = fs::read_to_string(path)
-            .map_err(|e| CliError::io(format!("verify redacted file {}", path.display()), e))?;
-        let lower = content.to_ascii_lowercase();
-        for secret in &raw_secrets {
-            let needle = secret.to_ascii_lowercase();
-            if lower.contains(&needle) {
-                return Err(CliError::RedactionLeakDetected {
-                    file: path.display().to_string(),
-                });
-            }
+        let lower = fs::read_to_string(path)
+            .map_err(|e| CliError::io(format!("verify redacted file {}", path.display()), e))?
+            .to_ascii_lowercase();
+        if raw_secrets.iter().any(|needle| lower.contains(needle)) {
+            return Err(CliError::RedactionLeakDetected {
+                file: path.display().to_string(),
+            });
         }
     }
-
     Ok(())
 }
 
@@ -295,136 +273,103 @@ fn render_human_report(
     locale: Locale,
     exported: Option<&ExportedBundleSummary>,
 ) -> String {
-    let mut out = String::new();
+    let zh = matches!(locale, Locale::ZhCn);
     let badge = report.verdict_badge(locale);
+    let mode_lbl = i18n::radio_mode_label(report.recommended_mode, locale);
+    let mut out = if zh {
+        format!(
+            "=== JustDrop 硬件兼容性诊断 ===\n总体结论: {badge} ({:?})\n操作系统: {} {} ({})\n推荐模式: {mode_lbl}\n\n[无线网卡列表]\n",
+            report.verdict,
+            report.os.product_name,
+            report.os.version_summary(),
+            report.os.arch
+        )
+    } else {
+        format!(
+            "=== JustDrop Hardware Compatibility Diagnostics ===\nOverall Verdict:  {badge} ({:?})\nOperating System: {} {} ({})\nRecommended Mode: {mode_lbl}\n\n[Wireless Adapters]\n",
+            report.verdict,
+            report.os.product_name,
+            report.os.version_summary(),
+            report.os.arch
+        )
+    };
 
-    match locale {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== JustDrop 硬件兼容性诊断 ===");
-            let _ = writeln!(out, "总体结论: {badge} ({:?})", report.verdict);
+    if report.adapters.is_empty() {
+        let msg = if zh {
+            "  (未检测到无线网卡)"
+        } else {
+            "  (No wireless adapters detected)"
+        };
+        let _ = writeln!(out, "{msg}");
+    } else {
+        let (tw, div) = if zh {
             let _ = writeln!(
                 out,
-                "操作系统: {} {} ({})",
-                report.os.product_name,
-                report.os.version_summary(),
-                report.os.arch
+                "  {:<32} {:<26} {:<24} 需切模",
+                "网卡 / 芯片", "硬件 ID", "支持等级"
             );
+            (24, 92)
+        } else {
             let _ = writeln!(
                 out,
-                "推荐模式: {}",
-                i18n::radio_mode_label(report.recommended_mode, locale)
+                "  {:<32} {:<26} {:<28} ModeSwitch",
+                "Adapter / Chipset", "Hardware ID", "Tier"
             );
-            let _ = writeln!(out);
-            let _ = writeln!(out, "[无线网卡列表]");
-            if report.adapters.is_empty() {
-                let _ = writeln!(out, "  (未检测到无线网卡)");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  {:<32} {:<26} {:<24} 需切模",
-                    "网卡 / 芯片", "硬件 ID", "支持等级"
-                );
-                let _ = writeln!(out, "  {}", "-".repeat(92));
-                for a in &report.adapters {
-                    let ms = if a.needs_modeswitch { "是" } else { "否" };
-                    let _ = writeln!(
-                        out,
-                        "  {:<32} {:<26} {:<24} {}",
-                        truncate(&a.chipset, 30),
-                        truncate(&a.hardware_id_display, 24),
-                        i18n::tier_label(a.tier, locale),
-                        ms
-                    );
-                }
-            }
-            let _ = writeln!(out);
-            let _ = writeln!(out, "[蓝牙 LE 能力]");
+            (28, 98)
+        };
+        let _ = writeln!(out, "  {}", "-".repeat(div));
+        for a in &report.adapters {
             let _ = writeln!(
                 out,
-                "  适配器存在: {} | BLE: {} | 外设广播(Peripheral): {} | 硬件卸载: {} | 蓝牙已开启: {} | 可主动发起发送: {}",
-                yn(report.ble.adapter_present, locale),
-                yn(report.ble.is_low_energy_supported, locale),
-                yn(report.ble.is_peripheral_role_supported, locale),
-                yn(report.ble.is_advertisement_offload_supported, locale),
-                yn(report.ble.is_radio_on, locale),
-                yn(report.ble.can_initiate_send(), locale),
+                "  {:<32} {:<26} {:<tw$} {}",
+                truncate(&a.chipset, 30),
+                truncate(&a.hardware_id_display, 24),
+                i18n::tier_label(a.tier, locale),
+                yn(a.needs_modeswitch, locale)
             );
-            if let Some(err) = &report.ble.probe_error {
-                let _ = writeln!(out, "  探测说明: {err}");
-            }
         }
-        Locale::EnUs => {
-            let _ = writeln!(out, "=== JustDrop Hardware Compatibility Diagnostics ===");
-            let _ = writeln!(out, "Overall Verdict:  {badge} ({:?})", report.verdict);
-            let _ = writeln!(
-                out,
-                "Operating System: {} {} ({})",
-                report.os.product_name,
-                report.os.version_summary(),
-                report.os.arch
-            );
-            let _ = writeln!(
-                out,
-                "Recommended Mode: {}",
-                i18n::radio_mode_label(report.recommended_mode, locale)
-            );
-            let _ = writeln!(out);
-            let _ = writeln!(out, "[Wireless Adapters]");
-            if report.adapters.is_empty() {
-                let _ = writeln!(out, "  (No wireless adapters detected)");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  {:<32} {:<26} {:<28} ModeSwitch",
-                    "Adapter / Chipset", "Hardware ID", "Tier"
-                );
-                let _ = writeln!(out, "  {}", "-".repeat(98));
-                for a in &report.adapters {
-                    let ms = if a.needs_modeswitch { "Yes" } else { "No" };
-                    let _ = writeln!(
-                        out,
-                        "  {:<32} {:<26} {:<28} {}",
-                        truncate(&a.chipset, 30),
-                        truncate(&a.hardware_id_display, 24),
-                        i18n::tier_label(a.tier, locale),
-                        ms
-                    );
-                }
-            }
-            let _ = writeln!(out);
-            let _ = writeln!(out, "[Bluetooth LE Capabilities]");
-            let _ = writeln!(
-                out,
-                "  Adapter: {} | BLE: {} | Peripheral Role: {} | Offload: {} | Radio On: {} | Can Initiate Send: {}",
-                yn(report.ble.adapter_present, locale),
-                yn(report.ble.is_low_energy_supported, locale),
-                yn(report.ble.is_peripheral_role_supported, locale),
-                yn(report.ble.is_advertisement_offload_supported, locale),
-                yn(report.ble.is_radio_on, locale),
-                yn(report.ble.can_initiate_send(), locale),
-            );
-            if let Some(err) = &report.ble.probe_error {
-                let _ = writeln!(out, "  Probe Note: {err}");
-            }
-        }
+    }
+
+    let b = &report.ble;
+    let [ap, le, pr, ao, ro, cs] = [
+        b.adapter_present,
+        b.is_low_energy_supported,
+        b.is_peripheral_role_supported,
+        b.is_advertisement_offload_supported,
+        b.is_radio_on,
+        b.can_initiate_send(),
+    ]
+    .map(|v| yn(v, locale));
+    if zh {
+        let _ = writeln!(
+            out,
+            "\n[蓝牙 LE 能力]\n  适配器存在: {ap} | BLE: {le} | 外设广播(Peripheral): {pr} | 硬件卸载: {ao} | 蓝牙已开启: {ro} | 可主动发起发送: {cs}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\n[Bluetooth LE Capabilities]\n  Adapter: {ap} | BLE: {le} | Peripheral Role: {pr} | Offload: {ao} | Radio On: {ro} | Can Initiate Send: {cs}"
+        );
+    }
+    if let Some(err) = &b.probe_error {
+        let lbl = if zh { "探测说明" } else { "Probe Note" };
+        let _ = writeln!(out, "  {lbl}: {err}");
     }
 
     let guidance = report.guidance(locale);
     if !guidance.is_empty() {
-        let _ = writeln!(out);
-        match locale {
-            Locale::ZhCn => {
-                let _ = writeln!(out, "[诊断说明（发生了什么 / 为什么 / 怎么解决）]");
-            }
-            Locale::EnUs => {
-                let _ = writeln!(out, "[Guidance (What Happened / Why / How to Fix)]");
-            }
-        }
+        let hdr = if zh {
+            "[诊断说明（发生了什么 / 为什么 / 怎么解决）]"
+        } else {
+            "[Guidance (What Happened / Why / How to Fix)]"
+        };
+        let _ = writeln!(out, "\n{hdr}");
         for item in &guidance {
-            let _ = writeln!(out, "- [{:?}] {:?}", item.severity, item.code);
             let _ = writeln!(
                 out,
-                "{}",
+                "- [{:?}] {:?}\n{}",
+                item.severity,
+                item.code,
                 format_three_part(locale, &item.what_happened, &item.why, &item.how_to_fix)
             );
         }
@@ -432,53 +377,39 @@ fn render_human_report(
 
     let actions = report.localized_actions(locale);
     if !actions.is_empty() {
-        let _ = writeln!(out);
-        match locale {
-            Locale::ZhCn => {
-                let _ = writeln!(out, "[建议下一步]");
-            }
-            Locale::EnUs => {
-                let _ = writeln!(out, "[Recommended Next Steps]");
-            }
-        }
+        let hdr = if zh {
+            "[建议下一步]"
+        } else {
+            "[Recommended Next Steps]"
+        };
+        let _ = writeln!(out, "\n{hdr}");
         for (idx, act) in actions.iter().enumerate() {
             let _ = writeln!(out, "  {}. {}", idx + 1, act.label);
         }
     }
 
     if let Some(bundle) = exported {
-        let _ = writeln!(out);
-        match locale {
-            Locale::ZhCn => {
-                let _ = writeln!(out, "[脱敏诊断包已导出]");
-                let _ = writeln!(out, "  JSON 报告:  {}", bundle.json_path.display());
-                let _ = writeln!(out, "  Markdown:   {}", bundle.markdown_path.display());
-                let _ = writeln!(out, "  脱敏日志:   {}", bundle.error_log_path.display());
-                let _ = writeln!(
-                    out,
-                    "  隐私校验:   PASS（已确认零原始 MAC/IP/主机名/用户名泄露；脱敏统计 MAC={} IP={} HOST={} USER={} SSID={}）",
-                    bundle.redaction_summary.mac_count,
-                    bundle.redaction_summary.ip_count,
-                    bundle.redaction_summary.host_count,
-                    bundle.redaction_summary.user_count,
-                    bundle.redaction_summary.ssid_count,
-                );
-            }
-            Locale::EnUs => {
-                let _ = writeln!(out, "[Privacy-Redacted Diagnostic Bundle Exported]");
-                let _ = writeln!(out, "  JSON Report:  {}", bundle.json_path.display());
-                let _ = writeln!(out, "  Markdown:     {}", bundle.markdown_path.display());
-                let _ = writeln!(out, "  Redacted Log: {}", bundle.error_log_path.display());
-                let _ = writeln!(
-                    out,
-                    "  Leak Check:   PASS (zero raw MAC/IP/host/user PII leaked; redacted MAC={} IP={} HOST={} USER={} SSID={})",
-                    bundle.redaction_summary.mac_count,
-                    bundle.redaction_summary.ip_count,
-                    bundle.redaction_summary.host_count,
-                    bundle.redaction_summary.user_count,
-                    bundle.redaction_summary.ssid_count,
-                );
-            }
+        let rs = &bundle.redaction_summary;
+        let stats = format!(
+            "MAC={} IP={} HOST={} USER={} SSID={}",
+            rs.mac_count, rs.ip_count, rs.host_count, rs.user_count, rs.ssid_count
+        );
+        if zh {
+            let _ = writeln!(
+                out,
+                "\n[脱敏诊断包已导出]\n  JSON 报告:  {}\n  Markdown:   {}\n  脱敏日志:   {}\n  隐私校验:   PASS（已确认零原始 MAC/IP/主机名/用户名泄露；脱敏统计 {stats}）",
+                bundle.json_path.display(),
+                bundle.markdown_path.display(),
+                bundle.error_log_path.display()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "\n[Privacy-Redacted Diagnostic Bundle Exported]\n  JSON Report:  {}\n  Markdown:     {}\n  Redacted Log: {}\n  Leak Check:   PASS (zero raw MAC/IP/host/user PII leaked; redacted {stats})",
+                bundle.json_path.display(),
+                bundle.markdown_path.display(),
+                bundle.error_log_path.display()
+            );
         }
     }
 

@@ -43,8 +43,8 @@ pub use firewall::WindowsFirewallManager;
 pub use firewall::{
     AIRDROP_HTTPS_PORT, FIREWALL_RULE_GROUP, FirewallDirection, FirewallManager, FirewallProtocol,
     FirewallRuleSpec, MDNS_PORT, MockFirewallManager, REQUIRED_FIREWALL_INTERFACE,
-    REQUIRED_REMOTE_SUBNET, RULE_NAME_AIRDROP_HTTPS, RULE_NAME_AIRDROP_MDNS, is_in_fe80_slash_64,
-    validate_fe80_slash_64,
+    REQUIRED_REMOTE_SUBNET, RULE_NAME_AIRDROP_HTTPS, RULE_NAME_AIRDROP_MDNS, default_firewall,
+    is_in_fe80_slash_64, validate_fe80_slash_64,
 };
 #[cfg(windows)]
 pub use ipc::windows_pipe::{
@@ -86,10 +86,11 @@ pub use watchdog::{
     PcieRegproxyBindResult, PcieRegproxyBinder, REGPROXY_DEVICE_INTERFACE_GUID_STR,
     RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH, RadioProcessController,
     RadioTakeoverKind, RestoreReport, RestoreTrigger, WifiRestorer,
-    default_pcie_firmware_search_dirs, discover_installed_oem_wifi_script,
-    discover_installed_regproxy_driver_dir, discover_installed_regproxy_script,
-    discover_regproxy_driver_dir_in_dir, discover_regproxy_script_in_dir,
-    expected_pcie_firmware_rel_path, normalize_pci_bind_hardware_id, validate_pci_hardware_id,
+    default_pcie_firmware_search_dirs, default_service_data_dir,
+    discover_installed_oem_wifi_script, discover_installed_regproxy_driver_dir,
+    discover_installed_regproxy_script, discover_regproxy_driver_dir_in_dir,
+    discover_regproxy_script_in_dir, expected_pcie_firmware_rel_path,
+    normalize_pci_bind_hardware_id, render_restore_report, validate_pci_hardware_id,
     verify_pcie_firmware_present,
 };
 pub use windows_service::{

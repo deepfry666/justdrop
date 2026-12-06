@@ -23,6 +23,12 @@ use crate::watchdog::{
     RestoreReport, RestoreTrigger, WifiRestorer, default_pcie_firmware_search_dirs,
     discover_installed_oem_wifi_script, verify_pcie_firmware_present,
 };
+use justdrop_core::upstream::owly_airdrop::{
+    driver::{mdns as ad_mdns_drv, sender as ad_sender},
+    proto::{mdns as ad_mdns, sender as ad_proto},
+};
+#[cfg(windows)]
+use justdrop_core::upstream::owly_awdl;
 use justdrop_core::{
     AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MotwWriter, ReceiveLimits,
     SendOutcome, default_motw_writer, validate_component, verify_no_reparse_or_symlink,
@@ -34,11 +40,13 @@ use justdrop_identity::{
     AccessDecision, IdentityManager, IdentityStatus, InMemorySecretStore, PeerIdentityClaim,
     SecretStore, VerifiedSessionInput, VisibilityMode as IdentityVisibilityMode, unix_now,
 };
+#[cfg(windows)]
+use justdrop_radio_proto as ral;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -48,6 +56,9 @@ use tokio::task::JoinHandle;
 /// Maximum number of sequenced [`ServiceEvent`] items retained in the in-memory ring buffer
 /// for `WaitEvents` long-polling clients (Issue #5).
 const MAX_EVENT_HISTORY: usize = 256;
+
+/// Minimum interval between consecutive outbound `TransferProgress` events (10 Hz cap).
+const OUTBOUND_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Monotonic outbound transfer identifier generator for async `SendFiles` (Issue #8).
 static NEXT_OUTBOUND_TRANSFER_ID: AtomicU64 = AtomicU64::new(100_000);
@@ -315,14 +326,14 @@ struct RuntimeInner {
     airdrop_event_task: Option<JoinHandle<()>>,
     mdns_browse_task: Option<JoinHandle<()>>,
     awdl_peer_probe_task: Option<JoinHandle<()>>,
-    mdns_registration: Option<justdrop_core::upstream::owly_airdrop::driver::mdns::Registration>,
+    mdns_registration: Option<ad_mdns_drv::Registration>,
     awdl_node: Option<justdrop_core::AwdlNodeHandle>,
     #[cfg(windows)]
     ble_advertiser: Option<justdrop_core::WinRtBleAdvertiser>,
     #[cfg(windows)]
     high_res_timer: Option<HighResTimerGuard>,
     pending_offers: HashMap<u64, IncomingOffer>,
-    active_outbound_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    active_outbound_cancels: HashMap<u64, Arc<AtomicBool>>,
     active_outbound_ips: HashMap<Ipv6Addr, usize>,
     peers: Vec<PeerInfo>,
     peer_flags: HashMap<String, u32>,
@@ -503,52 +514,6 @@ impl ServiceRuntime {
             restorer = restorer.with_oem_restorer(oem);
         }
         let (event_tx, _) = broadcast::channel(128);
-        let event_notify = Arc::new(Notify::new());
-        let mut event_history = VecDeque::with_capacity(MAX_EVENT_HISTORY);
-        let mut next_event_seq = 1u64;
-        let mut push_init_event = |ev: ServiceEvent| {
-            let _ = event_tx.send(ev.clone());
-            let seq = next_event_seq;
-            next_event_seq += 1;
-            if event_history.len() >= MAX_EVENT_HISTORY {
-                event_history.pop_front();
-            }
-            event_history.push_back(SequencedServiceEvent { seq, event: ev });
-        };
-
-        let mut state_machine = RadioStateMachine::new();
-        let mut startup_recovery = None;
-
-        // Automatic startup crash recovery if a stale takeover marker is found.
-        if restorer.marker_store().exists() {
-            let t1 = state_machine.transition(
-                RadioLifecycleState::Restoring,
-                "stale crash marker detected on startup; recovering Wi-Fi",
-            )?;
-            push_init_event(ServiceEvent::StateChanged {
-                from: t1.from,
-                to: t1.to,
-                reason: t1.reason,
-            });
-
-            let report = restorer.restore_wifi(RestoreTrigger::StartupCrashRecovery)?;
-            tracing::warn!(summary = %report.summary_en, "startup crash recovery executed");
-
-            let t2 = state_machine.transition(
-                RadioLifecycleState::Idle,
-                "startup crash recovery completed; Wi-Fi restored",
-            )?;
-            push_init_event(ServiceEvent::StateChanged {
-                from: t2.from,
-                to: t2.to,
-                reason: t2.reason,
-            });
-            push_init_event(ServiceEvent::WifiRestored {
-                report: report.clone(),
-            });
-            startup_recovery = Some(report);
-        }
-
         let visibility = VisibilityController::new(VisibilityConfig {
             everyone_timeout: config.everyone_timeout,
             fallback_mode: config.fallback_visibility,
@@ -579,7 +544,7 @@ impl ServiceRuntime {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
-        Ok(Arc::new(Self {
+        let runtime = Arc::new(Self {
             config,
             instance_id,
             probe,
@@ -588,7 +553,7 @@ impl ServiceRuntime {
             pcie_binder,
             motw,
             inner: Mutex::new(RuntimeInner {
-                state_machine,
+                state_machine: RadioStateMachine::new(),
                 visibility,
                 identity,
                 receive_dir: initial_receive_dir,
@@ -608,16 +573,47 @@ impl ServiceRuntime {
                 peers: Vec::new(),
                 peer_flags: HashMap::new(),
                 last_diagnostic_report: None,
-                startup_recovery,
+                startup_recovery: None,
                 shutdown_requested: false,
-                event_history,
-                next_event_seq,
+                event_history: VecDeque::with_capacity(MAX_EVENT_HISTORY),
+                next_event_seq: 1,
             }),
             event_tx,
-            event_notify,
+            event_notify: Arc::new(Notify::new()),
             visibility_wake: Arc::new(Notify::new()),
             shutdown_notify: Arc::new(Notify::new()),
-        }))
+        });
+
+        // Automatic startup crash recovery if a stale takeover marker is found.
+        if runtime.restorer.marker_store().exists() {
+            {
+                let mut guard = runtime.lock_inner()?;
+                runtime.transition_locked(
+                    &mut guard,
+                    RadioLifecycleState::Restoring,
+                    "stale crash marker detected on startup; recovering Wi-Fi",
+                )?;
+            }
+            let report = runtime
+                .restorer
+                .restore_wifi(RestoreTrigger::StartupCrashRecovery)?;
+            tracing::warn!(summary = %report.summary_en, "startup crash recovery executed");
+            let mut guard = runtime.lock_inner()?;
+            runtime.transition_locked(
+                &mut guard,
+                RadioLifecycleState::Idle,
+                "startup crash recovery completed; Wi-Fi restored",
+            )?;
+            runtime.record_event_locked(
+                &mut guard,
+                ServiceEvent::WifiRestored {
+                    report: report.clone(),
+                },
+            );
+            guard.startup_recovery = Some(report);
+        }
+
+        Ok(runtime)
     }
 
     fn record_event_locked(&self, guard: &mut RuntimeInner, event: ServiceEvent) {
@@ -631,6 +627,24 @@ impl ServiceRuntime {
             .event_history
             .push_back(SequencedServiceEvent { seq, event });
         self.event_notify.notify_waiters();
+    }
+
+    fn transition_locked(
+        &self,
+        guard: &mut RuntimeInner,
+        to: RadioLifecycleState,
+        reason: impl Into<String>,
+    ) -> Result<()> {
+        let tr = guard.state_machine.transition(to, reason)?;
+        self.record_event_locked(
+            guard,
+            ServiceEvent::StateChanged {
+                from: tr.from,
+                to: tr.to,
+                reason: tr.reason,
+            },
+        );
+        Ok(())
     }
 
     fn emit_event(&self, event: ServiceEvent) {
@@ -671,19 +685,7 @@ impl ServiceRuntime {
                         Ok(g) => g,
                         Err(_) => break,
                     };
-                    if let Some(transition) = guard.visibility.poll_expiry(Instant::now()) {
-                        if let Some(engine) = guard.airdrop_engine.as_ref() {
-                            engine.set_visibility(guard.visibility.to_core_visibility());
-                        }
-                        runtime.record_event_locked(
-                            &mut guard,
-                            ServiceEvent::VisibilityChanged {
-                                mode: transition.mode,
-                                expires_at_unix_ms: transition.expires_at_unix_ms,
-                                reason: transition.reason,
-                            },
-                        );
-                    }
+                    runtime.poll_visibility_locked(&mut guard);
                     (guard.visibility.next_deadline(), guard.shutdown_requested)
                 };
 
@@ -787,53 +789,23 @@ impl ServiceRuntime {
         Ok(())
     }
 
-    /// Removes a peer that withdrew or expired from mDNS/AWDL discovery.
-    pub fn remove_peer(&self, peer_id: &str) -> Result<()> {
+    fn remove_peers_where(
+        &self,
+        guard_ip: Option<Ipv6Addr>,
+        mut predicate: impl FnMut(&PeerInfo) -> bool,
+    ) -> Result<()> {
         let mut guard = self.lock_inner()?;
-        let before = guard.peers.len();
-        let removed_addrs: Vec<String> = guard
-            .peers
-            .iter()
-            .filter(|p| p.peer_id == peer_id)
-            .map(|p| p.address.clone())
-            .collect();
-        guard.peers.retain(|p| p.peer_id != peer_id);
-        for addr in removed_addrs {
-            guard.peer_flags.remove(&addr);
-        }
-        if guard.peers.len() != before {
-            let snapshot = guard.peers.clone();
-            self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
-        }
-        Ok(())
-    }
-
-    /// Removes any discovered peer matching `target_ip` (used when an AWDL peer goes offline),
-    /// refusing to delist if an outbound transfer to `target_ip` is currently active.
-    #[cfg(windows)]
-    fn remove_peer_by_ip(&self, target_ip: Ipv6Addr) -> Result<()> {
-        let mut guard = self.lock_inner()?;
-        if guard
-            .active_outbound_ips
-            .get(&target_ip)
-            .copied()
-            .unwrap_or(0)
-            > 0
-        {
+        if guard_ip.is_some_and(|ip| guard.active_outbound_ips.get(&ip).copied().unwrap_or(0) > 0) {
             return Ok(());
         }
         let before = guard.peers.len();
         let mut removed_addrs = Vec::new();
         guard.peers.retain(|p| {
-            let matches = p
-                .address
-                .parse::<SocketAddrV6>()
-                .ok()
-                .is_some_and(|a| *a.ip() == target_ip);
-            if matches {
+            let remove = predicate(p);
+            if remove {
                 removed_addrs.push(p.address.clone());
             }
-            !matches
+            !remove
         });
         for addr in removed_addrs {
             guard.peer_flags.remove(&addr);
@@ -845,35 +817,27 @@ impl ServiceRuntime {
         Ok(())
     }
 
+    /// Removes a peer that withdrew or expired from mDNS/AWDL discovery.
+    pub fn remove_peer(&self, peer_id: &str) -> Result<()> {
+        self.remove_peers_where(None, |p| p.peer_id == peer_id)
+    }
+
+    /// Removes any discovered peer matching `target_ip` (used when an AWDL peer goes offline),
+    /// refusing to delist if an outbound transfer to `target_ip` is currently active.
+    #[cfg(windows)]
+    fn remove_peer_by_ip(&self, target_ip: Ipv6Addr) -> Result<()> {
+        self.remove_peers_where(Some(target_ip), |p| {
+            p.address
+                .parse::<SocketAddrV6>()
+                .ok()
+                .is_some_and(|a| *a.ip() == target_ip)
+        })
+    }
+
     /// Atomically removes `peer_id` only if no outbound transfer to `target_ip` is active.
     #[cfg(windows)]
     fn remove_peer_if_no_active_outbound(&self, peer_id: &str, target_ip: Ipv6Addr) -> Result<()> {
-        let mut guard = self.lock_inner()?;
-        if guard
-            .active_outbound_ips
-            .get(&target_ip)
-            .copied()
-            .unwrap_or(0)
-            > 0
-        {
-            return Ok(());
-        }
-        let before = guard.peers.len();
-        let removed_addrs: Vec<String> = guard
-            .peers
-            .iter()
-            .filter(|p| p.peer_id == peer_id)
-            .map(|p| p.address.clone())
-            .collect();
-        guard.peers.retain(|p| p.peer_id != peer_id);
-        for addr in removed_addrs {
-            guard.peer_flags.remove(&addr);
-        }
-        if guard.peers.len() != before {
-            let snapshot = guard.peers.clone();
-            self.record_event_locked(&mut guard, ServiceEvent::PeersUpdated { peers: snapshot });
-        }
-        Ok(())
+        self.remove_peers_where(Some(target_ip), |p| p.peer_id == peer_id)
     }
 
     /// Acquires a refcounted RAII guard marking an outbound AirDrop transfer to `ip` as active.
@@ -931,27 +895,20 @@ impl ServiceRuntime {
 
     /// Returns the non-secret Apple ID / Contacts Only [`IdentityStatus`].
     pub fn identity_status(&self) -> Result<IdentityStatus> {
-        let guard = self.lock_inner()?;
-        Ok(guard.identity.status(unix_now()))
+        self.identity_status_for_caller(&CallerIdentity::default())
     }
 
     /// Signs in using already-exchanged short-lived Apple ID session material (zero plaintext
     /// passwords), persists it via [`SecretStore`], and returns the resulting [`IdentityStatus`].
     pub fn sign_in_identity(&self, input: VerifiedSessionInput) -> Result<IdentityStatus> {
         let mut guard = self.lock_inner()?;
-        let status = guard.identity.sign_in_with_session(input)?;
-        Ok(status)
+        Ok(guard.identity.sign_in_with_session(input)?)
     }
 
     /// Signs out of Apple ID, securely wiping persisted encrypted session blobs and zeroizing
     /// in-memory key material.
     pub fn sign_out_identity(&self) -> Result<SignOutIdentityResult> {
-        let mut guard = self.lock_inner()?;
-        guard.identity.sign_out()?;
-        Ok(SignOutIdentityResult {
-            signed_out: true,
-            status: guard.identity.status(unix_now()),
-        })
+        self.sign_out_identity_for_caller(&CallerIdentity::default())
     }
 
     /// Evaluates an incoming peer's cryptographic [`PeerIdentityClaim`] against the current
@@ -1031,70 +988,56 @@ impl ServiceRuntime {
             );
         }
 
-        let result = match method {
-            RpcMethod::GetStatus => self.status().map(|s| ControlRpcResponse::ok(id, &s)),
-            RpcMethod::RunDiagnostics => self
-                .rpc_run_diagnostics(request.params)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::ExportRedactedDiagnostics => self
-                .rpc_export_redacted_diagnostics(request.params)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::SetVisibility => self
-                .rpc_set_visibility(request.params)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::EnableAirDrop => self
-                .rpc_enable_airdrop(request.params)
-                .await
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::DisableAirDrop => self
-                .rpc_disable_airdrop()
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::ListPeers => self
-                .rpc_list_peers()
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::ListPendingTransfers => self
-                .rpc_list_pending_transfers()
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::WaitEvents => self
-                .rpc_wait_events(request.params)
-                .await
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::AcceptTransfer => self
-                .rpc_transfer_decision(request.params, TransferDecision::Accept)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::DeclineTransfer => self
-                .rpc_transfer_decision(request.params, TransferDecision::Decline)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::CancelTransfer => self
-                .rpc_transfer_decision(request.params, TransferDecision::Cancel)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::SendFiles => self
-                .rpc_send_files(request.params, &caller)
-                .await
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::SetReceiveDirectory => self
-                .rpc_set_receive_directory(request.params, &caller)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::RestoreWifi => self
-                .restore_wifi_internal(RestoreTrigger::ManualRequest)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-            RpcMethod::Shutdown => self.request_shutdown().await.map(|r| {
-                ControlRpcResponse::ok(
-                    id,
-                    &serde_json::json!({ "shutting_down": true, "restore_report": r }),
-                )
-            }),
-            RpcMethod::GetIdentityStatus => self
-                .identity_status_for_caller(&caller)
-                .map(|s| ControlRpcResponse::ok(id, &s)),
-            RpcMethod::SignOutIdentity => self
-                .sign_out_identity_for_caller(&caller)
-                .map(|r| ControlRpcResponse::ok(id, &r)),
-        };
-
-        match result {
-            Ok(resp) => resp,
-            Err(err) => ControlRpcResponse::err(id, &err),
+        match method {
+            RpcMethod::GetStatus => into_rpc_resp(id, self.status()),
+            RpcMethod::RunDiagnostics => {
+                into_rpc_resp(id, self.rpc_run_diagnostics(request.params))
+            }
+            RpcMethod::ExportRedactedDiagnostics => {
+                into_rpc_resp(id, self.rpc_export_redacted_diagnostics(request.params))
+            }
+            RpcMethod::SetVisibility => into_rpc_resp(id, self.rpc_set_visibility(request.params)),
+            RpcMethod::EnableAirDrop => {
+                into_rpc_resp(id, self.rpc_enable_airdrop(request.params).await)
+            }
+            RpcMethod::DisableAirDrop => into_rpc_resp(id, self.rpc_disable_airdrop()),
+            RpcMethod::ListPeers => into_rpc_resp(id, self.rpc_list_peers()),
+            RpcMethod::ListPendingTransfers => into_rpc_resp(id, self.rpc_list_pending_transfers()),
+            RpcMethod::WaitEvents => into_rpc_resp(id, self.rpc_wait_events(request.params).await),
+            RpcMethod::AcceptTransfer => into_rpc_resp(
+                id,
+                self.rpc_transfer_decision(request.params, TransferDecision::Accept),
+            ),
+            RpcMethod::DeclineTransfer => into_rpc_resp(
+                id,
+                self.rpc_transfer_decision(request.params, TransferDecision::Decline),
+            ),
+            RpcMethod::CancelTransfer => into_rpc_resp(
+                id,
+                self.rpc_transfer_decision(request.params, TransferDecision::Cancel),
+            ),
+            RpcMethod::SendFiles => {
+                into_rpc_resp(id, self.rpc_send_files(request.params, &caller).await)
+            }
+            RpcMethod::SetReceiveDirectory => {
+                into_rpc_resp(id, self.rpc_set_receive_directory(request.params, &caller))
+            }
+            RpcMethod::RestoreWifi => into_rpc_resp(
+                id,
+                self.restore_wifi_internal(RestoreTrigger::ManualRequest),
+            ),
+            RpcMethod::Shutdown => into_rpc_resp(
+                id,
+                self.request_shutdown()
+                    .await
+                    .map(|r| serde_json::json!({ "shutting_down": true, "restore_report": r })),
+            ),
+            RpcMethod::GetIdentityStatus => {
+                into_rpc_resp(id, self.identity_status_for_caller(&caller))
+            }
+            RpcMethod::SignOutIdentity => {
+                into_rpc_resp(id, self.sign_out_identity_for_caller(&caller))
+            }
         }
     }
 
@@ -1140,13 +1083,7 @@ impl ServiceRuntime {
     }
 
     async fn rpc_wait_events(&self, params: serde_json::Value) -> Result<WaitEventsResult> {
-        let parsed: WaitEventsParams = if params.is_null() {
-            WaitEventsParams::default()
-        } else {
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid WaitEvents params: {e}"),
-            })?
-        };
+        let parsed: WaitEventsParams = parse_opt_params(params, "WaitEvents")?;
         let timeout = Duration::from_millis(parsed.timeout_ms.unwrap_or(5_000).min(30_000));
 
         let collect = |since: u64| -> Result<WaitEventsResult> {
@@ -1190,10 +1127,7 @@ impl ServiceRuntime {
         params: serde_json::Value,
         caller: &CallerIdentity,
     ) -> Result<SetReceiveDirectoryResult> {
-        let parsed: SetReceiveDirectoryParams =
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid SetReceiveDirectory params: {e}"),
-            })?;
+        let parsed: SetReceiveDirectoryParams = parse_params(params, "SetReceiveDirectory")?;
         validate_user_owned_path(&parsed.path, caller, true)?;
         if !parsed.path.exists() {
             std::fs::create_dir_all(&parsed.path)
@@ -1225,13 +1159,7 @@ impl ServiceRuntime {
     }
 
     fn rpc_run_diagnostics(&self, params: serde_json::Value) -> Result<DiagnosticsRpcResult> {
-        let parsed: RunDiagnosticsParams = if params.is_null() {
-            RunDiagnosticsParams::default()
-        } else {
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid RunDiagnostics params: {e}"),
-            })?
-        };
+        let parsed: RunDiagnosticsParams = parse_opt_params(params, "RunDiagnostics")?;
         let options = if parsed.m1_usb_only {
             EvalOptions::m1_usb_only()
         } else {
@@ -1258,13 +1186,8 @@ impl ServiceRuntime {
         &self,
         params: serde_json::Value,
     ) -> Result<ExportedDiagnosticsResult> {
-        let parsed: ExportRedactedDiagnosticsParams = if params.is_null() {
-            ExportRedactedDiagnosticsParams::default()
-        } else {
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid ExportRedactedDiagnostics params: {e}"),
-            })?
-        };
+        let parsed: ExportRedactedDiagnosticsParams =
+            parse_opt_params(params, "ExportRedactedDiagnostics")?;
         let locale = parse_locale(parsed.locale.as_deref(), self.config.locale);
 
         let raw_report = {
@@ -1298,10 +1221,7 @@ impl ServiceRuntime {
     }
 
     fn rpc_set_visibility(&self, params: serde_json::Value) -> Result<VisibilityStatusResult> {
-        let parsed: SetVisibilityParams =
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid SetVisibility params: {e}"),
-            })?;
+        let parsed: SetVisibilityParams = parse_params(params, "SetVisibility")?;
 
         let requested_duration = parsed.duration_secs.map(Duration::from_secs);
         let (transition, max_timeout) = {
@@ -1351,42 +1271,23 @@ impl ServiceRuntime {
         self: &Arc<Self>,
         params: serde_json::Value,
     ) -> Result<ServiceStatus> {
-        let parsed: EnableAirDropParams = if params.is_null() {
-            EnableAirDropParams::default()
-        } else {
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid EnableAirDrop params: {e}"),
-            })?
-        };
+        let parsed: EnableAirDropParams = parse_opt_params(params, "EnableAirDrop")?;
 
         // 1. Transition Idle -> Probing.
         {
             let mut guard = self.lock_inner()?;
             if guard.state_machine.state() == RadioLifecycleState::Unsupported {
-                let reset_tr = guard.state_machine.transition(
+                self.transition_locked(
+                    &mut guard,
                     RadioLifecycleState::Idle,
                     "re-probing hardware after Unsupported state",
                 )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: reset_tr.from,
-                        to: reset_tr.to,
-                        reason: reset_tr.reason,
-                    },
-                );
             }
-            let tr = guard
-                .state_machine
-                .transition(RadioLifecycleState::Probing, "EnableAirDrop requested")?;
-            self.record_event_locked(
+            self.transition_locked(
                 &mut guard,
-                ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                },
-            );
+                RadioLifecycleState::Probing,
+                "EnableAirDrop requested",
+            )?;
         }
 
         // 2. Run mandatory hardware preflight via justdrop-diag.
@@ -1402,18 +1303,11 @@ impl ServiceRuntime {
             Ok(r) => r,
             Err(err) => {
                 let mut guard = self.lock_inner()?;
-                let tr = guard.state_machine.transition(
+                self.transition_locked(
+                    &mut guard,
                     RadioLifecycleState::Idle,
                     format!("diagnostics probe failed: {err}"),
                 )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
                 return Err(err);
             }
         };
@@ -1455,15 +1349,14 @@ impl ServiceRuntime {
 
         // 3a. In real-radio PCIe mode, verify required Realtek rtw89 firmware is present BEFORE
         //     touching the host's Windows Wi-Fi driver or writing a takeover crash marker.
-        if self.config.enable_real_radio_dataplane
-            && takeover_kind == RadioTakeoverKind::Pcie
-            && let Err(err) = verify_pcie_firmware_present(
+        if self.config.enable_real_radio_dataplane && takeover_kind == RadioTakeoverKind::Pcie {
+            verify_pcie_firmware_present(
                 &radio_info.hardware_id,
                 &self.config.firmware_search_dirs,
             )
-        {
-            self.rollback_probe_to_idle(&format!("PCIe firmware preflight check failed: {err}"));
-            return Err(err);
+            .map_err(|e| {
+                self.fail_enable_airdrop(false, "PCIe firmware preflight check failed", e)
+            })?;
         }
 
         // 3b. Persist CrashMarker FIRST (before binding regproxy, taking over radio, or touching
@@ -1474,10 +1367,10 @@ impl ServiceRuntime {
             &radio_info.hardware_id,
             None,
         );
-        if let Err(err) = self.restorer.marker_store().write(&marker) {
-            self.rollback_probe_to_idle(&format!("failed to persist crash marker: {err}"));
-            return Err(err);
-        }
+        self.restorer
+            .marker_store()
+            .write(&marker)
+            .map_err(|e| self.fail_enable_airdrop(false, "failed to persist crash marker", e))?;
 
         // 3c. For built-in PCIe adapters, bind UMDF 2 regproxy AFTER CrashMarker is persisted and
         //     BEFORE opening Wintun, applying firewall rules, or spawning justdrop-radio-pcie.
@@ -1485,31 +1378,23 @@ impl ServiceRuntime {
             && let Some(binder) = self.pcie_binder.clone()
         {
             let bind_hwid = radio_info.hardware_id.clone();
-            let bind_res = tokio::task::spawn_blocking(move || binder.bind_regproxy(&bind_hwid))
+            let bind_report = tokio::task::spawn_blocking(move || binder.bind_regproxy(&bind_hwid))
                 .await
                 .map_err(|e| ServiceError::Watchdog {
                     reason: format!("PCIe regproxy bind task panicked: {e}"),
                 })
-                .and_then(|r| r);
-            match bind_res {
-                Ok(bind_report) => {
-                    tracing::info!(
-                        hardware_id = %bind_report.hardware_id,
-                        already_bound = bind_report.already_bound,
-                        method = %bind_report.method,
-                        detail = %bind_report.detail,
-                        "PCIe UMDF 2 regproxy binding ready"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "PCIe UMDF 2 regproxy binding failed; rolling back");
-                    let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
-                    self.rollback_probe_to_idle(&format!(
-                        "failed to bind PCIe adapter to regproxy: {err}"
-                    ));
-                    return Err(err);
-                }
-            }
+                .and_then(|r| r)
+                .map_err(|e| {
+                    tracing::error!(error = %e, "PCIe UMDF 2 regproxy binding failed; rolling back");
+                    self.fail_enable_airdrop(true, "failed to bind PCIe adapter to regproxy", e)
+                })?;
+            tracing::info!(
+                hardware_id = %bind_report.hardware_id,
+                already_bound = bind_report.already_bound,
+                method = %bind_report.method,
+                detail = %bind_report.detail,
+                "PCIe UMDF 2 regproxy binding ready"
+            );
         }
 
         // 4. In production Windows real-radio mode, bring up Wintun `awdl0` FIRST so
@@ -1519,8 +1404,7 @@ impl ServiceRuntime {
         #[cfg(windows)]
         let mut live_scope_id: Option<u32> = None;
         #[cfg(windows)]
-        let mut live_mac =
-            justdrop_core::upstream::owly_awdl::MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x01]);
+        let mut live_mac = owly_awdl::MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x01]);
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut effective_bind_addr = self.config.airdrop_bind_addr;
 
@@ -1537,52 +1421,38 @@ impl ServiceRuntime {
                 .bytes()
                 .fold(0u8, |acc, b| acc.wrapping_add(b));
             mac_bytes[5] = hash_byte.max(1);
-            live_mac = justdrop_core::upstream::owly_awdl::MacAddr(mac_bytes);
+            live_mac = owly_awdl::MacAddr(mac_bytes);
             let wintun_cfg = justdrop_core::WintunConfig::new(
                 dll_path,
                 justdrop_core::WINTUN_0_14_1_AMD64_SHA256,
                 live_mac,
             );
-            match justdrop_core::WintunNetif::open(wintun_cfg) {
-                Ok(netif) => {
-                    let scope = netif.interface_index();
-                    let ll = netif.local_ipv6();
-                    effective_bind_addr =
-                        SocketAddrV6::new(ll, justdrop_core::DEFAULT_AIRDROP_PORT, 0, scope);
-                    live_scope_id = Some(scope);
-                    live_wintun_netif = Some(netif);
-                }
-                Err(err) => {
-                    let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
-                    self.rollback_probe_to_idle(&format!(
-                        "failed to open Wintun awdl0 adapter: {err}"
-                    ));
-                    return Err(err.into());
-                }
-            }
+            let netif = justdrop_core::WintunNetif::open(wintun_cfg).map_err(|e| {
+                self.fail_enable_airdrop(true, "failed to open Wintun awdl0 adapter", e)
+            })?;
+            let scope = netif.interface_index();
+            effective_bind_addr = SocketAddrV6::new(
+                netif.local_ipv6(),
+                justdrop_core::DEFAULT_AIRDROP_PORT,
+                0,
+                scope,
+            );
+            live_scope_id = Some(scope);
+            live_wintun_netif = Some(netif);
         }
 
         // 5. Install strict awdl0 / fe80::/64 firewall rules (now after `awdl0` exists!).
         let rules = FirewallRuleSpec::justdrop_default_rules();
-        if let Err(err) = self.firewall.ensure_rules(&rules) {
-            let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
-            self.rollback_probe_to_idle(&format!("failed to configure awdl0 firewall: {err}"));
-            return Err(err);
-        }
+        self.firewall
+            .ensure_rules(&rules)
+            .map_err(|e| self.fail_enable_airdrop(true, "failed to configure awdl0 firewall", e))?;
 
         // 6. Spawn child radio process (enclosed in Windows Job Object on Windows).
-        let pid = match self
+        let pid = self
             .restorer
             .process_controller()
             .spawn_radio(takeover_kind, &radio_info.hardware_id)
-        {
-            Ok(pid) => pid,
-            Err(err) => {
-                let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
-                self.rollback_probe_to_idle(&format!("failed to start radio backend: {err}"));
-                return Err(err);
-            }
-        };
+            .map_err(|e| self.fail_enable_airdrop(true, "failed to start radio backend", e))?;
         if pid.is_some() {
             marker.radio_pid = pid;
             let _ = self.restorer.marker_store().write(&marker);
@@ -1603,14 +1473,13 @@ impl ServiceRuntime {
                 effective_bind_addr,
             );
             engine_cfg.visibility = core_vis;
-            match AirDropEngine::start(engine_cfg, Arc::clone(&self.motw)).await {
-                Ok((engine, rx)) => Some((engine, rx)),
-                Err(err) => {
-                    let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
-                    self.rollback_probe_to_idle(&format!("failed to start AirDropEngine: {err}"));
-                    return Err(err.into());
-                }
-            }
+            Some(
+                AirDropEngine::start(engine_cfg, Arc::clone(&self.motw))
+                    .await
+                    .map_err(|e| {
+                        self.fail_enable_airdrop(true, "failed to start AirDropEngine", e)
+                    })?,
+            )
         } else {
             None
         };
@@ -1651,20 +1520,20 @@ impl ServiceRuntime {
                 .and_then(|r| r);
                 match awdl_res {
                     Ok(handle) => live_awdl_node = Some(handle),
-                    Err(err) => {
+                    Err(e) => {
                         if let Some((engine, _)) = started_engine {
                             engine.shutdown();
                         }
-                        let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
-                        self.rollback_probe_to_idle(&format!(
-                            "failed to connect RAL radio backend or start AWDL node: {err}"
+                        return Err(self.fail_enable_airdrop(
+                            true,
+                            "failed to connect RAL radio backend or start AWDL node",
+                            e,
                         ));
-                        return Err(err);
                     }
                 }
             }
             if let (Some(scope_id), Some((engine, _))) = (live_scope_id, started_engine.as_ref()) {
-                let burst = justdrop_core::upstream::owly_airdrop::proto::mdns::Burst {
+                let burst = ad_mdns::Burst {
                     count: 2,
                     interval: Duration::from_millis(500),
                     pause: Duration::from_secs(3),
@@ -1685,120 +1554,10 @@ impl ServiceRuntime {
                     Ok(browse) => {
                         tracing::info!(scope_id, "mDNS _airdrop._tcp browser started on awdl0");
                         let rt_browse = Arc::clone(self);
-                        let probe_device_name = self.config.device_name.clone();
-                        live_mdns_browse_task = Some(tokio::spawn(async move {
-                            // Keep the ENTIRE `Browse` struct alive in this task; Rust 2024
-                            // disjoint field capture of `browse.events` alone would drop
-                            // `browse._stop` immediately and terminate the mDNS browser loop!
-                            let mut browse = browse;
-                            while let Some(ev) = browse.events.recv().await {
-                                match ev {
-                                    justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Found(svc) => {
-                                        // Never admit non-link-local mDNS advertisements (prevents global IPv6 pivot).
-                                        if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 || svc.port == 0 {
-                                            tracing::warn!(addr = %svc.addr, port = svc.port, "ignoring non-link-local mDNS peer advertisement");
-                                            continue;
-                                        }
-                                        if rt_browse.is_outbound_transfer_active(svc.addr) {
-                                            tracing::debug!(
-                                                peer_id = %svc.instance,
-                                                ip = %svc.addr,
-                                                "skipping mDNS /Discover probe while outbound transfer is active"
-                                            );
-                                            continue;
-                                        }
-                                        let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
-                                        tracing::debug!(
-                                            peer_id = %svc.instance,
-                                            host = %svc.host,
-                                            addr = %addr,
-                                            flags = format_args!("0x{:x}", svc.flags),
-                                            "probing mDNS AirDrop peer via /Discover"
-                                        );
-                                        // DISC-1: verify via `/Discover` so we list only active receivers
-                                        // with their real display name & model (filtering out mDNS TTL=0
-                                        // goodbye bursts and non-receiving peers).
-                                        let rt_probe = Arc::clone(&rt_browse);
-                                        let dev_name = probe_device_name.clone();
-                                        let peer_id = svc.instance.clone();
-                                        let flags = svc.flags;
-                                        tokio::spawn(async move {
-                                            if rt_probe.is_outbound_transfer_active(*addr.ip()) {
-                                                return;
-                                            }
-                                            if let Some(receiver) =
-                                                probe_airdrop_discover(&dev_name, addr, Duration::from_secs(4)).await
-                                            {
-                                                tracing::info!(
-                                                    peer_id = %peer_id,
-                                                    computer_name = %receiver.computer_name,
-                                                    model = ?receiver.model_name,
-                                                    addr = %addr,
-                                                    flags = format_args!("0x{:x}", flags),
-                                                    "verified AirDrop peer via mDNS + /Discover"
-                                                );
-                                                let _ = rt_probe.upsert_discovered_peer(
-                                                    PeerInfo {
-                                                        peer_id,
-                                                        computer_name: receiver.computer_name,
-                                                        model_name: receiver.model_name,
-                                                        address: addr.to_string(),
-                                                    },
-                                                    Some(flags),
-                                                );
-                                            }
-                                        });
-                                    }
-                                    justdrop_core::upstream::owly_airdrop::proto::mdns::BrowseEvent::Lost(instance) => {
-                                        // Verify before removing so brief iOS mDNS goodbye bursts do not
-                                        // flicker away a peer that is still actively listening on :8770.
-                                        if let Some(addr_str) = rt_browse.peer_address_by_id(&instance)
-                                            && let Ok(addr) = addr_str.parse::<SocketAddrV6>()
-                                        {
-                                            let peer_ip = *addr.ip();
-                                            if rt_browse.is_outbound_transfer_active(peer_ip) {
-                                                tracing::debug!(
-                                                    peer_id = %instance,
-                                                    addr = %addr,
-                                                    "skipping mDNS BrowseEvent::Lost /Discover probe and delist while outbound transfer is active"
-                                                );
-                                                continue;
-                                            }
-                                            let rt_lost = Arc::clone(&rt_browse);
-                                            let dev_name = probe_device_name.clone();
-                                            tokio::spawn(async move {
-                                                if rt_lost.is_outbound_transfer_active(peer_ip) {
-                                                    return;
-                                                }
-                                                if probe_airdrop_discover(
-                                                    &dev_name,
-                                                    addr,
-                                                    Duration::from_secs(2),
-                                                )
-                                                .await
-                                                .is_none()
-                                                {
-                                                    if rt_lost.is_outbound_transfer_active(peer_ip) {
-                                                        tracing::debug!(
-                                                            peer_id = %instance,
-                                                            addr = %addr,
-                                                            "skipping peer delist after /Discover miss because an outbound transfer became active"
-                                                        );
-                                                        return;
-                                                    }
-                                                    tracing::info!(
-                                                        peer_id = %instance,
-                                                        "AirDrop peer lost and unreachable on /Discover"
-                                                    );
-                                                    let _ = rt_lost.remove_peer_if_no_active_outbound(&instance, peer_ip);
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            drop(browse);
-                        }));
+                        let dev_name = self.config.device_name.clone();
+                        live_mdns_browse_task = Some(tokio::spawn(run_mdns_browse_loop(
+                            rt_browse, browse, scope_id, dev_name,
+                        )));
                     }
                     Err(err) => {
                         tracing::warn!("mDNS browse on awdl0 scope {scope_id} failed: {err}");
@@ -1867,15 +1626,7 @@ impl ServiceRuntime {
                 radio_info.chipset, radio_info.hardware_id
             );
             guard.state_machine.set_active_radio(radio_info);
-            let tr = guard.state_machine.transition(target_state, reason)?;
-            self.record_event_locked(
-                &mut guard,
-                ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                },
-            );
+            self.transition_locked(&mut guard, target_state, reason)?;
         }
 
         self.status()
@@ -1891,18 +1642,11 @@ impl ServiceRuntime {
             RadioLifecycleState::Idle => self.status(),
             RadioLifecycleState::Unsupported => {
                 let mut guard = self.lock_inner()?;
-                let tr = guard.state_machine.transition(
+                self.transition_locked(
+                    &mut guard,
                     RadioLifecycleState::Idle,
                     "user acknowledged unsupported hardware state",
                 )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
                 drop(guard);
                 self.status()
             }
@@ -1918,18 +1662,11 @@ impl ServiceRuntime {
                 }
                 let _ = self.restorer.restore_wifi(RestoreTrigger::Shutdown)?;
                 let mut guard = self.lock_inner()?;
-                let tr = guard.state_machine.transition(
+                self.transition_locked(
+                    &mut guard,
                     RadioLifecycleState::Idle,
                     "AirDrop USB backend stopped cleanly",
                 )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
                 drop(guard);
                 self.status()
             }
@@ -1951,10 +1688,7 @@ impl ServiceRuntime {
         params: serde_json::Value,
         decision: TransferDecision,
     ) -> Result<TransferActionResult> {
-        let parsed: TransferIdParams =
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid transfer params: {e}"),
-            })?;
+        let parsed: TransferIdParams = parse_params(params, "transfer")?;
         let mut guard = self.lock_inner()?;
         if matches!(decision, TransferDecision::Cancel)
             && let Some(cancel_flag) = guard.active_outbound_cancels.remove(&parsed.transfer_id)
@@ -1995,23 +1729,19 @@ impl ServiceRuntime {
         params: serde_json::Value,
         caller: &CallerIdentity,
     ) -> Result<SendFilesResult> {
-        let parsed: SendFilesParams =
-            serde_json::from_value(params).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("invalid SendFiles params: {e}"),
-            })?;
+        let parsed: SendFilesParams = parse_params(params, "SendFiles")?;
         if parsed.paths.is_empty() {
-            return Err(ServiceError::InvalidParams {
-                reason: "SendFiles requires at least one file path".into(),
-            });
+            return Err(invalid_params("SendFiles requires at least one file path"));
         }
         // Issue #1: Enforce non-symlink, non-system-directory path confinement on every file
         // BEFORE LocalSystem ever opens it for upload.
         for path in &parsed.paths {
             validate_user_owned_path(path, caller, false)?;
             if !path.exists() {
-                return Err(ServiceError::InvalidParams {
-                    reason: format!("file does not exist: {}", path.display()),
-                });
+                return Err(invalid_params(format!(
+                    "file does not exist: {}",
+                    path.display()
+                )));
             }
             if path.is_dir() {
                 verify_no_reparse_or_symlink(path, path)?;
@@ -2035,15 +1765,12 @@ impl ServiceRuntime {
                 .find(|p| p.peer_id == parsed.target || p.address == parsed.target)
                 .map(|p| p.address.as_str());
             let addr_str = matched.unwrap_or(parsed.target.as_str());
-            let parsed_addr =
-                addr_str
-                    .parse::<SocketAddrV6>()
-                    .map_err(|_| ServiceError::InvalidParams {
-                        reason: format!(
-                            "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
-                            parsed.target
-                        ),
-                    })?;
+            let parsed_addr = addr_str.parse::<SocketAddrV6>().map_err(|_| {
+                invalid_params(format!(
+                    "target '{}' is neither a known peer_id nor a valid IPv6 SocketAddr",
+                    parsed.target
+                ))
+            })?;
             let flags = guard.peer_flags.get(addr_str).copied();
             (parsed_addr, flags)
         };
@@ -2054,12 +1781,10 @@ impl ServiceRuntime {
         let allowed_link_local = is_in_fe80_slash_64(ip) && target_addr.scope_id() != 0;
         let allowed_loopback = self.config.allow_loopback_send_target && ip.is_loopback();
         if !allowed_link_local && !allowed_loopback {
-            return Err(ServiceError::InvalidParams {
-                reason: format!(
-                    "SendFiles target '{}' rejected: must be a fe80::/64 link-local address with scope ID",
-                    target_addr
-                ),
-            });
+            return Err(invalid_params(format!(
+                "SendFiles target '{}' rejected: must be a fe80::/64 link-local address with scope ID",
+                target_addr
+            )));
         }
 
         let engine_running = {
@@ -2084,20 +1809,19 @@ impl ServiceRuntime {
             let raw_name = src_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| ServiceError::InvalidParams {
-                    reason: format!(
+                .ok_or_else(|| {
+                    invalid_params(format!(
                         "send file '{}' has invalid UTF-8 filename",
                         src_path.display()
-                    ),
+                    ))
                 })?;
-            validate_component(raw_name, &limits).map_err(|e| ServiceError::InvalidParams {
-                reason: format!("unsafe send filename '{raw_name}': {e}"),
-            })?;
+            validate_component(raw_name, &limits)
+                .map_err(|e| invalid_params(format!("unsafe send filename '{raw_name}': {e}")))?;
             opened_files.push((file, raw_name.to_string()));
         }
 
         let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
-        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let outbound_ip_guard = self.track_active_outbound_ip(ip)?;
         {
             let mut guard = self.lock_inner()?;
@@ -2172,15 +1896,10 @@ impl ServiceRuntime {
             }
 
             justdrop_core::ensure_crypto_provider();
-            let mut sender_cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
-                &device_name,
-                "000000000001",
-            );
+            let mut sender_cfg = ad_proto::Config::new(&device_name, "000000000001");
             sender_cfg.model_name = "Windows".to_string();
             sender_cfg.ask_timeout = Duration::from_secs(60);
-            let sender = match justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(
-                sender_cfg,
-            ) {
+            let sender = match ad_sender::Sender::new(sender_cfg) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(transfer_id, target = %target_addr, "failed to initialize AirDrop sender: {e}");
@@ -2195,28 +1914,34 @@ impl ServiceRuntime {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let prog_rt = Arc::clone(&runtime);
             let prog_task = tokio::spawn(async move {
+                // P1.1: Throttle outbound TransferProgress to at most 10 Hz (100 ms) while
+                // always forwarding the first update and the final `sent >= total` update so
+                // 40+ MB/s uploads do not lock `inner` / flood `event_history` at 640 Hz.
+                let mut last_emit: Option<Instant> = None;
                 while let Some(ev) = rx.recv().await {
-                    if let justdrop_core::upstream::owly_airdrop::driver::sender::Event::Progress(
-                        p,
-                    ) = ev
-                    {
-                        prog_rt.emit_event(ServiceEvent::TransferProgress {
-                            transfer_id,
-                            bytes_transferred: p.sent,
-                            total_bytes: p.total,
-                        });
+                    if let ad_sender::Event::Progress(p) = ev {
+                        let now = Instant::now();
+                        let due = p.sent >= p.total
+                            || last_emit.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= OUTBOUND_PROGRESS_INTERVAL
+                            });
+                        if due {
+                            last_emit = Some(now);
+                            prog_rt.emit_event(ServiceEvent::TransferProgress {
+                                transfer_id,
+                                bytes_transferred: p.sent,
+                                total_bytes: p.total,
+                            });
+                        }
                     }
                 }
             });
 
-            let payload =
-                justdrop_core::upstream::owly_airdrop::driver::sender::Payload::Files(staged_paths);
+            let payload = ad_sender::Payload::Files(staged_paths);
             // Use the receiver's real mDNS TXT flags when available; otherwise default to
             // `RECEIVER_FLAGS | SUPPORTS_DVZIP` (matching upstream `owly-cli` UP-1b for Apple devices).
-            let receiver_flags = cached_receiver_flags.unwrap_or(
-                justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS
-                    | justdrop_core::upstream::owly_airdrop::proto::mdns::SUPPORTS_DVZIP,
-            );
+            let receiver_flags =
+                cached_receiver_flags.unwrap_or(ad_mdns::RECEIVER_FLAGS | ad_mdns::SUPPORTS_DVZIP);
             tracing::info!(
                 transfer_id,
                 target = %target_addr,
@@ -2244,9 +1969,7 @@ impl ServiceRuntime {
                         reason: "transfer cancelled by user".to_string(),
                     }
                 }
-                Some(Ok(
-                    justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Delivered,
-                )) => {
+                Some(Ok(ad_proto::Outcome::Delivered)) => {
                     tracing::info!(
                         transfer_id,
                         target = %target_addr,
@@ -2259,18 +1982,14 @@ impl ServiceRuntime {
                         total_bytes: total_staged_bytes,
                     }
                 }
-                Some(Ok(
-                    justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Declined,
-                )) => {
+                Some(Ok(ad_proto::Outcome::Declined)) => {
                     tracing::info!(transfer_id, target = %target_addr, "outbound AirDrop transfer declined by receiver");
                     ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: "receiver declined the AirDrop offer".to_string(),
                     }
                 }
-                Some(Ok(
-                    justdrop_core::upstream::owly_airdrop::proto::sender::Outcome::Failed(reason),
-                )) => {
+                Some(Ok(ad_proto::Outcome::Failed(reason))) => {
                     tracing::warn!(transfer_id, target = %target_addr, reason = %reason, "outbound AirDrop transfer failed");
                     ServiceEvent::TransferFailed {
                         transfer_id,
@@ -2300,47 +2019,29 @@ impl ServiceRuntime {
             let mut guard = self.lock_inner()?;
             guard.stop_dataplane();
 
-            if guard.state_machine.state() == RadioLifecycleState::Unsupported {
-                let tr = guard.state_machine.transition(
-                    RadioLifecycleState::Idle,
-                    "resetting Unsupported before RestoreWifi",
-                )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
-            }
-            if guard.state_machine.state() == RadioLifecycleState::Probing {
-                let tr = guard.state_machine.transition(
-                    RadioLifecycleState::Idle,
-                    "cancelling Probing before RestoreWifi",
-                )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
+            match guard.state_machine.state() {
+                RadioLifecycleState::Unsupported => {
+                    self.transition_locked(
+                        &mut guard,
+                        RadioLifecycleState::Idle,
+                        "resetting Unsupported before RestoreWifi",
+                    )?;
+                }
+                RadioLifecycleState::Probing => {
+                    self.transition_locked(
+                        &mut guard,
+                        RadioLifecycleState::Idle,
+                        "cancelling Probing before RestoreWifi",
+                    )?;
+                }
+                _ => {}
             }
             if guard.state_machine.state() != RadioLifecycleState::Restoring {
-                let tr = guard.state_machine.transition(
+                self.transition_locked(
+                    &mut guard,
                     RadioLifecycleState::Restoring,
                     format!("RestoreWifi triggered ({trigger:?})"),
                 )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
             }
         }
 
@@ -2349,18 +2050,11 @@ impl ServiceRuntime {
         {
             let mut guard = self.lock_inner()?;
             if guard.state_machine.state() == RadioLifecycleState::Restoring {
-                let tr = guard.state_machine.transition(
+                self.transition_locked(
+                    &mut guard,
                     RadioLifecycleState::Idle,
                     "Wi-Fi restored and verified ready",
                 )?;
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::StateChanged {
-                        from: tr.from,
-                        to: tr.to,
-                        reason: tr.reason,
-                    },
-                );
             }
             self.record_event_locked(
                 &mut guard,
@@ -2373,21 +2067,24 @@ impl ServiceRuntime {
         Ok(report)
     }
 
+    fn fail_enable_airdrop<E: Into<ServiceError> + std::fmt::Display>(
+        &self,
+        restore_wifi: bool,
+        context: &str,
+        err: E,
+    ) -> ServiceError {
+        if restore_wifi {
+            let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
+        }
+        self.rollback_probe_to_idle(&format!("{context}: {err}"));
+        err.into()
+    }
+
     fn rollback_probe_to_idle(&self, reason: &str) {
         if let Ok(mut guard) = self.inner.lock()
             && guard.state_machine.state() == RadioLifecycleState::Probing
-            && let Ok(tr) = guard
-                .state_machine
-                .transition(RadioLifecycleState::Idle, reason)
         {
-            self.record_event_locked(
-                &mut guard,
-                ServiceEvent::StateChanged {
-                    from: tr.from,
-                    to: tr.to,
-                    reason: tr.reason,
-                },
-            );
+            let _ = self.transition_locked(&mut guard, RadioLifecycleState::Idle, reason);
         }
     }
 
@@ -2447,20 +2144,15 @@ impl ServiceRuntime {
                 }
             }
             EngineEvent::Withdrawn { id } => {
+                let ev = ServiceEvent::TransferFailed {
+                    transfer_id: id,
+                    reason: "sender withdrew or offer timed out".to_string(),
+                };
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.pending_offers.remove(&id);
-                    self.record_event_locked(
-                        &mut guard,
-                        ServiceEvent::TransferFailed {
-                            transfer_id: id,
-                            reason: "sender withdrew or offer timed out".to_string(),
-                        },
-                    );
+                    self.record_event_locked(&mut guard, ev);
                 } else {
-                    self.emit_event(ServiceEvent::TransferFailed {
-                        transfer_id: id,
-                        reason: "sender withdrew or offer timed out".to_string(),
-                    });
+                    self.emit_event(ev);
                 }
             }
             EngineEvent::TransferReceived(done) => {
@@ -2531,6 +2223,38 @@ enum TransferDecision {
     Cancel,
 }
 
+fn into_rpc_resp<T: Serialize>(id: u64, res: Result<T>) -> ControlRpcResponse {
+    match res {
+        Ok(v) => ControlRpcResponse::ok(id, &v),
+        Err(err) => ControlRpcResponse::err(id, &err),
+    }
+}
+
+fn invalid_params(reason: impl Into<String>) -> ServiceError {
+    ServiceError::InvalidParams {
+        reason: reason.into(),
+    }
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(
+    params: serde_json::Value,
+    method: &str,
+) -> Result<T> {
+    serde_json::from_value(params)
+        .map_err(|e| invalid_params(format!("invalid {method} params: {e}")))
+}
+
+fn parse_opt_params<T: Default + serde::de::DeserializeOwned>(
+    params: serde_json::Value,
+    method: &str,
+) -> Result<T> {
+    if params.is_null() {
+        Ok(T::default())
+    } else {
+        parse_params(params, method)
+    }
+}
+
 fn to_identity_visibility(mode: ServiceVisibilityMode) -> IdentityVisibilityMode {
     match mode {
         ServiceVisibilityMode::Off => IdentityVisibilityMode::Off,
@@ -2567,9 +2291,7 @@ fn parse_locale(input: Option<&str>, fallback: Locale) -> Locale {
 /// - Symlinks and Windows NTFS reparse points along `export_root` or any target component
 pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
-        return Err(ServiceError::InvalidParams {
-            reason: "diagnostics output_dir must not be empty".into(),
-        });
+        return Err(invalid_params("diagnostics output_dir must not be empty"));
     }
 
     // Reject parent traversal up front regardless of relative vs absolute path.
@@ -2577,12 +2299,10 @@ pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Resu
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(ServiceError::InvalidParams {
-            reason: format!(
-                "diagnostics output_dir '{}' must not contain '..' traversal segments",
-                requested.display()
-            ),
-        });
+        return Err(invalid_params(format!(
+            "diagnostics output_dir '{}' must not contain '..' traversal segments",
+            requested.display()
+        )));
     }
 
     if !export_root.exists() {
@@ -2597,13 +2317,13 @@ pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Resu
         let stripped = requested
             .strip_prefix(&canonical_root)
             .or_else(|_| requested.strip_prefix(export_root))
-            .map_err(|_| ServiceError::InvalidParams {
-                reason: format!(
+            .map_err(|_| {
+                invalid_params(format!(
                     "diagnostics output_dir '{}' escapes service-controlled diagnostics root '{}'; \
                      omit output_dir to save JSON/Markdown in user context",
                     requested.display(),
                     export_root.display()
-                ),
+                ))
             })?;
         stripped.to_path_buf()
     } else {
@@ -2614,24 +2334,22 @@ pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Resu
     for comp in rel.components() {
         match comp {
             Component::Normal(part) => {
-                let s = part.to_str().ok_or_else(|| ServiceError::InvalidParams {
-                    reason: "diagnostics output_dir contains non-UTF-8 path component".into(),
+                let s = part.to_str().ok_or_else(|| {
+                    invalid_params("diagnostics output_dir contains non-UTF-8 path component")
                 })?;
                 validate_component(s, &ReceiveLimits::default()).map_err(|e| {
-                    ServiceError::InvalidParams {
-                        reason: format!("unsafe diagnostics output_dir component '{s}': {e}"),
-                    }
+                    invalid_params(format!(
+                        "unsafe diagnostics output_dir component '{s}': {e}"
+                    ))
                 })?;
                 clean_rel.push(s);
             }
             Component::CurDir => {}
             _ => {
-                return Err(ServiceError::InvalidParams {
-                    reason: format!(
-                        "diagnostics output_dir '{}' contains disallowed path component",
-                        requested.display()
-                    ),
-                });
+                return Err(invalid_params(format!(
+                    "diagnostics output_dir '{}' contains disallowed path component",
+                    requested.display()
+                )));
             }
         }
     }
@@ -2653,12 +2371,10 @@ pub fn resolve_confined_export_dir(export_root: &Path, requested: &Path) -> Resu
     let canonical_target = std::fs::canonicalize(&candidate)
         .map_err(|e| ServiceError::io("canonicalize confined diagnostics output_dir", e))?;
     if !canonical_target.starts_with(&canonical_root) {
-        return Err(ServiceError::InvalidParams {
-            reason: format!(
-                "diagnostics output_dir '{}' resolved outside service diagnostics root",
-                requested.display()
-            ),
-        });
+        return Err(invalid_params(format!(
+            "diagnostics output_dir '{}' resolved outside service diagnostics root",
+            requested.display()
+        )));
     }
 
     Ok(canonical_target)
@@ -2694,49 +2410,38 @@ pub fn validate_user_owned_path(
     require_write: bool,
 ) -> Result<()> {
     if path.as_os_str().is_empty() {
-        return Err(ServiceError::InvalidParams {
-            reason: "path must not be empty".into(),
-        });
+        return Err(invalid_params("path must not be empty"));
     }
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return Err(ServiceError::InvalidParams {
-            reason: format!(
-                "UNC or Windows device path '{}' is not permitted",
-                path.display()
-            ),
-        });
+        return Err(invalid_params(format!(
+            "UNC or Windows device path '{}' is not permitted",
+            path.display()
+        )));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(ServiceError::InvalidParams {
-            reason: format!(
-                "path '{}' must not contain '..' traversal segments",
-                path.display()
-            ),
-        });
+        return Err(invalid_params(format!(
+            "path '{}' must not contain '..' traversal segments",
+            path.display()
+        )));
     }
     for comp in path.components() {
-        if let Component::Normal(part) = comp {
-            let s = part.to_string_lossy();
-            if s.contains(':') {
-                return Err(ServiceError::InvalidParams {
-                    reason: format!(
-                        "path '{}' contains disallowed Alternate Data Stream separator ':'",
-                        path.display()
-                    ),
-                });
-            }
+        if let Component::Normal(part) = comp
+            && part.to_string_lossy().contains(':')
+        {
+            return Err(invalid_params(format!(
+                "path '{}' contains disallowed Alternate Data Stream separator ':'",
+                path.display()
+            )));
         }
     }
 
     // Block sensitive OS/system directories regardless of drive letter or slash style.
     if is_restricted_system_path(path) {
-        return Err(ServiceError::InvalidParams {
-            reason: format!(
-                "path '{}' targets a restricted system directory and is rejected",
-                path.display()
-            ),
-        });
+        return Err(invalid_params(format!(
+            "path '{}' targets a restricted system directory and is rejected",
+            path.display()
+        )));
     }
 
     // Kernel-enforced impersonated access check on Windows (no-op on non-Windows/privileged tests).
@@ -2840,7 +2545,7 @@ const MAX_OUTBOUND_STAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 fn stage_opened_files_for_send(
     opened_files: Vec<(std::fs::File, String)>,
     staging_dir: &Path,
-    cancel_flag: &std::sync::atomic::AtomicBool,
+    cancel_flag: &AtomicBool,
 ) -> Result<StagedOutboundFiles> {
     use std::io::{Read, Write};
 
@@ -2852,7 +2557,8 @@ fn stage_opened_files_for_send(
     let cleanup_guard = OutboundStagingGuard(staging_dir.to_path_buf());
     let mut staged_paths = Vec::with_capacity(opened_files.len());
     let mut total_bytes = 0u64;
-    let mut buf = vec![0u8; 256 * 1024];
+    // P1.1: 1 MiB staging buffer cuts read/write syscalls 4x on large video/archive sends.
+    let mut buf = vec![0u8; 1024 * 1024];
 
     for (idx, (mut src_file, raw_name)) in opened_files.into_iter().enumerate() {
         let mut dest = staging_dir.join(&raw_name);
@@ -2879,9 +2585,9 @@ fn stage_opened_files_for_send(
             }
             total_bytes = total_bytes.saturating_add(n as u64);
             if total_bytes > MAX_OUTBOUND_STAGE_BYTES {
-                return Err(ServiceError::InvalidParams {
-                    reason: "outbound SendFiles batch exceeds 16 GiB safety limit".into(),
-                });
+                return Err(invalid_params(
+                    "outbound SendFiles batch exceeds 16 GiB safety limit",
+                ));
             }
             out_file
                 .write_all(&buf[..n])
@@ -2899,9 +2605,9 @@ fn stage_opened_files_for_send(
 
 #[cfg(windows)]
 struct NamedPipeRalClient {
-    stream: Mutex<justdrop_radio_proto::FramedControlStream<std::fs::File>>,
+    stream: Mutex<ral::FramedControlStream<std::fs::File>>,
     next_id: AtomicU64,
-    events: Mutex<VecDeque<justdrop_radio_proto::ControlEvent>>,
+    events: Mutex<VecDeque<ral::ControlEvent>>,
 }
 
 #[cfg(windows)]
@@ -2925,10 +2631,9 @@ impl NamedPipeRalClient {
         use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
         use windows::core::PCWSTR;
 
-        let pipe_path =
-            justdrop_radio_proto::control_pipe_path(radio_id).map_err(|e| ServiceError::Ipc {
-                reason: format!("invalid RAL radio_id '{radio_id}': {e}"),
-            })?;
+        let pipe_path = ral::control_pipe_path(radio_id).map_err(|e| ServiceError::Ipc {
+            reason: format!("invalid RAL radio_id '{radio_id}': {e}"),
+        })?;
         let wide: Vec<u16> = OsStr::new(&pipe_path)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -2965,7 +2670,7 @@ impl NamedPipeRalClient {
                     }
                     let file = unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) };
                     return Ok(Self {
-                        stream: Mutex::new(justdrop_radio_proto::FramedControlStream::new(file)),
+                        stream: Mutex::new(ral::FramedControlStream::new(file)),
                         next_id: AtomicU64::new(1),
                         events: Mutex::new(VecDeque::new()),
                     });
@@ -3001,31 +2706,28 @@ impl NamedPipeRalClient {
 }
 
 #[cfg(windows)]
-impl justdrop_radio_proto::ControlClient for NamedPipeRalClient {
-    fn call(
-        &self,
-        request: justdrop_radio_proto::ControlRequest,
-    ) -> justdrop_radio_proto::Result<justdrop_radio_proto::ControlResponse> {
+impl ral::ControlClient for NamedPipeRalClient {
+    fn call(&self, request: ral::ControlRequest) -> ral::Result<ral::ControlResponse> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut stream = self
             .stream
             .lock()
-            .map_err(|_| justdrop_radio_proto::RadioError::Disconnected)?;
-        stream.send_packet(&justdrop_radio_proto::ControlPacket::request(id, request))?;
+            .map_err(|_| ral::RadioError::Disconnected)?;
+        stream.send_packet(&ral::ControlPacket::request(id, request))?;
         loop {
             let pkt = stream.recv_packet()?;
             match pkt.message {
-                justdrop_radio_proto::ControlWireMessage::Response {
+                ral::ControlWireMessage::Response {
                     id: resp_id,
                     response,
                 } if resp_id == id => return Ok(response),
-                justdrop_radio_proto::ControlWireMessage::Event(ev) => {
+                ral::ControlWireMessage::Event(ev) => {
                     if let Ok(mut q) = self.events.lock() {
                         q.push_back(ev);
                     }
                 }
                 other => {
-                    return Err(justdrop_radio_proto::RadioError::InvalidHeader(format!(
+                    return Err(ral::RadioError::InvalidHeader(format!(
                         "unexpected RAL message on client pipe: {other:?}"
                     )));
                 }
@@ -3033,13 +2735,11 @@ impl justdrop_radio_proto::ControlClient for NamedPipeRalClient {
         }
     }
 
-    fn try_recv_event(
-        &self,
-    ) -> justdrop_radio_proto::Result<Option<justdrop_radio_proto::ControlEvent>> {
+    fn try_recv_event(&self) -> ral::Result<Option<ral::ControlEvent>> {
         let mut q = self
             .events
             .lock()
-            .map_err(|_| justdrop_radio_proto::RadioError::Disconnected)?;
+            .map_err(|_| ral::RadioError::Disconnected)?;
         Ok(q.pop_front())
     }
 }
@@ -3050,59 +2750,51 @@ impl justdrop_radio_proto::ControlClient for NamedPipeRalClient {
 fn connect_ral_and_spawn_awdl(
     radio_id: &str,
     device_name: &str,
-    mac: justdrop_core::upstream::owly_awdl::MacAddr,
+    mac: owly_awdl::MacAddr,
     expected_radio_pid: Option<u32>,
     process_ctrl: Arc<dyn RadioProcessController>,
     netif: justdrop_core::WintunNetif,
 ) -> Result<justdrop_core::AwdlNodeHandle> {
-    use justdrop_radio_proto::{
-        DuplexRingEndpoint, IpcRadioClient, RadioBackend, ShmRegion, shm_rx_name, shm_tx_name,
-    };
+    use ral::RadioBackend;
 
+    let ipc_err = |ctx: String| {
+        move |e: ral::RadioError| ServiceError::Ipc {
+            reason: format!("{ctx}: {e}"),
+        }
+    };
     let ctrl_client = NamedPipeRalClient::connect_with_retry(
         radio_id,
         expected_radio_pid,
         &process_ctrl,
         Duration::from_secs(5),
     )?;
-    let tx_name = shm_tx_name(radio_id).map_err(|e| ServiceError::Ipc {
-        reason: format!("invalid TX SHM name: {e}"),
-    })?;
-    let rx_name = shm_rx_name(radio_id).map_err(|e| ServiceError::Ipc {
-        reason: format!("invalid RX SHM name: {e}"),
-    })?;
-    let tx_shm = ShmRegion::open_named(&tx_name).map_err(|e| ServiceError::Ipc {
-        reason: format!("failed to open RAL TX SHM '{tx_name}': {e}"),
-    })?;
-    let rx_shm = ShmRegion::open_named(&rx_name).map_err(|e| ServiceError::Ipc {
-        reason: format!("failed to open RAL RX SHM '{rx_name}': {e}"),
-    })?;
+    let tx_name = ral::shm_tx_name(radio_id).map_err(ipc_err("invalid TX SHM name".into()))?;
+    let rx_name = ral::shm_rx_name(radio_id).map_err(ipc_err("invalid RX SHM name".into()))?;
+    let tx_shm = ral::ShmRegion::open_named(&tx_name)
+        .map_err(ipc_err(format!("failed to open RAL TX SHM '{tx_name}'")))?;
+    let rx_shm = ral::ShmRegion::open_named(&rx_name)
+        .map_err(ipc_err(format!("failed to open RAL RX SHM '{rx_name}'")))?;
     // Host writes TX -> daemon consumes TX; daemon writes RX -> host consumes RX.
     let (host_tx, _daemon_rx) = tx_shm.split();
     let (_daemon_tx, host_rx) = rx_shm.split();
-    let host_rings = DuplexRingEndpoint {
+    let host_rings = ral::DuplexRingEndpoint {
         tx: host_tx,
         rx: host_rx,
     };
 
     let radio_client = Arc::new(
-        IpcRadioClient::connect(ctrl_client, host_rings).map_err(|e| ServiceError::Ipc {
-            reason: format!("RAL capability handshake failed: {e}"),
-        })?,
+        ral::IpcRadioClient::connect(ctrl_client, host_rings)
+            .map_err(ipc_err("RAL capability handshake failed".into()))?,
     );
     radio_client
         .set_mac_address(mac.0)
-        .map_err(|e| ServiceError::Ipc {
-            reason: format!("RAL SetMacAddress failed: {e}"),
-        })?;
+        .map_err(ipc_err("RAL SetMacAddress failed".into()))?;
     radio_client
-        .set_channel(149, justdrop_radio_proto::ChannelBandwidth::Mhz80)
-        .map_err(|e| ServiceError::Ipc {
-            reason: format!("RAL SetChannel(149, 80MHz) failed: {e}"),
-        })?;
-    radio_client.start().map_err(|e| ServiceError::Ipc {
-        reason: format!("RAL StartRadio failed: {e}"),
-    })?;
+        .set_channel(149, ral::ChannelBandwidth::Mhz80)
+        .map_err(ipc_err("RAL SetChannel(149, 80MHz) failed".into()))?;
+    radio_client
+        .start()
+        .map_err(ipc_err("RAL StartRadio failed".into()))?;
 
     let awdl_cfg = justdrop_core::AwdlNodeConfig::fixed(mac, device_name, 149).with_env_overrides();
     justdrop_core::AwdlNodeHandle::spawn(awdl_cfg, radio_client, netif).map_err(Into::into)
@@ -3111,6 +2803,92 @@ fn connect_ral_and_spawn_awdl(
 /// Standard Apple iOS / macOS AirDrop HTTPS listening port over `awdl0`.
 #[cfg(windows)]
 const APPLE_AIRDROP_PORT: u16 = 8770;
+
+/// Processes mDNS `_airdrop._tcp` browse events on `awdl0`, verifying discovered peers via
+/// `/Discover` (`DISC-1`) and protecting peers with active outbound uploads from delisting.
+#[cfg(windows)]
+async fn run_mdns_browse_loop(
+    runtime: Arc<ServiceRuntime>,
+    mut browse: ad_mdns_drv::Browse,
+    scope_id: u32,
+    device_name: String,
+) {
+    // Keep the ENTIRE `Browse` struct alive in this task; dropping `browse._stop` terminates browsing.
+    while let Some(ev) = browse.events.recv().await {
+        match ev {
+            ad_mdns::BrowseEvent::Found(svc) => {
+                // Never admit non-link-local mDNS advertisements (prevents global IPv6 pivot).
+                if !is_in_fe80_slash_64(svc.addr) || scope_id == 0 || svc.port == 0 {
+                    tracing::warn!(addr = %svc.addr, port = svc.port, "ignoring non-link-local mDNS peer advertisement");
+                    continue;
+                }
+                if runtime.is_outbound_transfer_active(svc.addr) {
+                    tracing::debug!(peer_id = %svc.instance, ip = %svc.addr, "skipping mDNS /Discover probe while outbound transfer is active");
+                    continue;
+                }
+                let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
+                tracing::debug!(peer_id = %svc.instance, host = %svc.host, addr = %addr, flags = format_args!("0x{:x}", svc.flags), "probing mDNS AirDrop peer via /Discover");
+                let (rt_probe, dev_name, peer_id, flags) = (
+                    Arc::clone(&runtime),
+                    device_name.clone(),
+                    svc.instance,
+                    svc.flags,
+                );
+                tokio::spawn(async move {
+                    if rt_probe.is_outbound_transfer_active(*addr.ip()) {
+                        return;
+                    }
+                    if let Some(receiver) =
+                        probe_airdrop_discover(&dev_name, addr, Duration::from_secs(4)).await
+                    {
+                        tracing::info!(peer_id = %peer_id, computer_name = %receiver.computer_name, model = ?receiver.model_name, addr = %addr, flags = format_args!("0x{:x}", flags), "verified AirDrop peer via mDNS + /Discover");
+                        let _ = rt_probe.upsert_discovered_peer(
+                            PeerInfo {
+                                peer_id,
+                                computer_name: receiver.computer_name,
+                                model_name: receiver.model_name,
+                                address: addr.to_string(),
+                            },
+                            Some(flags),
+                        );
+                    }
+                });
+            }
+            ad_mdns::BrowseEvent::Lost(instance) => {
+                // Verify before removing so brief iOS mDNS goodbye bursts do not flicker active peers.
+                let Some(addr) = runtime
+                    .peer_address_by_id(&instance)
+                    .and_then(|s| s.parse::<SocketAddrV6>().ok())
+                else {
+                    continue;
+                };
+                let peer_ip = *addr.ip();
+                if runtime.is_outbound_transfer_active(peer_ip) {
+                    tracing::debug!(peer_id = %instance, addr = %addr, "skipping mDNS BrowseEvent::Lost probe/delist while outbound transfer is active");
+                    continue;
+                }
+                let (rt_lost, dev_name) = (Arc::clone(&runtime), device_name.clone());
+                tokio::spawn(async move {
+                    if rt_lost.is_outbound_transfer_active(peer_ip) {
+                        return;
+                    }
+                    if probe_airdrop_discover(&dev_name, addr, Duration::from_secs(2))
+                        .await
+                        .is_none()
+                    {
+                        if rt_lost.is_outbound_transfer_active(peer_ip) {
+                            tracing::debug!(peer_id = %instance, addr = %addr, "skipping peer delist after /Discover miss; outbound transfer active");
+                            return;
+                        }
+                        tracing::info!(peer_id = %instance, "AirDrop peer lost and unreachable on /Discover");
+                        let _ = rt_lost.remove_peer_if_no_active_outbound(&instance, peer_ip);
+                    }
+                });
+            }
+        }
+    }
+    drop(browse);
+}
 
 /// Probes a link-local AirDrop peer via `POST /Discover` with a bounded timeout (`DISC-1`).
 ///
@@ -3121,14 +2899,11 @@ async fn probe_airdrop_discover(
     device_name: &str,
     addr: SocketAddrV6,
     limit: Duration,
-) -> Option<justdrop_core::upstream::owly_airdrop::proto::sender::Receiver> {
+) -> Option<ad_proto::Receiver> {
     justdrop_core::ensure_crypto_provider();
-    let mut cfg = justdrop_core::upstream::owly_airdrop::proto::sender::Config::new(
-        device_name,
-        "000000000001",
-    );
+    let mut cfg = ad_proto::Config::new(device_name, "000000000001");
     cfg.model_name = "Windows".to_string();
-    let sender = justdrop_core::upstream::owly_airdrop::driver::sender::Sender::new(cfg).ok()?;
+    let sender = ad_sender::Sender::new(cfg).ok()?;
     match tokio::time::timeout(limit, sender.discover(addr)).await {
         Ok(Ok(Some(receiver))) => Some(receiver),
         Ok(Ok(None)) => {
@@ -3152,14 +2927,11 @@ async fn probe_airdrop_discover(
 #[cfg(windows)]
 async fn run_awdl_peer_discover_loop(
     runtime: Arc<ServiceRuntime>,
-    mut awdl_peers_rx: tokio::sync::watch::Receiver<
-        Vec<justdrop_core::upstream::owly_awdl::PeerInfo>,
-    >,
+    mut awdl_peers_rx: tokio::sync::watch::Receiver<Vec<owly_awdl::PeerInfo>>,
     scope_id: u32,
     device_name: String,
 ) {
-    use justdrop_core::upstream::owly_airdrop::proto::mdns::{RECEIVER_FLAGS, SUPPORTS_DVZIP};
-    use justdrop_core::upstream::owly_awdl::MacAddr;
+    use owly_awdl::MacAddr;
 
     struct ProbeState {
         last_probed: Instant,
@@ -3258,11 +3030,8 @@ async fn run_awdl_peer_discover_loop(
                         );
                     }
                     // Only supply default Apple DVZip flags if mDNS has not already cached exact TXT flags.
-                    let default_flags = if newly_listed {
-                        Some(RECEIVER_FLAGS | SUPPORTS_DVZIP)
-                    } else {
-                        None
-                    };
+                    let default_flags =
+                        newly_listed.then_some(ad_mdns::RECEIVER_FLAGS | ad_mdns::SUPPORTS_DVZIP);
                     let _ = runtime.upsert_discovered_peer(
                         PeerInfo {
                             peer_id: mac.to_string(),

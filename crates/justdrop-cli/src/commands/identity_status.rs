@@ -91,135 +91,116 @@ fn load_local_identity_status() -> (String, IdentityStatus, Option<String>) {
 }
 
 fn render_human(out_data: &IdentityStatusJsonOutput, locale: Locale) -> String {
-    let mut out = String::new();
-    match locale {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== JustDrop Apple ID / 仅限联系人 身份状态 ===");
-            let _ = writeln!(out, "  凭据存储后端: {}", out_data.store_backend);
-            match &out_data.status {
-                IdentityStatus::SignedOut => {
-                    let _ = writeln!(out, "  当前状态:     未登录 (SignedOut)");
-                    let _ = writeln!(
-                        out,
-                        "  说明:         仅「所有人（10 分钟自动回退）」模式可用；登录 Apple ID 后可开启「仅限联系人」。"
-                    );
-                }
-                IdentityStatus::Active {
-                    account_hint_redacted,
-                    expires_at_unix,
-                    cert_fingerprint_sha256,
-                    own_device_count,
-                    contact_count,
-                } => {
-                    let _ = writeln!(out, "  当前状态:     已激活 (Active)");
-                    let _ = writeln!(out, "  账号提示:     {account_hint_redacted}");
-                    let _ = writeln!(out, "  证书指纹:     {cert_fingerprint_sha256}");
-                    let _ = writeln!(out, "  过期时间戳:   {expires_at_unix}");
-                    let _ = writeln!(
-                        out,
-                        "  信任列表:     本机设备 {own_device_count} 台，联系人 {contact_count} 位"
-                    );
-                }
-                IdentityStatus::ExpiringSoon {
-                    account_hint_redacted,
-                    expires_at_unix,
-                    cert_fingerprint_sha256,
-                    own_device_count,
-                    contact_count,
-                    seconds_remaining,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "  当前状态:     即将过期 (ExpiringSoon，剩余 {seconds_remaining}s)"
-                    );
-                    let _ = writeln!(out, "  账号提示:     {account_hint_redacted}");
-                    let _ = writeln!(out, "  证书指纹:     {cert_fingerprint_sha256}");
-                    let _ = writeln!(out, "  过期时间戳:   {expires_at_unix}");
-                    let _ = writeln!(
-                        out,
-                        "  信任列表:     本机设备 {own_device_count} 台，联系人 {contact_count} 位"
-                    );
-                }
-                IdentityStatus::Expired {
-                    account_hint_redacted,
-                    expires_at_unix,
-                    cert_fingerprint_sha256,
-                } => {
-                    let _ = writeln!(out, "  当前状态:     已过期 (Expired)");
-                    let _ = writeln!(out, "  账号提示:     {account_hint_redacted}");
-                    let _ = writeln!(out, "  证书指纹:     {cert_fingerprint_sha256}");
-                    let _ = writeln!(out, "  过期时间戳:   {expires_at_unix}");
-                }
+    let zh = matches!(locale, Locale::ZhCn);
+    let mut out = if zh {
+        format!(
+            "=== JustDrop Apple ID / 仅限联系人 身份状态 ===\n  凭据存储后端: {}\n",
+            out_data.store_backend
+        )
+    } else {
+        format!(
+            "=== JustDrop Apple ID / Contacts Only Identity Status ===\n  Secret Store: {}\n",
+            out_data.store_backend
+        )
+    };
+    let details = match &out_data.status {
+        IdentityStatus::SignedOut => {
+            if zh {
+                let _ = writeln!(
+                    out,
+                    "  当前状态:     未登录 (SignedOut)\n  说明:         仅「所有人（10 分钟自动回退）」模式可用；登录 Apple ID 后可开启「仅限联系人」。"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  Status:       SignedOut\n  Note:         Sign in to enable cryptographic Contacts Only verification."
+                );
             }
-            if let Some(warn) = &out_data.warning {
-                let _ = writeln!(out, "  提示:         {warn}");
-            }
+            None
         }
-        Locale::EnUs => {
+        IdentityStatus::Active {
+            account_hint_redacted,
+            expires_at_unix,
+            cert_fingerprint_sha256,
+            own_device_count,
+            contact_count,
+        } => Some((
+            if zh { "已激活 (Active)" } else { "Active" }.into(),
+            account_hint_redacted,
+            cert_fingerprint_sha256,
+            *expires_at_unix,
+            false,
+            Some((*own_device_count, *contact_count)),
+        )),
+        IdentityStatus::ExpiringSoon {
+            account_hint_redacted,
+            expires_at_unix,
+            cert_fingerprint_sha256,
+            own_device_count,
+            contact_count,
+            seconds_remaining,
+        } => Some((
+            if zh {
+                format!("即将过期 (ExpiringSoon，剩余 {seconds_remaining}s)")
+            } else {
+                format!("ExpiringSoon ({seconds_remaining}s remaining)")
+            },
+            account_hint_redacted,
+            cert_fingerprint_sha256,
+            *expires_at_unix,
+            false,
+            Some((*own_device_count, *contact_count)),
+        )),
+        IdentityStatus::Expired {
+            account_hint_redacted,
+            expires_at_unix,
+            cert_fingerprint_sha256,
+        } => Some((
+            if zh { "已过期 (Expired)" } else { "Expired" }.into(),
+            account_hint_redacted,
+            cert_fingerprint_sha256,
+            *expires_at_unix,
+            true,
+            None,
+        )),
+    };
+    if let Some((st, hint, fp, exp, expired, trusted)) = details {
+        if zh {
             let _ = writeln!(
                 out,
-                "=== JustDrop Apple ID / Contacts Only Identity Status ==="
+                "  当前状态:     {st}\n  账号提示:     {hint}\n  证书指纹:     {fp}\n  过期时间戳:   {exp}"
             );
-            let _ = writeln!(out, "  Secret Store: {}", out_data.store_backend);
-            match &out_data.status {
-                IdentityStatus::SignedOut => {
-                    let _ = writeln!(out, "  Status:       SignedOut");
-                    let _ = writeln!(
-                        out,
-                        "  Note:         Sign in to enable cryptographic Contacts Only verification."
-                    );
-                }
-                IdentityStatus::Active {
-                    account_hint_redacted,
-                    expires_at_unix,
-                    cert_fingerprint_sha256,
-                    own_device_count,
-                    contact_count,
-                } => {
-                    let _ = writeln!(out, "  Status:       Active");
-                    let _ = writeln!(out, "  Account Hint: {account_hint_redacted}");
-                    let _ = writeln!(out, "  Cert SHA-256: {cert_fingerprint_sha256}");
-                    let _ = writeln!(out, "  Expires At:   {expires_at_unix}");
-                    let _ = writeln!(
-                        out,
-                        "  Trusted:      {own_device_count} own device(s), {contact_count} contact(s)"
-                    );
-                }
-                IdentityStatus::ExpiringSoon {
-                    account_hint_redacted,
-                    expires_at_unix,
-                    cert_fingerprint_sha256,
-                    own_device_count,
-                    contact_count,
-                    seconds_remaining,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "  Status:       ExpiringSoon ({seconds_remaining}s remaining)"
-                    );
-                    let _ = writeln!(out, "  Account Hint: {account_hint_redacted}");
-                    let _ = writeln!(out, "  Cert SHA-256: {cert_fingerprint_sha256}");
-                    let _ = writeln!(out, "  Expires At:   {expires_at_unix}");
-                    let _ = writeln!(
-                        out,
-                        "  Trusted:      {own_device_count} own device(s), {contact_count} contact(s)"
-                    );
-                }
-                IdentityStatus::Expired {
-                    account_hint_redacted,
-                    expires_at_unix,
-                    cert_fingerprint_sha256,
-                } => {
-                    let _ = writeln!(out, "  Status:       Expired");
-                    let _ = writeln!(out, "  Account Hint: {account_hint_redacted}");
-                    let _ = writeln!(out, "  Cert SHA-256: {cert_fingerprint_sha256}");
-                    let _ = writeln!(out, "  Expired At:   {expires_at_unix}");
-                }
+            if let Some((own, contacts)) = trusted {
+                let _ = writeln!(
+                    out,
+                    "  信任列表:     本机设备 {own} 台，联系人 {contacts} 位"
+                );
             }
-            if let Some(warn) = &out_data.warning {
-                let _ = writeln!(out, "  Note:         {warn}");
+        } else {
+            let exp_lbl = if expired {
+                "Expired At:"
+            } else {
+                "Expires At:"
+            };
+            let _ = writeln!(
+                out,
+                "  Status:       {st}\n  Account Hint: {hint}\n  Cert SHA-256: {fp}\n  {exp_lbl}   {exp}"
+            );
+            if let Some((own, contacts)) = trusted {
+                let _ = writeln!(
+                    out,
+                    "  Trusted:      {own} own device(s), {contacts} contact(s)"
+                );
             }
         }
+    }
+    if let Some(warn) = &out_data.warning {
+        let lbl = if zh {
+            "提示:        "
+        } else {
+            "Note:        "
+        };
+        let _ = writeln!(out, "  {lbl} {warn}");
     }
     out
 }

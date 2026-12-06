@@ -3,9 +3,10 @@
 use clap::Parser;
 use justdrop_diag::NativeProbe;
 use justdrop_service::{
-    CONTROL_PIPE_PATH, CrashMarkerStore, FirewallManager, OsOemWifiDriverRestorer,
-    OsRadioProcessController, RestoreTrigger, ServiceConfig, ServiceRuntime, WifiRestorer,
-    WindowsServiceConfig, discover_installed_oem_wifi_script, run_as_windows_service,
+    CONTROL_PIPE_PATH, CrashMarkerStore, OsOemWifiDriverRestorer, OsRadioProcessController,
+    RestoreTrigger, ServiceConfig, ServiceRuntime, WifiRestorer, WindowsServiceConfig,
+    default_firewall, default_service_data_dir, discover_installed_oem_wifi_script,
+    run_as_windows_service,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -133,33 +134,11 @@ struct Cli {
     print_service_config: bool,
 }
 
-fn default_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            return PathBuf::from(pd).join("JustDrop");
-        }
-        PathBuf::from(r"C:\ProgramData\JustDrop")
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::temp_dir().join("justdrop-service")
-    }
-}
-
-fn default_firewall() -> Arc<dyn FirewallManager> {
-    #[cfg(windows)]
-    {
-        Arc::new(justdrop_service::WindowsFirewallManager::new())
-    }
-    #[cfg(not(windows))]
-    {
-        Arc::new(justdrop_service::MockFirewallManager::new())
-    }
-}
-
 fn build_service_config(cli: &Cli) -> ServiceConfig {
-    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .unwrap_or_else(default_service_data_dir);
     let mut cfg = ServiceConfig::with_data_dir(&data_dir);
     cfg.pipe_path = cli.pipe.clone();
     cfg.device_name = cli.device_name.clone();
@@ -190,10 +169,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         justdrop_service::ensure_hardened_service_dir(parent)?;
     }
-    let log_file = config
-        .log_file_path
-        .clone()
-        .unwrap_or_else(|| default_data_dir().join("logs").join("justdrop-service.log"));
+    let log_file = config.log_file_path.clone().unwrap_or_else(|| {
+        default_service_data_dir()
+            .join("logs")
+            .join("justdrop-service.log")
+    });
     init_logging(cli.console || cli.restore_wifi, &log_file);
 
     if cli.restore_wifi {
