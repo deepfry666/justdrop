@@ -67,6 +67,13 @@ pub const TX_BE_RING_LEN: u16 = 128;
 /// slot gating holds excess frames rather than spilling 128 queued frames into an off-channel slot.
 pub const TX_BE_INFLIGHT_CAP: u16 = 32;
 
+/// Default age threshold after which an unreleased TX WP slot whose TXBD ring has completely
+/// drained (`hw_idx == host_idx`) is force-reclaimed when the WP pool is full.
+///
+/// 500 ms is far beyond 4 bounded MAC retries (~2–10 ms) and prevents permanent TX deadlock if
+/// hardware drops or pollutes an RPQ release report under load.
+pub const DEFAULT_TX_WP_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Number of descriptors in the Management / AWDL Action (`CH8`) PCIe TXBD ring.
 pub const TX_MGMT_RING_LEN: u16 = 32;
 
@@ -158,6 +165,9 @@ pub struct PcieRadioCounters {
     /// TX submissions rejected with [`PcieRadioError::RingFull`] because either the hardware
     /// TXBD ring or the WP sequence pool had no free slots.
     pub tx_ring_full: u64,
+    /// Stale unreleased TX WP slots force-reclaimed after `hw_idx == host_idx` and exceeding the
+    /// WP stale timeout (liveness guard against missed/polluted RPQ reports).
+    pub tx_wp_stale_reclaimed: u64,
     /// TX WP sequences reclaimed from `RPQ` release reports.
     pub rpq_reclaimed: u64,
     /// RPQ release reports with `TX_STATUS_DONE` (`0`).
@@ -731,10 +741,11 @@ struct TxWdRing {
     host_idx: u16,
     next_wp_seq: u16,
     wp_in_use: Vec<bool>,
+    wp_submitted_at: Vec<Option<Instant>>,
 }
 
 impl TxWdRing {
-    fn alloc_wp_seq(&mut self) -> Option<u16> {
+    fn alloc_wp_seq(&mut self, now: Instant) -> Option<u16> {
         if self.inflight_count >= self.inflight_cap {
             return None;
         }
@@ -743,6 +754,7 @@ impl TxWdRing {
             let candidate = ((self.next_wp_seq as usize) + step) % n;
             if !self.wp_in_use[candidate] {
                 self.wp_in_use[candidate] = true;
+                self.wp_submitted_at[candidate] = Some(now);
                 self.inflight_count = self.inflight_count.saturating_add(1);
                 self.next_wp_seq = ((candidate + 1) % n) as u16;
                 return Some(candidate as u16);
@@ -757,12 +769,37 @@ impl TxWdRing {
             let was_used = self.wp_in_use[idx];
             if was_used {
                 self.wp_in_use[idx] = false;
+                self.wp_submitted_at[idx] = None;
                 self.inflight_count = self.inflight_count.saturating_sub(1);
             }
             was_used
         } else {
             false
         }
+    }
+
+    /// Finds the single oldest in-flight WP slot whose age is `>= stale_timeout` and releases it.
+    fn reclaim_oldest_stale(&mut self, now: Instant, stale_timeout: Duration) -> Option<u16> {
+        let mut oldest: Option<(usize, Instant)> = None;
+        for (idx, (&used, &submitted)) in self
+            .wp_in_use
+            .iter()
+            .zip(self.wp_submitted_at.iter())
+            .enumerate()
+        {
+            if !used {
+                continue;
+            }
+            if let Some(ts) = submitted
+                && now.saturating_duration_since(ts) >= stale_timeout
+                && oldest.is_none_or(|(_, prev_ts)| ts < prev_ts)
+            {
+                oldest = Some((idx, ts));
+            }
+        }
+        let (oldest_idx, _) = oldest?;
+        self.release_wp_seq(oldest_idx as u16);
+        Some(oldest_idx as u16)
     }
 }
 
@@ -788,6 +825,7 @@ struct AtomicRadioCounters {
     tx_mgmt_ok: AtomicU64,
     tx_be_ok: AtomicU64,
     tx_ring_full: AtomicU64,
+    tx_wp_stale_reclaimed: AtomicU64,
     rpq_reclaimed: AtomicU64,
     rpq_tx_done: AtomicU64,
     rpq_tx_fail: AtomicU64,
@@ -815,6 +853,7 @@ pub struct Rtw89PcieDriver<T: RegProxyTransport> {
     peer_macids: Mutex<HashMap<[u8; 6], u8>>,
     rings: Mutex<PcieRings>,
     counters: AtomicRadioCounters,
+    tx_wp_stale_timeout_us: AtomicU64,
     strip_fcs: bool,
 }
 
@@ -875,6 +914,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             peer_macids: Mutex::new(HashMap::new()),
             rings: Mutex::new(PcieRings::default()),
             counters,
+            tx_wp_stale_timeout_us: AtomicU64::new(DEFAULT_TX_WP_STALE_TIMEOUT.as_micros() as u64),
             strip_fcs: true,
         })
     }
@@ -947,6 +987,20 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
         self.initialized.load(Ordering::Acquire)
     }
 
+    /// Configures the age threshold after which an unreleased TX WP slot is force-reclaimed
+    /// when the WP pool is full and hardware has fetched all submitted TXBDs (`hw_idx == host_idx`).
+    ///
+    /// Clamped to at least 1 µs so active in-flight slots are never reclaimed at age 0.
+    pub fn set_tx_wp_stale_timeout(&self, timeout: Duration) {
+        let us = timeout.as_micros().clamp(1, u64::MAX as u128) as u64;
+        self.tx_wp_stale_timeout_us.store(us, Ordering::Relaxed);
+    }
+
+    /// Returns the currently configured TX WP stale-reclamation timeout.
+    pub fn tx_wp_stale_timeout(&self) -> Duration {
+        Duration::from_micros(self.tx_wp_stale_timeout_us.load(Ordering::Relaxed))
+    }
+
     /// Returns a live snapshot of hardware ring indices and TX/RX/RPQ counters.
     pub fn counters(&self) -> PcieRadioCounters {
         let rxq_hw_idx = self
@@ -971,6 +1025,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             tx_mgmt_ok: self.counters.tx_mgmt_ok.load(Ordering::Relaxed),
             tx_be_ok: self.counters.tx_be_ok.load(Ordering::Relaxed),
             tx_ring_full: self.counters.tx_ring_full.load(Ordering::Relaxed),
+            tx_wp_stale_reclaimed: self.counters.tx_wp_stale_reclaimed.load(Ordering::Relaxed),
             rpq_reclaimed: self.counters.rpq_reclaimed.load(Ordering::Relaxed),
             rpq_tx_done: self.counters.rpq_tx_done.load(Ordering::Relaxed),
             rpq_tx_fail: self.counters.rpq_tx_fail.load(Ordering::Relaxed),
@@ -2860,6 +2915,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             host_idx: 0,
             next_wp_seq: 0,
             wp_in_use: vec![false; ring_len as usize],
+            wp_submitted_at: vec![None; ring_len as usize],
         })
     }
 
@@ -3370,10 +3426,39 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
         }
 
         // Flow-control check (b): allocate a free WP sequence slot (WD page + payload DMA slot).
-        // Never silently overwrite an in-flight WP slot!
-        let Some(wp_seq) = ring.alloc_wp_seq() else {
-            self.counters.tx_ring_full.fetch_add(1, Ordering::Relaxed);
-            return Err(PcieRadioError::RingFull);
+        // Never silently overwrite a fresh in-flight WP slot! If the pool is saturated, hardware has
+        // already fetched every submitted TXBD (`hw_idx == bd_slot`), and an unreleased slot has
+        // exceeded `tx_wp_stale_timeout` (e.g., dropped/polluted RPQ report), force-reclaim the
+        // single oldest stale slot to preserve liveness.
+        let now = Instant::now();
+        let wp_seq = match ring.alloc_wp_seq(now) {
+            Some(seq) => seq,
+            None => {
+                let stale_timeout = self.tx_wp_stale_timeout();
+                if hw_idx == bd_slot
+                    && let Some(reclaimed_seq) = ring.reclaim_oldest_stale(now, stale_timeout)
+                {
+                    self.counters
+                        .tx_wp_stale_reclaimed
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        ch_dma,
+                        reclaimed_seq,
+                        stale_ms = stale_timeout.as_millis() as u64,
+                        "force-reclaimed stale unreleased PCIe TX WP slot after RPQ timeout"
+                    );
+                    match ring.alloc_wp_seq(now) {
+                        Some(seq) => seq,
+                        None => {
+                            self.counters.tx_ring_full.fetch_add(1, Ordering::Relaxed);
+                            return Err(PcieRadioError::RingFull);
+                        }
+                    }
+                } else {
+                    self.counters.tx_ring_full.fetch_add(1, Ordering::Relaxed);
+                    return Err(PcieRadioError::RingFull);
+                }
+            }
         };
 
         let hdr_seq = if payload.len() >= 24 {

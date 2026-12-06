@@ -7,31 +7,31 @@
 use justdrop_radio_pcie::rtw89_pci::regs;
 use justdrop_radio_pcie::rtw8852c_regs;
 use justdrop_radio_pcie::{
-    DMA_SLOT_BYTES, FirmwareSpec, GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR, H2C_CAT_MAC,
-    H2C_CL_BA_CAM, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG, H2C_CL_MAC_FW_OFLD,
-    H2C_CL_MAC_FWDL, H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM,
-    H2C_FUNC_MAC_CCTLINFO_UD, H2C_FUNC_MAC_CCTLINFO_UD_V1, H2C_FUNC_MAC_FWHDR_DL,
-    H2C_FUNC_MAC_FWROLE_MAINTAIN, H2C_FUNC_MAC_JOININFO, H2C_FUNC_MAC_MACID_PAUSE,
-    H2C_FUNC_USR_EDCA, IOCTL_REGPROXY_ALLOC_DMA, IOCTL_REGPROXY_BATCH_REG, IOCTL_REGPROXY_FREE_DMA,
-    IOCTL_REGPROXY_GET_DEVICE_INFO, IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG,
-    IOCTL_REGPROXY_RESET_DMA, IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA,
-    IOCTL_REGPROXY_WRITE_REG, MockRegProxyTransport, MockTxWdFrame, PcieChipset, PcieFirmwareStore,
-    PcieRadioAdapter, PcieRadioDaemon, PcieRadioDriver, PcieRadioError,
-    REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION,
-    REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN,
-    RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256,
-    RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256, RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN,
-    RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H,
-    RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C, RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE,
-    RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
-    RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyTransport,
-    RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma, Rtw89H2cHeader, Rtw89PciRxBd,
-    Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc, TX_BE_INFLIGHT_CAP, TX_BE_RING_LEN,
-    TX_FW_RING_LEN, TX_MGMT_RING_LEN, VerifiedPcieFirmware, build_synthetic_mfw_image,
-    compute_8852c_channel_config, compute_sha256_hex, inject_mock_raw_rx_packet,
-    inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device, parse_firmware_image,
-    parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_wd_frame, rtw89_decode_rate,
-    rtw89_encode_rate, validate_relative_firmware_path,
+    DEFAULT_TX_WP_STALE_TIMEOUT, DMA_SLOT_BYTES, FirmwareSpec,
+    GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR, H2C_CAT_MAC, H2C_CL_BA_CAM,
+    H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG, H2C_CL_MAC_FW_OFLD, H2C_CL_MAC_FWDL,
+    H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_CCTLINFO_UD,
+    H2C_FUNC_MAC_CCTLINFO_UD_V1, H2C_FUNC_MAC_FWHDR_DL, H2C_FUNC_MAC_FWROLE_MAINTAIN,
+    H2C_FUNC_MAC_JOININFO, H2C_FUNC_MAC_MACID_PAUSE, H2C_FUNC_USR_EDCA, IOCTL_REGPROXY_ALLOC_DMA,
+    IOCTL_REGPROXY_BATCH_REG, IOCTL_REGPROXY_FREE_DMA, IOCTL_REGPROXY_GET_DEVICE_INFO,
+    IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG, IOCTL_REGPROXY_RESET_DMA,
+    IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA, IOCTL_REGPROXY_WRITE_REG,
+    MockRegProxyTransport, MockTxWdFrame, PcieChipset, PcieFirmwareStore, PcieRadioAdapter,
+    PcieRadioDaemon, PcieRadioDriver, PcieRadioError, REALTEK_FIRMWARE_LICENSE_FILE,
+    REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED,
+    REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID,
+    RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
+    RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN, RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE,
+    RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C,
+    RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE, RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo,
+    RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader,
+    RegProxyRegAccess, RegProxyTransport, RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma,
+    Rtw89H2cHeader, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc,
+    TX_BE_INFLIGHT_CAP, TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN, VerifiedPcieFirmware,
+    build_synthetic_mfw_image, compute_8852c_channel_config, compute_sha256_hex,
+    inject_mock_raw_rx_packet, inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device,
+    parse_firmware_image, parse_pci_ven_dev_from_path, read_mock_ch12_slot, read_mock_tx_wd_frame,
+    rtw89_decode_rate, rtw89_encode_rate, validate_relative_firmware_path,
 };
 use justdrop_radio_proto::rtw89_desc::{
     RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE, RTW89_PCI_TXWP_INFO_SIZE,
@@ -1557,6 +1557,126 @@ fn tx_be_ring_full_backpressure_preserves_in_flight_slots_and_resumes_after_rpq_
         .expect("send_frame after hw_idx advances must succeed");
     assert_eq!(adapter2.snapshot_stats().tx_frames, 1);
     adapter2.stop().expect("adapter2 stop");
+}
+
+#[test]
+fn tx_be_stale_wp_slots_reclaimed_only_when_aged_and_hw_caught_up() {
+    assert_eq!(DEFAULT_TX_WP_STALE_TIMEOUT, Duration::from_millis(500));
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852ce,
+        0x10_0000,
+    ));
+    let mut driver = Rtw89PcieDriver::open(Arc::clone(&mock)).expect("open");
+    assert_eq!(driver.tx_wp_stale_timeout(), DEFAULT_TX_WP_STALE_TIMEOUT);
+
+    // Use a fast 35 ms stale threshold for deterministic unit testing.
+    driver.set_tx_wp_stale_timeout(Duration::from_millis(35));
+    assert_eq!(driver.tx_wp_stale_timeout(), Duration::from_millis(35));
+
+    let mfw_blob = build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 2, &[0x5Au8; 1024])]);
+    let fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, mfw_blob).expect("fw");
+    driver.init_and_load_firmware(&fw).expect("init+fw");
+    driver.start().expect("start");
+
+    let station_mac = driver.station_mac();
+    let peer_mac = [0x02, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let make_data_frame = |seq_tag: u16| -> (FrameMeta, Vec<u8>) {
+        let mut body = b"STALE_WP_LIVENESS_PAYLOAD_".to_vec();
+        body.extend_from_slice(&seq_tag.to_le_bytes());
+        let frame = build_dot11_frame(0x0008, peer_mac, station_mac, AWDL_BSSID, &body);
+        let meta = FrameMeta {
+            timestamp_us: 2000 + u64::from(seq_tag),
+            channel: 149,
+            bandwidth: ChannelBandwidth::Mhz80,
+            rssi_dbm: -40,
+            rate_mbps: 56,
+            flags: FrameFlags::HT | FrameFlags::SHORT_GI | FrameFlags::INJECT_NO_ACK,
+            payload_len: frame.len() as u32,
+            crc32: 0,
+        };
+        (meta, frame)
+    };
+
+    // 1. Fill all 32 in-flight BE slots without any RPQ release (`hw_idx == host_idx == 32`).
+    for idx in 0..TX_BE_INFLIGHT_CAP {
+        let (meta, frame) = make_data_frame(idx);
+        driver.transmit_frame(&meta, &frame).expect("fill BE cap");
+    }
+    let slot0_snapshot = read_mock_tx_wd_frame(&mock, false, 0).expect("snapshot slot 0");
+
+    // 2. Young slots MUST NOT be force-reclaimed even though `hw_idx == host_idx`.
+    let (extra_meta, extra_frame) = make_data_frame(500);
+    let err_young = driver
+        .transmit_frame(&extra_meta, &extra_frame)
+        .expect_err("young in-flight slots must not be force-reclaimed");
+    assert!(matches!(err_young, PcieRadioError::RingFull));
+    assert_eq!(driver.counters().tx_wp_stale_reclaimed, 0);
+    assert_eq!(driver.counters().tx_ring_full, 1);
+    assert_eq!(
+        read_mock_tx_wd_frame(&mock, false, 0).expect("slot 0 intact"),
+        slot0_snapshot
+    );
+
+    // 3. Age all 32 slots past the 35 ms threshold.
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 4. If hardware has NOT yet fetched all BDs (`hw_idx != host_idx`), aged slots MUST NOT be
+    //    force-reclaimed (hardware DMA could still be reading them!).
+    let cur_host = TX_BE_INFLIGHT_CAP;
+    let lagging_hw = cur_host - 2;
+    mock.poke_reg32(
+        regs::R_AX_ACH0_TXBD_IDX,
+        (u32::from(lagging_hw) << 16) | u32::from(cur_host),
+    );
+    let err_lagging = driver
+        .transmit_frame(&extra_meta, &extra_frame)
+        .expect_err("must not reclaim stale WP slots while hw_idx != host_idx");
+    assert!(matches!(err_lagging, PcieRadioError::RingFull));
+    assert_eq!(driver.counters().tx_wp_stale_reclaimed, 0);
+    assert_eq!(driver.counters().tx_ring_full, 2);
+
+    // 5. Advance mock `hw_idx` to `host_idx`: now the single oldest stale slot is force-reclaimed
+    //    and `transmit_frame` succeeds with `tx_wp_stale_reclaimed == 1`.
+    mock.poke_reg32(
+        regs::R_AX_ACH0_TXBD_IDX,
+        (u32::from(cur_host) << 16) | u32::from(cur_host),
+    );
+    driver
+        .transmit_frame(&extra_meta, &extra_frame)
+        .expect("aged WP slot with hw_idx == host_idx must be force-reclaimed");
+    let c1 = driver.counters();
+    assert_eq!(c1.tx_wp_stale_reclaimed, 1);
+    assert_eq!(c1.tx_be_ok, u64::from(TX_BE_INFLIGHT_CAP) + 1);
+    let (_bd, _txwd, _wp, _addrs, dma_payload) =
+        read_mock_tx_wd_frame(&mock, false, cur_host).expect("read newly transmitted slot");
+    assert_eq!(dma_payload, extra_frame);
+
+    // 6. Reclaim the remaining 31 aged slots one by one; once all 32 in-flight slots are fresh
+    //    again, the 33rd submission hits `RingFull` without reclaiming any young slot!
+    for i in 1..TX_BE_INFLIGHT_CAP {
+        let (m, f) = make_data_frame(600 + i);
+        driver
+            .transmit_frame(&m, &f)
+            .expect("each remaining aged slot should reclaim 1-by-1");
+    }
+    assert_eq!(
+        driver.counters().tx_wp_stale_reclaimed,
+        u64::from(TX_BE_INFLIGHT_CAP)
+    );
+    let (fresh_meta, fresh_frame) = make_data_frame(999);
+    assert!(matches!(
+        driver.transmit_frame(&fresh_meta, &fresh_frame),
+        Err(PcieRadioError::RingFull)
+    ));
+    assert_eq!(
+        driver.counters().tx_wp_stale_reclaimed,
+        u64::from(TX_BE_INFLIGHT_CAP),
+        "newly submitted young slots must not be force-reclaimed"
+    );
+
+    driver.stop().expect("stop");
 }
 
 #[test]

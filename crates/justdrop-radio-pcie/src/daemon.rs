@@ -355,6 +355,7 @@ impl<S: ControlServer, D: PcieRadioDriver> PcieRadioDaemon<S, D> {
                         tx_be_ok = counters.tx_be_ok,
                         tx_mgmt_ok = counters.tx_mgmt_ok,
                         tx_ring_full = counters.tx_ring_full,
+                        tx_wp_stale_reclaimed = counters.tx_wp_stale_reclaimed,
                         rpq_tx_done = counters.rpq_tx_done,
                         rpq_tx_fail = counters.rpq_tx_fail,
                         rx_ok = counters.rx_packets,
