@@ -43,12 +43,22 @@ if(REGPROXY_BUILD_UMDF_DRIVER)
         message(FATAL_ERROR "UMDF 2 driver build requires Windows with the Windows Driver Kit (WDK).")
     endif()
 
-    set(WDK_ROOT "$ENV{WDKContentRoot}" CACHE PATH "Root path to Windows Driver Kit (e.g. C:/Program Files (x86)/Windows Kits/10)")
+    set(WDK_ROOT "$ENV{WDKContentRoot}" CACHE PATH "Root path to Windows Driver Kit (e.g. extracted Microsoft.Windows.WDK.x64 'c' dir or C:/Program Files (x86)/Windows Kits/10)")
     if(NOT WDK_ROOT)
         set(WDK_ROOT "C:/Program Files (x86)/Windows Kits/10")
     endif()
-    set(WDK_VERSION "10.0.22621.0" CACHE STRING "Windows SDK / WDK version")
+    set(WDK_VERSION "10.0.26100.0" CACHE STRING "Windows SDK / WDK version")
     set(UMDF_VERSION "2.15" CACHE STRING "UMDF 2 library version")
+
+    set(REGPROXY_UMDF_INC_DIR "${WDK_ROOT}/Include/wdf/umdf/${UMDF_VERSION}")
+    set(REGPROXY_WDF_STUB_LIB "${WDK_ROOT}/Lib/wdf/umdf/x64/${UMDF_VERSION}/WdfDriverStubUm.lib")
+
+    if(NOT EXISTS "${REGPROXY_UMDF_INC_DIR}/wdf.h")
+        message(FATAL_ERROR "UMDF ${UMDF_VERSION} header wdf.h not found at: ${REGPROXY_UMDF_INC_DIR}")
+    endif()
+    if(NOT EXISTS "${REGPROXY_WDF_STUB_LIB}")
+        message(FATAL_ERROR "UMDF ${UMDF_VERSION} stub library WdfDriverStubUm.lib not found at: ${REGPROXY_WDF_STUB_LIB}")
+    endif()
 
     add_library(justdrop_regproxy SHARED
         src/driver.cpp
@@ -63,22 +73,37 @@ if(REGPROXY_BUILD_UMDF_DRIVER)
         WIN32_LEAN_AND_MEAN
         UNICODE
         _UNICODE
+        _HAS_EXCEPTIONS=0
     )
-    target_include_directories(justdrop_regproxy PRIVATE
+    target_include_directories(justdrop_regproxy SYSTEM PRIVATE
+        "${REGPROXY_UMDF_INC_DIR}"
         "${WDK_ROOT}/Include/${WDK_VERSION}/um"
         "${WDK_ROOT}/Include/${WDK_VERSION}/shared"
-        "${WDK_ROOT}/Include/wdf/umdf/${UMDF_VERSION}"
-    )
-    target_link_directories(justdrop_regproxy PRIVATE
-        "${WDK_ROOT}/Lib/${WDK_VERSION}/um/x64"
-        "${WDK_ROOT}/Lib/wdf/umdf/x64/${UMDF_VERSION}"
     )
     target_link_libraries(justdrop_regproxy PRIVATE
-        WdfDriverStubUm.lib
+        "${REGPROXY_WDF_STUB_LIB}"
         ntdll.lib
     )
     if(MSVC)
-        target_compile_options(justdrop_regproxy PRIVATE /W4 /WX /guard:cf)
-        target_link_options(justdrop_regproxy PRIVATE /GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA)
+        # Static CRT (/MT) avoids any dependency on non-inbox vcruntime140.dll inside WUDFHost.exe.
+        set_property(TARGET justdrop_regproxy PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        )
+        target_compile_options(justdrop_regproxy PRIVATE
+            /W4 /WX /GS /Gy /GF /GR- /EHs-c- /guard:cf
+        )
+        # /INCLUDE:FxDriverEntryUm guarantees the WdfDriverStubUm.lib entry point
+        # (which carries /EXPORT:FxDriverEntryUm) is always linked & exported.
+        target_link_options(justdrop_regproxy PRIVATE
+            /GUARD:CF
+            /DYNAMICBASE
+            /NXCOMPAT
+            /HIGHENTROPYVA
+            /CETCOMPAT
+            /MANIFEST:NO
+            /OPT:REF
+            /OPT:ICF
+            /INCLUDE:FxDriverEntryUm
+        )
     endif()
 endif()

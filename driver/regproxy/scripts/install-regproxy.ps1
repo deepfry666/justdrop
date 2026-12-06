@@ -2,20 +2,27 @@
 <#
 .SYNOPSIS
     Installs and binds the JustDrop MIT UMDF 2 PCIe Register & DMA Proxy driver
-    without disabling Windows Secure Boot.
+    non-interactively (including under LocalSystem / JustDropService) without
+    disabling Windows Secure Boot.
 
 .DESCRIPTION
-    1. Auto-detects a supported PCIe Wi-Fi adapter (prioritizing Realtek RTL8852CE
-       PCI\VEN_10EC&DEV_C852, followed by RTL8922AE, Intel AX200-AX211, and
-       MediaTek MT7902/MT7922/MT7925).
-    2. Persists the adapter's original OEM INF path and metadata to
-       %ProgramData%\JustDrop\regproxy-rollback.json for guaranteed rollback.
-    3. Generates an ephemeral machine-local self-signed code-signing certificate,
-       signs justdrop_regproxy.dll and regproxy.cat, installs ONLY the public
-       certificate to LocalMachine\Root and LocalMachine\TrustedPublisher, and
-       IMMEDIATELY DELETES the private key from the Windows certificate store
-       and CNG/CSP key storage (even if an error occurs).
-    4. Installs and binds regproxy.inf without touching Secure Boot or bcdedit.
+    1. Auto-detects or strictly validates a supported PCIe Wi-Fi adapter
+       (prioritizing Realtek RTL8852CE PCI\VEN_10EC&DEV_C852, followed by
+       RTL8922AE, Intel AX200-AX211, and MediaTek MT7902/MT7922/MT7925).
+       Ethernet and unsupported PCI devices are strictly refused.
+    2. Persists the adapter's original OEM INF path and metadata atomically to
+       %ProgramData%\JustDrop\regproxy-rollback.json BEFORE modifying any
+       certificate or PnP driver state.
+    3. Stages the driver package into a hardened SYSTEM/Admin-only directory
+       (%ProgramData%\JustDrop\regproxy-stage) so installed Program Files are
+       never mutated in place, generates an ephemeral RSA-3072 self-signed
+       code-signing certificate, signs justdrop_regproxy.dll and regproxy.cat,
+       installs ONLY the public certificate to LocalMachine\Root and
+       LocalMachine\TrustedPublisher, and IMMEDIATELY DELETES the private key
+       from the Windows certificate store and CNG key storage in a guaranteed
+       finally block.
+    4. Installs and binds regproxy.inf strictly to the target Wi-Fi PCIe
+       adapter without touching Ethernet NICs, Secure Boot, or bcdedit.
 
 .LICENSE
     MIT License - Copyright (c) 2026 deepfry666 (JustDrop Contributors)
@@ -25,7 +32,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$DriverDir = (Join-Path $PSScriptRoot '..\build\x64\Release'),
+    [string]$DriverDir = '',
 
     [Parameter(Mandatory = $false)]
     [string]$HardwareId = '',
@@ -34,13 +41,19 @@ param(
     [string]$RollbackStatePath = (Join-Path $env:ProgramData 'JustDrop\regproxy-rollback.json'),
 
     [Parameter(Mandatory = $false)]
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'
+$ConfirmPreference     = 'None'
 
 # Ordered priority list: Realtek RTL8852CE is the primary first-class target.
+# Strictly whitelists supported Wi-Fi PCIe VEN/DEV pairs (never Ethernet NICs).
 $SupportedHardwareIds = @(
     'PCI\VEN_10EC&DEV_C852', # Realtek RTL8852CE (Primary)
     'PCI\VEN_10EC&DEV_8922', # Realtek RTL8922AE
@@ -80,34 +93,92 @@ public static class JustDropNewDev {
 }
 "@
 
+function Resolve-DefaultDriverDir {
+    $installedParent = Join-Path $PSScriptRoot '..'
+    if ((Test-Path -LiteralPath (Join-Path $installedParent 'regproxy.inf')) -and
+        (Test-Path -LiteralPath (Join-Path $installedParent 'justdrop_regproxy.dll'))) {
+        return $installedParent
+    }
+    return (Join-Path $PSScriptRoot '..\build\x64\Release')
+}
+
+function Normalize-And-ValidateHardwareId {
+    param([string]$RequestedHwid)
+
+    if ([string]::IsNullOrWhiteSpace($RequestedHwid)) {
+        return $null
+    }
+
+    $norm = $RequestedHwid.Trim().ToUpperInvariant()
+    if ($norm -notmatch '^PCI\\VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})(?:&[A-Z0-9_]+)*$') {
+        throw "Invalid PCI HardwareId '$RequestedHwid'. Expected format 'PCI\VEN_XXXX&DEV_YYYY[&...]'."
+    }
+
+    $baseHwid = "PCI\VEN_$($Matches[1])&DEV_$($Matches[2])"
+    if ($SupportedHardwareIds -notcontains $baseHwid) {
+        throw "Refusing unsupported PCI HardwareId '$RequestedHwid' (base '$baseHwid'). Only supported Wi-Fi PCIe adapters are allowed (Ethernet and other devices are never touched)."
+    }
+
+    return [PSCustomObject]@{
+        Requested = $norm
+        Base      = $baseHwid
+    }
+}
+
 function Resolve-TargetAdapter {
     param([string]$RequestedHwid)
 
-    $allDevices = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'PCI\*' }
-    $candidates = if ([string]::IsNullOrWhiteSpace($RequestedHwid)) {
-        $SupportedHardwareIds
+    $validated = Normalize-And-ValidateHardwareId -RequestedHwid $RequestedHwid
+    $allDevices = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like 'PCI\*' })
+
+    $searchPairs = if ($null -ne $validated) {
+        @([PSCustomObject]@{ MatchPrefix = $validated.Requested; BaseHwid = $validated.Base })
     } else {
-        @($RequestedHwid.ToUpperInvariant())
+        @($SupportedHardwareIds | ForEach-Object { [PSCustomObject]@{ MatchPrefix = $_; BaseHwid = $_ } })
     }
 
-    foreach ($hwid in $candidates) {
+    foreach ($pair in $searchPairs) {
         foreach ($dev in $allDevices) {
             $hwIdsProp = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
-            if ($null -eq $hwIdsProp) { continue }
-            foreach ($entry in $hwIdsProp) {
-                if ($entry.ToUpperInvariant().StartsWith($hwid)) {
-                    return [PSCustomObject]@{
-                        Device            = $dev
-                        InstanceId        = $dev.InstanceId
-                        MatchedHardwareId = $hwid
-                        FullHardwareId    = $entry
-                    }
+            $compatProp = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_CompatibleIds' -ErrorAction SilentlyContinue).Data
+            $allIds = @()
+            if ($null -ne $hwIdsProp) { $allIds += @($hwIdsProp) }
+            if ($null -ne $compatProp) { $allIds += @($compatProp) }
+            if ($allIds.Count -eq 0) { continue }
+
+            $matched = $false
+            foreach ($entry in $allIds) {
+                if (-not [string]::IsNullOrWhiteSpace($entry) -and
+                    $entry.ToUpperInvariant().StartsWith($pair.MatchPrefix)) {
+                    $matched = $true
+                    break
                 }
+            }
+            if (-not $matched) { continue }
+
+            # Belt-and-suspenders guard: never touch Ethernet controllers even if hardware IDs were spoofed.
+            $descText = "$($dev.FriendlyName) $($dev.Description)"
+            if ($descText -match 'Ethernet|GbE|2\.5GbE|10GbE|Gigabit') {
+                throw "Safety abort: matched device '$descText' ($($dev.InstanceId)) appears to be an Ethernet adapter."
+            }
+
+            $mostSpecificHwid = if ($null -ne $hwIdsProp -and @($hwIdsProp).Count -gt 0) {
+                @($hwIdsProp)[0]
+            } else {
+                $pair.BaseHwid
+            }
+
+            return [PSCustomObject]@{
+                Device            = $dev
+                InstanceId        = $dev.InstanceId
+                MatchedHardwareId = $pair.BaseHwid
+                FullHardwareId    = $mostSpecificHwid
             }
         }
     }
 
-    throw "No supported PCIe Wi-Fi adapter found. Expected one of: $($candidates -join ', ')."
+    $expectedDesc = if ($null -ne $validated) { $validated.Requested } else { ($SupportedHardwareIds -join ', ') }
+    throw "No supported PCIe Wi-Fi adapter found. Expected: $expectedDesc."
 }
 
 function Remove-EphemeralPrivateKey {
@@ -138,7 +209,7 @@ function Remove-EphemeralPrivateKey {
         Remove-Item -LiteralPath $myCertPath -DeleteKey -Force -ErrorAction Stop
     }
 
-    # 3. Hard verification: private key MUST NOT remain in LocalMachine\My.
+    # 3. Hard verification: private key MUST NOT remain in LocalMachine\My or trust stores.
     if (Test-Path -LiteralPath $myCertPath) {
         throw "SECURITY ABORT: Ephemeral signing certificate $thumbprint still exists in LocalMachine\My!"
     }
@@ -178,183 +249,258 @@ function Find-WdkTool {
     return $null
 }
 
-# ---------------------------------------------------------------------------
-# 1. Validate driver package inputs
-# ---------------------------------------------------------------------------
-$resolvedDriverDir = (Resolve-Path -LiteralPath $DriverDir).Path
-$infPath           = Join-Path $resolvedDriverDir 'regproxy.inf'
-$dllPath           = Join-Path $resolvedDriverDir 'justdrop_regproxy.dll'
-$catPath           = Join-Path $resolvedDriverDir 'regproxy.cat'
+function Write-RollbackRecordAtomic {
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$Record,
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
 
-if (-not (Test-Path -LiteralPath $infPath)) {
-    throw "Missing regproxy.inf at $infPath. Build driver\regproxy\regproxy.vcxproj (Release|x64) first."
-}
-if (-not (Test-Path -LiteralPath $dllPath)) {
-    throw "Missing justdrop_regproxy.dll at $dllPath. Build driver\regproxy\regproxy.vcxproj (Release|x64) first."
-}
-
-# ---------------------------------------------------------------------------
-# 2. Discover target PCIe Wi-Fi adapter & capture original OEM INF for rollback
-# ---------------------------------------------------------------------------
-$target = Resolve-TargetAdapter -RequestedHwid $HardwareId
-Write-Host "[regproxy] Selected adapter: $($target.Device.FriendlyName) ($($target.InstanceId))"
-Write-Host "[regproxy] Matched HWID:     $($target.MatchedHardwareId)"
-
-$signedDriver = Get-CimInstance -ClassName Win32_PnPSignedDriver |
-    Where-Object { $_.DeviceID -eq $target.InstanceId } |
-    Select-Object -First 1
-
-$currentInfName = if ($null -ne $signedDriver -and -not [string]::IsNullOrWhiteSpace($signedDriver.InfName)) {
-    $signedDriver.InfName
-} else {
-    (Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
-}
-$currentProvider = if ($null -ne $signedDriver) { $signedDriver.DriverProviderName } else { '' }
-$currentVersion  = if ($null -ne $signedDriver) { $signedDriver.DriverVersion } else { '' }
-$currentInfFull  = if (-not [string]::IsNullOrWhiteSpace($currentInfName)) {
-    Join-Path "$env:SystemRoot\INF" $currentInfName
-} else {
-    ''
-}
-
-Write-Host "[regproxy] Current driver:   $currentProvider ($currentVersion) via $currentInfFull"
-
-if ($DryRun) {
-    Write-Host "[regproxy] -DryRun enabled; no certificate, rollback state, or driver changes applied."
-    exit 0
-}
-
-# Preserve original OEM INF path; never clobber an existing OEM record if regproxy is already bound.
-$rollbackDir = Split-Path -Parent $RollbackStatePath
-if (-not (Test-Path -LiteralPath $rollbackDir)) {
-    New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
-}
-
-$rollbackRecord = $null
-if ((Test-Path -LiteralPath $RollbackStatePath) -and ($currentProvider -eq 'JustDrop Project')) {
-    Write-Host "[regproxy] RegProxy already bound; preserving existing original OEM rollback record."
-    $rollbackRecord = Get-Content -LiteralPath $RollbackStatePath -Raw | ConvertFrom-Json
-} else {
-    $rollbackRecord = [PSCustomObject]@{
-        schemaVersion          = 1
-        instanceId             = $target.InstanceId
-        deviceFriendlyName     = $target.Device.FriendlyName
-        matchedHardwareId      = $target.MatchedHardwareId
-        fullHardwareId         = $target.FullHardwareId
-        originalInfName        = $currentInfName
-        originalInfFullPath    = $currentInfFull
-        originalDriverProvider = $currentProvider
-        originalDriverVersion  = $currentVersion
-        regproxyPublishedInf   = ''
-        regproxyCertThumbprint = ''
-        installedAtUtc         = (Get-Date).ToUniversalTime().ToString('o')
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
+    $tmpPath = "$Path.tmp"
+    $Record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmpPath -Encoding UTF8
+    Move-Item -LiteralPath $tmpPath -Destination $Path -Force
 }
-
-# Write rollback record atomically BEFORE modifying any driver state.
-$tmpRollback = "$RollbackStatePath.tmp"
-$rollbackRecord | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmpRollback -Encoding UTF8
-Move-Item -LiteralPath $tmpRollback -Destination $RollbackStatePath -Force
-Write-Host "[regproxy] Saved original OEM rollback metadata to $RollbackStatePath"
-
-# ---------------------------------------------------------------------------
-# 3. Generate catalog (if needed), ephemeral self-sign, trust public cert,
-#    and IMMEDIATELY delete private key in a guaranteed finally block.
-# ---------------------------------------------------------------------------
-$ephemeralCert = $null
-$tempCerPath   = Join-Path $env:TEMP ("justdrop-regproxy-pub-" + [Guid]::NewGuid().ToString('N') + '.cer')
 
 try {
-    if (-not (Test-Path -LiteralPath $catPath)) {
-        $inf2cat = Find-WdkTool -ToolName 'inf2cat.exe'
-        if ($null -eq $inf2cat) {
-            throw "Missing regproxy.cat and inf2cat.exe was not found in WDK PATH."
+    # -----------------------------------------------------------------------
+    # 1. Validate driver package inputs
+    # -----------------------------------------------------------------------
+    if ([string]::IsNullOrWhiteSpace($DriverDir)) {
+        $DriverDir = Resolve-DefaultDriverDir
+    }
+    if (-not (Test-Path -LiteralPath $DriverDir)) {
+        throw "Driver directory not found: $DriverDir"
+    }
+
+    $resolvedDriverDir = (Resolve-Path -LiteralPath $DriverDir).Path
+    $srcInfPath        = Join-Path $resolvedDriverDir 'regproxy.inf'
+    $srcDllPath        = Join-Path $resolvedDriverDir 'justdrop_regproxy.dll'
+    $srcCatPath        = Join-Path $resolvedDriverDir 'regproxy.cat'
+
+    if (-not (Test-Path -LiteralPath $srcInfPath)) {
+        throw "Missing regproxy.inf at $srcInfPath."
+    }
+    if (-not (Test-Path -LiteralPath $srcDllPath)) {
+        throw "Missing justdrop_regproxy.dll at $srcDllPath."
+    }
+
+    # -----------------------------------------------------------------------
+    # 2. Discover target PCIe Wi-Fi adapter & capture original OEM INF
+    # -----------------------------------------------------------------------
+    $target = Resolve-TargetAdapter -RequestedHwid $HardwareId
+    Write-Host "[regproxy] Selected adapter: $($target.Device.FriendlyName) ($($target.InstanceId))"
+    Write-Host "[regproxy] Matched HWID:     $($target.MatchedHardwareId) (full: $($target.FullHardwareId))"
+
+    $signedDriver = Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
+        Where-Object { $_.DeviceID -eq $target.InstanceId } |
+        Select-Object -First 1
+
+    $currentInfName = if ($null -ne $signedDriver -and -not [string]::IsNullOrWhiteSpace($signedDriver.InfName)) {
+        $signedDriver.InfName
+    } else {
+        (Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+    }
+    $currentProvider   = if ($null -ne $signedDriver) { [string]$signedDriver.DriverProviderName } else { '' }
+    $currentVersion    = if ($null -ne $signedDriver) { [string]$signedDriver.DriverVersion } else { '' }
+    $currentMatchingId = if ($null -ne $signedDriver) { [string]$signedDriver.HardWareID } else { '' }
+    $currentInfFull    = if (-not [string]::IsNullOrWhiteSpace($currentInfName)) {
+        Join-Path "$env:SystemRoot\INF" $currentInfName
+    } else {
+        ''
+    }
+
+    Write-Host "[regproxy] Current driver:   $currentProvider ($currentVersion) via $currentInfFull"
+
+    if ($DryRun) {
+        Write-Host "[regproxy] -DryRun enabled; no certificate, rollback state, or driver changes applied."
+        exit 0
+    }
+
+    # Idempotent fast-path: skip re-bind if already bound to JustDrop RegProxy and healthy.
+    if (($currentProvider -eq 'JustDrop Project') -and ($target.Device.Status -eq 'OK') -and (-not $Force)) {
+        Write-Host "[regproxy] Target adapter $($target.InstanceId) is already bound to JustDrop RegProxy (OK); preserving rollback record and skipping re-bind."
+        exit 0
+    }
+
+    # Preserve original OEM INF path; never clobber an existing OEM record if regproxy is already bound.
+    $rollbackDir = Split-Path -Parent $RollbackStatePath
+    if (-not (Test-Path -LiteralPath $rollbackDir)) {
+        New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
+    }
+
+    $rollbackRecord = $null
+    if ((Test-Path -LiteralPath $RollbackStatePath) -and ($currentProvider -eq 'JustDrop Project')) {
+        Write-Host "[regproxy] RegProxy already bound; preserving existing original OEM rollback record."
+        $rollbackRecord = Get-Content -LiteralPath $RollbackStatePath -Raw | ConvertFrom-Json
+    } else {
+        $rollbackRecord = [PSCustomObject]@{
+            schemaVersion            = 1
+            instanceId               = $target.InstanceId
+            deviceFriendlyName       = $target.Device.FriendlyName
+            matchedHardwareId        = $target.MatchedHardwareId
+            fullHardwareId           = $target.FullHardwareId
+            originalMatchingDeviceId = $currentMatchingId
+            originalInfName          = $currentInfName
+            originalInfFullPath      = $currentInfFull
+            originalDriverProvider   = $currentProvider
+            originalDriverVersion    = $currentVersion
+            regproxyPublishedInf     = ''
+            regproxyCertThumbprint   = ''
+            installedAtUtc           = (Get-Date).ToUniversalTime().ToString('o')
         }
-        Write-Host "[regproxy] Generating regproxy.cat via inf2cat.exe..."
-        & $inf2cat "/driver:$resolvedDriverDir" "/os:10_X64" | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $catPath)) {
-            throw "inf2cat.exe failed with exit code $LASTEXITCODE."
+    }
+
+    # Write rollback record atomically BEFORE modifying any certificate or PnP driver state.
+    Write-RollbackRecordAtomic -Record $rollbackRecord -Path $RollbackStatePath
+    Write-Host "[regproxy] Saved original OEM rollback metadata to $RollbackStatePath"
+
+    # -----------------------------------------------------------------------
+    # 3. Stage driver package into hardened ProgramData staging directory
+    #    (never mutates installed Program Files in place), ephemeral self-sign,
+    #    trust public cert, and IMMEDIATELY delete private key in finally block.
+    # -----------------------------------------------------------------------
+    $stageDir = Join-Path $rollbackDir 'regproxy-stage'
+    if (Test-Path -LiteralPath $stageDir) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+    $stageInfPath = Join-Path $stageDir 'regproxy.inf'
+    $stageDllPath = Join-Path $stageDir 'justdrop_regproxy.dll'
+    $stageCatPath = Join-Path $stageDir 'regproxy.cat'
+
+    Copy-Item -LiteralPath $srcInfPath -Destination $stageInfPath -Force
+    Copy-Item -LiteralPath $srcDllPath -Destination $stageDllPath -Force
+    if (Test-Path -LiteralPath $srcCatPath) {
+        Copy-Item -LiteralPath $srcCatPath -Destination $stageCatPath -Force
+    }
+
+    $ephemeralCert = $null
+    $tempCerPath   = Join-Path $rollbackDir ("justdrop-regproxy-pub-" + [Guid]::NewGuid().ToString('N') + '.cer')
+
+    try {
+        Write-Host "[regproxy] Generating ephemeral RSA-3072 code-signing certificate (no Secure Boot changes)..."
+        $ephemeralCert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject 'CN=JustDrop Local UMDF2 RegProxy (Ephemeral)' `
+            -KeyAlgorithm RSA `
+            -KeyLength 3072 `
+            -HashAlgorithm SHA256 `
+            -KeyExportPolicy NonExportable `
+            -CertStoreLocation 'Cert:\LocalMachine\My' `
+            -NotAfter (Get-Date).AddYears(5)
+
+        # Sign DLL with SHA-256 Authenticode signature.
+        $dllSig = Set-AuthenticodeSignature -FilePath $stageDllPath -Certificate $ephemeralCert -HashAlgorithm SHA256
+        if ($dllSig.Status -eq 'HashMismatch' -or $dllSig.Status -eq 'NotSigned') {
+            throw "Failed to sign ${stageDllPath}: $($dllSig.Status) ($($dllSig.StatusMessage))"
+        }
+        Write-Host "[regproxy] Signed $stageDllPath (pre-trust status: $($dllSig.Status))"
+
+        # If pre-built regproxy.cat was not shipped with the package, generate it now via WDK inf2cat.exe.
+        if (-not (Test-Path -LiteralPath $stageCatPath)) {
+            $inf2cat = Find-WdkTool -ToolName 'inf2cat.exe'
+            if ($null -eq $inf2cat) {
+                throw "Missing regproxy.cat in $resolvedDriverDir and inf2cat.exe is not installed on this machine. Reinstall the official JustDrop release package."
+            }
+            Write-Host "[regproxy] Generating regproxy.cat via inf2cat.exe..."
+            $inf2catOut = & $inf2cat "/driver:$stageDir" "/os:10_X64" /uselocaltime 2>&1
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stageCatPath)) {
+                throw "inf2cat.exe failed (exit $LASTEXITCODE): $($inf2catOut -join ' ')"
+            }
+        }
+
+        # Sign Catalog with SHA-256 Authenticode signature.
+        $catSig = Set-AuthenticodeSignature -FilePath $stageCatPath -Certificate $ephemeralCert -HashAlgorithm SHA256
+        if ($catSig.Status -eq 'HashMismatch' -or $catSig.Status -eq 'NotSigned') {
+            throw "Failed to sign ${stageCatPath}: $($catSig.Status) ($($catSig.StatusMessage))"
+        }
+        Write-Host "[regproxy] Signed $stageCatPath (pre-trust status: $($catSig.Status))"
+
+        # Export PUBLIC-ONLY DER certificate (.cer) and trust it in Root & TrustedPublisher.
+        Export-Certificate -Cert $ephemeralCert -FilePath $tempCerPath -Type CERT -Force | Out-Null
+        Import-Certificate -FilePath $tempCerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+        Import-Certificate -FilePath $tempCerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+
+        $rollbackRecord.regproxyCertThumbprint = $ephemeralCert.Thumbprint
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempCerPath) {
+            Remove-Item -LiteralPath $tempCerPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $ephemeralCert) {
+            # MANDATORY: Private key is destroyed immediately after signing.
+            Remove-EphemeralPrivateKey -Certificate $ephemeralCert
         }
     }
 
-    Write-Host "[regproxy] Generating ephemeral RSA-3072 code-signing certificate (no Secure Boot changes)..."
-    $ephemeralCert = New-SelfSignedCertificate `
-        -Type CodeSigningCert `
-        -Subject 'CN=JustDrop Local UMDF2 RegProxy (Ephemeral)' `
-        -KeyAlgorithm RSA `
-        -KeyLength 3072 `
-        -HashAlgorithm SHA256 `
-        -KeyExportPolicy NonExportable `
-        -CertStoreLocation 'Cert:\LocalMachine\My' `
-        -NotAfter (Get-Date).AddYears(5)
-
-    # Sign DLL and Catalog with SHA-256 Authenticode signature.
-    foreach ($artifact in @($dllPath, $catPath)) {
-        $sig = Set-AuthenticodeSignature -FilePath $artifact -Certificate $ephemeralCert -HashAlgorithm SHA256
-        if ($sig.Status -ne 'Valid' -and $sig.Status -ne 'UnknownError') {
-            # Note: Status may report UntrustedRoot until public cert is imported below.
-            Write-Host "[regproxy] Signed $artifact (pre-trust status: $($sig.Status))"
+    # Verify post-trust Authenticode signatures cleanly pass with public cert only.
+    foreach ($artifact in @($stageDllPath, $stageCatPath)) {
+        $verified = Get-AuthenticodeSignature -FilePath $artifact
+        if ($verified.Status -ne 'Valid') {
+            throw "Signature verification failed for ${artifact}: $($verified.Status) ($($verified.StatusMessage))"
         }
     }
 
-    # Export PUBLIC-ONLY DER certificate (.cer) and trust it in Root & TrustedPublisher.
-    Export-Certificate -Cert $ephemeralCert -FilePath $tempCerPath -Type CERT -Force | Out-Null
-    Import-Certificate -FilePath $tempCerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
-    Import-Certificate -FilePath $tempCerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
-
-    $rollbackRecord.regproxyCertThumbprint = $ephemeralCert.Thumbprint
-}
-finally {
-    if (Test-Path -LiteralPath $tempCerPath) {
-        Remove-Item -LiteralPath $tempCerPath -Force -ErrorAction SilentlyContinue
+    # -----------------------------------------------------------------------
+    # 4. Stage driver package in Windows Driver Store and bind to target adapter
+    # -----------------------------------------------------------------------
+    Write-Host "[regproxy] Staging regproxy.inf into Windows Driver Store..."
+    $pnpOut = & pnputil.exe /add-driver $stageInfPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "pnputil /add-driver failed (exit $LASTEXITCODE): $($pnpOut -join '; ')"
     }
-    if ($null -ne $ephemeralCert) {
-        # MANDATORY: Private key is destroyed immediately after signing.
-        Remove-EphemeralPrivateKey -Certificate $ephemeralCert
+    $pnpText = $pnpOut -join "`n"
+    if ($pnpText -match '(oem\d+\.inf)') {
+        $rollbackRecord.regproxyPublishedInf = $Matches[1]
     }
-}
 
-# Verify post-trust Authenticode signatures cleanly pass with public cert only.
-foreach ($artifact in @($dllPath, $catPath)) {
-    $verified = Get-AuthenticodeSignature -FilePath $artifact
-    if ($verified.Status -ne 'Valid') {
-        throw "Signature verification failed for ${artifact}: $($verified.Status) ($($verified.StatusMessage))"
+    # Persist updated rollback record with published INF + cert thumbprint BEFORE PnP bind.
+    Write-RollbackRecordAtomic -Record $rollbackRecord -Path $RollbackStatePath
+
+    $bindCandidates = @($target.MatchedHardwareId)
+    if (-not [string]::IsNullOrWhiteSpace($target.FullHardwareId) -and
+        $target.FullHardwareId -ne $target.MatchedHardwareId) {
+        $bindCandidates += $target.FullHardwareId
     }
-}
 
-# ---------------------------------------------------------------------------
-# 4. Stage driver package in Windows Driver Store and bind to target adapter
-# ---------------------------------------------------------------------------
-Write-Host "[regproxy] Staging regproxy.inf into Windows Driver Store..."
-$pnpOut = & pnputil.exe /add-driver $infPath 2>&1
-if ($LASTEXITCODE -ne 0) {
-    throw "pnputil /add-driver failed (exit $LASTEXITCODE): $($pnpOut -join "`n")"
-}
-$pnpText = $pnpOut -join "`n"
-if ($pnpText -match '(oem\d+\.inf)') {
-    $rollbackRecord.regproxyPublishedInf = $Matches[1]
-}
+    $bound = $false
+    $rebootRequired = $false
+    $lastWin32Err = 0
+    foreach ($hwidArg in $bindCandidates) {
+        Write-Host "[regproxy] Binding $stageInfPath to $hwidArg..."
+        $ok = [JustDropNewDev]::UpdateDriverForPlugAndPlayDevicesW(
+            [IntPtr]::Zero,
+            $hwidArg,
+            $stageInfPath,
+            [JustDropNewDev]::INSTALLFLAG_FORCE,
+            [ref]$rebootRequired
+        )
+        if ($ok) {
+            $bound = $true
+            break
+        }
+        $lastWin32Err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        Write-Warning "[regproxy] UpdateDriverForPlugAndPlayDevicesW($hwidArg) returned Win32 0x$($lastWin32Err.ToString('X8'))."
+    }
 
-# Persist updated rollback record with published INF + cert thumbprint.
-$rollbackRecord | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmpRollback -Encoding UTF8
-Move-Item -LiteralPath $tmpRollback -Destination $RollbackStatePath -Force
+    if (-not $bound) {
+        throw "UpdateDriverForPlugAndPlayDevicesW failed with Win32 error 0x$($lastWin32Err.ToString('X8')). Run restore-oem-wifi.ps1 to recover."
+    }
 
-Write-Host "[regproxy] Binding $infPath to $($target.MatchedHardwareId)..."
-$rebootRequired = $false
-$ok = [JustDropNewDev]::UpdateDriverForPlugAndPlayDevicesW(
-    [IntPtr]::Zero,
-    $target.MatchedHardwareId,
-    $infPath,
-    [JustDropNewDev]::INSTALLFLAG_FORCE,
-    [ref]$rebootRequired
-)
-if (-not $ok) {
-    $win32Err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    throw "UpdateDriverForPlugAndPlayDevicesW failed with Win32 error 0x$($win32Err.ToString('X8')). Run restore-oem-wifi.ps1 to recover."
+    Write-Host "[regproxy] SUCCESS: JustDrop UMDF 2 RegProxy bound to $($target.MatchedHardwareId) ($($target.InstanceId))."
+    Write-Host "[regproxy] Rollback record: $RollbackStatePath"
+    if ($rebootRequired) {
+        Write-Warning "[regproxy] Windows reported a reboot is recommended to finish device initialization."
+    }
+    exit 0
 }
-
-Write-Host "[regproxy] SUCCESS: JustDrop UMDF 2 RegProxy bound to $($target.MatchedHardwareId)."
-Write-Host "[regproxy] Rollback record: $RollbackStatePath"
-if ($rebootRequired) {
-    Write-Warning "[regproxy] Windows reported a reboot is recommended to finish device initialization."
+catch {
+    [Console]::Error.WriteLine("[regproxy] ERROR: $($_.Exception.Message)")
+    exit 1
 }

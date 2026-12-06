@@ -12,7 +12,7 @@
 ;   - {#StageDir}\app\JustDrop.App.exe        (plus self-contained WinUI 3 runtime files)
 ;   - {#StageDir}\licenses\THIRD_PARTY_NOTICES.md
 ;   - Optional signed {#StageDir}\msix\JustDrop.ShellExt.msix
-;   - Optional WDK-built {#StageDir}\driver\regproxy\{justdrop_regproxy.dll,regproxy.cat}
+;   - WDK-built {#StageDir}\driver\regproxy\{justdrop_regproxy.dll,regproxy.cat} (required when /DRequireRegProxy=1)
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0-alpha.1"
@@ -136,6 +136,7 @@ Name: "{commonappdata}\JustDrop"; Permissions: system-full admins-full users-rea
 Name: "{commonappdata}\JustDrop\logs"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\diagnostics"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\firmware"; Permissions: system-full admins-full users-readexec
+Name: "{commonappdata}\JustDrop\firmware\rtw89"; Permissions: system-full admins-full users-readexec
 
 [Files]
 ; --- Core Rust binaries ---
@@ -160,13 +161,18 @@ Source: "{#RepoRoot}\ui\JustDrop.ShellExt\scripts\register-sparse-package.ps1"; 
 Source: "{#RepoRoot}\ui\JustDrop.ShellExt\scripts\unregister-sparse-package.ps1"; DestDir: "{app}\scripts"; Components: shellext; Flags: ignoreversion
 Source: "{#StageDir}\msix\JustDrop.ShellExt.msix"; DestDir: "{app}"; Components: shellext; Flags: ignoreversion skipifsourcedoesntexist
 
-; --- Optional Built-in PCIe Wi-Fi UMDF 2 regproxy package (e.g. Realtek RTL8852CE) ---
+; --- Built-in PCIe Wi-Fi UMDF 2 regproxy package (e.g. Realtek RTL8852CE) ---
 Source: "{#RepoRoot}\driver\regproxy\README.md"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
 Source: "{#RepoRoot}\driver\regproxy\regproxy.inf"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
 Source: "{#RepoRoot}\driver\regproxy\scripts\install-regproxy.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
 Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
-Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+#ifdef RequireRegProxy
+Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace
+Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
+#else
+Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace skipifsourcedoesntexist
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 
 ; --- Licenses & Third-Party Notices ---
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion

@@ -85,21 +85,30 @@ clang++ -std=c++17 -Wall -Wextra -Werror \
     -o /tmp/regproxy_abi_test && /tmp/regproxy_abi_test
 ```
 
-### UMDF 2 Driver Package (Windows 10/11 + WDK)
+### UMDF 2 Driver Package (Windows 10/11 + WDK NuGet or WDK Installer)
 
-Open `driver/regproxy/regproxy.vcxproj` in Visual Studio 2022 with the Windows
-Driver Kit (WDK 10.0.22621+) installed and build `Release | x64`, or run:
+CI and local Windows builds use the official Microsoft `Microsoft.Windows.WDK.x64`
+NuGet package (`10.0.26100.6584`) with CMake + MSVC (`v143`) and WDK `Inf2Cat.exe`
+(no monolithic WDK MSI required):
 
 ```powershell
-msbuild driver\regproxy\regproxy.vcxproj /p:Configuration=Release /p:Platform=x64
+cmake -S driver/regproxy -B dist/regproxy-build -A x64 `
+  -DREGPROXY_BUILD_UMDF_DRIVER=ON `
+  -DWDK_ROOT="C:/path/to/Microsoft.Windows.WDK.x64/c" `
+  -DWDK_VERSION=10.0.26100.0 `
+  -DUMDF_VERSION=2.15
+cmake --build dist/regproxy-build --config Release
 ```
+
+Alternatively, open `driver/regproxy/regproxy.vcxproj` in Visual Studio 2022 with
+the Windows Driver Kit installed and build `Release | x64`.
 
 ### Install & Emergency Rollback (Elevated PowerShell on Windows)
 
 ```powershell
 # Install & bind to Realtek RTL8852CE (PCI\VEN_10EC&DEV_C852)
-.\driver\regproxy\scripts\install-regproxy.ps1 -DriverDir .\driver\regproxy\build\x64\Release
+.\driver\regproxy\scripts\install-regproxy.ps1 -DriverDir .\driver\regproxy -HardwareId 'PCI\VEN_10EC&DEV_C852'
 
 # One-click emergency restore back to Windows OEM Wi-Fi driver
-.\driver\regproxy\scripts\restore-oem-wifi.ps1
+.\driver\regproxy\scripts\restore-oem-wifi.ps1 -HardwareId 'PCI\VEN_10EC&DEV_C852'
 ```
