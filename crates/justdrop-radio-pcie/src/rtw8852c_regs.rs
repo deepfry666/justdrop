@@ -59,6 +59,11 @@ pub const B_AX_APFM_OFFMAC: u32 = 1 << 9;
 /// `R_AX_SYS_PW_CTRL`: trigger MAC power-on state machine (`BIT(8)`, self-clearing).
 pub const B_AX_APFN_ONMAC: u32 = 1 << 8;
 
+/// System clock control (`R_AX_SYS_CLK_CTRL`).
+pub const R_AX_SYS_CLK_CTRL: u32 = 0x0008;
+/// `R_AX_SYS_CLK_CTRL`: WCPU clock enable (`BIT(14)`).
+pub const B_AX_CPU_CLK_EN: u32 = 1 << 14;
+
 /// System A-die pad power control (`R_AX_SYS_ADIE_PAD_PWR_CTRL`).
 pub const R_AX_SYS_ADIE_PAD_PWR_CTRL: u32 = 0x0018;
 /// `R_AX_SYS_ADIE_PAD_PWR_CTRL`: WL PTA 1.3V pad power release.
@@ -126,6 +131,10 @@ pub const MAC_AX_HCI_SEL_PCIE_USB: u32 = 3;
 pub const R_AX_HALT_H2C_CTRL: u32 = 0x0160;
 /// Halt C2H control register (`R_AX_HALT_C2H_CTRL`).
 pub const R_AX_HALT_C2H_CTRL: u32 = 0x0164;
+/// Halt H2C payload register (`R_AX_HALT_H2C`).
+pub const R_AX_HALT_H2C: u32 = 0x0168;
+/// Halt C2H payload register (`R_AX_HALT_C2H`).
+pub const R_AX_HALT_C2H: u32 = 0x016C;
 
 /// Host interrupt mask register 0 (`R_AX_HIMR0`).
 pub const R_AX_HIMR0: u32 = 0x01A0;
@@ -138,6 +147,14 @@ pub const R_AX_HISR1: u32 = 0x01AC;
 
 /// WCPU firmware download control & status register (`R_AX_WCPU_FW_CTRL`).
 pub const R_AX_WCPU_FW_CTRL: u32 = 0x01E0;
+/// WCPU boot reason register (`R_AX_BOOT_REASON`, 16-bit).
+pub const R_AX_BOOT_REASON: u32 = 0x01E6;
+/// `R_AX_BOOT_REASON`: boot reason mask (`bits [2:0]`, `0` = normal/FWDL boot).
+pub const B_AX_BOOT_REASON_MASK: u16 = 0x0007;
+/// User-defined firmware diagnostic register 1 (`R_AX_UDM1`).
+pub const R_AX_UDM1: u32 = 0x01F4;
+/// User-defined firmware diagnostic register 2 (`R_AX_UDM2`).
+pub const R_AX_UDM2: u32 = 0x01F8;
 /// `R_AX_WCPU_FW_CTRL`: WCPU FWDL state bits `[7:5]`.
 pub const B_AX_WCPU_FWDL_STS_MASK: u32 = 0x0000_00E0;
 /// `R_AX_WCPU_FW_CTRL`: WCPU FWDL state shift (`5`).
@@ -175,6 +192,14 @@ pub const XTAL_SI_NORMAL_WRITE: u32 = 0;
 /// `R_AX_WLAN_XTAL_SI_CTRL`: read mode (`1`).
 pub const XTAL_SI_NORMAL_READ: u32 = 1;
 
+/// XTAL-SI register: `XTAL0` (`0x00`).
+pub const XTAL_SI_XTAL0: u8 = 0x00;
+/// XTAL-SI register: `XTAL3` (`0x03`).
+pub const XTAL_SI_XTAL3: u8 = 0x03;
+/// XTAL-SI register: WL RF path 0 (`XTAL_SI_WL_RFC_S0`).
+pub const XTAL_SI_WL_RFC_S0: u8 = 0x80;
+/// XTAL-SI register: WL RF path 1 (`XTAL_SI_WL_RFC_S1`).
+pub const XTAL_SI_WL_RFC_S1: u8 = 0x81;
 /// XTAL-SI register: analog WLAN power parameters (`XTAL_SI_ANAPAR_WL`).
 pub const XTAL_SI_ANAPAR_WL: u8 = 0x90;
 /// `XTAL_SI_ANAPAR_WL`: SRAM to RFC isolation (`BIT(7)`).
@@ -214,6 +239,33 @@ pub const R_AX_GPIO0_15_EECS_EESK_LED1_PULL_LOW_EN: u32 = 0x02E4;
 /// Pull-low enable bits for EECS (`BIT(16)`), EESK (`BIT(17)`), LED1 (`BIT(18)`).
 pub const B_AX_EECS_EESK_LED1_PULL_LOW: u32 = (1 << 16) | (1 << 17) | (1 << 18);
 
+/// WLAN RF control (`R_AX_WLRF_CTRL`).
+pub const R_AX_WLRF_CTRL: u32 = 0x02F0;
+/// `R_AX_WLRF_CTRL`: AFC AFE digital reset/enable (`BIT(17)`).
+pub const B_AX_AFC_AFEDIG: u32 = 1 << 17;
+
+/// AFE off control 1 (`R_AX_AFE_OFF_CTRL1`).
+pub const R_AX_AFE_OFF_CTRL1: u32 = 0x0444;
+/// `R_AX_AFE_OFF_CTRL1`: path S1 LDO VSEL mask (`bits [25:24]`).
+pub const B_AX_S1_LDO_VSEL_F_MASK: u32 = 0x0300_0000;
+/// `R_AX_AFE_OFF_CTRL1`: path S0 LDO VSEL mask (`bits [22:21]`).
+pub const B_AX_S0_LDO_VSEL_F_MASK: u32 = 0x0060_0000;
+
+/// Indirect MAC memory address window selector (`R_AX_FILTER_MODEL_ADDR`).
+pub const R_AX_FILTER_MODEL_ADDR: u32 = 0x0C04;
+/// Indirect MAC memory data access aperture (`R_AX_INDIR_ACCESS_ENTRY`, 256 KiB BAR offset).
+pub const R_AX_INDIR_ACCESS_ENTRY: u32 = 0x4_0000;
+/// `RTW89_MAC_MEM_CPU_LOCAL` base address (`CPU_LOCAL_BASE_ADDR`).
+pub const CPU_LOCAL_BASE_ADDR: u32 = 0x1800_3000;
+/// WCPU watchdog control offset inside `CPU_LOCAL` (`R_AX_WDT_CTRL`).
+pub const R_AX_WDT_CTRL: u32 = 0x0040;
+/// WCPU watchdog status offset inside `CPU_LOCAL` (`R_AX_WDT_STATUS`).
+pub const R_AX_WDT_STATUS: u32 = 0x0044;
+/// `R_AX_WDT_STATUS`: clear/ack watchdog interrupt (`BIT(8)`).
+pub const B_AX_FS_WDT_INT: u32 = 1 << 8;
+/// `R_AX_WDT_STATUS`: watchdog interrupt mask (`BIT(0)`).
+pub const B_AX_FS_WDT_INT_MSK: u32 = 1 << 0;
+
 // ---------------------------------------------------------------------------
 // 2. RTL8852CE PCIe V1 (HAXI) DMA & Interrupt Registers (0x1000..0x30FF)
 // ---------------------------------------------------------------------------
@@ -224,6 +276,10 @@ pub const R_AX_HAXI_INIT_CFG1: u32 = 0x1000;
 pub const B_AX_WD_ITVL_IDLE_V1_MASK: u32 = 0xF000_0000;
 /// `R_AX_HAXI_INIT_CFG1`: WD DMA active interval mask (`bits [27:24]`).
 pub const B_AX_WD_ITVL_ACT_V1_MASK: u32 = 0x0F00_0000;
+/// `R_AX_HAXI_INIT_CFG1`: DMA mode mask (`bits [19:18]`, `0` = `DMA_MOD_PCIE_1B`).
+pub const B_AX_DMA_MODE_MASK: u32 = 0x000C_0000;
+/// `R_AX_HAXI_INIT_CFG1`: PCIe 1-byte DMA mode (`DMA_MOD_PCIE_1B = 0`).
+pub const DMA_MOD_PCIE_1B: u32 = 0;
 /// `R_AX_HAXI_INIT_CFG1`: stop AXI master (`BIT(17)`).
 pub const B_AX_STOP_AXI_MST: u32 = 1 << 17;
 /// `R_AX_HAXI_INIT_CFG1`: RX HCI DMA enable V1 (`BIT(15)`).
@@ -387,6 +443,140 @@ pub const B_AX_HCI_AXIDMA_INT_EN: u32 = 1 << 29;
 pub const B_AX_HS1ISR_IND_INT_EN: u32 = 1 << 25;
 /// `R_AX_PCIE_HIMR00_V1`: HS0ISR indicator interrupt enable (`BIT(24)`).
 pub const B_AX_HS0ISR_IND_INT_EN: u32 = 1 << 24;
+
+// ---------------------------------------------------------------------------
+// 2b. RTL8852CE HCI Function Enable V1, HCI Flow Control (HFC) V1 & DLE (WDE/PLE)
+// ---------------------------------------------------------------------------
+
+/// RTL8852CE HCI function enable V1 (`R_AX_HCI_FUNC_EN_V1`, `0x7880`, NOT V0 `0x8380`).
+pub const R_AX_HCI_FUNC_EN_V1: u32 = 0x7880;
+/// `R_AX_HCI_FUNC_EN_V1`: HCI RX DMA enable (`BIT(1)`).
+pub const B_AX_HCI_RXDMA_EN: u32 = 1 << 1;
+/// `R_AX_HCI_FUNC_EN_V1`: HCI TX DMA enable (`BIT(0)`).
+pub const B_AX_HCI_TXDMA_EN: u32 = 1 << 0;
+
+/// HCI Flow Control (HFC) V1 control register (`R_AX_HCI_FC_CTRL_V1`).
+pub const R_AX_HCI_FC_CTRL_V1: u32 = 0x1700;
+/// `R_AX_HCI_FC_CTRL_V1`: CH12 full condition mask (`bits [11:10]`).
+pub const B_AX_HCI_FC_CH12_FULL_COND_MASK: u32 = 0x0000_0C00;
+/// `R_AX_HCI_FC_CTRL_V1`: WP CH8..11 full condition mask (`bits [9:8]`).
+pub const B_AX_HCI_FC_WP_CH811_FULL_COND_MASK: u32 = 0x0000_0300;
+/// `R_AX_HCI_FC_CTRL_V1`: WP CH0..7 full condition mask (`bits [7:6]`).
+pub const B_AX_HCI_FC_WP_CH07_FULL_COND_MASK: u32 = 0x0000_00C0;
+/// `R_AX_HCI_FC_CTRL_V1`: WD CH0..11 full condition mask (`bits [5:4]`).
+pub const B_AX_HCI_FC_WD_FULL_COND_MASK: u32 = 0x0000_0030;
+/// `R_AX_HCI_FC_CTRL_V1`: CH12 (H2C/FWDL) flow-control enable (`BIT(3)`).
+pub const B_AX_HCI_FC_CH12_EN: u32 = 1 << 3;
+/// `R_AX_HCI_FC_CTRL_V1`: HFC mode mask (`bits [2:1]`, `0` = `RTW89_HCIFC_POH`).
+pub const B_AX_HCI_FC_MODE_MASK: u32 = 0x0000_0006;
+/// `R_AX_HCI_FC_CTRL_V1`: HFC data-channel enable (`BIT(0)`).
+pub const B_AX_HCI_FC_EN: u32 = 1 << 0;
+
+/// HFC V1 per-channel precaution page control (`R_AX_CH_PAGE_CTRL_V1`).
+pub const R_AX_CH_PAGE_CTRL_V1: u32 = 0x1704;
+/// HFC V1 ACH0..B1HI page control base (`R_AX_ACH0_PAGE_CTRL_V1`, 12 × 4-byte regs).
+pub const R_AX_ACH0_PAGE_CTRL_V1: u32 = 0x1710;
+/// HFC V1 public page group 0/1 control (`R_AX_PUB_PAGE_CTRL1_V1`).
+pub const R_AX_PUB_PAGE_CTRL1_V1: u32 = 0x1790;
+/// HFC V1 public page max control (`R_AX_PUB_PAGE_CTRL2_V1`).
+pub const R_AX_PUB_PAGE_CTRL2_V1: u32 = 0x1794;
+/// HFC V1 WP page precaution control (`R_AX_WP_PAGE_CTRL1_V1`).
+pub const R_AX_WP_PAGE_CTRL1_V1: u32 = 0x17A0;
+/// HFC V1 WP page threshold control (`R_AX_WP_PAGE_CTRL2_V1`).
+pub const R_AX_WP_PAGE_CTRL2_V1: u32 = 0x17A4;
+
+/// `R_AX_ACH*_PAGE_CTRL_V1`: group 1 select bit (`BIT(31)`).
+pub const B_AX_HFC_GRP1: u32 = 1 << 31;
+
+/// PHY register access cycle enable (`R_AX_PHYREG_SET`, 8-bit).
+pub const R_AX_PHYREG_SET: u32 = 0x8040;
+/// `R_AX_PHYREG_SET`: enable all PHY register cycles (`0x08`).
+pub const PHYREG_SET_ALL_CYCLE: u8 = 0x08;
+
+/// WDE packet buffer configuration (`R_AX_WDE_PKTBUF_CFG`).
+pub const R_AX_WDE_PKTBUF_CFG: u32 = 0x8C08;
+/// WDE quota 0 configuration register (`R_AX_WDE_QTA0_CFG`, HIF).
+pub const R_AX_WDE_QTA0_CFG: u32 = 0x8C40;
+/// WDE quota 1 configuration register (`R_AX_WDE_QTA1_CFG`, WCPU).
+pub const R_AX_WDE_QTA1_CFG: u32 = 0x8C44;
+/// WDE quota 3 configuration register (`R_AX_WDE_QTA3_CFG`, PKT_IN).
+pub const R_AX_WDE_QTA3_CFG: u32 = 0x8C4C;
+/// WDE quota 4 configuration register (`R_AX_WDE_QTA4_CFG`, CPU_IO).
+pub const R_AX_WDE_QTA4_CFG: u32 = 0x8C50;
+/// WDE init ready status (`R_AX_WDE_INI_STATUS`).
+pub const R_AX_WDE_INI_STATUS: u32 = 0x8D00;
+/// `R_AX_WDE_INI_STATUS`: WDE queue + buffer manager ready (`0x3`).
+pub const WDE_MGN_INI_RDY: u32 = 0x0000_0003;
+
+/// PLE packet buffer configuration (`R_AX_PLE_PKTBUF_CFG`).
+pub const R_AX_PLE_PKTBUF_CFG: u32 = 0x9008;
+/// PLE quota 0..11 configuration base (`R_AX_PLE_QTA0_CFG`, stride 4 bytes).
+pub const R_AX_PLE_QTA0_CFG: u32 = 0x9040;
+/// PLE init ready status (`R_AX_PLE_INI_STATUS`).
+pub const R_AX_PLE_INI_STATUS: u32 = 0x9100;
+/// `R_AX_PLE_INI_STATUS`: PLE queue + buffer manager ready (`0x3`).
+pub const PLE_MGN_INI_RDY: u32 = 0x0000_0003;
+
+/// DLE boundary unit (8 KiB = `DLE_BOUND_UNIT`).
+pub const DLE_BOUND_UNIT: u32 = 8192;
+/// `R_AX_WDE_PKTBUF_CFG`: 64-byte WDE page selector (`S_AX_WDE_PAGE_SEL_64 = 0`).
+pub const S_AX_WDE_PAGE_SEL_64: u32 = 0;
+/// `R_AX_PLE_PKTBUF_CFG`: 128-byte PLE page selector (`S_AX_PLE_PAGE_SEL_128 = 1`).
+pub const S_AX_PLE_PAGE_SEL_128: u32 = 1;
+
+/// Encodes a WDE/PLE quota register (`min` in bits `[11:0]`, `max` in bits `[27:16]`).
+pub const fn encode_dle_quota(min_pages: u16, max_pages: u16) -> u32 {
+    ((min_pages as u32) & 0x0FFF) | (((max_pages as u32) & 0x0FFF) << 16)
+}
+
+/// Encodes a WDE/PLE `PKTBUF_CFG` register (`page_sel` `[1:0]`, `start_bound` `[13:8]`, `free_pages` `[28:16]`).
+pub const fn encode_dle_pktbuf_cfg(page_sel: u32, start_bound: u32, free_pages: u32) -> u32 {
+    (page_sel & 0x03) | ((start_bound & 0x3F) << 8) | ((free_pages & 0x1FFF) << 16)
+}
+
+/// RTL8852CE `RTW89_QTA_DLFW` WDE min quotas `(hif, wcpu, pkt_in, cpu_io)` (`wde_qt17` + `ext wcpu=60`).
+pub const WDE_QT_DLFW_8852C_MIN: [u16; 4] = [0, 60, 0, 0];
+/// RTL8852CE `RTW89_QTA_DLFW` WDE max quotas `(hif, wcpu, pkt_in, cpu_io)` (`wde_qt17`).
+pub const WDE_QT_DLFW_8852C_MAX: [u16; 4] = [0, 0, 0, 0];
+
+/// RTL8852CE `RTW89_QTA_DLFW` PLE min quotas (12 entries: `ple_qt44`).
+pub const PLE_QT_DLFW_8852C_MIN: [u16; 12] = [0, 0, 16, 256, 0, 0, 0, 0, 0, 0, 0, 0];
+/// RTL8852CE `RTW89_QTA_DLFW` PLE max quotas (12 entries: `ple_qt45`).
+pub const PLE_QT_DLFW_8852C_MAX: [u16; 12] = [0, 0, 32, 256, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// RTL8852CE `RTW89_QTA_SCC` WDE min/max quotas `(hif, wcpu, pkt_in, cpu_io)` (`wde_qt18`).
+pub const WDE_QT_SCC_8852C: [u16; 4] = [3228, 60, 0, 40];
+
+/// RTL8852CE `RTW89_QTA_SCC` PLE min quotas (12 entries: `ple_qt46`).
+pub const PLE_QT_SCC_8852C_MIN: [u16; 12] = [525, 0, 16, 20, 13, 13, 178, 0, 32, 62, 8, 16];
+/// RTL8852CE `RTW89_QTA_SCC` PLE max quotas (12 entries: `ple_qt47`).
+pub const PLE_QT_SCC_8852C_MAX: [u16; 12] =
+    [525, 0, 32, 20, 1034, 13, 1199, 0, 1053, 62, 160, 1037];
+
+/// RTL8852CE PCIe HFC channel table `(min, max, grp1)` for `ACH0..ACH7, B0MGQ, B0HIQ, B1MGQ, B1HIQ`.
+pub const HFC_CHCFG_PCIE_8852C: [(u16, u16, bool); 12] = [
+    (13, 1614, false), // ACH0
+    (13, 1614, false), // ACH1
+    (13, 1614, false), // ACH2
+    (13, 1614, false), // ACH3
+    (13, 1614, true),  // ACH4
+    (13, 1614, true),  // ACH5
+    (13, 1614, true),  // ACH6
+    (13, 1614, true),  // ACH7
+    (13, 1614, false), // B0MGQ (CH8)
+    (13, 1614, false), // B0HIQ (CH9)
+    (13, 1614, true),  // B1MGQ (CH10)
+    (13, 1614, true),  // B1HIQ (CH11)
+];
+
+/// RTL8852CE DMAC pre-init function enable mask (`rtw89_mac_hci_func_en_ax` for 8852C).
+pub const DMAC_FUNC_PRE_EN_8852C: u32 = (1 << 30) | (1 << 29) | (1 << 22) | (1 << 18) | (1 << 14);
+/// `R_AX_DMAC_FUNC_EN`: WDE + PLE enable bits (`B_AX_DLE_WDE_EN | B_AX_DLE_PLE_EN`).
+pub const B_AX_DLE_WDE_PLE_EN: u32 = (1 << 26) | (1 << 23);
+/// `R_AX_DMAC_CLK_EN`: dispatcher clock enable (`B_AX_DISPATCHER_CLK_EN`).
+pub const B_AX_DISPATCHER_CLK_EN: u32 = 1 << 18;
+/// `R_AX_DMAC_CLK_EN`: WDE + PLE clock enable (`B_AX_DLE_WDE_CLK_EN | B_AX_DLE_PLE_CLK_EN`).
+pub const B_AX_DLE_WDE_PLE_CLK_EN: u32 = (1 << 26) | (1 << 23);
 
 // ---------------------------------------------------------------------------
 // 3. DMAC & CMAC Registers (0x8400..0xCEFF)

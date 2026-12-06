@@ -51,10 +51,10 @@ mod awe_slab {
     /// Maximum number of 2 MiB AWE blocks held simultaneously by one transport (16 MiB).
     pub const AWE_MAX_SLAB_BLOCKS: usize = 8;
 
-    /// Transient probe batch size used to discover `< 4 GiB` 2 MiB physical blocks (128 MiB).
+    /// Transient probe batch size used to discover `< 4 GiB` 2 MiB physical blocks (512 MiB).
     /// Unselected probe blocks are returned immediately via `FreeUserPhysicalPages`.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub const AWE_PROBE_BATCH_BLOCKS: usize = 64;
+    pub const AWE_PROBE_BATCH_BLOCKS: usize = 256;
 
     /// One locked, physically contiguous 2 MiB AWE block mapped into process virtual memory.
     pub struct AweMappedBlock {
@@ -845,6 +845,7 @@ mod platform {
             // stepping down if physical RAM is tight, and immediately freeing unkept probes.
             let probe_sizes = [
                 AWE_PROBE_BATCH_BLOCKS.max(needed),
+                64usize.max(needed),
                 16usize.max(needed),
                 4usize.max(needed),
                 needed,

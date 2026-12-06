@@ -346,6 +346,38 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
         mock.peek_reg32(regs::R_AX_WCPU_FW_CTRL),
         regs::WCPU_FW_READY
     );
+    assert_ne!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_SYS_CLK_CTRL) & rtw8852c_regs::B_AX_CPU_CLK_EN,
+        0,
+        "B_AX_CPU_CLK_EN must be enabled for WCPU ROM FWDL boot"
+    );
+    assert_eq!(
+        mock.peek_reg8(rtw8852c_regs::R_AX_PLATFORM_ENABLE)
+            & (rtw8852c_regs::B_AX_PLATFORM_EN
+                | rtw8852c_regs::B_AX_WCPU_EN
+                | rtw8852c_regs::B_AX_AXIDMA_EN),
+        rtw8852c_regs::B_AX_PLATFORM_EN
+            | rtw8852c_regs::B_AX_WCPU_EN
+            | rtw8852c_regs::B_AX_AXIDMA_EN
+    );
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_HCI_FUNC_EN_V1)
+            & (rtw8852c_regs::B_AX_HCI_TXDMA_EN | rtw8852c_regs::B_AX_HCI_RXDMA_EN),
+        rtw8852c_regs::B_AX_HCI_TXDMA_EN | rtw8852c_regs::B_AX_HCI_RXDMA_EN
+    );
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_WDE_INI_STATUS) & rtw8852c_regs::WDE_MGN_INI_RDY,
+        rtw8852c_regs::WDE_MGN_INI_RDY
+    );
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_PLE_INI_STATUS) & rtw8852c_regs::PLE_MGN_INI_RDY,
+        rtw8852c_regs::PLE_MGN_INI_RDY
+    );
+    assert_eq!(
+        mock.peek_reg32(rtw8852c_regs::R_AX_HCI_FC_CTRL_V1)
+            & (rtw8852c_regs::B_AX_HCI_FC_EN | rtw8852c_regs::B_AX_HCI_FC_CH12_EN),
+        rtw8852c_regs::B_AX_HCI_FC_EN | rtw8852c_regs::B_AX_HCI_FC_CH12_EN
+    );
     assert_eq!(
         mock.peek_reg32(regs::R_AX_DMAC_FUNC_EN) & regs::DMAC_FUNC_EN_8852C,
         regs::DMAC_FUNC_EN_8852C
