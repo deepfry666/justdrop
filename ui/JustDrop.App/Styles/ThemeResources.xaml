@@ -3,15 +3,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Fluent 2 x Apple Minimalist Design Tokens (docs/UI_DESIGN.md §1) -->
-    <CornerRadius x:Key="JustDropCardCornerRadius">12</CornerRadius>
-    <CornerRadius x:Key="JustDropControlCornerRadius">8</CornerRadius>
-    <CornerRadius x:Key="JustDropPillCornerRadius">999</CornerRadius>
-
-    <!-- Native Windows 11 font stack (zero bundled font bloat) -->
-    <FontFamily x:Key="JustDropFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
-
-    <!-- Brand Accent & Semantic Palette -->
+    <!-- Brand Accent & Semantic Palette (must precede implicit ResourceDictionary items per WinUI 3 WMC0035) -->
     <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Light">
             <!-- Brand Accent (#0071E3 Light) -->
@@ -69,6 +61,14 @@
             <SolidColorBrush x:Key="JustDropDropZoneBackgroundBrush" Color="#140A84FF" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
+
+    <!-- Fluent 2 x Apple Minimalist Design Tokens (docs/UI_DESIGN.md §1) -->
+    <CornerRadius x:Key="JustDropCardCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="JustDropControlCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="JustDropPillCornerRadius">999</CornerRadius>
+
+    <!-- Native Windows 11 font stack (zero bundled font bloat) -->
+    <FontFamily x:Key="JustDropFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
 
     <!-- Tabular Numerals Text Style for live rates, ETAs, countdowns, and hardware IDs -->
     <Style x:Key="JustDropTabularTextStyle" TargetType="TextBlock">
