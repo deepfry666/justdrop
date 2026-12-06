@@ -939,3 +939,98 @@ fn real_world_desktop_rtl8852ce_with_vpn_wintun_adapters_has_zero_false_conflict
     );
     assert_eq!(nic.match_kind, MatchKind::ExactId);
 }
+
+#[test]
+fn regproxy_bound_rtl8852ce_is_classified_tier2_ready_and_deduplicated() {
+    let regproxy_nic = RawAdapter {
+        friendly_name: "JustDrop PCIe RegProxy (Realtek RTL8852CE)".into(),
+        description: Some("JustDrop PCIe RegProxy (Realtek RTL8852CE)".into()),
+        manufacturer: Some("JustDrop Project".into()),
+        hardware_ids: vec![
+            "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into(),
+            "PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC".into(),
+        ],
+        driver_version: Some("1.0.0.0".into()),
+        driver_provider: Some("JustDrop Project".into()),
+        bus_hint: BusType::Pci,
+        is_present: true,
+        is_enabled: true,
+        is_wireless: true,
+        mac_address: None,
+        ipv4_addresses: vec![],
+        ipv6_addresses: vec![],
+        connected_ssid: None,
+    };
+
+    // 1. Standalone regproxy-bound RTL8852CE (not in GUID_DEVCLASS_NET) evaluates as Tier2 Ready.
+    let mut snap = RawSystemSnapshot {
+        collected_at_utc: "2026-12-06T17:35:00Z".into(),
+        os: OsInfo {
+            platform: "windows".into(),
+            product_name: "Windows 11 Pro".into(),
+            major: 10,
+            minor: 0,
+            build: 26220,
+            display_version: Some("25H2".into()),
+            arch: "x86_64".into(),
+        },
+        adapters: vec![regproxy_nic.clone()],
+        ble: BleCapabilities {
+            adapter_present: true,
+            adapter_name: Some("Realtek Bluetooth Adapter".into()),
+            is_low_energy_supported: true,
+            is_peripheral_role_supported: true,
+            is_advertisement_offload_supported: true,
+            is_radio_on: true,
+            bluetooth_service_running: Some(true),
+            probe_error: None,
+        },
+        conflicting_virtual_adapters: vec![],
+        security: SecurityEnvironment {
+            is_elevated: true,
+            se_lock_memory_privilege: true,
+        },
+        host: HostMetadata::default(),
+        telemetry: TelemetrySnapshot::default(),
+    };
+    let report = DiagnosticReport::evaluate_with_options(
+        &snap,
+        EvalOptions {
+            allow_builtin_tier2: true,
+            allow_experimental_tier3: false,
+        },
+    );
+    assert_eq!(report.verdict, OverallVerdict::Ready);
+    assert_eq!(report.adapters.len(), 1);
+    assert_eq!(report.adapters[0].tier, SupportTier::Tier2);
+    assert_eq!(report.adapters[0].chipset, "Realtek RTL8852CE");
+    assert_eq!(
+        report.adapters[0].driver_provider.as_deref(),
+        Some("JustDrop Project")
+    );
+
+    // 2. Deduplication collapses duplicate entries if the same PCI card appears under both NET and RegProxy.
+    let oem_nic = RawAdapter {
+        friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
+        description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
+        manufacturer: Some("Realtek Semiconductor Corp.".into()),
+        hardware_ids: vec!["PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01".into()],
+        driver_version: Some("6001.16.172.0".into()),
+        driver_provider: Some("Realtek Semiconductor Corp.".into()),
+        bus_hint: BusType::Pci,
+        is_present: true,
+        is_enabled: true,
+        is_wireless: true,
+        mac_address: None,
+        ipv4_addresses: vec![],
+        ipv6_addresses: vec![],
+        connected_ssid: None,
+    };
+    snap.adapters = vec![oem_nic, regproxy_nic.clone(), regproxy_nic];
+    justdrop_diag::dedup_raw_adapters(&mut snap.adapters);
+    assert_eq!(snap.adapters.len(), 1);
+    assert_eq!(
+        snap.adapters[0].friendly_name,
+        "Realtek 8852CE WiFi 6E PCI-E NIC"
+    );
+}

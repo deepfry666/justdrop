@@ -3,11 +3,11 @@
 use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId};
 use crate::error::DiagError;
 use crate::probe::{
-    classify_virtual_adapter_conflict, current_utc_timestamp, BleCapabilities, HostMetadata,
-    OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot,
+    classify_virtual_adapter_conflict, current_utc_timestamp, dedup_raw_adapters, BleCapabilities,
+    HostMetadata, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot,
     VirtualAdapterConflict,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStringExt;
@@ -17,12 +17,14 @@ use windows::Devices::Bluetooth::BluetoothAdapter;
 use windows::Devices::Radios::RadioState;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-    SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_NET,
-    GUID_DEVCLASS_USB, HDEVINFO, SETUP_DI_REGISTRY_PROPERTY, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME,
-    SPDRP_HARDWAREID, SPDRP_MFG, SP_DEVINFO_DATA,
+    SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, DIGCF_DEVICEINTERFACE,
+    DIGCF_PRESENT, GUID_DEVCLASS_NET, GUID_DEVCLASS_USB, HDEVINFO, SETUP_DI_GET_CLASS_DEVS_FLAGS,
+    SETUP_DI_REGISTRY_PROPERTY, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_MFG,
+    SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion, DEVPROPTYPE,
+    DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion, DEVPKEY_Device_InstanceId,
+    DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
@@ -120,8 +122,8 @@ pub fn probe_windows_system() -> Result<RawSystemSnapshot, DiagError> {
     let (ip_map, conflicting_virtual_adapters) = probe_ip_helper();
     let mut adapters = probe_setupapi_adapters(&ip_map);
 
-    // Deduplicate any adapter enumerated under both NET and USB by canonical HWID + friendly name.
-    dedup_adapters(&mut adapters);
+    // Deduplicate any adapter enumerated across NET, USB, and UMDF 2 regproxy device interfaces.
+    dedup_raw_adapters(&mut adapters);
 
     let ble = probe_ble_capabilities();
     let security = probe_security_environment();
@@ -381,21 +383,65 @@ fn probe_ip_helper() -> (
     (map, conflicts)
 }
 
+/// Windows UMDF 2 `regproxy` device interface GUID (`{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}`).
+///
+/// When a Tier 2 PCIe Wi-Fi adapter (e.g. Realtek RTL8852CE) is bound to `JustDrop PCIe RegProxy`,
+/// Windows moves it out of `GUID_DEVCLASS_NET` into `Class=System`. Enumerating this device
+/// interface ensures diagnostics and preflight continue to detect it as Tier 2 Ready.
+const GUID_DEVINTERFACE_JUSTDROP_REGPROXY: windows::core::GUID = windows::core::GUID {
+    data1: 0x8B6E_4A10,
+    data2: 0x3C7D,
+    data3: 0x4E5F,
+    data4: [0x9A, 0x2B, 0x1C, 0x0D, 0x8E, 0x7F, 0x6A, 0x52],
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnumerateMode {
+    NetClass,
+    UsbClass,
+    RegProxyInterface,
+}
+
 fn probe_setupapi_adapters(ip_map: &HashMap<String, IpAdapterRuntimeInfo>) -> Vec<RawAdapter> {
     let mut adapters = Vec::new();
-    enumerate_device_class(&GUID_DEVCLASS_NET, false, ip_map, &mut adapters);
-    enumerate_device_class(&GUID_DEVCLASS_USB, true, ip_map, &mut adapters);
+    let mut seen_instance_ids = HashSet::new();
+    enumerate_device_set(
+        &GUID_DEVCLASS_NET,
+        DIGCF_PRESENT,
+        EnumerateMode::NetClass,
+        ip_map,
+        &mut seen_instance_ids,
+        &mut adapters,
+    );
+    enumerate_device_set(
+        &GUID_DEVCLASS_USB,
+        DIGCF_PRESENT,
+        EnumerateMode::UsbClass,
+        ip_map,
+        &mut seen_instance_ids,
+        &mut adapters,
+    );
+    enumerate_device_set(
+        &GUID_DEVINTERFACE_JUSTDROP_REGPROXY,
+        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        EnumerateMode::RegProxyInterface,
+        ip_map,
+        &mut seen_instance_ids,
+        &mut adapters,
+    );
     adapters
 }
 
-fn enumerate_device_class(
-    class_guid: &windows::core::GUID,
-    usb_class_filter: bool,
+fn enumerate_device_set(
+    guid: &windows::core::GUID,
+    flags: SETUP_DI_GET_CLASS_DEVS_FLAGS,
+    mode: EnumerateMode,
     ip_map: &HashMap<String, IpAdapterRuntimeInfo>,
+    seen_instance_ids: &mut HashSet<String>,
     out: &mut Vec<RawAdapter>,
 ) {
-    // SAFETY: Read-only SetupAPI enumeration of currently present devices.
-    let dev_info = unsafe { SetupDiGetClassDevsW(Some(class_guid), None, None, DIGCF_PRESENT) };
+    // SAFETY: Read-only SetupAPI enumeration of currently present devices/interfaces.
+    let dev_info = unsafe { SetupDiGetClassDevsW(Some(guid), None, None, flags) };
     let Ok(dev_info) = dev_info else {
         return;
     };
@@ -421,6 +467,14 @@ fn enumerate_device_class(
         }
         index += 1;
 
+        let instance_id = get_devprop_string(dev_info, &dev_data, &DEVPKEY_Device_InstanceId)
+            .map(|id| id.to_ascii_uppercase());
+        if let Some(ref inst) = instance_id {
+            if seen_instance_ids.contains(inst) {
+                continue;
+            }
+        }
+
         let hardware_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_HARDWAREID);
         if hardware_ids.is_empty() {
             continue;
@@ -438,7 +492,7 @@ fn enumerate_device_class(
 
         // For GUID_DEVCLASS_USB, keep only known USB Wi-Fi / pre-modeswitch dongles or wireless-named USB devices
         // so mice, keyboards, hubs, and audio dongles are not reported as Wi-Fi hardware.
-        if usb_class_filter {
+        if mode == EnumerateMode::UsbClass {
             let is_known_usb = parsed.as_ref().is_some_and(is_known_usb_wifi_or_modeswitch);
             let name_hint = looks_wireless_name(&friendly_name)
                 || description.as_deref().is_some_and(looks_wireless_name);
@@ -453,7 +507,9 @@ fn enumerate_device_class(
             .or_else(|| ip_map.get(&friendly_name.to_ascii_lowercase()));
 
         let is_known_catalog = parsed.as_ref().and_then(lookup_exact).is_some();
-        let is_wireless = is_known_catalog
+        let is_regproxy = mode == EnumerateMode::RegProxyInterface;
+        let is_wireless = is_regproxy
+            || is_known_catalog
             || ip_info.is_some_and(|i| i.is_wireless)
             || looks_wireless_name(&friendly_name)
             || description.as_deref().is_some_and(looks_wireless_name);
@@ -464,7 +520,18 @@ fn enumerate_device_class(
             continue;
         }
 
-        let bus_hint = parsed.as_ref().map_or(BusType::Unknown, HardwareId::bus);
+        let bus_hint = parsed.as_ref().map_or(
+            if is_regproxy {
+                BusType::Pci
+            } else {
+                BusType::Unknown
+            },
+            HardwareId::bus,
+        );
+
+        if let Some(inst) = instance_id {
+            seen_instance_ids.insert(inst);
+        }
 
         out.push(RawAdapter {
             friendly_name,
@@ -475,7 +542,7 @@ fn enumerate_device_class(
             driver_provider,
             bus_hint,
             is_present: true,
-            is_enabled: ip_info.is_none_or(|i| i.is_up || is_known_catalog),
+            is_enabled: ip_info.is_none_or(|i| i.is_up || is_known_catalog || is_regproxy),
             is_wireless,
             mac_address: ip_info.and_then(|i| i.mac_address.clone()),
             ipv4_addresses: ip_info.map_or_else(Vec::new, |i| i.ipv4_addresses.clone()),
@@ -512,23 +579,6 @@ fn looks_wireless_name(name: &str) -> bool {
         || lower.contains("ax211")
         || lower.contains("be200")
         || lower.contains("be201")
-}
-
-fn dedup_adapters(adapters: &mut Vec<RawAdapter>) {
-    let mut seen = Vec::<(Option<String>, String)>::new();
-    adapters.retain(|adapter| {
-        let key = (
-            HardwareId::parse_best(adapter.hardware_ids.iter().map(String::as_str))
-                .map(|id| id.short_id()),
-            adapter.friendly_name.to_ascii_lowercase(),
-        );
-        if seen.contains(&key) {
-            false
-        } else {
-            seen.push(key);
-            true
-        }
-    });
 }
 
 fn get_reg_sz(

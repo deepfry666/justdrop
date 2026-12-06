@@ -1,4 +1,4 @@
-use crate::database::BusType;
+use crate::database::{BusType, HardwareId};
 use crate::error::DiagError;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -477,6 +477,52 @@ fn probe_non_windows_fallback() -> RawSystemSnapshot {
         },
         telemetry: TelemetrySnapshot::default(),
     }
+}
+
+/// Deduplicates raw adapters collected across multiple Windows SetupAPI enumerations
+/// (`GUID_DEVCLASS_NET`, `GUID_DEVCLASS_USB`, and `GUID_DEVINTERFACE_JUSTDROP_REGPROXY`).
+///
+/// Removes exact `(short_id, friendly_name)` duplicates as well as duplicate entries for the
+/// same PCIe `short_id` when a device is transiently reported under both `NET` and `RegProxy`.
+pub fn dedup_raw_adapters(adapters: &mut Vec<RawAdapter>) {
+    let mut seen_name_keys = Vec::<(Option<String>, String)>::new();
+    let mut seen_pci_short_ids = Vec::<String>::new();
+
+    adapters.retain(|adapter| {
+        let parsed = HardwareId::parse_best(adapter.hardware_ids.iter().map(String::as_str));
+        let short_id = parsed.as_ref().map(HardwareId::short_id);
+        let is_pci = matches!(parsed, Some(HardwareId::Pci { .. }));
+        let is_regproxy = adapter
+            .driver_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("JustDrop Project"))
+            || adapter
+                .friendly_name
+                .to_ascii_lowercase()
+                .contains("regproxy");
+
+        if is_pci {
+            if let Some(ref sid) = short_id {
+                if seen_pci_short_ids.contains(sid) && is_regproxy {
+                    return false;
+                }
+            }
+        }
+
+        let name_key = (short_id.clone(), adapter.friendly_name.to_ascii_lowercase());
+        if seen_name_keys.contains(&name_key) {
+            return false;
+        }
+        seen_name_keys.push(name_key);
+        if is_pci {
+            if let Some(sid) = short_id {
+                if !seen_pci_short_ids.contains(&sid) {
+                    seen_pci_short_ids.push(sid);
+                }
+            }
+        }
+        true
+    });
 }
 
 /// Format current UTC wall-clock time as an ISO-8601 / RFC-3339 string without extra crate dependencies.
