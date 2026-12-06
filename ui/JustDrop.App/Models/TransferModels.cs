@@ -114,6 +114,7 @@ public sealed class TransferHistoryItem
 public sealed class UserFriendlyError
 {
     public ServiceErrorCode Code { get; init; }
+    public string TechnicalMessage { get; init; } = string.Empty;
     public string WhatHappened { get; init; } = string.Empty;
     public string Why { get; init; } = string.Empty;
     public string HowToFix { get; init; } = string.Empty;

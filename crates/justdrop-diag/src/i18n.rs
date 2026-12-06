@@ -255,13 +255,13 @@ pub fn guidance_tier2_builtin(
                     format_tier1_usb_specs_text(locale)
                 )
             } else {
-                "确认知晓开启隔空投送期间会短暂借用内置 Wi-Fi（关闭或异常退出时自动秒还 Windows 原厂驱动，亦可随时使用「恢复 Windows Wi-Fi」）后，在 M3 安装内置插件与 UMDF regproxy 即可启用；如需全程不断网，也可加配 Tier 1 USB 无线网卡。".into()
+                "如需使用内置网卡，请点击上方「授权并启用内置 PCIe 网卡」或在「设置 → 接收与无线电策略」中开启按需接管；如需全程不断网，建议接入 Tier 1 独立 USB 无线网卡。".into()
             };
             GuidanceItem {
                 code: GuidanceCode::Tier2BuiltInOnDemand,
                 severity: if m1_strict { Severity::Warning } else { Severity::Info },
                 what_happened: format!("检测到 Tier 2 内置无线网卡：{chipset}（{hwid}）。"),
-                why: "内置网卡在开启隔空投送时需按需临时接管无线电（需要 M3 阶段的 UMDF regproxy 与独立无线电插件），接管期间内置 Wi-Fi 会暂时暂停，传输结束后自动归还。".into(),
+                why: "内置 PCIe 网卡采用按需临时接管模式：开启隔空投送期间会短暂借用内置 Wi-Fi，关闭或异常退出时自动归还 Windows 原厂驱动（需已安装内置无线电组件与 UMDF regproxy）。".into(),
                 how_to_fix: how,
             }
         }
@@ -272,13 +272,13 @@ pub fn guidance_tier2_builtin(
                     format_tier1_usb_specs_text(locale)
                 )
             } else {
-                "Once you confirm that built-in Wi-Fi will be temporarily borrowed during AirDrop sessions (with automatic watchdog recovery and one-click Wi-Fi restore), install the M3 built-in plugin and UMDF regproxy; or add a Tier 1 USB adapter for zero Wi-Fi interruption.".into()
+                "Click \"Authorize & Enable Built-in PCIe\" above or enable on-demand takeover in Settings → Receiving & Radio Policy; or add a Tier 1 dedicated USB adapter for zero Wi-Fi interruption.".into()
             };
             GuidanceItem {
                 code: GuidanceCode::Tier2BuiltInOnDemand,
                 severity: if m1_strict { Severity::Warning } else { Severity::Info },
                 what_happened: format!("Detected Tier 2 built-in wireless adapter: {chipset} ({hwid})."),
-                why: "Built-in adapters operate in on-demand takeover mode via the M3 UMDF regproxy and isolated radio plugin, temporarily borrowing built-in Wi-Fi and restoring it automatically when done.".into(),
+                why: "Built-in PCIe adapters use on-demand takeover via the UMDF regproxy and isolated radio plugin, temporarily borrowing built-in Wi-Fi while AirDrop is active and restoring your OEM driver automatically on stop or fault.".into(),
                 how_to_fix: how,
             }
         }

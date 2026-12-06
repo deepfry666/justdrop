@@ -68,6 +68,7 @@
   <data name="RadioStateRunningPcie" xml:space="preserve"><value>Built-in PCIe Radio · On-Demand Active</value></data>
   <data name="RadioStateRestoring" xml:space="preserve"><value>Restoring Windows Wi-Fi Safely…</value></data>
   <data name="RadioStateUnsupported" xml:space="preserve"><value>Unsupported Hardware · Open Diagnostics</value></data>
+  <data name="RadioStatePcieAuthRequired" xml:space="preserve"><value>Built-in PCIe Ready · Authorization Required</value></data>
   <data name="RadioStateOffline" xml:space="preserve"><value>Service Offline · Reconnecting…</value></data>
   <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>Receive Only (BLE advertising unavailable)</value></data>
 
@@ -135,6 +136,8 @@
   <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>No transfers yet. Incoming and outgoing items will appear here.</value></data>
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>Open Save Folder</value></data>
   <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>Built-in PCIe mode borrows Wi-Fi only while active and restores your OEM Windows driver automatically on close or fault.</value></data>
+  <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe</value></data>
+  <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>Open Compatibility</value></data>
 
   <!-- Compatibility Page -->
   <data name="CompatTitle.Text" xml:space="preserve"><value>Hardware Compatibility</value></data>
@@ -148,6 +151,9 @@
   <data name="CompatGuidanceTitle.Text" xml:space="preserve"><value>Actionable Guidance</value></data>
   <data name="CompatRecommendedUsbTitle.Text" xml:space="preserve"><value>Recommended Tier 1 USB Adapter Specs (Non-Commercial)</value></data>
   <data name="CompatVerdictReady" xml:space="preserve"><value>Ready</value></data>
+  <data name="CompatVerdictPcieAuthRequired" xml:space="preserve"><value>Built-in Adapter Ready (Authorization Required)</value></data>
+  <data name="CompatVerdictPcieAuthReceiveOnly" xml:space="preserve"><value>Built-in Receive Only (Authorization Required)</value></data>
+  <data name="CompatVerdictPcieAuthNote" xml:space="preserve"><value>A Tier 2 built-in PCIe Wi-Fi adapter was detected. To prevent unexpected Wi-Fi interruptions, takeover is off by default—click below to authorize and enable, or plug in a Tier 1 USB adapter for zero Wi-Fi drop.</value></data>
   <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>Receive Only (Bluetooth off or BLE peripheral unsupported)</value></data>
   <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>Compatible Wireless Adapter Required</value></data>
   <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>Unsupported Windows Version</value></data>
@@ -155,6 +161,10 @@
   <data name="CompatTier2Label" xml:space="preserve"><value>Tier 2 · Built-in On-Demand</value></data>
   <data name="CompatTier3Label" xml:space="preserve"><value>Tier 3 · Experimental</value></data>
   <data name="CompatTier4Label" xml:space="preserve"><value>Tier 4 · Unsupported</value></data>
+  <data name="CompatTier1Badge" xml:space="preserve"><value>Tier 1 · USB</value></data>
+  <data name="CompatTier2Badge" xml:space="preserve"><value>Tier 2 · Built-in</value></data>
+  <data name="CompatTier3Badge" xml:space="preserve"><value>Tier 3 · Experimental</value></data>
+  <data name="CompatTier4Badge" xml:space="preserve"><value>Tier 4 · Unsupported</value></data>
   <data name="CompatBleSupported" xml:space="preserve"><value>Supported</value></data>
   <data name="CompatBleUnsupported" xml:space="preserve"><value>Unsupported</value></data>
   <data name="CompatBleRadioOn" xml:space="preserve"><value>Bluetooth On</value></data>
@@ -166,6 +176,7 @@
   <data name="CompatModeswitchBadge" xml:space="preserve"><value>USB Mode-Switch Needed</value></data>
   <data name="CompatEnableUsbBtn" xml:space="preserve"><value>Enable Dedicated USB Radio (Zero Wi-Fi Drop)</value></data>
   <data name="CompatEnablePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe (On-Demand)</value></data>
+  <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>Enable Built-in PCIe (On-Demand)</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>Settings</value></data>

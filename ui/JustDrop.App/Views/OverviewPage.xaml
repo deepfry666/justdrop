@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:models="using:JustDrop.App.Models">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,16,12">
         <StackPanel Spacing="18" MaxWidth="820" HorizontalAlignment="Left">
             <!-- Header -->
             <StackPanel Spacing="4">
@@ -49,6 +49,23 @@
                         FontSize="12"
                         FontWeight="Medium"
                         TextWrapping="Wrap" />
+                    <StackPanel
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        Margin="0,6,0,0"
+                        Visibility="{x:Bind ViewModel.ShowOpenCompatibilityAction, Mode=OneWay}">
+                        <Button
+                            x:Name="AuthorizePcieBtn"
+                            Visibility="{x:Bind ViewModel.IsPcieAuthorizationRequired, Mode=OneWay}"
+                            Style="{StaticResource JustDropPrimaryButtonStyle}"
+                            Command="{x:Bind ViewModel.AuthorizeAndEnablePcieCommand}"
+                            AutomationProperties.Name="Authorize and enable built-in PCIe Wi-Fi takeover" />
+                        <Button
+                            x:Name="OpenCompatFromErrorBtn"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
+                            AutomationProperties.Name="Open hardware compatibility diagnostics" />
+                    </StackPanel>
                 </StackPanel>
             </Border>
 

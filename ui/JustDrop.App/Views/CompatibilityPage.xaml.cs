@@ -11,6 +11,7 @@ namespace JustDrop.App.Views;
 public sealed partial class CompatibilityPage : Page
 {
     public CompatibilityViewModel ViewModel { get; private set; } = null!;
+    private AppStateStore? _store;
 
     public CompatibilityPage()
     {
@@ -22,12 +23,27 @@ public sealed partial class CompatibilityPage : Page
         base.OnNavigatedTo(e);
         if (e.Parameter is ValueTuple<AppStateStore, WindowLifecycleService> ctx)
         {
+            _store = ctx.Item1;
             ViewModel = new CompatibilityViewModel(ctx.Item1);
             ApplyLocalizedText();
-            ctx.Item1.Localization.LanguageChanged += (_, _) => ApplyLocalizedText();
+            ctx.Item1.Localization.LanguageChanged += OnLanguageChanged;
             await ViewModel.RefreshDiagnosticsAsync();
-            UpdateBleMetricLabels();
         }
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        if (_store is not null)
+        {
+            _store.Localization.LanguageChanged -= OnLanguageChanged;
+        }
+        ViewModel?.Dispose();
+    }
+
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        ApplyLocalizedText();
     }
 
     private void ApplyLocalizedText()
@@ -42,13 +58,5 @@ public sealed partial class CompatibilityPage : Page
         BleTitle.Text = loc.Get("CompatBleTitle.Text");
         GuidanceTitle.Text = loc.Get("CompatGuidanceTitle.Text");
         RecommendedUsbTitle.Text = loc.Get("CompatRecommendedUsbTitle.Text");
-        UpdateBleMetricLabels();
-    }
-
-    private void UpdateBleMetricLabels()
-    {
-        var loc = ViewModel.Loc;
-        BlePeripheralText.Text = $"{loc.Get("CompatBlePeripheralLabel")}: {ViewModel.BlePeripheralText}";
-        BleOffloadText.Text = $"{loc.Get("CompatBleOffloadLabel")}: {ViewModel.BleOffloadText}";
     }
 }

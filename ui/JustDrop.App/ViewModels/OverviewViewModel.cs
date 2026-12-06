@@ -37,6 +37,9 @@ public sealed partial class OverviewViewModel : ObservableObject
     public bool HasNoRecentTransfers => _store.RecentTransfers.Count == 0;
     public bool HasError => _store.LastError is not null;
     public UserFriendlyError? CurrentError => _store.LastError;
+    public bool IsPcieAuthorizationRequired => _store.IsPcieAuthorizationRequired;
+    public bool ShowOpenCompatibilityAction =>
+        _store.LastError?.Code == ServiceErrorCode.PreflightRejected || _store.IsPcieAuthorizationRequired;
 
     public OverviewViewModel(AppStateStore store, WindowLifecycleService windows)
     {
@@ -51,6 +54,18 @@ public sealed partial class OverviewViewModel : ObservableObject
     private async Task ToggleAirDropAsync(bool enabled)
     {
         await _store.SetAirDropEnabledAsync(enabled);
+    }
+
+    [RelayCommand]
+    private async Task AuthorizeAndEnablePcieAsync()
+    {
+        await _store.AuthorizeAndEnablePcieAsync();
+    }
+
+    [RelayCommand]
+    private void OpenCompatibility()
+    {
+        _windows.ShowMainWindow("Compatibility");
     }
 
     [RelayCommand]

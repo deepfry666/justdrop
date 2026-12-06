@@ -279,20 +279,9 @@ impl ServiceError {
                 how_to_fix_zh: "请等待当前状态切换完成，或执行「恢复 Wi-Fi」重置为空闲状态。"
                     .into(),
             },
-            Self::PreflightRejected { verdict, reason } => RpcError {
-                code,
-                message,
-                what_happened_en: "AirDrop could not be enabled on this computer.".into(),
-                why_en: format!("Preflight check returned {verdict}: {reason}"),
-                how_to_fix_en:
-                    "Open Hardware Diagnostics to review adapter compatibility or plug in a Tier 1 USB Wi-Fi adapter."
-                        .into(),
-                what_happened_zh: "当前无法在此电脑上开启 AirDrop。".into(),
-                why_zh: format!("前置兼容性预检结论为 {verdict}：{reason}"),
-                how_to_fix_zh:
-                    "请打开硬件兼容性诊断查看网卡状态，或接入受支持的 Tier 1 USB 无线网卡。"
-                        .into(),
-            },
+            Self::PreflightRejected { verdict, reason } => {
+                build_preflight_rejected_rpc_error(code, message, verdict, reason)
+            }
             Self::SddlPolicyViolation { reason } => RpcError {
                 code,
                 message,
@@ -359,5 +348,210 @@ impl ServiceError {
                         .into(),
             },
         }
+    }
+}
+
+fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = haystack.split_once(start)?.1;
+    let extracted = rest.split_once(end)?.0.trim();
+    if extracted.is_empty() {
+        None
+    } else {
+        Some(extracted)
+    }
+}
+
+fn localize_verdict_zh(verdict: &str) -> &'static str {
+    match verdict {
+        "Ready" => "硬件就绪",
+        "ReceiveOnly" => "仅可接收",
+        "NeedsCompatibleAdapter" => "需要兼容无线网卡",
+        "UnsupportedOs" => "操作系统不受支持",
+        _ => "未通过硬件兼容性预检",
+    }
+}
+
+fn build_preflight_rejected_rpc_error(
+    code: ServiceErrorCode,
+    message: String,
+    verdict: &str,
+    reason: &str,
+) -> RpcError {
+    if reason.contains("PCIe takeover is not authorized") {
+        let adapter_desc = extract_between(reason, "adapter ", " found");
+        let (why_en, why_zh) = match adapter_desc {
+            Some(desc) => (
+                format!(
+                    "Detected supported built-in adapter {desc}, but JustDrop does not borrow built-in Wi-Fi until you explicitly authorize PCIe mode."
+                ),
+                format!(
+                    "已检测到受支持的内置无线网卡 {desc}，但为避免意外中断当前 Wi-Fi，默认不会自动接管内置网卡。"
+                ),
+            ),
+            None => (
+                "A supported built-in PCIe Wi-Fi adapter was detected, but PCIe takeover has not been authorized yet."
+                    .into(),
+                "已检测到受支持的内置 PCIe 无线网卡，但您尚未开启内置网卡按需接管授权。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "Built-in PCIe Wi-Fi takeover is not authorized yet.".into(),
+            why_en,
+            how_to_fix_en: "Click \"Authorize & Enable Built-in PCIe\" below, enable it in Settings → Receiving & Radio Policy, or plug in a Tier 1 dedicated USB adapter for zero Wi-Fi interruption.".into(),
+            what_happened_zh: "尚未授权接管内置 PCIe 无线网卡，暂未开启 AirDrop。".into(),
+            why_zh,
+            how_to_fix_zh: "请点击下方「授权并开启内置 PCIe 模式」，或在「设置 → 接收与无线电策略」中开启内置网卡按需接管；如需全程不断网，也可接入 Tier 1 独立 USB 无线网卡。".into(),
+        };
+    }
+
+    if reason.contains("virtual CD-ROM mode") {
+        let adapter_desc = extract_between(reason, "USB adapter ", " is in virtual CD-ROM mode");
+        let (why_en, why_zh) = match adapter_desc {
+            Some(desc) => (
+                format!(
+                    "USB adapter {desc} is currently in virtual driver CD-ROM mode and must be mode-switched before AWDL takeover."
+                ),
+                format!(
+                    "检测到兼容 USB 无线网卡 {desc} 当前处于虚拟驱动光驱模式，需先切换为无线网卡模式。"
+                ),
+            ),
+            None => (
+                "A compatible USB wireless adapter is stuck in virtual driver CD-ROM mode.".into(),
+                "检测到兼容 USB 无线网卡当前处于虚拟驱动光驱模式，需先切换为无线网卡模式。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "USB wireless adapter requires mode-switch before enabling AirDrop."
+                .into(),
+            why_en,
+            how_to_fix_en: "Eject the virtual driver CD-ROM in File Explorer (or run USB mode-switch), then refresh Hardware Compatibility.".into(),
+            what_happened_zh: "USB 无线网卡需先退出虚拟光驱模式才能开启 AirDrop。".into(),
+            why_zh,
+            how_to_fix_zh: "请在「此电脑」中右键弹出该虚拟光盘（或执行 USB 切模），然后打开「兼容性检测」刷新识别。".into(),
+        };
+    }
+
+    if reason.contains("conflicting virtual network adapters") {
+        let conflicts = extract_between(reason, "detected (", ")");
+        let (why_en, why_zh) = match conflicts {
+            Some(names) => (
+                format!(
+                    "Residual virtual network adapter(s) ({names}) conflict with JustDrop's awdl0 link-local routing."
+                ),
+                format!(
+                    "检测到残留冲突虚拟网卡（{names}），可能干扰 JustDrop 的 awdl0 本地链路路由。"
+                ),
+            ),
+            None => (
+                "Residual virtual network adapters conflict with JustDrop's awdl0 interface."
+                    .into(),
+                "检测到残留的虚拟网卡冲突，可能干扰 JustDrop 的 awdl0 本地链路路由。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "Conflicting virtual network adapters blocked AirDrop startup."
+                .into(),
+            why_en,
+            how_to_fix_en: "Open About → Restore Windows Wi-Fi to clean up residual virtual adapters, then try again.".into(),
+            what_happened_zh: "检测到冲突虚拟网卡，已暂停开启 AirDrop。".into(),
+            why_zh,
+            how_to_fix_zh: "请前往「关于 → 恢复 Windows Wi-Fi」清理残留虚拟网卡后再重试。".into(),
+        };
+    }
+
+    if verdict == "UnsupportedOs" || reason.starts_with("unsupported OS:") {
+        let os_detail = reason
+            .strip_prefix("unsupported OS:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (why_en, why_zh) = match os_detail {
+            Some(os) => (
+                format!(
+                    "Current operating system ({os}) does not meet JustDrop's minimum requirement (64-bit Windows 10 2004 / Build 19041 or later)."
+                ),
+                format!(
+                    "当前操作系统（{os}）低于 JustDrop 最低运行要求（需 64 位 Windows 10 2004 / Build 19041 及以上）。"
+                ),
+            ),
+            None => (
+                "JustDrop requires 64-bit Windows 10 2004 (Build 19041) or Windows 11.".into(),
+                "JustDrop 需要 64 位 Windows 10 2004 (Build 19041) 或 Windows 11。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "This Windows version is not supported by JustDrop.".into(),
+            why_en,
+            how_to_fix_en: "Upgrade to 64-bit Windows 10 2004 (Build 19041+) or Windows 11.".into(),
+            what_happened_zh: "当前系统版本不受 JustDrop 支持。".into(),
+            why_zh,
+            how_to_fix_zh: "请将系统升级至 64 位 Windows 10 2004 (Build 19041+) 或 Windows 11。"
+                .into(),
+        };
+    }
+
+    let why_zh = if reason == "no compatible wireless adapter detected" {
+        "未检测到支持原生隔空投送（AWDL）的兼容无线网卡。".into()
+    } else if let Some(adapter_name) = extract_between(reason, "adapter '", "'") {
+        format!("当前无线网卡（{adapter_name}）暂不支持原生隔空投送（AWDL）无线电接管。")
+    } else {
+        format!(
+            "前置硬件兼容性预检结论为「{}」，当前无线网卡暂无法用于隔空投送。",
+            localize_verdict_zh(verdict)
+        )
+    };
+
+    RpcError {
+        code,
+        message,
+        what_happened_en: "AirDrop could not be enabled on this computer.".into(),
+        why_en: format!("Preflight check returned {verdict}: {reason}"),
+        how_to_fix_en:
+            "Open Hardware Compatibility to inspect adapter tiers or plug in a recommended Tier 1 USB Wi-Fi adapter."
+                .into(),
+        what_happened_zh: "当前无法在此电脑上开启 AirDrop。".into(),
+        why_zh,
+        how_to_fix_zh:
+            "请打开「兼容性检测」查看网卡分层状态，或接入推荐的 Tier 1 独立 USB 无线网卡。"
+                .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_pcie_unauthorized_error_is_fully_localized_in_zh() {
+        let err = ServiceError::PreflightRejected {
+            verdict: "NeedsCompatibleAdapter".into(),
+            reason: "only built-in Tier2 adapter Realtek RTL8852CE (PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01) found, but PCIe takeover is not authorized (plug in a Tier 1 USB adapter or authorize PCIe mode)".into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::PreflightRejected);
+        assert!(rpc.what_happened_zh.contains("尚未授权"));
+        assert!(rpc.why_zh.contains("Realtek RTL8852CE"));
+        assert!(!rpc.why_zh.contains("NeedsCompatibleAdapter"));
+        assert!(!rpc.why_zh.contains("only built-in"));
+        assert!(rpc.how_to_fix_zh.contains("授权并开启内置 PCIe 模式"));
+    }
+
+    #[test]
+    fn preflight_tier4_error_does_not_leak_raw_english_in_zh() {
+        let err = ServiceError::PreflightRejected {
+            verdict: "NeedsCompatibleAdapter".into(),
+            reason: "adapter 'Qualcomm FastConnect 7800' (Qualcomm, PCI\\VEN_17CB&DEV_1107) is Tier4 (unsupported for AWDL takeover)".into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert!(rpc.why_zh.contains("Qualcomm FastConnect 7800"));
+        assert!(!rpc.why_zh.contains("NeedsCompatibleAdapter"));
+        assert!(!rpc.why_zh.contains("unsupported for AWDL takeover"));
     }
 }

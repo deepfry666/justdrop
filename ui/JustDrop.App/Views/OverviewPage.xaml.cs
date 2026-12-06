@@ -38,6 +38,8 @@ public sealed partial class OverviewPage : Page
         PageSubtitleText.Text = loc.Get("OverviewSubtitle.Text");
         RadioCardTitle.Text = loc.Get("OverviewRadioCardTitle.Text");
         PcieNoticeText.Text = loc.Get("OverviewEnablePcieNotice.Text");
+        AuthorizePcieBtn.Content = loc.Get("OverviewAuthorizePcieBtn");
+        OpenCompatFromErrorBtn.Content = loc.Get("OverviewOpenCompatBtn");
         MainRadioSwitch.Header = loc.Get("OverviewAirDropSwitch.Header");
         VisibilityCardTitle.Text = loc.Get("OverviewVisibilityCardTitle.Text");
         BtnVisOff.Content = loc.Get("VisibilityOff");

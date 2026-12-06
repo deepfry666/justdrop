@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -12,13 +13,32 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for <c>CompatibilityPage</c>: one-click refresh calling <c>RunDiagnostics</c>,
-/// 3-part verdict badge, Tier 1–4 wireless adapter cards, BLE capability card, and
-/// one-click <c>ExportRedactedDiagnostics</c> (<c>docs/COMPATIBILITY.md</c> §3).
+/// Presentation wrapper for an evaluated wireless adapter card on <c>CompatibilityPage</c>,
+/// providing localized tier badges, semantic tier flags, and deduplicated chipset display.
 /// </summary>
-public sealed partial class CompatibilityViewModel : ObservableObject
+public sealed class AdapterDisplayItem
+{
+    public string FriendlyName { get; init; } = string.Empty;
+    public string Chipset { get; init; } = string.Empty;
+    public bool ShowChipset { get; init; }
+    public string HardwareIdDisplay { get; init; } = string.Empty;
+    public string TierBadgeText { get; init; } = string.Empty;
+    public bool IsTier1 { get; init; }
+    public bool IsTier2 { get; init; }
+    public bool IsTier3 { get; init; }
+    public bool IsTier4 { get; init; }
+}
+
+/// <summary>
+/// ViewModel for <c>CompatibilityPage</c>: one-click refresh calling <c>RunDiagnostics</c>,
+/// 3-part verdict badge aligned with PCIe authorization policy, Tier 1–4 wireless adapter cards,
+/// BLE capability card, and one-click <c>ExportRedactedDiagnostics</c> (<c>docs/COMPATIBILITY.md</c> §3).
+/// </summary>
+public sealed partial class CompatibilityViewModel : ObservableObject, IDisposable
 {
     private readonly AppStateStore _store;
+    private bool _primaryActionAllowPcie;
+    private bool _disposed;
 
     [ObservableProperty]
     private bool _isBusy;
@@ -27,16 +47,35 @@ public sealed partial class CompatibilityViewModel : ObservableObject
     private string _verdictBadgeText = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasVerdictNote))]
+    private string _verdictNoteText = string.Empty;
+
+    [ObservableProperty]
+    private bool _isVerdictReady;
+
+    [ObservableProperty]
+    private bool _isVerdictWarning;
+
+    [ObservableProperty]
+    private bool _isVerdictError;
+
+    [ObservableProperty]
+    private bool _showPrimaryAction;
+
+    [ObservableProperty]
+    private string _primaryActionLabel = string.Empty;
+
+    [ObservableProperty]
     private string _osSummaryText = string.Empty;
 
     [ObservableProperty]
     private string _bleSummaryText = string.Empty;
 
     [ObservableProperty]
-    private string _blePeripheralText = string.Empty;
+    private string _blePeripheralDisplay = string.Empty;
 
     [ObservableProperty]
-    private string _bleOffloadText = string.Empty;
+    private string _bleOffloadDisplay = string.Empty;
 
     [ObservableProperty]
     private string _bleRadioText = string.Empty;
@@ -45,10 +84,11 @@ public sealed partial class CompatibilityViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasExportFeedback))]
     private string? _exportFeedbackText;
 
+    public bool HasVerdictNote => !string.IsNullOrWhiteSpace(VerdictNoteText);
     public bool HasExportFeedback => !string.IsNullOrWhiteSpace(ExportFeedbackText);
     public bool HasRecommendedUsbSpecs => RecommendedUsbSpecs.Count > 0;
 
-    public ObservableCollection<EvaluatedAdapter> Adapters { get; } = new();
+    public ObservableCollection<AdapterDisplayItem> Adapters { get; } = new();
     public ObservableCollection<GuidanceItem> GuidanceItems { get; } = new();
     public ObservableCollection<RecommendedUsbSpec> RecommendedUsbSpecs { get; } = new();
 
@@ -59,7 +99,8 @@ public sealed partial class CompatibilityViewModel : ObservableObject
     public CompatibilityViewModel(AppStateStore store)
     {
         _store = store;
-        _store.Localization.LanguageChanged += (_, _) => ApplyReport(_store.LastDiagnostics);
+        _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.PropertyChanged += OnStorePropertyChanged;
         if (_store.LastDiagnostics is not null)
         {
             ApplyReport(_store.LastDiagnostics);
@@ -111,20 +152,56 @@ public sealed partial class CompatibilityViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task EnableRecommendedRadioAsync(bool allowPcie)
+    private async Task EnableRecommendedRadioAsync()
     {
-        await _store.SetAirDropEnabledAsync(true, allowPcieOverride: allowPcie);
-        OnPropertyChanged(nameof(LastError));
-        OnPropertyChanged(nameof(HasError));
+        IsBusy = true;
+        try
+        {
+            if (_primaryActionAllowPcie)
+            {
+                await _store.AuthorizeAndEnablePcieAsync();
+            }
+            else
+            {
+                await _store.SetAirDropEnabledAsync(true, allowPcieOverride: false);
+            }
+
+            ApplyReport(_store.LastDiagnostics);
+            OnPropertyChanged(nameof(LastError));
+            OnPropertyChanged(nameof(HasError));
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
-    public string FormatTierLabel(string tier) => tier switch
+    public string FormatTierBadge(string tier) => tier switch
     {
-        "tier1" => Loc.Get("CompatTier1Label"),
-        "tier2" => Loc.Get("CompatTier2Label"),
-        "tier3" => Loc.Get("CompatTier3Label"),
-        _ => Loc.Get("CompatTier4Label"),
+        "tier1" => Loc.Get("CompatTier1Badge"),
+        "tier2" => Loc.Get("CompatTier2Badge"),
+        "tier3" => Loc.Get("CompatTier3Badge"),
+        _ => Loc.Get("CompatTier4Badge"),
     };
+
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        ApplyReport(_store.LastDiagnostics);
+    }
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppStateStore.LastError)
+            or nameof(AppStateStore.RadioState)
+            or nameof(AppStateStore.Settings)
+            or nameof(AppStateStore.IsPcieAuthorizationRequired)
+            or "")
+        {
+            ApplyVerdictAndActionState(_store.LastDiagnostics);
+            OnPropertyChanged(nameof(LastError));
+            OnPropertyChanged(nameof(HasError));
+        }
+    }
 
     private void ApplyReport(DiagnosticsRpcResult? result)
     {
@@ -132,21 +209,18 @@ public sealed partial class CompatibilityViewModel : ObservableObject
         GuidanceItems.Clear();
         RecommendedUsbSpecs.Clear();
 
+        ApplyVerdictAndActionState(result);
+
         if (result is null)
         {
-            VerdictBadgeText = Loc.Get("RadioStateOffline");
+            OsSummaryText = string.Empty;
+            BleSummaryText = string.Empty;
+            BleRadioText = string.Empty;
+            BlePeripheralDisplay = string.Empty;
+            BleOffloadDisplay = string.Empty;
+            OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
             return;
         }
-
-        VerdictBadgeText = !string.IsNullOrWhiteSpace(result.VerdictBadge)
-            ? result.VerdictBadge
-            : result.Report.Verdict switch
-            {
-                "ready" => Loc.Get("CompatVerdictReady"),
-                "receive_only" => Loc.Get("CompatVerdictReceiveOnly"),
-                "unsupported_os" => Loc.Get("CompatVerdictUnsupportedOs"),
-                _ => Loc.Get("CompatVerdictNeedsAdapter"),
-            };
 
         var os = result.Report.Os;
         OsSummaryText = $"{os.ProductName} {os.Major}.{os.Minor}.{os.Build} ({os.Arch})";
@@ -154,11 +228,29 @@ public sealed partial class CompatibilityViewModel : ObservableObject
         var ble = result.Report.Ble;
         BleSummaryText = ble.CanInitiateSend ? Loc.Get("CompatBleCanSend") : Loc.Get("CompatBleReceiveOnly");
         BleRadioText = ble.IsRadioOn ? Loc.Get("CompatBleRadioOn") : Loc.Get("CompatBleRadioOff");
-        BlePeripheralText = ble.IsPeripheralRoleSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
-        BleOffloadText = ble.IsAdvertisementOffloadSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
+        var peripheralVal = ble.IsPeripheralRoleSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
+        var offloadVal = ble.IsAdvertisementOffloadSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
+        BlePeripheralDisplay = $"{Loc.Get("CompatBlePeripheralLabel")}: {peripheralVal}";
+        BleOffloadDisplay = $"{Loc.Get("CompatBleOffloadLabel")}: {offloadVal}";
 
         foreach (var adapter in result.Report.Adapters)
-            Adapters.Add(adapter);
+        {
+            var tier = adapter.Tier?.ToLowerInvariant() ?? "tier4";
+            var showChipset = !string.IsNullOrWhiteSpace(adapter.Chipset)
+                && !string.Equals(adapter.Chipset.Trim(), adapter.FriendlyName.Trim(), StringComparison.OrdinalIgnoreCase);
+            Adapters.Add(new AdapterDisplayItem
+            {
+                FriendlyName = adapter.FriendlyName,
+                Chipset = adapter.Chipset,
+                ShowChipset = showChipset,
+                HardwareIdDisplay = adapter.HardwareIdDisplay,
+                TierBadgeText = FormatTierBadge(tier),
+                IsTier1 = tier == "tier1",
+                IsTier2 = tier == "tier2",
+                IsTier3 = tier == "tier3",
+                IsTier4 = tier is not ("tier1" or "tier2" or "tier3"),
+            });
+        }
 
         foreach (var g in result.Guidance)
             GuidanceItems.Add(g);
@@ -167,5 +259,88 @@ public sealed partial class CompatibilityViewModel : ObservableObject
             RecommendedUsbSpecs.Add(spec);
 
         OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
+    }
+
+    private void ApplyVerdictAndActionState(DiagnosticsRpcResult? result)
+    {
+        if (result is null)
+        {
+            VerdictBadgeText = Loc.Get("RadioStateOffline");
+            VerdictNoteText = string.Empty;
+            IsVerdictReady = false;
+            IsVerdictWarning = true;
+            IsVerdictError = false;
+            ShowPrimaryAction = false;
+            PrimaryActionLabel = string.Empty;
+            _primaryActionAllowPcie = false;
+            return;
+        }
+
+        var report = result.Report;
+        var isBuiltInOnDemand = string.Equals(report.RecommendedMode, "built_in_on_demand", StringComparison.OrdinalIgnoreCase);
+        var isDedicatedUsb = string.Equals(report.RecommendedMode, "dedicated_usb", StringComparison.OrdinalIgnoreCase);
+        var needsPcieAuth = isBuiltInOnDemand
+            && report.Verdict is "ready" or "receive_only"
+            && !_store.Settings.AllowPcieTakeover;
+
+        if (needsPcieAuth)
+        {
+            VerdictBadgeText = report.Verdict == "ready"
+                ? Loc.Get("CompatVerdictPcieAuthRequired")
+                : Loc.Get("CompatVerdictPcieAuthReceiveOnly");
+            VerdictNoteText = Loc.Get("CompatVerdictPcieAuthNote");
+            IsVerdictReady = false;
+            IsVerdictWarning = true;
+            IsVerdictError = false;
+        }
+        else
+        {
+            VerdictBadgeText = report.Verdict switch
+            {
+                "ready" => Loc.Get("CompatVerdictReady"),
+                "receive_only" => Loc.Get("CompatVerdictReceiveOnly"),
+                "unsupported_os" => Loc.Get("CompatVerdictUnsupportedOs"),
+                _ => Loc.Get("CompatVerdictNeedsAdapter"),
+            };
+            VerdictNoteText = string.Empty;
+            IsVerdictReady = report.Verdict == "ready";
+            IsVerdictWarning = report.Verdict == "receive_only";
+            IsVerdictError = report.Verdict is not ("ready" or "receive_only");
+        }
+
+        if (_store.IsAirDropEnabled)
+        {
+            ShowPrimaryAction = false;
+            PrimaryActionLabel = string.Empty;
+            _primaryActionAllowPcie = false;
+        }
+        else if (isDedicatedUsb && !report.ModeswitchRequired && report.Verdict is "ready" or "receive_only")
+        {
+            ShowPrimaryAction = true;
+            PrimaryActionLabel = Loc.Get("CompatEnableUsbBtn");
+            _primaryActionAllowPcie = false;
+        }
+        else if (isBuiltInOnDemand && report.Verdict is "ready" or "receive_only")
+        {
+            ShowPrimaryAction = true;
+            PrimaryActionLabel = _store.Settings.AllowPcieTakeover
+                ? Loc.Get("CompatEnablePcieAuthorizedBtn")
+                : Loc.Get("CompatEnablePcieBtn");
+            _primaryActionAllowPcie = true;
+        }
+        else
+        {
+            ShowPrimaryAction = false;
+            PrimaryActionLabel = string.Empty;
+            _primaryActionAllowPcie = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.PropertyChanged -= OnStorePropertyChanged;
     }
 }

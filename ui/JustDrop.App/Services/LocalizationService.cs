@@ -90,6 +90,7 @@ public sealed class LocalizationService
         return new UserFriendlyError
         {
             Code = error.Code,
+            TechnicalMessage = error.Message ?? string.Empty,
             WhatHappened = SanitizeErrorText(what),
             Why = SanitizeErrorText(why),
             HowToFix = SanitizeErrorText(fix),

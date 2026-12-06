@@ -68,6 +68,7 @@
   <data name="RadioStateRunningPcie" xml:space="preserve"><value>内置 PCIe 无线电 · 按需接管中</value></data>
   <data name="RadioStateRestoring" xml:space="preserve"><value>正在安全归还 Windows Wi-Fi…</value></data>
   <data name="RadioStateUnsupported" xml:space="preserve"><value>硬件暂不支持 · 请查看兼容性检测</value></data>
+  <data name="RadioStatePcieAuthRequired" xml:space="preserve"><value>内置 PCIe 网卡待授权 · 可一键启用</value></data>
   <data name="RadioStateOffline" xml:space="preserve"><value>后台服务未连接 · 正在重试</value></data>
   <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>仅可接收（蓝牙广播不可用）</value></data>
 
@@ -135,6 +136,8 @@
   <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>暂无传输记录。收到或发送文件后会显示在这里。</value></data>
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>打开保存目录</value></data>
   <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>内置 PCIe 网卡模式将在开启期间临时借用 Wi-Fi，关闭或异常时自动秒还 Windows 原厂驱动。</value></data>
+  <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>授权并开启内置 PCIe 模式</value></data>
+  <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>查看兼容性检测</value></data>
 
   <!-- Compatibility Page -->
   <data name="CompatTitle.Text" xml:space="preserve"><value>硬件兼容性检测</value></data>
@@ -148,6 +151,9 @@
   <data name="CompatGuidanceTitle.Text" xml:space="preserve"><value>详细诊断建议</value></data>
   <data name="CompatRecommendedUsbTitle.Text" xml:space="preserve"><value>推荐的 Tier 1 独立 USB 无线网卡规格（非商业参考）</value></data>
   <data name="CompatVerdictReady" xml:space="preserve"><value>完全就绪</value></data>
+  <data name="CompatVerdictPcieAuthRequired" xml:space="preserve"><value>内置网卡就绪（待授权接管）</value></data>
+  <data name="CompatVerdictPcieAuthReceiveOnly" xml:space="preserve"><value>内置网卡仅可接收（待授权接管）</value></data>
+  <data name="CompatVerdictPcieAuthNote" xml:space="preserve"><value>已检测到 Tier 2 内置 PCIe 无线网卡。为避免意外中断 Wi-Fi，默认未启用接管；点击下方按钮即可一键授权并开启，也可接入 Tier 1 独立 USB 网卡实现全程不断网。</value></data>
   <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>仅可接收（蓝牙未开或不支持 BLE 外设广播）</value></data>
   <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>需要兼容无线网卡</value></data>
   <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>操作系统版本不支持</value></data>
@@ -155,6 +161,10 @@
   <data name="CompatTier2Label" xml:space="preserve"><value>Tier 2 · 内置支持（按需接管）</value></data>
   <data name="CompatTier3Label" xml:space="preserve"><value>Tier 3 · 实验性支持</value></data>
   <data name="CompatTier4Label" xml:space="preserve"><value>Tier 4 · 暂不支持</value></data>
+  <data name="CompatTier1Badge" xml:space="preserve"><value>Tier 1 · 独立 USB</value></data>
+  <data name="CompatTier2Badge" xml:space="preserve"><value>Tier 2 · 内置支持</value></data>
+  <data name="CompatTier3Badge" xml:space="preserve"><value>Tier 3 · 实验性</value></data>
+  <data name="CompatTier4Badge" xml:space="preserve"><value>Tier 4 · 暂不支持</value></data>
   <data name="CompatBleSupported" xml:space="preserve"><value>支持</value></data>
   <data name="CompatBleUnsupported" xml:space="preserve"><value>不支持</value></data>
   <data name="CompatBleRadioOn" xml:space="preserve"><value>蓝牙已开启</value></data>
@@ -166,6 +176,7 @@
   <data name="CompatModeswitchBadge" xml:space="preserve"><value>需先切换 USB 模式</value></data>
   <data name="CompatEnableUsbBtn" xml:space="preserve"><value>启用独立 USB 无线电（零断网）</value></data>
   <data name="CompatEnablePcieBtn" xml:space="preserve"><value>授权并启用内置 PCIe 网卡（按需接管）</value></data>
+  <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>启用内置 PCIe 网卡（按需接管）</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>设置</value></data>

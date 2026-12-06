@@ -92,6 +92,25 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     public bool IsAirDropEnabled =>
         RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie or RadioLifecycleState.Probing;
 
+    public bool IsPcieAuthorizationRequired
+    {
+        get
+        {
+            if (Settings.AllowPcieTakeover)
+                return false;
+
+            if (UnsupportedReason is not null
+                && UnsupportedReason.Contains("PCIe takeover is not authorized", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (LastError is { Code: ServiceErrorCode.PreflightRejected } err
+                && err.TechnicalMessage.Contains("PCIe takeover is not authorized", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+    }
+
     public TrayVisualState CurrentTrayVisualState
     {
         get
@@ -192,7 +211,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 : _localization.Get("RadioStateRunningPcie"),
             RadioLifecycleState.Probing => _localization.Get("RadioStateProbing"),
             RadioLifecycleState.Restoring => _localization.Get("RadioStateRestoring"),
-            RadioLifecycleState.Unsupported => _localization.Get("RadioStateUnsupported"),
+            RadioLifecycleState.Unsupported => IsPcieAuthorizationRequired
+                ? _localization.Get("RadioStatePcieAuthRequired")
+                : _localization.Get("RadioStateUnsupported"),
             _ => _localization.Get("RadioStateIdle"),
         };
     }
@@ -234,12 +255,59 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (result.Success && result.Value is not null)
         {
             ApplyServiceStatus(result.Value);
-            DispatchToUi(() => LastError = null);
+            DispatchToUi(() =>
+            {
+                LastError = null;
+                OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            });
             return true;
         }
 
-        DispatchToUi(() => LastError = result.Error);
+        DispatchToUi(() =>
+        {
+            LastError = result.Error;
+            OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+        });
         return false;
+    }
+
+    public async Task<bool> AuthorizeAndEnablePcieAsync(CancellationToken ct = default)
+    {
+        if (!Settings.AllowPcieTakeover)
+        {
+            Settings.AllowPcieTakeover = true;
+            SaveSettings();
+            DispatchToUi(() =>
+            {
+                OnPropertyChanged(nameof(Settings));
+                OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            });
+        }
+        return await SetAirDropEnabledAsync(true, allowPcieOverride: true, ct).ConfigureAwait(false);
+    }
+
+    public void NotifyAllowPcieTakeoverChanged()
+    {
+        DispatchToUi(() =>
+        {
+            var wasAuthRejected =
+                (LastError is { Code: ServiceErrorCode.PreflightRejected } err
+                    && err.TechnicalMessage.Contains("PCIe takeover is not authorized", StringComparison.OrdinalIgnoreCase))
+                || (UnsupportedReason is not null
+                    && UnsupportedReason.Contains("PCIe takeover is not authorized", StringComparison.OrdinalIgnoreCase));
+
+            if (Settings.AllowPcieTakeover && wasAuthRejected)
+            {
+                LastError = null;
+                if (RadioState == RadioLifecycleState.Unsupported)
+                {
+                    _ = SetAirDropEnabledAsync(false, ct: _cts.Token);
+                }
+            }
+
+            OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+        });
     }
 
     public async Task<bool> SetVisibilityAsync(ServiceVisibilityMode mode, CancellationToken ct = default)
@@ -921,6 +989,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             UnsupportedReason = status.UnsupportedReason;
             UpdateCountdownDisplay();
             OnPropertyChanged(nameof(IsAirDropEnabled));
+            OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
     }

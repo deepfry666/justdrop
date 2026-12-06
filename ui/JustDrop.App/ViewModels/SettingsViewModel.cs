@@ -111,7 +111,13 @@ public sealed partial class SettingsViewModel : ObservableObject
     public bool AllowPcieTakeover
     {
         get => _store.Settings.AllowPcieTakeover;
-        set { _store.Settings.AllowPcieTakeover = value; _store.SaveSettings(); OnPropertyChanged(); }
+        set
+        {
+            _store.Settings.AllowPcieTakeover = value;
+            _store.SaveSettings();
+            _store.NotifyAllowPcieTakeoverChanged();
+            OnPropertyChanged();
+        }
     }
 
     public bool AutoAcceptOwnDevices
