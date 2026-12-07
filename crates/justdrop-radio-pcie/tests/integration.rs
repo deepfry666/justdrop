@@ -2825,7 +2825,11 @@ fn rtl8821ae_phase0_32bit_dma_guard_and_phase1_readonly_probe() {
     // Verified upstream firmware specification
     let fw_spec = FirmwareSpec::default_for_chipset(PcieChipset::Rtl8821ae);
     assert_eq!(fw_spec.relative_path, RTLWIFI_8821AE_FW_PATH);
-    assert!(fw_spec.allowed_sha256.contains(&RTLWIFI_8821AE_FW_SHA256.to_string()));
+    assert!(
+        fw_spec
+            .allowed_sha256
+            .contains(&RTLWIFI_8821AE_FW_SHA256.to_string())
+    );
 
     // Rtw89PcieDriver must explicitly reject RTL8821AE rather than mis-driving rtw89 registers
     let mock_for_reject = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8821ae);

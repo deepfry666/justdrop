@@ -395,7 +395,10 @@ mod tests {
     fn encode_efuse_read_cmd_always_clears_write_trigger_bit() {
         let cmd = encode_efuse_read_cmd(0xFFFF_FFFF, 0x01AB);
         assert_eq!(cmd & EFUSE_CTRL_VALID, 0);
-        assert_eq!((cmd & EFUSE_CTRL_ADDR_MASK) >> EFUSE_CTRL_ADDR_SHIFT, 0x01AB);
+        assert_eq!(
+            (cmd & EFUSE_CTRL_ADDR_MASK) >> EFUSE_CTRL_ADDR_SHIFT,
+            0x01AB
+        );
     }
 
     #[test]
