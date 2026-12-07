@@ -714,6 +714,20 @@ pub trait PcieRadioDriver: Send + Sync {
     /// Drains any completed RXBD slots from the PCIe RX ring and decodes received 802.11 frames.
     fn receive_frames(&self) -> Result<Vec<RadioFrame>>;
 
+    /// Returns `true` when the driver supports interrupt-driven RX waiting via
+    /// [`Self::wait_for_rx_irq`].
+    fn supports_irq(&self) -> bool {
+        false
+    }
+
+    /// Waits up to `timeout_ms` milliseconds for a hardware RX interrupt when supported.
+    ///
+    /// Returns `Ok(true)` if an RX interrupt was signaled, or `Ok(false)` on timeout or when
+    /// interrupt delivery is unsupported by this driver/transport.
+    fn wait_for_rx_irq(&self, _timeout_ms: u32) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Returns a live snapshot of hardware ring indices and TX/RX/RPQ telemetry counters.
     fn counters(&self) -> PcieRadioCounters {
         PcieRadioCounters::default()
@@ -1144,6 +1158,12 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                 device_id: info.device_id,
             },
         )?;
+        if entry.chipset == PcieChipset::Rtl8821ae {
+            return Err(PcieRadioError::InvalidState(
+                "RTL8821AE (10EC:8821) uses the experimental rtlwifi backend, not Rtw89PcieDriver"
+                    .to_string(),
+            ));
+        }
         let profile = chip_profile(entry.chipset);
 
         let rate_mode = PcieRateMode::from_env();
@@ -1167,6 +1187,12 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             PcieChipset::Rtl8852ce => [0x02, 0x00, 0x88, 0x52, 0xCE, 0x01],
             PcieChipset::Rtl8852be => [0x02, 0x00, 0x88, 0x52, 0xBE, 0x01],
             PcieChipset::Rtl8922ae => [0x02, 0x00, 0x89, 0x22, 0xAE, 0x01],
+            PcieChipset::Rtl8821ae => {
+                return Err(PcieRadioError::InvalidState(
+                    "RTL8821AE (10EC:8821) uses the experimental rtlwifi backend, not Rtw89PcieDriver"
+                        .to_string(),
+                ));
+            }
         };
         let counters = AtomicRadioCounters::default();
         counters.last_rssi_dbm.store(-52, Ordering::Relaxed);

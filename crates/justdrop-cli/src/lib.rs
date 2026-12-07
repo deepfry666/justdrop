@@ -3,8 +3,9 @@
 //! MIT-licensed headless command-line tool covering the complete M1 acceptance workflow:
 //! - [`commands::diag`]: `justdrop diag` — bilingual hardware/BLE compatibility diagnostics
 //!   and privacy-redacted bundle export.
-//! - [`commands::radio_probe`]: `justdrop radio-probe` — Tier 1 USB Wi-Fi adapter enumeration
-//!   (`RTL8812BU` / `RTL8912AU` / pre-modeswitch `0BDA:1A2B`) and chip capabilities.
+//! - [`commands::radio_probe`]: `justdrop radio-probe` — Tier 1 USB (`RTL8812BU` / `RTL8912AU` /
+//!   pre-modeswitch `0BDA:1A2B`), Tier 2 PCIe (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`), and
+//!   experimental Tier 3 PCIe (`RTL8821AE`) Wi-Fi adapter enumeration and chip capabilities.
 //! - [`commands::receive`]: `justdrop receive` — headless `AirDropEngine` receiver with
 //!   max 10-minute `Everyone` auto-fallback, path sanitization, atomic staging, and MotW `ZoneId=3`.
 //! - [`commands::send`]: `justdrop send` — outbound AirDrop `/Discover` -> `/Ask` -> `/Upload`
@@ -86,7 +87,7 @@ pub enum Command {
     /// Run hardware, OS, and BLE compatibility diagnostics (unprivileged, read-only).
     Diag(commands::diag::DiagArgs),
 
-    /// Enumerate Tier 1 USB (`RTL8812BU` / `RTL8912AU`) and Tier 2 PCIe (`RTL8852CE` / `RTL8922AE`) Wi-Fi adapters and chip capabilities.
+    /// Enumerate Tier 1 USB (`RTL8812BU` / `RTL8912AU`), Tier 2 PCIe (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`), and experimental Tier 3 PCIe (`RTL8821AE`) Wi-Fi adapters and chip capabilities.
     RadioProbe(commands::radio_probe::RadioProbeArgs),
 
     /// Start the headless AirDrop HTTPS receiver with path sanitization, atomic staging, and MotW ZoneId=3.

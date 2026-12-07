@@ -23,18 +23,18 @@ use justdrop_service::{
     MockOemWifiDriverRestorer, MockPcieRegproxyBinder, MockRadioProcessController,
     OemWifiDriverRestorer, OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
     OwnDeviceSummary, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    PcieRegproxyBinder, PeerInfo, PowerEvent, PreflightPolicy, RTW89_8852B_FIRMWARE_REL_PATH,
-    RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState,
-    RadioProcessController, RadioStateMachine, RadioTakeoverKind, RemoveContactResult,
-    RemoveOwnDeviceResult, RestoreReport, RestoreTrigger, RpcError, RpcMethod, SendFilesResult,
-    ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime, ServiceStartType,
-    ServiceStatus, ServiceVisibilityMode, SetDeviceNameResult, SignOutIdentityResult,
-    VisibilityConfig, VisibilityController, VisibilityStatusResult, WifiRestorer,
-    WindowsServiceConfig, build_peer_identity_claim, build_peer_identity_claim_with_anchors,
-    expected_pcie_firmware_rel_path, map_win32_power_event, normalize_pci_bind_hardware_id,
-    rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown, validate_airdrop_url,
-    validate_control_pipe_sddl, validate_device_name, validate_pci_hardware_id,
-    validate_user_owned_path, verify_pcie_firmware_present,
+    PcieRegproxyBinder, PeerInfo, PowerEvent, PreflightPolicy, RTLWIFI_8821AE_FIRMWARE_REL_PATH,
+    RTW89_8852B_FIRMWARE_REL_PATH, RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH,
+    RadioLifecycleState, RadioProcessController, RadioStateMachine, RadioTakeoverKind,
+    RemoveContactResult, RemoveOwnDeviceResult, RestoreReport, RestoreTrigger, RpcError, RpcMethod,
+    SendFilesResult, ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime,
+    ServiceStartType, ServiceStatus, ServiceVisibilityMode, SetDeviceNameResult,
+    SignOutIdentityResult, VisibilityConfig, VisibilityController, VisibilityStatusResult,
+    WifiRestorer, WindowsServiceConfig, build_peer_identity_claim,
+    build_peer_identity_claim_with_anchors, expected_pcie_firmware_rel_path, map_win32_power_event,
+    normalize_pci_bind_hardware_id, rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown,
+    validate_airdrop_url, validate_control_pipe_sddl, validate_device_name,
+    validate_pci_hardware_id, validate_user_owned_path, verify_pcie_firmware_present,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -173,6 +173,20 @@ fn realtek_8852ce_snapshot() -> RawSystemSnapshot {
         ],
         "6001.16.172.0",
         Some("BC:C7:46:A3:19:30"),
+    )
+}
+
+fn realtek_8821ae_snapshot() -> RawSystemSnapshot {
+    pci_snapshot(
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        "Realtek Semiconductor Corp.",
+        &[
+            r"PCI\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00",
+            r"PCI\VEN_10EC&DEV_8821&SUBSYS_882110EC",
+        ],
+        "2024.0.10.221",
+        Some("AC:D1:B8:12:34:56"),
     )
 }
 
@@ -1442,6 +1456,10 @@ fn pcie_firmware_presence_helper_validates_rtw89_blobs_and_rejects_invalid_files
         Some(RTW89_8922A_FIRMWARE_REL_PATH)
     );
     assert_eq!(
+        expected_pcie_firmware_rel_path(r"PCI\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00"),
+        Some(RTLWIFI_8821AE_FIRMWARE_REL_PATH)
+    );
+    assert_eq!(
         expected_pcie_firmware_rel_path(r"PCI\VEN_8086&DEV_2725"),
         None
     );
@@ -1499,6 +1517,26 @@ fn pcie_firmware_presence_helper_validates_rtw89_blobs_and_rejects_invalid_files
         .expect("RTL8852BE firmware should be found");
     assert_eq!(found_b.relative_path, RTW89_8852B_FIRMWARE_REL_PATH);
     assert_eq!(found_b.found_path.as_deref(), Some(fw_file_b.as_path()));
+
+    // Missing RTL8821AE firmware fails with localized bilingual error naming rtl8821aefw_29.bin,
+    // and passes once a valid regular file is provisioned.
+    let err_8821 = verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_8821&SUBSYS_882110EC", &dirs)
+        .expect_err("missing RTL8821AE firmware MUST fail");
+    let rpc_8821 = err_8821.to_rpc_error();
+    assert!(rpc_8821.why_en.contains("rtlwifi/rtl8821aefw_29.bin"));
+    let expected_8821 = r"C:\ProgramData\JustDrop\firmware\rtlwifi\rtl8821aefw_29.bin";
+    assert!(rpc_8821.how_to_fix_zh.contains(expected_8821));
+    let fw_file_8821 = fw_root.join("rtlwifi").join("rtl8821aefw_29.bin");
+    std::fs::create_dir_all(fw_file_8821.parent().unwrap()).unwrap();
+    std::fs::write(&fw_file_8821, vec![0x3Cu8; 4096]).unwrap();
+    let found_8821 = verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_8821", &dirs)
+        .unwrap()
+        .expect("RTL8821AE firmware should be found");
+    assert_eq!(found_8821.relative_path, RTLWIFI_8821AE_FIRMWARE_REL_PATH);
+    assert_eq!(
+        found_8821.found_path.as_deref(),
+        Some(fw_file_8821.as_path())
+    );
 
     #[cfg(unix)]
     {
@@ -3702,4 +3740,64 @@ async fn pcie_auto_release_respects_contacts_only_fallback_active_receive_scope_
     let resume_ok = rt.handle_power_event(PowerEvent::Resume).await.unwrap();
     assert!(resume_ok.pcie_restored);
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+}
+
+#[tokio::test]
+async fn rtl8821ae_tier3_enable_airdrop_requires_experimental_opt_in_and_survives_resume() {
+    let pcie = make_pcie_runtime(
+        realtek_8821ae_snapshot(),
+        Arc::new(MockRadioProcessController::new()),
+        |_, _, _| {},
+    );
+
+    // 1. Default EnableAirDrop (allow_experimental_tier3 = false) MUST reject RTL8821AE.
+    let err_default = rpc_err(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": false, "allow_experimental_tier3": false }),
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
+    assert!(err_default.what_happened_zh.contains("Tier 3"));
+    assert_eq!(pcie.binder.bind_call_count(), 0);
+
+    // 2. Enabling Tier 2 PCIe takeover alone (without allow_experimental_tier3) MUST still reject.
+    let err_t2_only = rpc_err(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true, "allow_experimental_tier3": false }),
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
+    assert!(err_t2_only.why_en.contains("Realtek 8821AE"));
+    assert_eq!(pcie.binder.bind_call_count(), 0);
+
+    // 3. Explicit allow_experimental_tier3 = true authorizes PCIe takeover for RTL8821AE.
+    let status: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_experimental_tier3": true }),
+    )
+    .await;
+    assert_eq!(status.state, RadioLifecycleState::RunningPcie);
+    let active = status.active_radio.expect("active radio metadata");
+    assert_eq!(active.chipset, "Realtek RTL8821AE");
+    assert_eq!(pcie.binder.bind_call_count(), 1);
+    assert_eq!(
+        pcie.binder.recorded_hardware_ids(),
+        vec![r"PCI\VEN_10EC&DEV_8821".to_string()]
+    );
+
+    // 4. Power Suspend + Resume cleanly preserves Tier 3 opt-in across sleep/wake.
+    let rt = &pcie.rt;
+    let susp = rt.handle_power_event(PowerEvent::Suspend).await.unwrap();
+    assert!(susp.pcie_released);
+    assert!(susp.resume_after_wake);
+    let res = rt.handle_power_event(PowerEvent::Resume).await.unwrap();
+    assert!(res.pcie_restored);
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+
+    // 5. DisableAirDrop restores OEM Wi-Fi and returns to Idle.
+    let stopped: ServiceStatus = rpc_ok(rt, RpcMethod::DisableAirDrop, Value::Null).await;
+    assert_eq!(stopped.state, RadioLifecycleState::Idle);
 }

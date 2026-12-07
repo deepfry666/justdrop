@@ -4,7 +4,7 @@
 
 # JustDrop 硬件兼容性矩阵（自动生成）
 
-> 本矩阵由 [`scripts/generate-compat-matrix.py`](../scripts/generate-compat-matrix.py) 直接从 [`crates/justdrop-diag/src/database.rs`](../crates/justdrop-diag/src/database.rs) 解析生成，共收录 **42** 条精确硬件 ID 规则。安装前可在 Windows 上免管理员权限运行 `justdrop diag` 自动识别本机网卡与蓝牙 LE 能力。
+> 本矩阵由 [`scripts/generate-compat-matrix.py`](../scripts/generate-compat-matrix.py) 直接从 [`crates/justdrop-diag/src/database.rs`](../crates/justdrop-diag/src/database.rs) 解析生成，共收录 **43** 条精确硬件 ID 规则。安装前可在 Windows 上免管理员权限运行 `justdrop diag` 自动识别本机网卡与蓝牙 LE 能力。
 
 ## Tier 1 — 推荐 · 独立 USB 无线电（零断网 / 微软签名 WinUSB）
 
@@ -68,6 +68,7 @@
 | `PCI\VEN_8086&DEV_A840` | Intel Wi-Fi 7 BE201 | Intel — Intel Wi-Fi 7 BE201 (CNVi) | Wi-Fi 7 | M3+ | 实验性收录 |
 | `PCI\VEN_8086&DEV_E440` | Intel Wi-Fi 7 BE201 | Intel — Intel Wi-Fi 7 BE201 (Lunar Lake CNVi) | Wi-Fi 7 | M3+ | 实验性收录 |
 | `PCI\VEN_14C3&DEV_7927` | MediaTek MT7927 | MediaTek — MediaTek Wi-Fi 7 MT7927 (RZ738) | Wi-Fi 7 | M3+ | 实验性收录 |
+| `PCI\VEN_10EC&DEV_8821` | Realtek RTL8821AE | Realtek — Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC | Wi-Fi 5 | M3+ | Bringup 就绪（实验性 BSD-2-Clause `rtwn` PCIe 后端 · 需手动开启 Tier 3 实验模式） |
 
 ## Tier 4 — 暂不支持（需加装 Tier 1 USB 无线网卡）
 

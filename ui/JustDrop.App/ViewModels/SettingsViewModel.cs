@@ -152,9 +152,35 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => _store.Settings.AllowPcieTakeover;
         set
         {
+            if (_store.Settings.AllowPcieTakeover == value)
+                return;
             _store.Settings.AllowPcieTakeover = value;
+            if (!value && _store.Settings.AllowExperimentalTier3)
+            {
+                _store.Settings.AllowExperimentalTier3 = false;
+                OnPropertyChanged(nameof(AllowExperimentalTier3));
+            }
             _store.SaveSettings();
             _store.NotifyAllowPcieTakeoverChanged();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool AllowExperimentalTier3
+    {
+        get => _store.Settings.AllowExperimentalTier3;
+        set
+        {
+            if (_store.Settings.AllowExperimentalTier3 == value)
+                return;
+            _store.Settings.AllowExperimentalTier3 = value;
+            if (value && !_store.Settings.AllowPcieTakeover)
+            {
+                _store.Settings.AllowPcieTakeover = true;
+                OnPropertyChanged(nameof(AllowPcieTakeover));
+            }
+            _store.SaveSettings();
+            _store.NotifyAllowExperimentalTier3Changed();
             OnPropertyChanged();
         }
     }
@@ -434,6 +460,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 DeviceNameInput = _store.Settings.DeviceName;
             }
             OnPropertyChanged(nameof(CanSaveDeviceName));
+            OnPropertyChanged(nameof(AllowPcieTakeover));
+            OnPropertyChanged(nameof(AllowExperimentalTier3));
             OnPropertyChanged(nameof(AutoReleaseEnabled));
             OnPropertyChanged(nameof(AutoReleaseIdleIndex));
             OnPropertyChanged(nameof(IsAppleIdSignedIn));

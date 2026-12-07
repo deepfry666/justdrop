@@ -736,12 +736,15 @@ pub const PROFILE_RTL8922AE: ChipProfile = ChipProfile {
     },
 };
 
-/// Returns the static table-driven [`ChipProfile`] for `chipset`.
+/// Returns the static table-driven [`ChipProfile`] for `rtw89` `chipset`.
 pub const fn chip_profile(chipset: PcieChipset) -> &'static ChipProfile {
     match chipset {
         PcieChipset::Rtl8852ce => &PROFILE_RTL8852CE,
         PcieChipset::Rtl8852be => &PROFILE_RTL8852BE,
         PcieChipset::Rtl8922ae => &PROFILE_RTL8922AE,
+        PcieChipset::Rtl8821ae => {
+            panic!("RTL8821AE uses the experimental rtlwifi backend, not an rtw89 ChipProfile")
+        }
     }
 }
 

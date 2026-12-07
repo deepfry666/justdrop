@@ -3,15 +3,16 @@
 
 use clap::{Parser, ValueEnum};
 use justdrop_radio_pcie::{
-    FirmwareManifest, FirmwareProbeStatus, MockRegProxyTransport, PcieChipset, PcieDeviceInfo,
-    PcieFirmwareStore, PcieRadioCounters, PcieRadioDaemon, PcieRadioDriver, RegProxyEnumerator,
-    RegProxyTransport, Rtw89PcieDriver, VerifiedPcieFirmware, WinRegProxyEnumerator,
-    build_synthetic_mfw_image,
+    FirmwareManifest, FirmwareProbeStatus, MockRegProxyTransport, PcieChipInfo, PcieChipset,
+    PcieDeviceInfo, PcieFirmwareStore, PcieRadioCounters, PcieRadioDaemon, PcieRadioDriver,
+    PcieRadioError, RegProxyEnumerator, RegProxyTransport, Rtl8821aeHardwareProbe,
+    Rtl8821aePcieDriver, Rtw89PcieDriver, VerifiedPcieFirmware, WinRegProxyEnumerator,
+    build_synthetic_mfw_image, build_synthetic_rtl8821ae_fw_image, probe_rtl8821ae_hardware,
 };
 use justdrop_radio_proto::{
-    AWDL_BSSID, ChannelBandwidth, FrameFlags, FrameMeta, InMemoryControlChannel, IpcRadioClient,
-    RadioBackend, build_dot11_frame, control_pipe_path, create_default_duplex_rings, shm_rx_name,
-    shm_tx_name, validate_radio_id,
+    AWDL_BSSID, BlockAckConfig, ChannelBandwidth, FrameFlags, FrameMeta, InMemoryControlChannel,
+    IpcRadioClient, RadioBackend, RadioCapabilities, RadioFrame, build_dot11_frame,
+    control_pipe_path, create_default_duplex_rings, shm_rx_name, shm_tx_name, validate_radio_id,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ enum MockChipsetArg {
     Rtl8852ce,
     Rtl8852be,
     Rtl8922ae,
+    Rtl8821ae,
 }
 
 impl From<MockChipsetArg> for PcieChipset {
@@ -32,6 +34,7 @@ impl From<MockChipsetArg> for PcieChipset {
             MockChipsetArg::Rtl8852ce => PcieChipset::Rtl8852ce,
             MockChipsetArg::Rtl8852be => PcieChipset::Rtl8852be,
             MockChipsetArg::Rtl8922ae => PcieChipset::Rtl8922ae,
+            MockChipsetArg::Rtl8821ae => PcieChipset::Rtl8821ae,
         }
     }
 }
@@ -64,7 +67,7 @@ struct Cli {
     #[arg(long)]
     mock: bool,
 
-    /// Chipset to emulate in `--mock` mode (`rtl8852ce`, `rtl8852be`, or `rtl8922ae`).
+    /// Chipset to emulate in `--mock` mode (`rtl8852ce`, `rtl8852be`, `rtl8922ae`, or `rtl8821ae`).
     #[arg(long, value_enum, default_value_t = MockChipsetArg::Rtl8852ce)]
     mock_chipset: MockChipsetArg,
 
@@ -98,6 +101,8 @@ struct ProbeReport {
     mock_mode: bool,
     devices: Vec<PcieDeviceInfo>,
     firmware: Vec<FirmwareProbeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtl8821ae_probe: Option<Rtl8821aeHardwareProbe>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,12 +213,39 @@ fn build_firmware_store(cli: &Cli) -> justdrop_radio_pcie::Result<PcieFirmwareSt
 }
 
 fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
+    let mut rtl8821ae_probe = None;
     let devices = if cli.mock {
-        let transport = MockRegProxyTransport::new_for_chipset(cli.mock_chipset.into());
-        transport.pcie_device_info().into_iter().collect()
+        let chip: PcieChipset = cli.mock_chipset.into();
+        let transport = MockRegProxyTransport::new_for_chipset(chip);
+        let devs: Vec<PcieDeviceInfo> = transport.pcie_device_info().into_iter().collect();
+        if chip == PcieChipset::Rtl8821ae {
+            match probe_rtl8821ae_hardware(&transport) {
+                Ok(p) => rtl8821ae_probe = Some(p),
+                Err(err) => tracing::warn!("mock RTL8821AE read-only probe failed: {err}"),
+            }
+        }
+        devs
     } else {
         match WinRegProxyEnumerator::new().enumerate() {
-            Ok(list) => list,
+            Ok(list) => {
+                if let Some(dev) = list.iter().find(|d| d.chipset == PcieChipset::Rtl8821ae) {
+                    match WinRegProxyEnumerator::new().open_path(&dev.device_path) {
+                        Ok(transport) => match probe_rtl8821ae_hardware(transport.as_ref()) {
+                            Ok(p) => rtl8821ae_probe = Some(p),
+                            Err(err) => {
+                                tracing::warn!("live RTL8821AE read-only probe failed: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %dev.device_path,
+                                "failed to open RTL8821AE regproxy for read-only probe: {err}"
+                            );
+                        }
+                    }
+                }
+                list
+            }
             Err(err) => {
                 tracing::error!("regproxy PCIe enumeration failed: {err}");
                 return ExitCode::FAILURE;
@@ -221,11 +253,14 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
         }
     };
 
-    let firmware = vec![
+    let mut firmware = vec![
         fw_store.probe(PcieChipset::Rtl8852ce),
         fw_store.probe(PcieChipset::Rtl8852be),
         fw_store.probe(PcieChipset::Rtl8922ae),
     ];
+    if rtl8821ae_probe.is_some() || devices.iter().any(|d| d.chipset == PcieChipset::Rtl8821ae) {
+        firmware.push(fw_store.probe(PcieChipset::Rtl8821ae));
+    }
 
     let report = ProbeReport {
         radio_id: cli.radio_id.clone(),
@@ -235,6 +270,7 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
         mock_mode: cli.mock,
         devices,
         firmware,
+        rtl8821ae_probe,
     };
 
     if cli.json {
@@ -268,6 +304,32 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
                 );
             }
         }
+        if let Some(ref p) = report.rtl8821ae_probe {
+            println!(
+                "  RTL8821AE HW: SYS_CFG={:#010X} (cut={}, foundry={}, bt_combo={}) BAR{}={:#X} CR={:#06X} PCIE_CTRL={:#010X}",
+                p.sys_cfg,
+                p.chip_cut,
+                if p.vendor_umc { "UMC" } else { "TSMC" },
+                p.bt_combo,
+                p.bar_index,
+                p.bar_length,
+                p.cr,
+                p.pcie_ctrl,
+            );
+            println!(
+                "  RTL8821AE eFuse: MAC={} (MACID0={}) VID:DID={:04X}:{:04X} crystal={:#04X} rfe={:#04X} ({} phys bytes)",
+                p.efuse
+                    .mac_address_display
+                    .as_deref()
+                    .unwrap_or("<unprogrammed>"),
+                p.macid0_register.as_deref().unwrap_or("<unset>"),
+                p.efuse.pci_vid,
+                p.efuse.pci_did,
+                p.efuse.crystal_cap,
+                p.efuse.rfe_option,
+                p.efuse.physical_bytes_read,
+            );
+        }
         for fw in &report.firmware {
             println!(
                 "  Firmware:     {} ({}) -> verified={} ({})",
@@ -278,10 +340,224 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
     }
 }
 
+/// Unified runtime wrapper dispatching between `rtw89` (`RTL8852CE`/`8852BE`/`8922AE`) and
+/// experimental `rtwn` (`RTL8821AE`) PCIe drivers for daemon and `--sniff` modes.
+enum AnyPcieDriver<T: RegProxyTransport> {
+    Rtw89(Box<Rtw89PcieDriver<T>>),
+    Rtl8821ae(Box<Rtl8821aePcieDriver<T>>),
+}
+
+impl<T: RegProxyTransport> AnyPcieDriver<T> {
+    #[cfg(windows)]
+    fn chipset(&self) -> PcieChipset {
+        match self {
+            Self::Rtw89(d) => d.chipset(),
+            Self::Rtl8821ae(d) => d.chipset(),
+        }
+    }
+
+    fn set_sniffer_mode(&mut self, enabled: bool) {
+        match self {
+            Self::Rtw89(d) => d.set_sniffer_mode(enabled),
+            Self::Rtl8821ae(d) => d.set_sniffer_mode(enabled),
+        }
+    }
+
+    fn station_mac(&self) -> [u8; 6] {
+        match self {
+            Self::Rtw89(d) => d.station_mac(),
+            Self::Rtl8821ae(d) => d.station_mac(),
+        }
+    }
+
+    fn efuse_mac(&self) -> Option<[u8; 6]> {
+        match self {
+            Self::Rtw89(d) => d.efuse_mac(),
+            Self::Rtl8821ae(d) => d.efuse_mac(),
+        }
+    }
+
+    fn rfe_type(&self) -> u8 {
+        match self {
+            Self::Rtw89(d) => d.rfe_type(),
+            Self::Rtl8821ae(d) => d.rfe_type(),
+        }
+    }
+
+    fn bar_index(&self) -> u8 {
+        match self {
+            Self::Rtw89(d) => d.bar_index(),
+            Self::Rtl8821ae(d) => d.bar_index(),
+        }
+    }
+
+    fn bar_length(&self) -> u64 {
+        match self {
+            Self::Rtw89(d) => d.bar_length(),
+            Self::Rtl8821ae(d) => d.bar_length(),
+        }
+    }
+
+    fn supports_batch_ioctl(&self) -> bool {
+        match self {
+            Self::Rtw89(d) => d.supports_batch_ioctl(),
+            Self::Rtl8821ae(d) => d.supports_batch_ioctl(),
+        }
+    }
+
+    fn drain_rpq(&self) -> justdrop_radio_pcie::Result<u64> {
+        match self {
+            Self::Rtw89(d) => d.drain_rpq(),
+            Self::Rtl8821ae(_) => Ok(0),
+        }
+    }
+}
+
+impl<T: RegProxyTransport> PcieRadioDriver for AnyPcieDriver<T> {
+    fn chip_info(&self) -> PcieChipInfo {
+        match self {
+            Self::Rtw89(d) => d.chip_info(),
+            Self::Rtl8821ae(d) => d.chip_info(),
+        }
+    }
+
+    fn capabilities(&self) -> RadioCapabilities {
+        match self {
+            Self::Rtw89(d) => d.capabilities(),
+            Self::Rtl8821ae(d) => d.capabilities(),
+        }
+    }
+
+    fn init_and_load_firmware(
+        &mut self,
+        fw: &VerifiedPcieFirmware,
+    ) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.init_and_load_firmware(fw),
+            Self::Rtl8821ae(d) => d.init_and_load_firmware(fw),
+        }
+    }
+
+    fn set_channel(
+        &mut self,
+        channel: u16,
+        bw: ChannelBandwidth,
+    ) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.set_channel(channel, bw),
+            Self::Rtl8821ae(d) => d.set_channel(channel, bw),
+        }
+    }
+
+    fn set_mac_address(&mut self, mac: [u8; 6]) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.set_mac_address(mac),
+            Self::Rtl8821ae(d) => d.set_mac_address(mac),
+        }
+    }
+
+    fn configure_block_ack(&mut self, config: BlockAckConfig) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.configure_block_ack(config),
+            Self::Rtl8821ae(d) => d.configure_block_ack(config),
+        }
+    }
+
+    fn start(&mut self) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.start(),
+            Self::Rtl8821ae(d) => d.start(),
+        }
+    }
+
+    fn stop(&mut self) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.stop(),
+            Self::Rtl8821ae(d) => d.stop(),
+        }
+    }
+
+    fn encode_tx_frame(
+        &self,
+        meta: &FrameMeta,
+        payload: &[u8],
+    ) -> justdrop_radio_pcie::Result<Vec<u8>> {
+        match self {
+            Self::Rtw89(d) => d.encode_tx_frame(meta, payload),
+            Self::Rtl8821ae(d) => d.encode_tx_frame(meta, payload),
+        }
+    }
+
+    fn decode_rx_frame(
+        &self,
+        raw_dma_packet: &[u8],
+    ) -> justdrop_radio_pcie::Result<Vec<RadioFrame>> {
+        match self {
+            Self::Rtw89(d) => d.decode_rx_frame(raw_dma_packet),
+            Self::Rtl8821ae(d) => d.decode_rx_frame(raw_dma_packet),
+        }
+    }
+
+    fn transmit_frame(&self, meta: &FrameMeta, payload: &[u8]) -> justdrop_radio_pcie::Result<()> {
+        match self {
+            Self::Rtw89(d) => d.transmit_frame(meta, payload),
+            Self::Rtl8821ae(d) => d.transmit_frame(meta, payload),
+        }
+    }
+
+    fn transmit_frames_batch(
+        &self,
+        frames: &[(FrameMeta, &[u8])],
+    ) -> std::result::Result<usize, (usize, PcieRadioError)> {
+        match self {
+            Self::Rtw89(d) => d.transmit_frames_batch(frames),
+            Self::Rtl8821ae(d) => d.transmit_frames_batch(frames),
+        }
+    }
+
+    fn receive_frames(&self) -> justdrop_radio_pcie::Result<Vec<RadioFrame>> {
+        match self {
+            Self::Rtw89(d) => d.receive_frames(),
+            Self::Rtl8821ae(d) => d.receive_frames(),
+        }
+    }
+
+    fn supports_irq(&self) -> bool {
+        match self {
+            Self::Rtw89(d) => d.supports_irq(),
+            Self::Rtl8821ae(d) => d.supports_irq(),
+        }
+    }
+
+    fn wait_for_rx_irq(&self, timeout_ms: u32) -> justdrop_radio_pcie::Result<bool> {
+        match self {
+            Self::Rtw89(d) => d.wait_for_rx_irq(timeout_ms),
+            Self::Rtl8821ae(d) => d.wait_for_rx_irq(timeout_ms),
+        }
+    }
+
+    fn counters(&self) -> PcieRadioCounters {
+        match self {
+            Self::Rtw89(d) => d.counters(),
+            Self::Rtl8821ae(d) => d.counters(),
+        }
+    }
+}
+
 fn open_mock_driver(
     chipset: PcieChipset,
     bar_len: Option<usize>,
-) -> Result<(Rtw89PcieDriver<MockRegProxyTransport>, VerifiedPcieFirmware), String> {
+) -> Result<(AnyPcieDriver<MockRegProxyTransport>, VerifiedPcieFirmware), String> {
+    if chipset == PcieChipset::Rtl8821ae {
+        let transport = MockRegProxyTransport::new_for_chipset(chipset);
+        let synthetic_8051 = build_synthetic_rtl8821ae_fw_image(29, 0, &[0x90u8; 4608]);
+        let fw = VerifiedPcieFirmware::synthetic_for_mock(chipset, synthetic_8051)
+            .map_err(|e| format!("failed to build synthetic RTL8821AE firmware: {e}"))?;
+        let driver = Rtl8821aePcieDriver::open(transport)
+            .map_err(|e| format!("mock RTL8821AE PCIe driver open failed: {e}"))?;
+        return Ok((AnyPcieDriver::Rtl8821ae(Box::new(driver)), fw));
+    }
+
     let transport = match bar_len {
         Some(len) => MockRegProxyTransport::new_for_chipset_with_bar_len(chipset, len),
         None => MockRegProxyTransport::new_for_chipset(chipset),
@@ -297,7 +573,7 @@ fn open_mock_driver(
         .map_err(|e| format!("failed to build synthetic mock firmware: {e}"))?;
     let driver = Rtw89PcieDriver::open(transport)
         .map_err(|e| format!("mock PCIe driver open failed: {e}"))?;
-    Ok((driver, fw))
+    Ok((AnyPcieDriver::Rtw89(Box::new(driver)), fw))
 }
 
 fn run_mock_daemon(cli: &Cli) -> ExitCode {
@@ -404,7 +680,7 @@ fn open_live_driver(
     fw_store: &PcieFirmwareStore,
 ) -> Result<
     (
-        Rtw89PcieDriver<justdrop_radio_pcie::WinRegProxyTransport>,
+        AnyPcieDriver<justdrop_radio_pcie::WinRegProxyTransport>,
         VerifiedPcieFirmware,
     ),
     String,
@@ -419,15 +695,27 @@ fn open_live_driver(
             .into_iter()
             .next()
             .ok_or_else(|| {
-                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8852BE / RTL8922AE) bound to regproxy found"
+                "no supported PCIe Wi-Fi adapter (RTL8852CE / RTL8852BE / RTL8922AE / RTL8821AE) bound to regproxy found"
                     .to_string()
             })?
             .device_path
     };
     let transport = justdrop_radio_pcie::WinRegProxyTransport::open(&device_path)
         .map_err(|e| format!("failed to open regproxy device '{device_path}': {e}"))?;
-    let driver = Rtw89PcieDriver::open(transport)
-        .map_err(|e| format!("failed to initialize rtw89 PCIe driver: {e}"))?;
+    let dev_info = transport
+        .device_info()
+        .map_err(|e| format!("failed to query regproxy device info: {e}"))?;
+    let driver = if dev_info.vendor_id == justdrop_radio_pcie::REALTEK_PCI_VENDOR_ID
+        && dev_info.device_id == justdrop_radio_pcie::RTL8821AE_PCI_DEVICE_ID
+    {
+        let drv = Rtl8821aePcieDriver::open(transport)
+            .map_err(|e| format!("failed to initialize RTL8821AE PCIe driver: {e}"))?;
+        AnyPcieDriver::Rtl8821ae(Box::new(drv))
+    } else {
+        let drv = Rtw89PcieDriver::open(transport)
+            .map_err(|e| format!("failed to initialize rtw89 PCIe driver: {e}"))?;
+        AnyPcieDriver::Rtw89(Box::new(drv))
+    };
     let chipset = driver.chipset();
     let fw = fw_store
         .load_verified(chipset)
@@ -539,7 +827,7 @@ fn build_test_awdl_action_beacon(station_mac: [u8; 6]) -> Vec<u8> {
 }
 
 fn execute_sniff<T: RegProxyTransport>(
-    driver: &mut Rtw89PcieDriver<T>,
+    driver: &mut AnyPcieDriver<T>,
     fw: &VerifiedPcieFirmware,
     cli: &Cli,
     duration_secs: u64,
@@ -586,7 +874,7 @@ fn execute_sniff<T: RegProxyTransport>(
         rfe_type,
         duration_secs,
         tx_beacon = cli.tx_beacon,
-        "starting RTL8852CE RF sniff"
+        "starting PCIe RF sniff"
     );
 
     let mut tx_beacon_sent = false;
@@ -654,10 +942,29 @@ fn execute_sniff<T: RegProxyTransport>(
         if let Err(err) = driver.drain_rpq() {
             tracing::warn!("sniff drain_rpq error: {err}");
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let remaining = deadline - now;
+        if !mock_mode && driver.supports_irq() {
+            let wait_ms = remaining.as_millis().clamp(1, 25) as u32;
+            let wait_start = Instant::now();
+            match driver.wait_for_rx_irq(wait_ms) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if wait_start.elapsed() < Duration::from_millis(1) {
+                        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("sniff wait_for_rx_irq fallback: {err}");
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
     }
 
     let counters: PcieRadioCounters = driver.counters();

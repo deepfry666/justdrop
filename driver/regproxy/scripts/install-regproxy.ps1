@@ -8,7 +8,8 @@
 .DESCRIPTION
     1. Auto-detects or strictly validates a supported PCIe Wi-Fi adapter
        (prioritizing Realtek RTL8852CE PCI\VEN_10EC&DEV_C852, followed by
-       RTL8852BE, RTL8922AE, Intel AX200-AX211, and MediaTek MT7902/MT7922/MT7925).
+       RTL8852BE, RTL8922AE, Intel AX200-AX211, MediaTek MT7902/MT7922/MT7925,
+       and experimental Tier 3 Realtek RTL8821AE).
        Ethernet and unsupported PCI devices are strictly refused.
     2. Persists the adapter's original OEM INF path and metadata atomically to
        %ProgramData%\JustDrop\regproxy-rollback.json BEFORE modifying any
@@ -79,7 +80,8 @@ $SupportedHardwareIds = @(
     'PCI\VEN_14C3&DEV_7902', # MediaTek MT7902
     'PCI\VEN_14C3&DEV_0616', # MediaTek MT7922
     'PCI\VEN_14C3&DEV_7922', # MediaTek MT7922
-    'PCI\VEN_14C3&DEV_7925'  # MediaTek MT7925
+    'PCI\VEN_14C3&DEV_7925', # MediaTek MT7925
+    'PCI\VEN_10EC&DEV_8821'  # Realtek RTL8821AE (Wi-Fi 5 1x1, experimental Tier 3)
 )
 
 Add-Type -TypeDefinition @"

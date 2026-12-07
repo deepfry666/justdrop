@@ -349,6 +349,9 @@ pub struct EnableAirDropParams {
     /// Explicitly authorize built-in PCIe takeover if a Tier 2 adapter is present.
     #[serde(default)]
     pub allow_pcie_takeover: bool,
+    /// Explicitly authorize experimental Tier 3 built-in PCIe takeover (e.g. RTL8821AE).
+    #[serde(default)]
+    pub allow_experimental_tier3: bool,
 }
 
 /// Parameters for `AcceptTransfer`, `DeclineTransfer`, and `CancelTransfer`.

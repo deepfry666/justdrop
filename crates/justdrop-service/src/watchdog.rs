@@ -51,6 +51,9 @@ pub const RTW89_8852B_FIRMWARE_REL_PATH: &str = "rtw89/rtw8852b_fw-1.bin";
 /// Expected relative firmware path for Realtek RTL8922AE (`PCI\VEN_10EC&DEV_8922`).
 pub const RTW89_8922A_FIRMWARE_REL_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 
+/// Expected relative firmware path for Realtek RTL8821AE (`PCI\VEN_10EC&DEV_8821`, Tier 3).
+pub const RTLWIFI_8821AE_FIRMWARE_REL_PATH: &str = "rtlwifi/rtl8821aefw_29.bin";
+
 /// Minimum acceptable PCIe firmware file size in bytes (matches `justdrop-radio-pcie`).
 pub const MIN_PCIE_FIRMWARE_BYTES: u64 = 1024;
 
@@ -1161,8 +1164,8 @@ pub struct PcieFirmwarePresence {
     pub searched_dirs: Vec<PathBuf>,
 }
 
-/// Returns the expected `rtw89` relative firmware path for a supported Realtek Tier 2 PCIe
-/// hardware ID, or `None` for non-Realtek adapters.
+/// Returns the expected Realtek relative firmware path (`rtw89` or `rtlwifi`) for a supported
+/// Realtek Tier 2 / experimental Tier 3 PCIe hardware ID, or `None` for non-Realtek adapters.
 pub fn expected_pcie_firmware_rel_path(hardware_id: &str) -> Option<&'static str> {
     let upper = hardware_id.to_ascii_uppercase();
     if upper.contains("VEN_10EC") && upper.contains("DEV_C852") {
@@ -1171,6 +1174,8 @@ pub fn expected_pcie_firmware_rel_path(hardware_id: &str) -> Option<&'static str
         Some(RTW89_8852B_FIRMWARE_REL_PATH)
     } else if upper.contains("VEN_10EC") && upper.contains("DEV_8922") {
         Some(RTW89_8922A_FIRMWARE_REL_PATH)
+    } else if upper.contains("VEN_10EC") && upper.contains("DEV_8821") {
+        Some(RTLWIFI_8821AE_FIRMWARE_REL_PATH)
     } else {
         None
     }

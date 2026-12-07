@@ -191,6 +191,17 @@ void test_pci_id_parsing_and_classification() {
     EXPECT_EQ(regproxy::classify_pci_chip(id.vendor_id, id.device_id),
               regproxy::PciChipFamily::RealtekRtw8922ae);
 
+    /* Experimental legacy Realtek RTL8821AE (10EC:8821) */
+    EXPECT_TRUE(regproxy::parse_pci_hardware_id(
+        "PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00", id));
+    EXPECT_EQ(id.vendor_id, 0x10ECu);
+    EXPECT_EQ(id.device_id, 0x8821u);
+    EXPECT_EQ(id.subsystem_device_id, 0x8821u);
+    EXPECT_EQ(id.subsystem_vendor_id, 0x10ECu);
+    EXPECT_EQ(id.revision_id, 0x00u);
+    EXPECT_EQ(regproxy::classify_pci_chip(id.vendor_id, id.device_id),
+              regproxy::PciChipFamily::RealtekRtl8821ae);
+
     /* Intel AX200 / AX210 / AX211 */
     EXPECT_EQ(regproxy::classify_pci_chip(0x8086u, 0x2723u), regproxy::PciChipFamily::IntelIwl);
     EXPECT_EQ(regproxy::classify_pci_chip(0x8086u, 0x2725u), regproxy::PciChipFamily::IntelIwl);
@@ -786,12 +797,64 @@ void test_dma_kill_switch_and_lifecycle() {
         regproxy::PciChipFamily::RealtekRtw8852be, regproxy::rtw8852be_regs::R_AX_PCIE_INIT_CFG1, 4u));
     EXPECT_TRUE(!regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::RealtekRtw8922ae, regproxy::rtw8922ae_regs::R_BE_HAXI_INIT_CFG1, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtl8821ae, regproxy::rtl8821ae_regs::R_8821AE_PCIE_CTRL_REG, 4u));
     EXPECT_TRUE(regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::IntelIwl, 0x1800u, 4u));
     EXPECT_TRUE(regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::MediaTekMt79, regproxy::mtk_mt79_regs::MT_WFDMA0_GLO_CFG, 4u));
     EXPECT_TRUE(regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::Unknown, 0x0080u, 4u));
+
+    /* Full RTL8821AE kill-switch sequence on a 16 KiB MMIO BAR (0x4000 bytes) */
+    regproxy::DmaLifecycleModel rtl8821Model(regproxy::PciChipFamily::RealtekRtl8821ae, 0x4000u);
+    EXPECT_EQ(rtl8821Model.on_client_open(), ValidationStatus::Ok);
+    uint32_t h8821 = 0u;
+    size_t idx8821 = 0u;
+    EXPECT_EQ(rtl8821Model.alloc_slot(4096u, 4096u, 0x20000000ull, h8821, idx8821), ValidationStatus::Ok);
+
+    std::unordered_map<uint32_t, uint32_t> regs8821;
+    regs8821[regproxy::rtl8821ae_regs::R_8821AE_HIMR0]         = 0xFFFFFFFFu;
+    regs8821[regproxy::rtl8821ae_regs::R_8821AE_HIMR1]         = 0xFFFFFFFFu;
+    regs8821[regproxy::rtl8821ae_regs::R_8821AE_PCIE_CTRL_REG] = 0x22040000u; /* upper PCIe cfg preserved */
+    regs8821[regproxy::rtl8821ae_regs::R_8821AE_CR]            = 0xABCD03FFu; /* upper 16-bit preserved */
+
+    bool freed8821 = false;
+    bool mmioAfterFree8821 = false;
+    bool sawFlush8821 = false;
+    size_t writes8821 = 0u;
+
+    const size_t freedCount8821 = rtl8821Model.execute_kill_switch(
+        /* close_client = */ true,
+        [&](uint32_t offset) -> uint32_t {
+            if (freed8821) {
+                mmioAfterFree8821 = true;
+            }
+            if (offset == regproxy::rtl8821ae_regs::R_8821AE_CR && writes8821 >= 6u) {
+                sawFlush8821 = true;
+            }
+            return regs8821[offset];
+        },
+        [&](uint32_t offset, uint32_t val) {
+            if (freed8821) {
+                mmioAfterFree8821 = true;
+            }
+            regs8821[offset] = val;
+            ++writes8821;
+        },
+        [&](size_t /*slot_idx*/, uint32_t /*freed_handle*/) {
+            freed8821 = true;
+        }
+    );
+    EXPECT_TRUE(!mmioAfterFree8821);
+    EXPECT_TRUE(sawFlush8821);
+    EXPECT_EQ(freedCount8821, 1u);
+    EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_HIMR0],         0x00000000u);
+    EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_HIMR1],         0x00000000u);
+    EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_PCIE_CTRL_REG], 0x2204FF00u);
+    EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_CR],            0xABCD0000u);
+    EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_HISR0],         0xFFFFFFFFu);
+    EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_HISR1],         0xFFFFFFFFu);
 }
 
 } /* namespace */

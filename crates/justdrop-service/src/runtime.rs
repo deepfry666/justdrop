@@ -419,6 +419,7 @@ struct RuntimeInner {
     auto_released_pcie: bool,
     auto_release_peer_cache: HashMap<String, (String, Option<u32>)>,
     resume_after_wake: bool,
+    last_pcie_tier3: bool,
     cms_trust_anchors_override: Option<Vec<CmsTrustAnchor>>,
     event_history: VecDeque<SequencedServiceEvent>,
     next_event_seq: u64,
@@ -728,6 +729,7 @@ impl ServiceRuntime {
                 auto_released_pcie: false,
                 auto_release_peer_cache: HashMap::new(),
                 resume_after_wake: false,
+                last_pcie_tier3: false,
                 cms_trust_anchors_override: None,
                 event_history: VecDeque::with_capacity(MAX_EVENT_HISTORY),
                 next_event_seq: 1,
@@ -1049,7 +1051,7 @@ impl ServiceRuntime {
                 }
             }
             PowerEvent::Resume => {
-                let should_restore = {
+                let (should_restore, allow_tier3) = {
                     let mut guard = self.lock_inner()?;
                     if guard.resume_after_wake
                         && !guard.shutdown_requested
@@ -1059,17 +1061,18 @@ impl ServiceRuntime {
                         )
                     {
                         guard.resume_after_wake = false;
-                        true
+                        (true, guard.last_pcie_tier3)
                     } else {
-                        false
+                        (false, false)
                     }
                 };
                 if should_restore {
                     tracing::info!("OS resume received; restoring PCIe AirDrop session");
-                    match self
-                        .rpc_enable_airdrop(serde_json::json!({ "allow_pcie_takeover": true }))
-                        .await
-                    {
+                    let params = serde_json::json!({
+                        "allow_pcie_takeover": true,
+                        "allow_experimental_tier3": allow_tier3,
+                    });
+                    match self.rpc_enable_airdrop(params).await {
                         Ok(_) => Ok(PowerEventOutcome {
                             event,
                             pcie_released: false,
@@ -1335,6 +1338,7 @@ impl ServiceRuntime {
             guard.shutdown_requested = true;
             guard.resume_after_wake = false;
             guard.auto_released_pcie = false;
+            guard.last_pcie_tier3 = false;
             guard.auto_release_peer_cache.clear();
             let running = guard.state_machine.state().is_running()
                 || guard.airdrop_engine.is_some()
@@ -2030,9 +2034,10 @@ impl ServiceRuntime {
         // 1. Transition Idle -> Probing (and detect seamless re-acquire after auto-release).
         //    Do NOT clear `auto_released_pcie` or `resume_after_wake` until step 8 commits so
         //    transient enable failures preserve retry eligibility cleanly.
-        let was_auto_released_pcie = {
+        let (was_auto_released_pcie, auto_release_allow_tier3) = {
             let mut guard = self.lock_inner()?;
             let was_auto = guard.auto_released_pcie;
+            let auto_tier3 = was_auto && guard.last_pcie_tier3;
             if guard.state_machine.state() == RadioLifecycleState::Unsupported {
                 self.transition_locked(
                     &mut guard,
@@ -2045,12 +2050,16 @@ impl ServiceRuntime {
                 RadioLifecycleState::Probing,
                 "EnableAirDrop requested",
             )?;
-            was_auto
+            (was_auto, auto_tier3)
         };
 
         // 2. Run mandatory hardware preflight via justdrop-diag.
         let mut policy = self.config.preflight_policy;
         if parsed.allow_pcie_takeover || was_auto_released_pcie {
+            policy.allow_pcie_takeover = true;
+        }
+        if parsed.allow_experimental_tier3 || auto_release_allow_tier3 {
+            policy.allow_experimental_tier3 = true;
             policy.allow_pcie_takeover = true;
         }
         let eval_opts = EvalOptions {
@@ -2371,6 +2380,8 @@ impl ServiceRuntime {
             guard.state_machine.set_active_radio(radio_info);
             guard.auto_released_pcie = false;
             guard.resume_after_wake = false;
+            let is_pcie = target_state == RadioLifecycleState::RunningPcie;
+            guard.last_pcie_tier3 = is_pcie && policy.allow_experimental_tier3;
             guard.last_activity_at = Instant::now();
             self.transition_locked(&mut guard, target_state, reason)?;
             guard.refresh_ble_advert();
@@ -2386,6 +2397,7 @@ impl ServiceRuntime {
             guard.auto_released_pcie = false;
             guard.auto_release_peer_cache.clear();
             guard.resume_after_wake = false;
+            guard.last_pcie_tier3 = false;
             guard.state_machine.state()
         };
 
@@ -2527,14 +2539,19 @@ impl ServiceRuntime {
     }
 
     async fn ensure_radio_for_outbound(self: &Arc<Self>) -> Result<()> {
-        let should_reacquire = {
+        let (should_reacquire, allow_tier3) = {
             let guard = self.lock_inner()?;
-            guard.state_machine.state() == RadioLifecycleState::Idle && guard.auto_released_pcie
+            let reacquire = guard.state_machine.state() == RadioLifecycleState::Idle
+                && guard.auto_released_pcie;
+            (reacquire, guard.last_pcie_tier3)
         };
         if should_reacquire {
             tracing::info!("seamlessly re-acquiring auto-released PCIe radio for outbound AirDrop");
-            self.rpc_enable_airdrop(serde_json::json!({ "allow_pcie_takeover": true }))
-                .await?;
+            let params = serde_json::json!({
+                "allow_pcie_takeover": true,
+                "allow_experimental_tier3": allow_tier3,
+            });
+            self.rpc_enable_airdrop(params).await?;
         }
         Ok(())
     }

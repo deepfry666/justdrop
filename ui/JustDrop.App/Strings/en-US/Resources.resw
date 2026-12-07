@@ -69,6 +69,7 @@
   <data name="RadioStateRestoring" xml:space="preserve"><value>Restoring Windows Wi-Fi Safely…</value></data>
   <data name="RadioStateUnsupported" xml:space="preserve"><value>Unsupported Hardware · Open Diagnostics</value></data>
   <data name="RadioStatePcieAuthRequired" xml:space="preserve"><value>Built-in PCIe Ready · Authorization Required</value></data>
+  <data name="RadioStateExperimentalTier3AuthRequired" xml:space="preserve"><value>Experimental Tier 3 Adapter · Opt-In Required</value></data>
   <data name="RadioStateOffline" xml:space="preserve"><value>Service Offline · Reconnecting…</value></data>
   <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>Receive Only (BLE advertising unavailable)</value></data>
 
@@ -154,6 +155,7 @@
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>Open Save Folder</value></data>
   <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>Built-in PCIe mode borrows Wi-Fi only while active and restores your OEM Windows driver automatically on close or fault.</value></data>
   <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe</value></data>
+  <data name="OverviewAuthorizeExperimentalTier3Btn" xml:space="preserve"><value>Opt In &amp; Enable Experimental Tier 3</value></data>
   <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>Open Compatibility</value></data>
 
   <!-- Compatibility Page -->
@@ -171,6 +173,11 @@
   <data name="CompatVerdictPcieAuthRequired" xml:space="preserve"><value>Built-in Adapter Ready (Authorization Required)</value></data>
   <data name="CompatVerdictPcieAuthReceiveOnly" xml:space="preserve"><value>Built-in Receive Only (Authorization Required)</value></data>
   <data name="CompatVerdictPcieAuthNote" xml:space="preserve"><value>A Tier 2 built-in PCIe Wi-Fi adapter was detected. To prevent unexpected Wi-Fi interruptions, takeover is off by default—click below to authorize and enable, or plug in a Tier 1 USB adapter for zero Wi-Fi drop.</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthRequired" xml:space="preserve"><value>Experimental Tier 3 Adapter Detected (Opt-In Required)</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthReceiveOnly" xml:space="preserve"><value>Experimental Tier 3 Receive Only (Opt-In Required)</value></data>
+  <data name="CompatVerdictExperimentalTier3Ready" xml:space="preserve"><value>Experimental Tier 3 Mode Authorized (Ready to Enable)</value></data>
+  <data name="CompatVerdictExperimentalTier3Note" xml:space="preserve"><value>An experimental Tier 3 built-in PCIe adapter (such as Realtek RTL8821AE) was detected. Experimental backends are disabled by default; opt in below to test on-demand takeover, or plug in a Tier 1 USB adapter for stable zero-drop AirDrop.</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthorizedNote" xml:space="preserve"><value>Experimental Tier 3 PCIe takeover is enabled. Built-in Wi-Fi will be borrowed temporarily while AirDrop is active and restored automatically on stop or fault; use Restore Windows Wi-Fi if needed.</value></data>
   <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>Receive Only (Bluetooth off or BLE peripheral unsupported)</value></data>
   <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>Compatible Wireless Adapter Required</value></data>
   <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>Unsupported Windows Version</value></data>
@@ -194,6 +201,9 @@
   <data name="CompatEnableUsbBtn" xml:space="preserve"><value>Enable Dedicated USB Radio (Zero Wi-Fi Drop)</value></data>
   <data name="CompatEnablePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe (On-Demand)</value></data>
   <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>Enable Built-in PCIe (On-Demand)</value></data>
+  <data name="CompatEnableExperimentalTier3Btn" xml:space="preserve"><value>Authorize &amp; Enable Experimental Tier 3</value></data>
+  <data name="CompatEnableExperimentalTier3AuthorizedBtn" xml:space="preserve"><value>Enable Experimental Tier 3 (On-Demand)</value></data>
+  <data name="CompatExperimentalTier3ToggleLabel.Text" xml:space="preserve"><value>Enable experimental Tier 3 built-in PCIe support (e.g., Realtek RTL8821AE; experimental)</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>Settings</value></data>
@@ -236,6 +246,8 @@
   <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>Default Receiving Mode</value></data>
   <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>Allow on-demand takeover of built-in Tier 2 PCIe adapters (e.g., RTL8852CE / AX210)</value></data>
   <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>When no Tier 1 USB adapter is plugged in, built-in Wi-Fi is borrowed temporarily and automatically restored on stop.</value></data>
+  <data name="SettingsAllowExperimentalTier3.Header" xml:space="preserve"><value>Allow experimental Tier 3 built-in PCIe takeover (e.g., Realtek RTL8821AE)</value></data>
+  <data name="SettingsAllowExperimentalTier3Warning.Text" xml:space="preserve"><value>Experimental warning: intended for Tier 3 PCIe cards such as Realtek RTL8821AE that have not completed full hardware regression testing. Enabling this also authorizes built-in PCIe takeover; use Restore Windows Wi-Fi anytime to revert.</value></data>
   <data name="SettingsAutoRelease.Header" xml:space="preserve"><value>Auto-release built-in PCIe Wi-Fi when idle (Single-Card Laptops)</value></data>
   <data name="SettingsAutoReleaseDesc.Text" xml:space="preserve"><value>Automatically hands your built-in PCIe card back to OEM Windows Wi-Fi once AirDrop is idle with no active transfers, and seamlessly re-acquires it when you send or enable AirDrop.</value></data>
   <data name="SettingsAutoReleaseIdle.Header" xml:space="preserve"><value>Idle Auto-Release Timeout</value></data>

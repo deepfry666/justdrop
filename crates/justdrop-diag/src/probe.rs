@@ -131,6 +131,55 @@ pub struct VirtualAdapterConflict {
     pub is_active: bool,
 }
 
+/// Returns `true` if a non-PCI/non-USB adapter entry is a Windows virtual miniport
+/// (e.g. `Microsoft Wi-Fi Direct Virtual Adapter` / `vwifimp_wfd`, Hosted Network,
+/// WAN Miniport, VPN tunnel, or hypervisor virtual NIC) that must not be reported as
+/// physical wireless hardware in compatibility diagnostics.
+pub fn is_virtual_wireless_miniport(
+    friendly_name: &str,
+    description: Option<&str>,
+    hardware_ids: &[String],
+) -> bool {
+    // Physical PCIe or USB devices (with a parseable PCI\VEN_... or USB\VID_... HWID)
+    // are never filtered out as software virtual miniports.
+    if HardwareId::parse_best(hardware_ids.iter().map(String::as_str)).is_some() {
+        return false;
+    }
+
+    let has_virtual_hwid = hardware_ids.iter().any(|id| {
+        let lower = id.to_ascii_lowercase();
+        lower.contains("vwifimp")
+            || lower.contains("ms_vwifi")
+            || lower.contains("ms_ndiswan")
+            || lower.starts_with("root\\")
+            || lower.starts_with("swd\\")
+    });
+    if has_virtual_hwid {
+        return true;
+    }
+
+    let check_name = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("wi-fi direct")
+            || lower.contains("wifi direct")
+            || lower.contains("hosted network")
+            || lower.contains("virtual")
+            || lower.contains("虚拟")
+            || lower.contains("wan miniport")
+            || lower.contains("loopback")
+            || lower.contains("wintun")
+            || lower.contains("tailscale")
+            || lower.contains("wireguard")
+            || lower.contains("zerotier")
+            || lower.contains("hyper-v")
+            || lower.contains("vmware")
+            || lower.contains("virtualbox")
+            || lower.contains("bluetooth")
+    };
+
+    check_name(friendly_name) || description.is_some_and(check_name)
+}
+
 /// Known benign VPN / mesh tunnel tokens that commonly use Wintun on Windows and
 /// must NEVER be flagged as conflicting AWDL virtual adapters.
 const BENIGN_VPN_TUNNEL_TOKENS: &[&str] = &[

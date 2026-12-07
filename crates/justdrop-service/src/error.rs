@@ -500,6 +500,50 @@ fn build_preflight_rejected_rpc_error(
         };
     }
 
+    if reason.contains(" is Tier3 ") {
+        const WHAT_EN: &str = "Experimental Tier 3 PCIe Wi-Fi mode is not enabled yet.";
+        const WHAT_ZH: &str = "尚未开启 Tier 3 实验性 PCIe 网卡支持，暂未开启 AirDrop。";
+        const WHY_NONE_EN: &str = concat!(
+            "Detected an experimental Tier 3 built-in wireless adapter, ",
+            "which requires explicit opt-in before takeover.",
+        );
+        const WHY_NONE_ZH: &str =
+            "已检测到 Tier 3 实验性内置无线网卡，需手动开启实验模式授权后方可接管。";
+        const HOW_EN: &str = concat!(
+            "Open Hardware Compatibility or Settings → Receiving & Radio Policy to opt into ",
+            "experimental Tier 3 PCIe support, or plug in a Tier 1 dedicated USB adapter for ",
+            "zero Wi-Fi interruption.",
+        );
+        const HOW_ZH: &str = concat!(
+            "请前往「兼容性检测」或「设置 → 接收与无线电策略」手动开启实验性 Tier 3 支持；",
+            "如需全程不断网，推荐接入 Tier 1 独立 USB 无线网卡。",
+        );
+        let adapter_name = extract_between(reason, "adapter '", "'");
+        let (why_en, why_zh) = match adapter_name {
+            Some(name) => (
+                format!(
+                    "Detected experimental Tier 3 built-in adapter '{name}', \
+                     which is disabled by default until you explicitly opt in."
+                ),
+                format!(
+                    "已检测到 Tier 3 实验性内置无线网卡（{name}），\
+                     为保障现有 Wi-Fi 稳定性，该模式默认关闭。"
+                ),
+            ),
+            None => (WHY_NONE_EN.into(), WHY_NONE_ZH.into()),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: WHAT_EN.into(),
+            why_en,
+            how_to_fix_en: HOW_EN.into(),
+            what_happened_zh: WHAT_ZH.into(),
+            why_zh,
+            how_to_fix_zh: HOW_ZH.into(),
+        };
+    }
+
     let why_zh = if reason == "no compatible wireless adapter detected" {
         "未检测到支持原生隔空投送（AWDL）的兼容无线网卡。".into()
     } else if let Some(adapter_name) = extract_between(reason, "adapter '", "'") {
@@ -611,9 +655,9 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
             }
             None => (
                 format!("Radio backend firmware check failed: {reason}"),
-                "Reinstall JustDrop (Full installation) or place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin or rtw88\\rtw8822b_fw.bin) and retry.".into(),
+                "Reinstall JustDrop (Full installation) or place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin, rtlwifi\\rtl8821aefw_29.bin, or rtw88\\rtw8822b_fw.bin) and retry.".into(),
                 "JustDrop 出于开源许可与安全校验要求，启动无线电后端前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
-                "请使用官方完整安装包修复安装，或将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
+                "请使用官方完整安装包修复安装，或将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin、rtlwifi\\rtl8821aefw_29.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
             ),
         };
         return RpcError {
@@ -821,6 +865,46 @@ mod tests {
                 .contains(r"C:\ProgramData\JustDrop\firmware\rtw89\rtw8852c_fw-1.bin")
         );
         assert!(!rpc.why_zh.contains("not found in"));
+    }
+
+    #[test]
+    fn pcie_firmware_missing_error_names_exact_rtlwifi_8821ae_path_in_en_and_zh() {
+        let reason = concat!(
+            r"required Realtek PCIe firmware 'rtlwifi/rtl8821aefw_29.bin' not found in ",
+            r"[C:\ProgramData\JustDrop\firmware]",
+        );
+        let err = ServiceError::Watchdog {
+            reason: reason.into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
+        assert!(rpc.why_en.contains("rtlwifi/rtl8821aefw_29.bin"));
+        let expected_path = r"C:\ProgramData\JustDrop\firmware\rtlwifi\rtl8821aefw_29.bin";
+        assert!(rpc.how_to_fix_en.contains(expected_path));
+        assert!(rpc.why_zh.contains("rtlwifi/rtl8821aefw_29.bin"));
+        assert!(rpc.how_to_fix_zh.contains(expected_path));
+        assert!(!rpc.why_zh.contains("not found in"));
+    }
+
+    #[test]
+    fn preflight_tier3_experimental_error_is_fully_localized_in_en_and_zh() {
+        let reason = concat!(
+            "adapter 'Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC' ",
+            r"(Realtek RTL8821AE, PCI\VEN_10EC&DEV_8821) is Tier3 (unsupported for AWDL takeover)",
+        );
+        let err = ServiceError::PreflightRejected {
+            verdict: "NeedsCompatibleAdapter".into(),
+            reason: reason.into(),
+        };
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.code, ServiceErrorCode::PreflightRejected);
+        assert!(rpc.what_happened_en.contains("Tier 3"));
+        assert!(rpc.why_en.contains("Realtek 8821AE"));
+        assert!(rpc.how_to_fix_en.contains("Tier 3"));
+        assert!(rpc.what_happened_zh.contains("Tier 3"));
+        assert!(rpc.why_zh.contains("Realtek 8821AE"));
+        assert!(!rpc.why_zh.contains("unsupported for AWDL takeover"));
+        assert!(rpc.how_to_fix_zh.contains("Tier 3"));
     }
 
     #[test]

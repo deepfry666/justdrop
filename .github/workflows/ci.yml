@@ -16,6 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 jobs:
   lint-and-test-unix:
@@ -86,6 +88,11 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Setup MSBuild (Visual Studio)
         uses: microsoft/setup-msbuild@v2
@@ -245,25 +252,223 @@ jobs:
             }
           }
 
-      - name: Build UMDF 2 regproxy driver (WDK MSBuild, when WDK installed)
+      - name: Cache Microsoft.Windows.WDK.x64 NuGet package (10.0.26100.6584)
+        id: cache-wdk
+        uses: actions/cache@v4
+        with:
+          path: dist/wdk-cache
+          key: wdk-x64-10.0.26100.6584
+
+      - name: Build UMDF 2 regproxy driver & generate regproxy.cat (WDK + Inf2Cat)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $wdfInc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include\wdf\umdf\2.*" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($wdfInc) {
-            Write-Host "WDK UMDF 2 headers found at $($wdfInc.FullName); building driver/regproxy/regproxy.vcxproj"
-            msbuild driver\regproxy\regproxy.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+          $wdkVersion = "10.0.26100.6584"
+          $wdkKitVer  = "10.0.26100.0"
+          $wdkSha512  = "jhddaBnhMDqt3GVr32RVTtaR0KHmZDjY0JCTMn10OQpk4+AShXCK9QA09vBazp8ni1Mju84qM5SGXfIfnyOJ+g=="
+          $cacheDir   = "dist\wdk-cache"
+          $nupkgPath  = Join-Path $cacheDir "microsoft.windows.wdk.x64.$wdkVersion.nupkg"
+          $wdkExtract = "dist\wdk-extracted"
+          $wdkRoot    = Join-Path $wdkExtract "c"
+
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          if (-not (Test-Path -LiteralPath $nupkgPath)) {
+            $wdkUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/$wdkVersion/microsoft.windows.wdk.x64.$wdkVersion.nupkg"
+            Write-Host "Downloading official Microsoft WDK NuGet package ($wdkVersion)..."
+            & curl.exe -fsSL --retry 3 --retry-delay 3 -o $nupkgPath $wdkUrl
             if ($LASTEXITCODE -ne 0) {
-              throw "WDK MSBuild for driver/regproxy failed with exit code $LASTEXITCODE"
-            }
-          } else {
-            Write-Host "WDK UMDF 2 headers not preinstalled on standard windows-latest runner; verifying regproxy C++17 ABI & kill-switch tests via MSVC."
-            $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
-            if ($cl) {
-              cl /std:c++17 /EHsc /W4 /WX /Idriver\regproxy\include driver\regproxy\tests\abi_test.cpp /Fe:dist\regproxy_abi_test.exe
-              .\dist\regproxy_abi_test.exe
+              throw "Failed to download Microsoft.Windows.WDK.x64 $wdkVersion (exit $LASTEXITCODE)"
             }
           }
+
+          # Verify official NuGet SHA-512 integrity before extracting.
+          $sha512Obj = [System.Security.Cryptography.SHA512]::Create()
+          $stream = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $nupkgPath).Path)
+          try {
+            $actualSha512 = [Convert]::ToBase64String($sha512Obj.ComputeHash($stream))
+          } finally {
+            $stream.Dispose()
+            $sha512Obj.Dispose()
+          }
+          if ($actualSha512 -ne $wdkSha512) {
+            throw "SHA-512 mismatch for Microsoft.Windows.WDK.x64.$wdkVersion.nupkg! Expected $wdkSha512, got $actualSha512"
+          }
+          Write-Host "Verified SHA-512 for Microsoft.Windows.WDK.x64.$wdkVersion.nupkg."
+
+          if (Test-Path -LiteralPath $wdkExtract) {
+            Remove-Item -LiteralPath $wdkExtract -Recurse -Force
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory(
+            (Resolve-Path -LiteralPath $nupkgPath).Path,
+            (Join-Path (Get-Location).Path $wdkExtract)
+          )
+
+          $wdkRootAbs = (Resolve-Path -LiteralPath $wdkRoot).Path
+          $wdfHeader  = Join-Path $wdkRootAbs "Include\wdf\umdf\2.15\wdf.h"
+          $wdfStub    = Join-Path $wdkRootAbs "Lib\wdf\umdf\x64\2.15\WdfDriverStubUm.lib"
+          $inf2cat    = Join-Path $wdkRootAbs "bin\$wdkKitVer\x86\Inf2Cat.exe"
+          foreach ($reqFile in @($wdfHeader, $wdfStub, $inf2cat)) {
+            if (-not (Test-Path -LiteralPath $reqFile)) {
+              throw "Required WDK file missing after extraction: $reqFile"
+            }
+          }
+
+          $cmakeBuildDir = "dist\regproxy-build"
+          cmake -S driver/regproxy -B $cmakeBuildDir -A x64 `
+            "-DREGPROXY_BUILD_TESTS=ON" `
+            "-DREGPROXY_BUILD_UMDF_DRIVER=ON" `
+            "-DWDK_ROOT=$($wdkRootAbs -replace '\\','/')" `
+            "-DWDK_VERSION=$wdkKitVer" `
+            "-DUMDF_VERSION=2.15"
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configure for driver/regproxy failed (exit $LASTEXITCODE)"
+          }
+
+          cmake --build $cmakeBuildDir --config Release --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake build for driver/regproxy failed (exit $LASTEXITCODE)"
+          }
+
+          ctest --test-dir $cmakeBuildDir -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) {
+            throw "regproxy_abi_test failed (exit $LASTEXITCODE)"
+          }
+
+          $builtDll = Join-Path $cmakeBuildDir "Release\justdrop_regproxy.dll"
+          if (-not (Test-Path -LiteralPath $builtDll)) {
+            throw "Expected UMDF 2 DLL not produced at: $builtDll"
+          }
+
+          # Verify PE x64 DLL structure, FxDriverEntryUm export, and inbox-only OS imports.
+          @'
+          import struct, sys
+          from pathlib import Path
+
+          data = Path(sys.argv[1]).read_bytes()
+          assert data[:2] == b"MZ", "Not a PE image"
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe_off:pe_off+4] == b"PE\x00\x00", "Missing PE signature"
+          machine, num_sec, _, _, _, opt_sz, chars = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+          assert machine == 0x8664, f"Expected x64 machine 0x8664, got {machine:#x}"
+          assert (chars & 0x2000) != 0, "IMAGE_FILE_DLL characteristic not set"
+
+          opt_off = pe_off + 24
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          assert magic == 0x20B, f"Expected PE32+ (0x20B), got {magic:#x}"
+          dd_off = opt_off + 112
+          exp_rva, exp_sz = struct.unpack_from("<II", data, dd_off)
+          imp_rva, imp_sz = struct.unpack_from("<II", data, dd_off + 8)
+          assert exp_rva != 0, "Export directory missing"
+
+          sec_off = opt_off + opt_sz
+          sections = []
+          for i in range(num_sec):
+              _, v_sz, v_addr, r_sz, r_ptr = struct.unpack_from("<8sIIII", data, sec_off + i * 40)
+              sections.append((v_addr, max(v_sz, r_sz), r_ptr))
+
+          def rva_to_off(rva):
+              for va, sz, ptr in sections:
+                  if va <= rva < va + sz:
+                      return ptr + (rva - va)
+              raise ValueError(f"RVA {rva:#x} not in any section")
+
+          def read_cstr(off):
+              end = data.index(b"\x00", off)
+              return data[off:end].decode("ascii", errors="replace")
+
+          e_off = rva_to_off(exp_rva)
+          num_names = struct.unpack_from("<I", data, e_off + 24)[0]
+          names_rva = struct.unpack_from("<I", data, e_off + 32)[0]
+          names_off = rva_to_off(names_rva)
+          exports = [read_cstr(rva_to_off(struct.unpack_from("<I", data, names_off + i * 4)[0])) for i in range(num_names)]
+          print("Exports:", exports)
+          assert "FxDriverEntryUm" in exports, f"FxDriverEntryUm export missing! Found: {exports}"
+
+          imports = []
+          if imp_rva != 0:
+              i_off = rva_to_off(imp_rva)
+              while True:
+                  _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, i_off)
+                  if name_rva == 0:
+                      break
+                  imports.append(read_cstr(rva_to_off(name_rva)))
+                  i_off += 20
+          print("Imports:", imports)
+          bad_imports = [d for d in imports if "vcruntime" in d.lower() or "msvcp" in d.lower()]
+          assert not bad_imports, f"Non-inbox MSVC runtime DLL import found: {bad_imports}"
+          print("Verified PE x64 UMDF 2 DLL: FxDriverEntryUm exported, inbox-only OS imports.")
+          '@ | python - $builtDll
+          if ($LASTEXITCODE -ne 0) {
+            throw "PE verification failed for $builtDll"
+          }
+
+          # Generate regproxy.cat in a clean package directory containing ONLY INF + DLL.
+          $catSrc = "dist\regproxy-cat-src"
+          if (Test-Path -LiteralPath $catSrc) {
+            Remove-Item -LiteralPath $catSrc -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $catSrc | Out-Null
+          Copy-Item -LiteralPath $builtDll -Destination (Join-Path $catSrc "justdrop_regproxy.dll") -Force
+          Copy-Item -LiteralPath "driver\regproxy\regproxy.inf" -Destination (Join-Path $catSrc "regproxy.inf") -Force
+
+          $catSrcAbs = (Resolve-Path -LiteralPath $catSrc).Path
+          Write-Host "Generating regproxy.cat via WDK Inf2Cat.exe..."
+          & $inf2cat "/driver:$catSrcAbs" "/os:10_X64" "/uselocaltime"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inf2Cat.exe failed with exit code $LASTEXITCODE"
+          }
+          $builtCat = Join-Path $catSrcAbs "regproxy.cat"
+          if (-not (Test-Path -LiteralPath $builtCat)) {
+            throw "Expected regproxy.cat not generated by Inf2Cat.exe at: $builtCat"
+          }
+
+          # Stage complete UMDF 2 regproxy driver bundle for test bundle packaging.
+          New-Item -ItemType Directory -Force -Path "dist\stage\driver\regproxy\scripts" | Out-Null
+          Copy-Item -LiteralPath $builtDll -Destination "dist\stage\driver\regproxy\justdrop_regproxy.dll" -Force
+          Copy-Item -LiteralPath $builtCat -Destination "dist\stage\driver\regproxy\regproxy.cat" -Force
+          Copy-Item -LiteralPath "driver\regproxy\regproxy.inf" -Destination "dist\stage\driver\regproxy\regproxy.inf" -Force
+          Copy-Item -LiteralPath "driver\regproxy\README.md" -Destination "dist\stage\driver\regproxy\README.md" -Force
+          Copy-Item -LiteralPath "driver\regproxy\scripts\install-regproxy.ps1" -Destination "dist\stage\driver\regproxy\scripts\install-regproxy.ps1" -Force
+          Copy-Item -LiteralPath "driver\regproxy\scripts\restore-oem-wifi.ps1" -Destination "dist\stage\driver\regproxy\scripts\restore-oem-wifi.ps1" -Force
+          Write-Host "Staged WDK-built justdrop_regproxy.dll, regproxy.cat, regproxy.inf, and scripts into dist\stage\driver\regproxy."
+
+      - name: Publish WinUI 3 desktop client (Release | win-x64, self-contained)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path -LiteralPath "dist\ci-app-publish") {
+            Remove-Item -LiteralPath "dist\ci-app-publish" -Recurse -Force
+          }
+          dotnet publish ui/JustDrop.App/JustDrop.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:IncludeSourceRevisionInInformationalVersion=false -o dist/ci-app-publish
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet publish failed with exit code $LASTEXITCODE"
+          }
+          foreach ($loc in @("zh-CN", "en-US")) {
+            $resw = "dist\ci-app-publish\Strings\$loc\Resources.resw"
+            if (-not (Test-Path -LiteralPath $resw)) {
+              throw "Missing runtime localization file in published app: $resw"
+            }
+          }
+          Write-Host "Verified zh-CN and en-US Resources.resw present in dist\ci-app-publish."
+
+      - name: Stage self-contained Windows x64 test bundle (dist/test-bundle)
+        shell: pwsh
+        run: |
+          .\scripts\stage-windows-test-bundle.ps1 `
+            -BinStageDir "dist\stage\bin" `
+            -WinUiPublishDir "dist\ci-app-publish" `
+            -DriverStageDir "dist\stage\driver\regproxy" `
+            -InstallerDir "installer" `
+            -DestinationDir "dist\test-bundle"
+
+      - name: Upload downloadable Windows x64 test bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: justdrop-windows-x64-test-bundle
+          path: dist/test-bundle/
+          retention-days: 14
+          if-no-files-found: error
 
   license-compliance:
     name: License, Notice Generator & Binary Hygiene Audit

@@ -83,6 +83,9 @@ public sealed class AppSettings
     [JsonPropertyName("allow_pcie_takeover")]
     public bool AllowPcieTakeover { get; set; }
 
+    [JsonPropertyName("allow_experimental_tier3")]
+    public bool AllowExperimentalTier3 { get; set; }
+
     [JsonPropertyName("auto_release_enabled")]
     public bool AutoReleaseEnabled { get; set; } = true;
 

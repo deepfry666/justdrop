@@ -274,8 +274,24 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
             if now >= deadline {
                 return Ok(None);
             }
-            let remaining = deadline - now;
-            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            let wait_slice = (deadline - now).min(Duration::from_millis(1));
+            if self.is_running() {
+                let wait_ms = wait_slice.as_millis().max(1) as u32;
+                let wait_start = Instant::now();
+                let irq_fired = {
+                    let drv = self.lock_driver()?;
+                    drv.supports_irq() && matches!(drv.wait_for_rx_irq(wait_ms), Ok(true))
+                };
+                if irq_fired {
+                    continue;
+                }
+                let elapsed = wait_start.elapsed();
+                if elapsed < wait_slice {
+                    std::thread::sleep(wait_slice - elapsed);
+                }
+            } else {
+                std::thread::sleep(wait_slice);
+            }
         }
     }
 

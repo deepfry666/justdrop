@@ -4,8 +4,9 @@ use crate::LangArg;
 use crate::error::{CliError, Result, format_three_part};
 use clap::Args;
 use justdrop_diag::{
-    BundlePaths, BusType, DiagnosticReport, GuidanceItem, Locale, LocalizedAction, MockProbe,
-    NativeProbe, RawAdapter, RedactionSummary, i18n, redact_report, run_diagnostics,
+    BundlePaths, BusType, DiagnosticReport, EvalOptions, GuidanceItem, Locale, LocalizedAction,
+    MockProbe, NativeProbe, RawAdapter, RedactionSummary, i18n, redact_report,
+    run_diagnostics_with_options,
 };
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -26,6 +27,11 @@ pub struct DiagArgs {
     /// Use a built-in `MockProbe` preset (tier 1, 2, 3, or 4) instead of probing the host OS.
     #[arg(long, value_name = "TIER", value_parser = clap::value_parser!(u8).range(1..=4))]
     pub mock_tier: Option<u8>,
+
+    /// Count experimental Tier 3 built-in PCIe adapters (e.g. `RTL8821AE` `10EC:8821`)
+    /// as compatible when computing the overall readiness verdict.
+    #[arg(long)]
+    pub allow_experimental_tier3: bool,
 
     /// Export a privacy-redacted diagnostic bundle (`diagnostic-report.json`,
     /// `diagnostic-summary.md`, `error-log-redacted.txt`) into `<DIR>`.
@@ -70,12 +76,16 @@ pub struct DiagJsonOutput {
 /// Executes `justdrop diag`.
 pub fn run(args: &DiagArgs) -> Result<String> {
     let locale: Locale = args.lang.into();
+    let options = EvalOptions {
+        allow_builtin_tier2: true,
+        allow_experimental_tier3: args.allow_experimental_tier3,
+    };
     let report = match args.mock_tier {
         Some(tier) => {
             let probe = build_mock_probe(tier)?;
-            run_diagnostics(&probe)?
+            run_diagnostics_with_options(&probe, options)?
         }
-        None => run_diagnostics(&NativeProbe)?,
+        None => run_diagnostics_with_options(&NativeProbe, options)?,
     };
 
     let exported_bundle = match &args.export_redacted {

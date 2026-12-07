@@ -240,7 +240,7 @@ if ($null -ne $rollback -and
     Enable-PnpDevice -InstanceId $rollback.instanceId -Confirm:$false -ErrorAction SilentlyContinue
 }
 Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-    $_.InterfaceDescription -match 'Wi-Fi|Wireless|8852|8922|AX20|AX21|MT79' -and
+    $_.InterfaceDescription -match 'Wi-Fi|Wireless|8852|8922|8821|AX20|AX21|MT79' -and
     $_.InterfaceDescription -notmatch 'Ethernet|GbE|2\.5GbE|10GbE|Gigabit' -and
     $_.Status -eq 'Disabled'
 } | ForEach-Object {
@@ -303,7 +303,7 @@ if (Test-Path -LiteralPath $CrashMarkerPath) {
 # Report resulting Wi-Fi adapter status
 $wifiAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
     Where-Object {
-        $_.InterfaceDescription -match 'Wi-Fi|Wireless|8852|8922|AX20|AX21|MT79' -and
+        $_.InterfaceDescription -match 'Wi-Fi|Wireless|8852|8922|8821|AX20|AX21|MT79' -and
         $_.InterfaceDescription -notmatch 'Ethernet|GbE|2\.5GbE|10GbE|Gigabit'
     })
 

@@ -36,6 +36,14 @@
 //! - [`rtw89_pci`]: Clean BSD-3-Clause `rtw89` PCIe driver (`Rtw89PcieDriver`) with truncated
 //!   8-byte TXBD/RXBD DMA descriptor rings, V0/V1/V2 TXWD/RXD framing, MAC/BB/RF AWDL
 //!   channel tuning, BTC coexistence, and suspend-safe hardware DMA kill-switch teardown.
+//! - [`rtl8821ae_regs`]: BSD-2-Clause/ISC Realtek RTL8821AE (`10EC:8821`, 802.11ac PCIe)
+//!   BAR2 register map, descriptor bitmasks, and eFuse offsets.
+//! - [`rtl8821ae_efuse`]: Strictly read-only, zero-DMA RTL8821AE eFuse reader and hardware probe.
+//! - [`rtl8821ae_tables`]: BSD-2-Clause RTL8821A MAC, Baseband, AGC, and RF Path A init tables.
+//! - [`rtl8821ae_rf`]: RTL8821AE power sequencing, 8051 MMIO firmware upload, MAC/LLT/BB/RF init,
+//!   5 GHz / 2.4 GHz (20/40/80 MHz) channel tuning, and LC calibration.
+//! - [`rtl8821ae_pci`]: Experimental BSD-2-Clause 32-bit PCIe DMA driver (`Rtl8821aePcieDriver`)
+//!   implementing [`PcieRadioDriver`] with 64-byte TX / 32-byte RX descriptors and DMA kill-switch.
 //! - [`daemon`]: [`PcieRadioAdapter`] (`RadioBackend`) and [`PcieRadioDaemon`] bridging
 //!   [`justdrop_radio_proto::IpcRadioServer`] + `#[cfg(windows)]` Named Pipe server.
 
@@ -47,6 +55,11 @@ pub mod device;
 pub mod error;
 pub mod firmware;
 pub mod regproxy;
+pub mod rtl8821ae_efuse;
+pub mod rtl8821ae_pci;
+pub mod rtl8821ae_regs;
+pub mod rtl8821ae_rf;
+pub mod rtl8821ae_tables;
 pub mod rtw8852c_efuse;
 pub mod rtw8852c_regs;
 pub mod rtw8852c_rfk;
@@ -77,16 +90,19 @@ pub use abi::{
 };
 pub use daemon::{DaemonSummary, DaemonTick, PcieRadioAdapter, PcieRadioDaemon};
 pub use device::{
-    ChipSupportTier, PcieCatalogEntry, PcieChipset, PcieDeviceInfo, REALTEK_PCI_VENDOR_ID,
-    RTL8852BE_PCI_DEVICE_ID, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, TIER2_PCIE_CATALOG,
-    lookup_pcie_device, parse_pci_ven_dev_from_path,
+    ChipSupportTier, EXPERIMENTAL_PCIE_CATALOG, PcieCatalogEntry, PcieChipset, PcieDeviceInfo,
+    REALTEK_PCI_VENDOR_ID, RTL8821AE_PCI_DEVICE_ID, RTL8852BE_PCI_DEVICE_ID,
+    RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, TIER2_PCIE_CATALOG, lookup_pcie_device,
+    parse_pci_ven_dev_from_path,
 };
 pub use error::{PcieRadioError, Result};
 pub use firmware::{
     FirmwareManifest, FirmwareProbeStatus, FirmwareSpec, MAX_FIRMWARE_BYTES, MIN_FIRMWARE_BYTES,
     PcieFirmwareStore, REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL,
-    RTW89_8852B_FW_PATH, RTW89_8852B_FW_SHA256, RTW89_8852B_FW_UPSTREAM_URL, RTW89_8852C_FW_PATH,
-    RTW89_8852C_FW_SHA256, RTW89_8852C_FW_UPSTREAM_URL, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
+    RTLWIFI_8821AE_FW_PATH, RTLWIFI_8821AE_FW_SHA256, RTLWIFI_8821AE_FW_UPSTREAM_URL,
+    RTLWIFI_8821AE_LEGACY_FW_SHA256, RTW89_8852B_FW_PATH, RTW89_8852B_FW_SHA256,
+    RTW89_8852B_FW_UPSTREAM_URL, RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256,
+    RTW89_8852C_FW_UPSTREAM_URL, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
     RTW89_8922A_FW_UPSTREAM_URL, VerifiedPcieFirmware, compute_sha256_hex,
     validate_relative_firmware_path,
 };
@@ -95,6 +111,28 @@ pub use regproxy::{
     RegProxyTransport, RegisterWriteEvent, execute_batch_fallback, validate_bar_access,
     validate_batch_ops,
 };
+pub use rtl8821ae_efuse::{
+    Rtl8821aeChannelTxPower, Rtl8821aeEfuse, Rtl8821aeHardwareProbe, Rtl8821aeTxPowerCal,
+    build_synthetic_efuse_stream, cck_power_group_2g, decode_bb_swing_scale,
+    decode_logical_efuse_map, encode_efuse_read_cmd, format_mac, is_valid_unicast_mac,
+    parse_logical_efuse_map, parse_tx_power_cal, power_group_2g, power_group_5g,
+    probe_rtl8821ae_hardware, read_efuse_physical_byte, read_rtl8821ae_efuse, sign4_to_i8,
+};
+pub use rtl8821ae_pci::{
+    RTL8821AE_DMA_SLOT_BYTES, RTL8821AE_RX_RING_LEN, RTL8821AE_TX_BE_RING_LEN,
+    RTL8821AE_TX_MGMT_RING_LEN, Rtl8821aePcieDriver, Rtl8821aeRxDesc, Rtl8821aeTxDesc,
+    build_rtl8821ae_tx_desc, decode_rtl8821ae_rssi_dbm, inject_mock_rtl8821ae_rx_frame,
+    rtl8821ae_decode_rate_mbps, rtl8821ae_encode_rate,
+};
+pub use rtl8821ae_rf::{
+    Rtl8821aeFwHeader, board_config_from_efuse, build_synthetic_rtl8821ae_fw_image,
+    extend_rx_tsf_us, fw_reset_rtl8821ae, init_bb_and_rf_rtl8821ae, init_mac_and_llt_rtl8821ae,
+    load_firmware_rtl8821ae, parse_rtl8821ae_fw_header, power_off_rtl8821ae, power_on_rtl8821ae,
+    read_tsf_us_rtl8821ae, resolve_rfe_type_rtl8821ae, rf_read_rtl8821ae, rf_write_rtl8821ae,
+    run_iq_calib_rtl8821ae, run_lc_calib_rtl8821ae, send_h2c_iq_calib_rtl8821ae,
+    set_rfe_type_rtl8821ae, set_txpower_rtl8821ae, tune_channel_rtl8821ae,
+};
+pub use rtl8821ae_tables::Rtl8821aeBoardConfig;
 pub use rtw89_chip::{
     ChipProfile, EfuseProfile, MacGen, PROFILE_RTL8852BE, PROFILE_RTL8852CE, PROFILE_RTL8922AE,
     RTW89_FWCMD_TXDESC_V0_SIZE, RTW89_PCI_TXADDR_INFO_V0_SIZE, RTW89_RX_DESC_V2_LONG_SIZE,

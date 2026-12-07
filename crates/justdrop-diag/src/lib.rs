@@ -28,9 +28,10 @@ pub use error::DiagError;
 pub use i18n::Locale;
 pub use probe::{
     classify_virtual_adapter_conflict, dedup_raw_adapters, is_benign_vpn_virtual_adapter,
-    BleCapabilities, ConflictKind, HostMetadata, MockProbe, NativeProbe, OsInfo, RawAdapter,
-    RawSystemSnapshot, SecurityEnvironment, SystemProbe, TelemetrySnapshot, VirtualAdapterConflict,
-    MIN_SUPPORTED_WINDOWS_BUILD, RECOMMENDED_WINDOWS_11_BUILD,
+    is_virtual_wireless_miniport, BleCapabilities, ConflictKind, HostMetadata, MockProbe,
+    NativeProbe, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, SystemProbe,
+    TelemetrySnapshot, VirtualAdapterConflict, MIN_SUPPORTED_WINDOWS_BUILD,
+    RECOMMENDED_WINDOWS_11_BUILD,
 };
 pub use redact::{
     redact_report, BundlePaths, RedactedAdapter, RedactedDiagnosticReport, RedactionSession,

@@ -123,6 +123,25 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
     }
 
+    public bool IsExperimentalTier3AuthorizationRequired
+    {
+        get
+        {
+            if (Settings.AllowExperimentalTier3)
+                return false;
+
+            if (UnsupportedReason is not null
+                && UnsupportedReason.Contains(" is Tier3 ", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (LastError is { Code: ServiceErrorCode.PreflightRejected } err
+                && err.TechnicalMessage.Contains(" is Tier3 ", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+    }
+
     public TrayVisualState CurrentTrayVisualState
     {
         get
@@ -228,7 +247,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             RadioLifecycleState.Restoring => _localization.Get("RadioStateRestoring"),
             RadioLifecycleState.Unsupported => IsPcieAuthorizationRequired
                 ? _localization.Get("RadioStatePcieAuthRequired")
-                : _localization.Get("RadioStateUnsupported"),
+                : IsExperimentalTier3AuthorizationRequired
+                    ? _localization.Get("RadioStateExperimentalTier3AuthRequired")
+                    : _localization.Get("RadioStateUnsupported"),
             _ => _localization.Get("RadioStateIdle"),
         };
     }
@@ -260,11 +281,16 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
     }
 
-    public async Task<bool> SetAirDropEnabledAsync(bool enabled, bool? allowPcieOverride = null, CancellationToken ct = default)
+    public async Task<bool> SetAirDropEnabledAsync(
+        bool enabled,
+        bool? allowPcieOverride = null,
+        bool? allowExperimentalTier3Override = null,
+        CancellationToken ct = default)
     {
-        var allowPcie = allowPcieOverride ?? Settings.AllowPcieTakeover;
+        var allowExperimentalTier3 = allowExperimentalTier3Override ?? Settings.AllowExperimentalTier3;
+        var allowPcie = (allowPcieOverride ?? Settings.AllowPcieTakeover) || allowExperimentalTier3;
         var result = enabled
-            ? await _rpc.EnableAirDropAsync(allowPcie, ct).ConfigureAwait(false)
+            ? await _rpc.EnableAirDropAsync(allowPcie, allowExperimentalTier3, ct).ConfigureAwait(false)
             : await _rpc.DisableAirDropAsync(ct).ConfigureAwait(false);
 
         if (result.Success && result.Value is not null)
@@ -274,6 +300,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             {
                 LastError = null;
                 OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+                OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             });
             return true;
         }
@@ -282,6 +309,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             LastError = result.Error;
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
         });
         return false;
     }
@@ -296,9 +324,40 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             {
                 OnPropertyChanged(nameof(Settings));
                 OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+                OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             });
         }
-        return await SetAirDropEnabledAsync(true, allowPcieOverride: true, ct).ConfigureAwait(false);
+        return await SetAirDropEnabledAsync(true, allowPcieOverride: true, ct: ct).ConfigureAwait(false);
+    }
+
+    public async Task<bool> AuthorizeAndEnableExperimentalTier3Async(CancellationToken ct = default)
+    {
+        var changed = false;
+        if (!Settings.AllowPcieTakeover)
+        {
+            Settings.AllowPcieTakeover = true;
+            changed = true;
+        }
+        if (!Settings.AllowExperimentalTier3)
+        {
+            Settings.AllowExperimentalTier3 = true;
+            changed = true;
+        }
+        if (changed)
+        {
+            SaveSettings();
+            DispatchToUi(() =>
+            {
+                OnPropertyChanged(nameof(Settings));
+                OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+                OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
+            });
+        }
+        return await SetAirDropEnabledAsync(
+            true,
+            allowPcieOverride: true,
+            allowExperimentalTier3Override: true,
+            ct: ct).ConfigureAwait(false);
     }
 
     public void NotifyAllowPcieTakeoverChanged()
@@ -322,6 +381,32 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
             OnPropertyChanged(nameof(Settings));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
+        });
+    }
+
+    public void NotifyAllowExperimentalTier3Changed()
+    {
+        DispatchToUi(() =>
+        {
+            var wasTier3Rejected =
+                (LastError is { Code: ServiceErrorCode.PreflightRejected } err
+                    && err.TechnicalMessage.Contains(" is Tier3 ", StringComparison.OrdinalIgnoreCase))
+                || (UnsupportedReason is not null
+                    && UnsupportedReason.Contains(" is Tier3 ", StringComparison.OrdinalIgnoreCase));
+
+            if (Settings.AllowExperimentalTier3 && wasTier3Rejected)
+            {
+                LastError = null;
+                if (RadioState == RadioLifecycleState.Unsupported)
+                {
+                    _ = SetAirDropEnabledAsync(false, ct: _cts.Token);
+                }
+            }
+
+            OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
         });
     }
 
@@ -1423,6 +1508,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             UpdateCountdownDisplay();
             OnPropertyChanged(nameof(IsAirDropEnabled));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
     }

@@ -76,7 +76,8 @@
     <CornerRadius x:Key="JustDropCardCornerRadius">8</CornerRadius>
     <CornerRadius x:Key="JustDropHeroCardCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="JustDropControlCornerRadius">6</CornerRadius>
-    <CornerRadius x:Key="JustDropPillCornerRadius">999</CornerRadius>
+    <!-- WinUI 3 Border scales oversized radii (e.g. 999) into a flattened ellipse that clips pill text; 12px matches ~24px badge height -->
+    <CornerRadius x:Key="JustDropPillCornerRadius">12</CornerRadius>
 
     <!-- Native Windows 11 Font Stack -->
     <FontFamily x:Key="JustDropFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>

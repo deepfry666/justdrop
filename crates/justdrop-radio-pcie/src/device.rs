@@ -1,4 +1,5 @@
-//! Tier 2 PCIe Wi-Fi adapter catalog (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`) and device path parsing.
+//! Tier 2 (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`) and experimental (`RTL8821AE`) PCIe Wi-Fi
+//! adapter catalog and device path parsing.
 
 use crate::abi::RegProxyDeviceInfo;
 use serde::{Deserialize, Serialize};
@@ -16,14 +17,17 @@ pub const RTL8852BE_PCI_DEVICE_ID: u16 = 0xB852;
 /// Realtek RTL8922AE Wi-Fi 7 PCI Device ID (`10EC:8922`, bringup-ready BE-MAC V2 target).
 pub const RTL8922AE_PCI_DEVICE_ID: u16 = 0x8922;
 
-/// Hardware validation maturity tier for a supported Tier 2 PCIe chipset.
+/// Realtek RTL8821AE Wi-Fi 5 (802.11ac) PCI Device ID (`10EC:8821`, experimental `rtlwifi` backend).
+pub const RTL8821AE_PCI_DEVICE_ID: u16 = 0x8821;
+
+/// Hardware validation maturity tier for a supported PCIe chipset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChipSupportTier {
     /// Proven end-to-end on physical Windows hardware with live AWDL/AirDrop transfers (`RTL8852CE`).
     HardwareVerified,
     /// Table-driven register, descriptor, eFuse, and firmware profile ready for physical bring-up
-    /// (`RTL8852BE`, `RTL8922AE`).
+    /// (`RTL8852BE`, `RTL8922AE`, experimental `RTL8821AE`).
     BringupReady,
 }
 
@@ -43,7 +47,7 @@ impl fmt::Display for ChipSupportTier {
     }
 }
 
-/// Supported Tier 2 Realtek PCIe Wi-Fi chipsets driven by the BSD-3-Clause `rtw89` backend.
+/// Supported Realtek PCIe Wi-Fi chipsets driven over UMDF 2 `regproxy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PcieChipset {
@@ -53,6 +57,8 @@ pub enum PcieChipset {
     Rtl8852be,
     /// Realtek RTL8922AE (Wi-Fi 7, 802.11be / 802.11ax compatible, `10EC:8922`, bringup-ready BE-MAC).
     Rtl8922ae,
+    /// Realtek RTL8821AE (Wi-Fi 5, 802.11ac 1T1R, `10EC:8821`, experimental `rtlwifi` target).
+    Rtl8821ae,
 }
 
 impl PcieChipset {
@@ -62,12 +68,16 @@ impl PcieChipset {
             Self::Rtl8852ce => "RTL8852CE",
             Self::Rtl8852be => "RTL8852BE",
             Self::Rtl8922ae => "RTL8922AE",
+            Self::Rtl8821ae => "RTL8821AE",
         }
     }
 
-    /// Returns the upstream BSD-3-Clause driver family name.
+    /// Returns the upstream permissive driver family name (`"rtw89"` or `"rtlwifi"`).
     pub const fn family(self) -> &'static str {
-        "rtw89"
+        match self {
+            Self::Rtl8852ce | Self::Rtl8852be | Self::Rtl8922ae => "rtw89",
+            Self::Rtl8821ae => "rtlwifi",
+        }
     }
 
     /// Returns the relative firmware file path expected under a firmware root directory.
@@ -76,6 +86,7 @@ impl PcieChipset {
             Self::Rtl8852ce => "rtw89/rtw8852c_fw-1.bin",
             Self::Rtl8852be => "rtw89/rtw8852b_fw-1.bin",
             Self::Rtl8922ae => "rtw89/rtw8922a_fw-4.bin",
+            Self::Rtl8821ae => "rtlwifi/rtl8821aefw_29.bin",
         }
     }
 
@@ -85,6 +96,7 @@ impl PcieChipset {
             Self::Rtl8852ce => (REALTEK_PCI_VENDOR_ID, RTL8852CE_PCI_DEVICE_ID),
             Self::Rtl8852be => (REALTEK_PCI_VENDOR_ID, RTL8852BE_PCI_DEVICE_ID),
             Self::Rtl8922ae => (REALTEK_PCI_VENDOR_ID, RTL8922AE_PCI_DEVICE_ID),
+            Self::Rtl8821ae => (REALTEK_PCI_VENDOR_ID, RTL8821AE_PCI_DEVICE_ID),
         }
     }
 
@@ -99,17 +111,27 @@ impl PcieChipset {
     }
 
     /// Returns whether this chipset is hardware-verified (`RTL8852CE`) or bringup-ready
-    /// (`RTL8852BE`, `RTL8922AE`).
+    /// (`RTL8852BE`, `RTL8922AE`, experimental `RTL8821AE`).
     pub const fn support_tier(self) -> ChipSupportTier {
         match self {
             Self::Rtl8852ce => ChipSupportTier::HardwareVerified,
-            Self::Rtl8852be | Self::Rtl8922ae => ChipSupportTier::BringupReady,
+            Self::Rtl8852be | Self::Rtl8922ae | Self::Rtl8821ae => ChipSupportTier::BringupReady,
         }
     }
 
     /// Returns `true` if this chipset has been verified end-to-end on physical hardware.
     pub const fn is_hardware_verified(self) -> bool {
         matches!(self.support_tier(), ChipSupportTier::HardwareVerified)
+    }
+
+    /// Returns `true` when hardware DMA descriptors only accept 32-bit (`< 4 GiB`) bus addresses.
+    pub const fn requires_32bit_dma(self) -> bool {
+        matches!(self, Self::Rtl8821ae)
+    }
+
+    /// Returns `true` when this chipset is an experimental bring-up target rather than Tier 2.
+    pub const fn is_experimental(self) -> bool {
+        matches!(self, Self::Rtl8821ae)
     }
 }
 
@@ -169,10 +191,23 @@ pub const TIER2_PCIE_CATALOG: &[PcieCatalogEntry] = &[
     },
 ];
 
-/// Looks up a PCI `(vendor_id, device_id)` pair in [`TIER2_PCIE_CATALOG`].
+/// Experimental legacy Realtek PCIe Wi-Fi adapter catalog (`RTL8821AE`).
+pub const EXPERIMENTAL_PCIE_CATALOG: &[PcieCatalogEntry] = &[PcieCatalogEntry {
+    vendor_id: REALTEK_PCI_VENDOR_ID,
+    device_id: RTL8821AE_PCI_DEVICE_ID,
+    chipset: PcieChipset::Rtl8821ae,
+    vendor_name: "Realtek",
+    product_name: "RTL8821AE Wi-Fi 5 802.11ac PCIe Adapter (Experimental)",
+    wifi_generation: "Wi-Fi 5",
+    support_tier: ChipSupportTier::BringupReady,
+}];
+
+/// Looks up a PCI `(vendor_id, device_id)` pair in [`TIER2_PCIE_CATALOG`] and
+/// [`EXPERIMENTAL_PCIE_CATALOG`].
 pub fn lookup_pcie_device(vendor_id: u16, device_id: u16) -> Option<&'static PcieCatalogEntry> {
     TIER2_PCIE_CATALOG
         .iter()
+        .chain(EXPERIMENTAL_PCIE_CATALOG.iter())
         .find(|entry| entry.vendor_id == vendor_id && entry.device_id == device_id)
 }
 

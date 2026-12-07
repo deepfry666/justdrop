@@ -1020,3 +1020,123 @@ fn regproxy_bound_rtl8852ce_is_classified_tier2_ready_and_deduplicated() {
         "Realtek 8852CE WiFi 6E PCI-E NIC"
     );
 }
+
+#[test]
+fn wifi_direct_virtual_adapters_are_filtered_from_diagnostic_report() {
+    let wfd1 = sample_adapter(
+        "Microsoft Wi-Fi Direct Virtual Adapter",
+        &["{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\\vwifimp_wfd"],
+        BusType::Unknown,
+        Some("Microsoft"),
+        Some("10.0.19041.1"),
+    );
+    let wfd2 = sample_adapter(
+        "Microsoft Wi-Fi Direct Virtual Adapter #2",
+        &["{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\\vwifimp_wfd"],
+        BusType::Unknown,
+        Some("Microsoft"),
+        Some("10.0.19041.1"),
+    );
+    let rtl8821ae = sample_adapter(
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        &["PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00"],
+        BusType::Pci,
+        Some("Realtek Semiconductor Corp."),
+        Some("2024.0.10.221"),
+    );
+
+    assert!(justdrop_diag::is_virtual_wireless_miniport(
+        &wfd1.friendly_name,
+        wfd1.description.as_deref(),
+        &wfd1.hardware_ids,
+    ));
+    assert!(!justdrop_diag::is_virtual_wireless_miniport(
+        &rtl8821ae.friendly_name,
+        rtl8821ae.description.as_deref(),
+        &rtl8821ae.hardware_ids,
+    ));
+
+    let snap = sample_snapshot(
+        "2026-12-07T01:21:00Z",
+        19045,
+        "22H2",
+        vec![wfd1, wfd2, rtl8821ae],
+        "Generic Bluetooth Adapter",
+    );
+    let report = DiagnosticReport::evaluate(&snap);
+    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report.adapters.len(), 1);
+    assert_eq!(
+        report.adapters[0].friendly_name,
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC"
+    );
+    assert_eq!(report.adapters[0].tier, SupportTier::Tier3);
+
+    let zh_guidance = report.guidance(Locale::ZhCn);
+    assert!(
+        zh_guidance
+            .iter()
+            .all(|g| !g.what_happened.contains("Wi-Fi Direct")),
+        "virtual adapters must not appear in guidance"
+    );
+}
+
+#[test]
+fn classify_rtl8821ae_as_tier3_experimental_bringup_ready() {
+    let hwid = HardwareId::parse("PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00").unwrap();
+    let class = classify_adapter(
+        Some(&hwid),
+        Some("Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC"),
+    );
+    assert_eq!(class.tier, SupportTier::Tier3);
+    assert_eq!(class.bus, BusType::Pci);
+    assert_eq!(class.vendor_name, "Realtek");
+    assert_eq!(class.chipset, "Realtek RTL8821AE");
+    assert_eq!(class.wifi_generation.as_deref(), Some("Wi-Fi 5"));
+    assert_eq!(class.recommended_mode, RadioMode::ExperimentalBuiltIn);
+    assert_eq!(class.milestone, MilestoneStage::M3Plus);
+    assert_eq!(class.validation, ValidationStatus::BringupReady);
+    assert_eq!(class.match_kind, MatchKind::ExactId);
+    assert!(!class.needs_modeswitch);
+    assert_eq!(class.unsupported_reason, None);
+
+    let rtl8821ae = sample_adapter(
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        &["PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00"],
+        BusType::Pci,
+        Some("Realtek Semiconductor Corp."),
+        Some("2024.0.10.221"),
+    );
+    let snap = sample_snapshot(
+        "2026-12-07T06:00:00Z",
+        22631,
+        "23H2",
+        vec![rtl8821ae],
+        "Realtek Bluetooth Adapter",
+    );
+
+    // Rejected by default when allow_experimental_tier3 = false.
+    let opts_default = EvalOptions {
+        allow_builtin_tier2: true,
+        allow_experimental_tier3: false,
+    };
+    let report = DiagnosticReport::evaluate_with_options(&snap, opts_default);
+    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report.best_tier, Some(SupportTier::Tier3));
+    assert_eq!(report.recommended_mode, RadioMode::ExperimentalBuiltIn);
+    let actions = &report.next_actions;
+    assert!(actions.contains(&NextAction::EnableExperimentalBuiltIn));
+    assert!(has_guidance(
+        &report,
+        Locale::ZhCn,
+        GuidanceCode::Tier3ExperimentalAdapter
+    ));
+
+    // Allowed once allow_experimental_tier3 = true is explicitly opted in.
+    let opts_exp = EvalOptions::with_experimental();
+    let opt_in = DiagnosticReport::evaluate_with_options(&snap, opts_exp);
+    assert_eq!(opt_in.verdict, OverallVerdict::Ready);
+    assert_eq!(opt_in.best_tier, Some(SupportTier::Tier3));
+    let nic = &opt_in.adapters[0];
+    assert_eq!(nic.validation, ValidationStatus::BringupReady);
+}

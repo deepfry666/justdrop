@@ -3,9 +3,9 @@
 use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId};
 use crate::error::DiagError;
 use crate::probe::{
-    classify_virtual_adapter_conflict, current_utc_timestamp, dedup_raw_adapters, BleCapabilities,
-    HostMetadata, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot,
-    VirtualAdapterConflict,
+    classify_virtual_adapter_conflict, current_utc_timestamp, dedup_raw_adapters,
+    is_virtual_wireless_miniport, BleCapabilities, HostMetadata, OsInfo, RawAdapter,
+    RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -508,6 +508,16 @@ fn enumerate_device_set(
 
         let is_known_catalog = parsed.as_ref().and_then(lookup_exact).is_some();
         let is_regproxy = mode == EnumerateMode::RegProxyInterface;
+
+        // Skip Windows software/virtual miniports (such as Microsoft Wi-Fi Direct Virtual Adapter
+        // `vwifimp_wfd`, Hosted Network, WAN Miniport, etc.) even when IP Helper reports
+        // `IF_TYPE_IEEE80211`.
+        if !is_regproxy
+            && is_virtual_wireless_miniport(&friendly_name, description.as_deref(), &hardware_ids)
+        {
+            continue;
+        }
+
         let is_wireless = is_regproxy
             || is_known_catalog
             || ip_info.is_some_and(|i| i.is_wireless)
