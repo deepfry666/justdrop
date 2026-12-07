@@ -3,7 +3,8 @@
 use justdrop_core::{
     Advert, BleAdvertiser, CmsTrustAnchor, MockBleAdvertiser, OID_APPLE_APP_INTEGRATION_CA,
     OID_APPLE_APP_INTEGRATION_CA_G3, OID_APPLE_ID_VALIDATION_RECORD_SIGNING, RecordingMotwWriter,
-    cms::sign_ecdsa_p256_pkcs8_for_tests, upstream::owly_airdrop::proto::plist as ad_plist,
+    SendOutcome, cms::sign_ecdsa_p256_pkcs8_for_tests,
+    upstream::owly_airdrop::proto::plist as ad_plist,
 };
 use justdrop_diag::{
     BleCapabilities, BusType, HostMetadata, MockProbe, OsInfo, RawAdapter, RawSystemSnapshot,
@@ -15,11 +16,11 @@ use justdrop_identity::{
     cert_sha256_fingerprint, encode_pem_block, unix_now,
 };
 use justdrop_service::{
-    ALLOWED_RPC_METHODS, AutoReleasePolicyResult, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL,
-    ContactIdentifierKind, ContactSummary, ControlRpcClient, ControlRpcRequest, ControlRpcResponse,
-    CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult, DuplexRpcTransport,
-    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
-    FirewallProtocol, FirewallRuleSpec, ListContactsResult, MockFirewallManager,
+    ALLOWED_RPC_METHODS, AutoReleasePolicyResult, CONTROL_PIPE_PATH,
+    CONTROL_PIPE_SDDL, ContactIdentifierKind, ContactSummary, ControlRpcClient, ControlRpcRequest,
+    ControlRpcResponse, CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult,
+    DuplexRpcTransport, ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection,
+    FirewallManager, FirewallProtocol, FirewallRuleSpec, ListContactsResult, MockFirewallManager,
     MockOemWifiDriverRestorer, MockPcieRegproxyBinder, MockRadioProcessController,
     OemWifiDriverRestorer, OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
     OwnDeviceSummary, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
@@ -29,12 +30,13 @@ use justdrop_service::{
     RemoveContactResult, RemoveOwnDeviceResult, RestoreReport, RestoreTrigger, RpcError, RpcMethod,
     SendFilesResult, ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime,
     ServiceStartType, ServiceStatus, ServiceVisibilityMode, SetDeviceNameResult,
-    SignOutIdentityResult, VisibilityConfig, VisibilityController, VisibilityStatusResult,
-    WifiRestorer, WindowsServiceConfig, build_peer_identity_claim,
-    build_peer_identity_claim_with_anchors, expected_pcie_firmware_rel_path, map_win32_power_event,
-    normalize_pci_bind_hardware_id, rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown,
-    validate_airdrop_url, validate_control_pipe_sddl, validate_device_name,
-    validate_pci_hardware_id, validate_user_owned_path, verify_pcie_firmware_present,
+    SetReceiveDirectoryResult, SignOutIdentityResult, TransferActionResult, VisibilityConfig,
+    VisibilityController, VisibilityStatusResult, WifiRestorer, WindowsServiceConfig,
+    build_peer_identity_claim, build_peer_identity_claim_with_anchors,
+    expected_pcie_firmware_rel_path, map_win32_power_event, normalize_pci_bind_hardware_id,
+    rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown, validate_airdrop_url,
+    validate_control_pipe_sddl, validate_device_name, validate_pci_hardware_id,
+    validate_user_owned_path, verify_pcie_firmware_present,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -645,8 +647,8 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
 
 #[tokio::test]
 async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
-    // Verify all 27 documented allowlisted methods parse cleanly.
-    assert_eq!(ALLOWED_RPC_METHODS.len(), 27);
+    // Verify all 28 documented allowlisted methods parse cleanly.
+    assert_eq!(ALLOWED_RPC_METHODS.len(), 28);
     for expected_method in [
         "GetStatus",
         "RunDiagnostics",
@@ -675,6 +677,7 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         "RemoveContact",
         "RegisterOwnDevice",
         "RemoveOwnDevice",
+        "SetAutoAcceptOwnDevices",
     ] {
         assert!(
             ALLOWED_RPC_METHODS.contains(&expected_method),
@@ -2046,7 +2049,7 @@ async fn set_device_name_validates_persists_and_updates_live_airdrop_discover() 
     assert!(!legacy_status.auto_release_enabled);
     assert_eq!(legacy_status.auto_release_idle_secs, 300);
 
-    // Live AirDrop /Discover returns initial name, then updated name after SetDeviceName.
+    // Live AirDrop /Discover is shielded while visibility is Off, and returns computer name once Everyone is enabled.
     let target: std::net::SocketAddrV6 = status.airdrop_local_addr.unwrap().parse().unwrap();
     let probe_dir = TempDir::new().unwrap();
     let (probe_engine, _) = justdrop_core::AirDropEngine::start(
@@ -2059,6 +2062,16 @@ async fn set_device_name_validates_persists_and_updates_live_airdrop_discover() 
     )
     .await
     .unwrap();
+    assert!(
+        probe_engine.discover(target).await.unwrap().is_none(),
+        "/Discover must be shielded while visibility is Off"
+    );
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 300 }),
+    )
+    .await;
     assert_eq!(
         probe_engine
             .discover(target)
@@ -2967,6 +2980,18 @@ async fn identity_rpcs_contacts_own_devices_cms_verification_and_ble_short_hashe
     rt.set_ble_advertiser(Some(Arc::clone(&mock_ble) as Arc<dyn BleAdvertiser>))
         .unwrap();
     let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    // Visibility starts Off -> BLE wake advertising MUST stay silent so nearby iPhones don't see PC.
+    assert!(
+        !mock_ble.is_advertising(),
+        "BLE wake advertising must stay stopped when visibility is Off"
+    );
+    // Switching visibility to Everyone starts anonymous BLE wake advertising while signed out.
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 300 }),
+    )
+    .await;
     assert!(mock_ble.is_advertising());
     assert!(
         mock_ble.current_advert().unwrap().is_anonymous(),
@@ -3800,4 +3825,486 @@ async fn rtl8821ae_tier3_enable_airdrop_requires_experimental_opt_in_and_survive
     // 5. DisableAirDrop restores OEM Wi-Fi and returns to Idle.
     let stopped: ServiceStatus = rpc_ok(rt, RpcMethod::DisableAirDrop, Value::Null).await;
     assert_eq!(stopped.state, RadioLifecycleState::Idle);
+}
+
+#[tokio::test]
+async fn incoming_transfer_total_bytes_progress_cancel_and_orphan_reaper() {
+    use justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
+
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = true;
+    });
+    let status: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 300 }),
+    )
+    .await;
+    let target: std::net::SocketAddrV6 = status.airdrop_local_addr.unwrap().parse().unwrap();
+
+    let sender_dir = TempDir::new().unwrap();
+    let src_dir = TempDir::new().unwrap();
+    let sample = src_dir.path().join("big_photo.bin");
+    let data = vec![0xABu8; 300 * 1024];
+    std::fs::write(&sample, &data).unwrap();
+
+    let (sender, _) = justdrop_core::AirDropEngine::start(
+        justdrop_core::AirDropConfig::new(
+            "Sender iPhone",
+            sender_dir.path(),
+            std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        ),
+        Arc::new(RecordingMotwWriter::new()),
+    )
+    .await
+    .unwrap();
+
+    let mut ev_rx = rt.subscribe_events();
+    let send_fut = sender.send_files(target, vec![sample.clone()], RECEIVER_FLAGS, None);
+    let recv_fut = async {
+        let mut transfer_id = None;
+        let mut saw_progress = false;
+        let mut completed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+            else {
+                break;
+            };
+            match ev {
+                ServiceEvent::TransferIncoming {
+                    transfer_id: id,
+                    total_bytes,
+                    ..
+                } => {
+                    assert_eq!(total_bytes, data.len() as u64);
+                    transfer_id = Some(id);
+                    let _: TransferActionResult = rpc_ok(
+                        &rt,
+                        RpcMethod::AcceptTransfer,
+                        json!({ "transfer_id": id }),
+                    )
+                    .await;
+                }
+                ServiceEvent::TransferProgress {
+                    transfer_id: id,
+                    bytes_transferred,
+                    ..
+                } if Some(id) == transfer_id => {
+                    if bytes_transferred > 0 {
+                        saw_progress = true;
+                    }
+                }
+                ServiceEvent::TransferCompleted {
+                    transfer_id: id,
+                    total_bytes,
+                    ..
+                } if Some(id) == transfer_id => {
+                    assert_eq!(total_bytes, data.len() as u64);
+                    completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_progress, "expected receive-side TransferProgress event");
+        assert!(completed, "expected TransferCompleted event");
+    };
+    let (send_res, ()) = tokio::join!(send_fut, recv_fut);
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+
+    // Cancel an active incoming transfer right after AcceptTransfer via CancelTransfer RPC.
+    let cancel_file = src_dir.path().join("cancel_payload.bin");
+    let cancel_data: Vec<u8> = (0..(2 * 1024 * 1024u32))
+        .map(|i| ((i.wrapping_mul(1103515245) >> 16) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&cancel_file, &cancel_data).unwrap();
+
+    let send_fut2 = sender.send_files(target, vec![cancel_file], RECEIVER_FLAGS, None);
+    let cancel_fut = async {
+        let mut transfer_id = None;
+        let mut saw_failed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+            else {
+                break;
+            };
+            match ev {
+                ServiceEvent::TransferIncoming {
+                    transfer_id: id, ..
+                } => {
+                    transfer_id = Some(id);
+                    let _: TransferActionResult = rpc_ok(
+                        &rt,
+                        RpcMethod::AcceptTransfer,
+                        json!({ "transfer_id": id }),
+                    )
+                    .await;
+                    let cancelled: TransferActionResult = rpc_ok(
+                        &rt,
+                        RpcMethod::CancelTransfer,
+                        json!({ "transfer_id": id }),
+                    )
+                    .await;
+                    assert_eq!(cancelled.action, "cancelled");
+                }
+                ServiceEvent::TransferFailed {
+                    transfer_id: id, ..
+                } if Some(id) == transfer_id => {
+                    saw_failed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_failed, "expected TransferFailed after incoming CancelTransfer");
+    };
+    let (send_res2, ()) = tokio::join!(send_fut2, cancel_fut);
+    assert!(!matches!(send_res2, Ok(SendOutcome::Delivered)));
+    assert_eq!(rt.active_transfer_count().unwrap(), 0);
+
+    sender.shutdown();
+    let _: ServiceStatus = rpc_ok(&rt, RpcMethod::DisableAirDrop, Value::Null).await;
+}
+
+#[tokio::test]
+async fn receive_dir_persists_validates_writability_and_cleans_orphan_staging_dirs() {
+    use justdrop_service::{check_required_disk_space, cleanup_orphan_staging_dirs};
+
+    let tmp = TempDir::new().unwrap();
+    let custom_rx = tmp.path().join("MyDownloads");
+
+    // Pre-populate orphan staging directories to verify startup cleanup removes them safely.
+    let orphan_outbound = tmp.path().join(".outbound_staging/tx-stale");
+    let orphan_intake = tmp.path().join("downloads/.justdrop-intake-stale");
+    let orphan_staging = tmp.path().join("downloads/.justdrop-staging-stale");
+    let orphan_owly = tmp.path().join("downloads/.owly-staging-stale");
+    let user_file = tmp.path().join("downloads/keep_me.txt");
+    for d in [&orphan_outbound, &orphan_intake, &orphan_staging, &orphan_owly] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("junk.bin"), b"stale").unwrap();
+    }
+    std::fs::write(&user_file, b"important-user-file").unwrap();
+
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    assert!(!tmp.path().join(".outbound_staging").exists());
+    assert!(!orphan_intake.exists());
+    assert!(!orphan_staging.exists());
+    assert!(!orphan_owly.exists());
+    assert!(user_file.exists(), "startup cleanup must never touch user files");
+
+    // SetReceiveDirectory persists to service_settings.json across restart.
+    let res: SetReceiveDirectoryResult = rpc_ok(
+        &rt,
+        RpcMethod::SetReceiveDirectory,
+        json!({ "path": custom_rx }),
+    )
+    .await;
+    assert_eq!(res.receive_dir, custom_rx);
+    assert_eq!(rt.status().unwrap().receive_dir.as_deref(), Some(custom_rx.as_path()));
+
+    // Place an orphan intake inside custom_rx too and restart against same data_dir.
+    let custom_orphan = custom_rx.join(".justdrop-intake-old");
+    std::fs::create_dir_all(&custom_orphan).unwrap();
+    let (rt2, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    assert_eq!(
+        rt2.status().unwrap().receive_dir.as_deref(),
+        Some(custom_rx.as_path())
+    );
+    assert!(!custom_orphan.exists());
+
+    // Direct helper check for disk space guard (bilingual 3-part RPC error mapping).
+    let low_err = check_required_disk_space(500 * 1024 * 1024, 100 * 1024 * 1024).unwrap_err();
+    let rpc_err_obj = low_err.to_rpc_error();
+    assert!(rpc_err_obj.what_happened_zh.contains("磁盘可用空间不足"));
+    assert!(rpc_err_obj.what_happened_en.contains("Not enough free disk space"));
+    assert!(check_required_disk_space(10 * 1024 * 1024, 200 * 1024 * 1024).is_ok());
+
+    // Cleanup helper is idempotent when directories are missing.
+    cleanup_orphan_staging_dirs(None, &[&tmp.path().join("nonexistent")]);
+}
+
+#[tokio::test]
+async fn everyone_countdown_defers_pcie_auto_release_and_set_visibility_reacquires() {
+    let pcie = make_pcie_runtime(
+        tier2_pcie_snapshot(),
+        Arc::new(MockRadioProcessController::new()),
+        |_, cfg, _| {
+            cfg.bind_airdrop_engine = false;
+            cfg.everyone_timeout = Duration::from_secs(600);
+            cfg.fallback_visibility = FallbackVisibility::Off;
+            cfg.preflight_policy.allow_pcie_takeover = true;
+        },
+    );
+    let mock_ble = Arc::new(MockBleAdvertiser::new());
+    pcie.rt
+        .set_ble_advertiser(Some(Arc::clone(&mock_ble) as Arc<dyn BleAdvertiser>))
+        .unwrap();
+
+    // Enable 5-minute (300s) idle auto-release + PCIe AirDrop + 10-minute (600s) Everyone window.
+    let _: AutoReleasePolicyResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetAutoReleasePolicy,
+        json!({ "enabled": true, "idle_secs": 300 }),
+    )
+    .await;
+    let _: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 600 }),
+    )
+    .await;
+    assert!(mock_ble.is_advertising());
+
+    // At T+360s (> 300s idle, but still inside 600s Everyone window): MUST NOT auto-release!
+    let t_mid = Instant::now() + Duration::from_secs(360);
+    assert!(
+        !pcie.rt.poll_auto_release_at(t_mid).unwrap(),
+        "5-min idle auto-release MUST NOT interrupt an active 10-min Everyone countdown"
+    );
+    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+    assert!(mock_ble.is_advertising());
+
+    // At T+605s (Everyone expired -> Off): auto-release fires, visibility is Off, BLE stopped!
+    let t_after = Instant::now() + Duration::from_secs(605);
+    assert!(pcie.rt.poll_auto_release_at(t_after).unwrap());
+    let st = pcie.rt.status().unwrap();
+    assert_eq!(st.state, RadioLifecycleState::Idle);
+    assert_eq!(st.visibility, ServiceVisibilityMode::Off);
+    assert!(!mock_ble.is_advertising());
+
+    // Switching visibility back to Everyone while auto_released_pcie auto-reacquires PCIe!
+    let vis_back: VisibilityStatusResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 120 }),
+    )
+    .await;
+    assert_eq!(vis_back.mode, ServiceVisibilityMode::Everyone);
+    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+    assert!(mock_ble.is_advertising());
+
+    // Switching to ContactsOnly then letting 300s idle elapse resets visibility to Off too!
+    let _: VisibilityStatusResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "contacts_only" }),
+    )
+    .await;
+    assert!(
+        pcie.rt
+            .poll_auto_release_at(Instant::now() + Duration::from_secs(305))
+            .unwrap()
+    );
+    let st_off = pcie.rt.status().unwrap();
+    assert_eq!(st_off.state, RadioLifecycleState::Idle);
+    assert_eq!(st_off.visibility, ServiceVisibilityMode::Off);
+    assert!(!mock_ble.is_advertising());
+}
+
+#[tokio::test]
+async fn usb_suspend_resume_radio_health_watchdog_and_restore_report_fields() {
+    use justdrop_service::{SUSPEND_ACK_TIMEOUT_MS, parse_reboot_required_marker};
+
+    assert!(SUSPEND_ACK_TIMEOUT_MS >= 5_000);
+    assert!(parse_reboot_required_marker(
+        "line 1\nJUSTDROP_REBOOT_REQUIRED=true\nline 3"
+    ));
+    assert!(!parse_reboot_required_marker(
+        "JUSTDROP_REBOOT_REQUIRED=false\n"
+    ));
+
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, proc_ctrl) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::RunningUsb);
+
+    // 1. OS Suspend stops RunningUsb cleanly and schedules wake resume.
+    let susp = rt.handle_power_event(PowerEvent::Suspend).await.unwrap();
+    assert!(susp.usb_released);
+    assert!(!susp.pcie_released);
+    assert!(susp.resume_after_wake);
+    assert!(susp.restore_report.as_ref().unwrap().succeeded);
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+
+    // 2. OS Resume restores RunningUsb cleanly.
+    let res = rt.handle_power_event(PowerEvent::Resume).await.unwrap();
+    assert!(res.usb_restored);
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::RunningUsb);
+
+    // 3. Runtime radio health patrol detects dead child radio process and recovers to Idle.
+    assert!(!rt.poll_radio_health().unwrap());
+    proc_ctrl.set_running_pid(None);
+    assert!(rt.poll_radio_health().unwrap());
+    assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+}
+
+#[tokio::test]
+async fn standalone_contacts_china_country_code_set_auto_accept_and_peer_identity_unification() {
+    use justdrop_service::{
+        AutoAcceptOwnDevicesResult, derive_unique_awdl_mac, derive_unique_sender_id,
+        infer_default_country_code,
+    };
+
+    // Machine-unique AWDL MAC & sender_id differ across distinct node salts even for identical NICs.
+    let mac1 = derive_unique_awdl_mac("salt-pc-1", r"PCI\VEN_10EC&DEV_C852");
+    let mac2 = derive_unique_awdl_mac("salt-pc-2", r"PCI\VEN_10EC&DEV_C852");
+    assert_ne!(mac1, mac2);
+    assert_eq!(mac1[0] & 0x03, 0x02, "must be locally-administered unicast MAC");
+    assert_ne!(
+        derive_unique_sender_id("salt-pc-1", "JustDrop PC"),
+        derive_unique_sender_id("salt-pc-2", "JustDrop PC")
+    );
+    assert_eq!(infer_default_country_code("13800138000"), Some("+86"));
+    assert_eq!(infer_default_country_code("+14155550199"), None);
+
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+
+    // 1. AddContact / ListContacts / RemoveContact work while signed out (with auto +86 & explicit default_country_code).
+    let cn: ContactSummary = rpc_ok(
+        &rt,
+        RpcMethod::AddContact,
+        json!({
+            "label": "Zhang San",
+            "identifier": "138 0013 8000",
+            "kind": "phone"
+        }),
+    )
+    .await;
+    assert_eq!(
+        cn.hash_hex,
+        ContactHash::from_phone("+8613800138000", None)
+            .unwrap()
+            .to_hex()
+    );
+    let jp: ContactSummary = rpc_ok(
+        &rt,
+        RpcMethod::AddContact,
+        json!({
+            "label": "Tokyo Office",
+            "identifier": "090-1234-5678",
+            "kind": "phone",
+            "default_country_code": "+81"
+        }),
+    )
+    .await;
+    assert_eq!(
+        jp.hash_hex,
+        ContactHash::from_phone("+819012345678", None)
+            .unwrap()
+            .to_hex()
+    );
+    let listed: ListContactsResult = rpc_ok(&rt, RpcMethod::ListContacts, Value::Null).await;
+    assert_eq!(listed.contacts.len(), 2);
+
+    // ContactsOnly evaluates standalone local contacts cryptographically without Apple ID sign-in.
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "contacts_only" }),
+    )
+    .await;
+    let verified_cn = PeerIdentityClaim::verified_cms(
+        vec![ContactHash::from_hex(&cn.hash_hex).unwrap()],
+        ContactHash::from_bytes([0x77; 32]),
+    );
+    assert_eq!(
+        rt.evaluate_incoming_peer(&verified_cn).unwrap(),
+        AccessDecision::RequireUserPrompt {
+            matched_contact_id: Some(cn.hash_hex.clone()),
+            is_verified_own_device: false,
+        }
+    );
+
+    // SetAutoAcceptOwnDevices requires sign-in when signed out, succeeds after SignInIdentity.
+    rpc_err(
+        &rt,
+        RpcMethod::SetAutoAcceptOwnDevices,
+        json!({ "enabled": true }),
+        ServiceErrorCode::IdentityError,
+    )
+    .await;
+    let leaf_cert_der = build_signed_x509_cert(
+        55,
+        "Test Apple ID CA",
+        "Alice Self Identity",
+        TEST_CMS_LEAF_PKCS8,
+        TEST_CMS_INTER_PKCS8,
+        false,
+        0x80,
+        &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
+    );
+    let cert_pem = encode_pem_block("CERTIFICATE", &leaf_cert_der);
+    let key_pem = encode_pem_block("PRIVATE KEY", TEST_CMS_LEAF_PKCS8);
+    let _: IdentityStatus = rpc_ok(
+        &rt,
+        RpcMethod::SignInIdentity,
+        json!({
+            "account_hint": "alice@icloud.com",
+            "session_token": "short-lived-token",
+            "cert_pem": cert_pem,
+            "private_key_pem": key_pem,
+            "expires_at_unix": unix_now() + 86400,
+            "auto_accept_own_devices": false
+        }),
+    )
+    .await;
+    let toggled: AutoAcceptOwnDevicesResult = rpc_ok(
+        &rt,
+        RpcMethod::SetAutoAcceptOwnDevices,
+        json!({ "enabled": true }),
+    )
+    .await;
+    assert!(toggled.enabled);
+
+    // 2. Peer identity unification: AWDL MAC probe never clobbers mDNS peer_id or non-8770 port.
+    let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    rt.upsert_discovered_peer(
+        PeerInfo {
+            peer_id: "abcdef123456".to_string(),
+            computer_name: "Alice MacBook".to_string(),
+            model_name: Some("Mac15,3".to_string()),
+            address: "[fe80::200:ff:fe00:1%12]:51234".to_string(),
+        },
+        Some(0x3fb),
+    )
+    .unwrap();
+    rt.upsert_discovered_peer(
+        PeerInfo {
+            peer_id: "00:00:00:00:00:01".to_string(),
+            computer_name: "Alice MacBook".to_string(),
+            model_name: Some("Mac15,3".to_string()),
+            address: "[fe80::200:ff:fe00:1%12]:8770".to_string(),
+        },
+        None,
+    )
+    .unwrap();
+    let peers: Vec<PeerInfo> = rpc_ok(&rt, RpcMethod::ListPeers, Value::Null).await;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].peer_id, "abcdef123456");
+    assert_eq!(peers[0].address, "[fe80::200:ff:fe00:1%12]:51234");
+    // Removing via either alias removes the unified peer cleanly.
+    rt.remove_peer("00:00:00:00:00:01").unwrap();
+    let peers_after: Vec<PeerInfo> = rpc_ok(&rt, RpcMethod::ListPeers, Value::Null).await;
+    assert!(peers_after.is_empty());
 }

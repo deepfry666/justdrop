@@ -32,9 +32,10 @@ pub mod security;
 pub mod staging;
 
 pub use airdrop::{
-    AirDropConfig, AirDropEngine, DEFAULT_AIRDROP_PORT, DEFAULT_EVERYONE_DURATION, DiscoveredPeer,
-    EngineEvent, IncomingOffer, OfferedFile, ReceivedTransfer, SendOutcome, TransferProgress,
-    VisibilityMode, ensure_crypto_provider, validate_ask_offer,
+    AirDropConfig, AirDropEngine, DEFAULT_AIRDROP_PORT, DEFAULT_ASK_TIMEOUT,
+    DEFAULT_EVERYONE_DURATION, DiscoveredPeer, EngineEvent, IncomingOffer, OfferedFile,
+    ReceivedTransfer, SendOutcome, TransferProgress, VisibilityMode, ensure_crypto_provider,
+    validate_ask_offer,
 };
 pub use awdl::{
     AwdlNodeConfig, AwdlNodeHandle, DEFAULT_AWDL_MAX_FRAME, DEFAULT_AWDL_TX_RATE, ENV_AWDL_AMSDU,
@@ -58,7 +59,7 @@ pub use error::{CoreError, ErrorCode, ErrorSummary, Result};
 pub use motw::WindowsMotwWriter;
 pub use motw::{
     MOTW_ZONE_CONTENT, MotwStampRecord, MotwWriter, RecordingMotwWriter, default_motw_writer,
-    zone_identifier_path,
+    is_ads_unsupported_win32_error, zone_identifier_path,
 };
 #[cfg(windows)]
 pub use netif::WintunNetif;
@@ -72,10 +73,14 @@ pub use security::{
     CPIO_MODE_BLOCKDEV, CPIO_MODE_CHARDEV, CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR,
     CPIO_MODE_SOCKET, CPIO_MODE_SYMLINK, CPIO_MODE_TYPE_MASK, LivePhotoPair, ReceiveLimits,
     SafeEntryKind, SafeRelPath, collision_name, detect_live_photo_pairs, is_bidi_override,
-    is_windows_reserved_device_name, sanitize_relative_path, validate_component,
-    validate_cpio_entry_mode,
+    is_windows_reserved_device_name, sanitize_component_for_windows, sanitize_relative_path,
+    validate_component, validate_cpio_entry_mode,
 };
-pub use staging::{CommitOutcome, IsolatedStaging, StagedFileWriter, verify_no_reparse_or_symlink};
+pub use staging::{
+    CommitOutcome, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE,
+    IO_REPARSE_TAG_SYMLINK, IsolatedStaging, StagedFileWriter, format_windows_extended_path,
+    is_disallowed_windows_reparse_tag, is_windows_cloud_reparse_tag, verify_no_reparse_or_symlink,
+};
 
 /// Re-exports of upstream `owly-awdl` and `owly-airdrop` crates for downstream callers.
 pub mod upstream {

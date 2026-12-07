@@ -30,9 +30,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// Default secret store key for the persisted Apple ID identity session.
 pub const SESSION_SECRET_KEY: &str = "apple_id_session_v1";
 
-/// Builds a validated per-user-SID secret store key (`apple_id_session_v1_<sid>`) so a
-/// SYSTEM service never shares one Apple ID session across multiple Windows accounts (Issue #19).
-pub fn session_key_for_user_sid(user_sid: &str) -> Result<String> {
+/// Default secret store key for standalone locally configured trusted contacts
+/// (usable even without importing an Apple ID PEM identity session).
+pub const CONTACTS_SECRET_KEY: &str = "trusted_contacts_v1";
+
+fn sanitize_user_sid_suffix(user_sid: &str) -> Result<String> {
     let sanitized: String = user_sid
         .trim()
         .chars()
@@ -49,7 +51,23 @@ pub fn session_key_for_user_sid(user_sid: &str) -> Result<String> {
             reason: "user SID cannot be empty".to_string(),
         });
     }
+    Ok(sanitized)
+}
+
+/// Builds a validated per-user-SID secret store key (`apple_id_session_v1_<sid>`) so a
+/// SYSTEM service never shares one Apple ID session across multiple Windows accounts (Issue #19).
+pub fn session_key_for_user_sid(user_sid: &str) -> Result<String> {
+    let sanitized = sanitize_user_sid_suffix(user_sid)?;
     let key = format!("{SESSION_SECRET_KEY}_{sanitized}");
+    crate::secret_store::validate_secret_key(&key)?;
+    Ok(key)
+}
+
+/// Builds a validated per-user-SID secret store key (`trusted_contacts_v1_<sid>`) for
+/// standalone local trusted contacts.
+pub fn contacts_key_for_user_sid(user_sid: &str) -> Result<String> {
+    let sanitized = sanitize_user_sid_suffix(user_sid)?;
+    let key = format!("{CONTACTS_SECRET_KEY}_{sanitized}");
     crate::secret_store::validate_secret_key(&key)?;
     Ok(key)
 }
@@ -275,16 +293,20 @@ impl fmt::Debug for StoredIdentitySession {
 pub struct IdentityManager<S: SecretStore> {
     store: S,
     secret_key: String,
+    contacts_secret_key: String,
     renewal_window_secs: u64,
     session: Option<StoredIdentitySession>,
+    local_contacts: ContactBook,
 }
 
 impl<S: SecretStore> fmt::Debug for IdentityManager<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IdentityManager")
             .field("secret_key", &self.secret_key)
+            .field("contacts_secret_key", &self.contacts_secret_key)
             .field("renewal_window_secs", &self.renewal_window_secs)
             .field("signed_in", &self.session.is_some())
+            .field("local_contact_count", &self.local_contacts.contact_count())
             .finish()
     }
 }
@@ -296,8 +318,10 @@ impl<S: SecretStore> IdentityManager<S> {
         Self {
             store,
             secret_key: SESSION_SECRET_KEY.to_string(),
+            contacts_secret_key: CONTACTS_SECRET_KEY.to_string(),
             renewal_window_secs: DEFAULT_RENEWAL_WINDOW_SECS,
             session: None,
+            local_contacts: ContactBook::new(),
         }
     }
 
@@ -306,34 +330,47 @@ impl<S: SecretStore> IdentityManager<S> {
         Self {
             store,
             secret_key: SESSION_SECRET_KEY.to_string(),
+            contacts_secret_key: CONTACTS_SECRET_KEY.to_string(),
             renewal_window_secs,
             session: None,
+            local_contacts: ContactBook::new(),
         }
     }
 
     /// Creates a new [`IdentityManager`] scoped to a specific Windows user SID (Issue #19).
     pub fn for_user_sid(store: S, user_sid: &str) -> Result<Self> {
         let secret_key = session_key_for_user_sid(user_sid)?;
+        let contacts_secret_key = contacts_key_for_user_sid(user_sid)?;
         Ok(Self {
             store,
             secret_key,
+            contacts_secret_key,
             renewal_window_secs: DEFAULT_RENEWAL_WINDOW_SECS,
             session: None,
+            local_contacts: ContactBook::new(),
         })
     }
 
-    /// Returns the active [`SecretStore`] key used by this manager.
+    /// Returns the active [`SecretStore`] key used for the Apple ID session by this manager.
     pub fn secret_key(&self) -> &str {
         &self.secret_key
     }
 
-    /// Switches the active [`SecretStore`] key to a specific Windows user SID, clearing any
-    /// cached in-memory session from a previous user and loading the new user's persisted session.
+    /// Returns the active [`SecretStore`] key used for standalone local trusted contacts.
+    pub fn contacts_secret_key(&self) -> &str {
+        &self.contacts_secret_key
+    }
+
+    /// Switches the active [`SecretStore`] keys to a specific Windows user SID, clearing any
+    /// cached in-memory session/contacts from a previous user and loading the new user's data.
     pub fn switch_user_sid(&mut self, user_sid: &str) -> Result<IdentityStatus> {
         let next_key = session_key_for_user_sid(user_sid)?;
-        if self.secret_key != next_key {
+        let next_contacts_key = contacts_key_for_user_sid(user_sid)?;
+        if self.secret_key != next_key || self.contacts_secret_key != next_contacts_key {
             self.session = None;
+            self.local_contacts = ContactBook::new();
             self.secret_key = next_key;
+            self.contacts_secret_key = next_contacts_key;
         }
         self.load_session()
     }
@@ -417,6 +454,17 @@ impl<S: SecretStore> IdentityManager<S> {
 
     /// Deterministic-clock variant of [`Self::load_session`].
     pub fn load_session_at(&mut self, now_unix: u64) -> Result<IdentityStatus> {
+        // Always load standalone local trusted contacts for the active user scope.
+        if let Some(raw_contacts) = self.store.load(&self.contacts_secret_key)? {
+            let book: ContactBook =
+                serde_json::from_slice(&raw_contacts).map_err(|_| IdentityError::Serialization {
+                    reason: "failed to deserialize persisted local trusted contacts".to_string(),
+                })?;
+            self.local_contacts = book;
+        } else {
+            self.local_contacts = ContactBook::new();
+        }
+
         let Some(raw) = self.store.load(&self.secret_key)? else {
             self.session = None;
             return Ok(IdentityStatus::SignedOut);
@@ -470,6 +518,7 @@ impl<S: SecretStore> IdentityManager<S> {
             };
         }
 
+        let contact_count = self.all_trusted_contacts().len();
         let remaining = sess.expires_at_unix - now_unix;
         if remaining <= self.renewal_window_secs {
             IdentityStatus::ExpiringSoon {
@@ -477,7 +526,7 @@ impl<S: SecretStore> IdentityManager<S> {
                 expires_at_unix: sess.expires_at_unix,
                 cert_fingerprint_sha256: sess.cert_fingerprint_sha256.to_hex(),
                 own_device_count: sess.contact_book.own_device_count(),
-                contact_count: sess.contact_book.contact_count(),
+                contact_count,
                 seconds_remaining: remaining,
             }
         } else {
@@ -486,7 +535,7 @@ impl<S: SecretStore> IdentityManager<S> {
                 expires_at_unix: sess.expires_at_unix,
                 cert_fingerprint_sha256: sess.cert_fingerprint_sha256.to_hex(),
                 own_device_count: sess.contact_book.own_device_count(),
-                contact_count: sess.contact_book.contact_count(),
+                contact_count,
             }
         }
     }
@@ -602,7 +651,8 @@ impl<S: SecretStore> IdentityManager<S> {
             auto_accept_own_devices: sess.auto_accept_own_devices,
             is_expired: now_unix >= sess.expires_at_unix,
         });
-        eval_policy(mode, ctx, claim)
+        let local = (self.local_contacts.contact_count() > 0).then_some(&self.local_contacts);
+        eval_policy(mode, ctx, local, claim)
     }
 
     /// Generates deduplicated 2-byte Apple Continuity BLE short hashes for the signed-in
@@ -649,21 +699,25 @@ impl<S: SecretStore> IdentityManager<S> {
 
     /// Deterministic-clock variant of [`Self::generate_active_ble_short_hashes`].
     pub fn generate_active_ble_short_hashes_at(&self, now_unix: u64) -> Vec<BleShortHash> {
-        let Some(sess) = self.session.as_ref() else {
-            return Vec::new();
-        };
-        if now_unix >= sess.expires_at_unix {
-            return Vec::new();
-        }
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        for hash in &sess.self_identifiers {
-            let short = hash.ble_short_hash();
-            if seen.insert(short) {
-                out.push(short);
+        if let Some(sess) = self.session.as_ref() {
+            if now_unix >= sess.expires_at_unix {
+                return Vec::new();
+            }
+            for hash in &sess.self_identifiers {
+                let short = hash.ble_short_hash();
+                if seen.insert(short) {
+                    out.push(short);
+                }
+            }
+            for short in sess.contact_book.contact_ble_short_hashes() {
+                if seen.insert(short) {
+                    out.push(short);
+                }
             }
         }
-        for short in sess.contact_book.contact_ble_short_hashes() {
+        for short in self.local_contacts.contact_ble_short_hashes() {
             if seen.insert(short) {
                 out.push(short);
             }
@@ -692,6 +746,38 @@ impl<S: SecretStore> IdentityManager<S> {
         self.session.as_ref().map(|s| &s.contact_book)
     }
 
+    /// Returns a reference to standalone local trusted contacts stored independently of any
+    /// Apple ID session.
+    pub fn local_contact_book(&self) -> &ContactBook {
+        &self.local_contacts
+    }
+
+    /// Returns all trusted contacts across the active session (when signed in) and the
+    /// standalone local contact book, deduplicated by `contact_id`.
+    pub fn all_trusted_contacts(&self) -> Vec<TrustedContact> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(sess) = self.session.as_ref() {
+            for contact in sess.contact_book.contacts() {
+                if seen.insert(contact.contact_id.clone()) {
+                    out.push(contact.clone());
+                }
+            }
+        }
+        for contact in self.local_contacts.contacts() {
+            if seen.insert(contact.contact_id.clone()) {
+                out.push(contact.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when at least one trusted contact is configured locally (independent of
+    /// Apple ID sign-in state).
+    pub fn has_local_contacts(&self) -> bool {
+        self.local_contacts.contact_count() > 0
+    }
+
     /// Returns the active identity certificate DER bytes, if signed in.
     pub fn identity_certificate_der(&self) -> Option<&[u8]> {
         self.session
@@ -704,31 +790,53 @@ impl<S: SecretStore> IdentityManager<S> {
         self.session.as_ref().map(|s| s.identity_key_der.as_slice())
     }
 
-    /// Adds or replaces a trusted contact in the active session and re-persists via [`SecretStore`].
+    /// Adds or replaces a trusted contact and re-persists via [`SecretStore`].
+    ///
+    /// When signed into an Apple ID session, updates the session contact book; when signed
+    /// out, persists into the standalone per-user local trusted contact book so users can
+    /// authorize trusted contacts without importing an Apple ID PEM session.
     pub fn upsert_trusted_contact(&mut self, contact: TrustedContact) -> Result<()> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        sess.contact_book.upsert_contact(contact);
-        self.persist_current()
+        if let Some(sess) = self.session.as_mut() {
+            sess.contact_book.upsert_contact(contact);
+            self.persist_current()
+        } else {
+            self.local_contacts.upsert_contact(contact);
+            self.persist_local_contacts()
+        }
     }
 
-    /// Removes a trusted contact by ID and re-persists via [`SecretStore`].
+    /// Removes a trusted contact by ID across both the active session (if signed in) and the
+    /// standalone local trusted contact book, re-persisting whichever changed.
     pub fn remove_trusted_contact(&mut self, contact_id: &str) -> Result<bool> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        let removed = sess.contact_book.remove_contact(contact_id);
-        if removed {
+        let mut removed_session = false;
+        if let Some(sess) = self.session.as_mut() {
+            removed_session = sess.contact_book.remove_contact(contact_id);
+        }
+        let removed_local = self.local_contacts.remove_contact(contact_id);
+        if removed_session {
             self.persist_current()?;
         }
-        Ok(removed)
+        if removed_local {
+            self.persist_local_contacts()?;
+        }
+        Ok(removed_session || removed_local)
     }
 
-    /// Removes a trusted contact identifier by its SHA-256 [`ContactHash`] and re-persists.
+    /// Removes a trusted contact identifier by its SHA-256 [`ContactHash`] across both the
+    /// active session (if signed in) and standalone local trusted contacts, re-persisting.
     pub fn remove_trusted_contact_by_hash(&mut self, hash: &ContactHash) -> Result<bool> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        let removed = sess.contact_book.remove_contact_by_hash(hash);
-        if removed {
+        let mut removed_session = false;
+        if let Some(sess) = self.session.as_mut() {
+            removed_session = sess.contact_book.remove_contact_by_hash(hash);
+        }
+        let removed_local = self.local_contacts.remove_contact_by_hash(hash);
+        if removed_session {
             self.persist_current()?;
         }
-        Ok(removed)
+        if removed_local {
+            self.persist_local_contacts()?;
+        }
+        Ok(removed_session || removed_local)
     }
 
     /// Registers or updates a cryptographically verified own device belonging to the active
@@ -771,6 +879,21 @@ impl<S: SecretStore> IdentityManager<S> {
             self.persist_current()?;
         }
         Ok(())
+    }
+
+    fn persist_local_contacts(&self) -> Result<()> {
+        if self.local_contacts.contact_count() == 0
+            && self.local_contacts.own_device_count() == 0
+        {
+            return self.store.delete(&self.contacts_secret_key);
+        }
+        let serialized =
+            Zeroizing::new(serde_json::to_vec(&self.local_contacts).map_err(|_| {
+                IdentityError::Serialization {
+                    reason: "failed to serialize local trusted contacts".to_string(),
+                }
+            })?);
+        self.store.store(&self.contacts_secret_key, &serialized)
     }
 
     fn persist_current(&self) -> Result<()> {

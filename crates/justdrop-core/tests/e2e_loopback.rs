@@ -576,3 +576,113 @@ async fn airdrop_e2e_live_device_rename_and_url_share_loopback() {
     receiver.shutdown();
     sender.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn airdrop_e2e_discover_shielded_when_off_and_receive_progress_and_cancel() {
+    let rx_dest1 = tempfile::tempdir().unwrap();
+    let rx_dest2 = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+
+    let rx_cfg = loopback_cfg("Shielded PC", rx_dest1.path(), VisibilityMode::Off);
+    let tx_cfg = loopback_cfg("Sender Mac", tx_dest.path(), VisibilityMode::Off);
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    // 1. VisibilityMode::Off shields `/Discover` (returns None, emits no Discovered event).
+    let hidden = sender.discover(target).await.unwrap();
+    assert!(
+        hidden.is_none(),
+        "/Discover must return None when VisibilityMode::Off"
+    );
+    assert!(
+        rx_events.try_recv().is_err(),
+        "no EngineEvent::Discovered should be emitted while shielded"
+    );
+
+    // 2. Switching to Everyone immediately restores `/Discover` visibility.
+    receiver.set_visibility(VisibilityMode::everyone_default());
+    let visible = sender
+        .discover(target)
+        .await
+        .unwrap()
+        .expect("discoverable once Everyone");
+    assert_eq!(visible.computer_name, "Shielded PC");
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::Discovered { .. }
+    ));
+
+    // 3. Receive progress side-channel & dynamic `set_receive_dir` intake switch.
+    let (rx_prog_tx, mut rx_prog_rx) = mpsc::unbounded_channel();
+    receiver.set_receive_progress_sender(Some(rx_prog_tx));
+    receiver
+        .set_receive_dir(rx_dest2.path().to_path_buf())
+        .unwrap();
+
+    let payload_file = src_dir.path().join("progress_sample.bin");
+    let data = vec![0x5Au8; 256 * 1024];
+    fs::write(&payload_file, &data).unwrap();
+
+    let (send_res, received) = tokio::join!(
+        sender.send_files(target, vec![payload_file.clone()], RECEIVER_FLAGS, None),
+        accept_next_transfer(&mut rx_events, None),
+    );
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+    assert_eq!(received.total_bytes, data.len() as u64);
+    assert!(rx_dest2.path().join("progress_sample.bin").exists());
+    assert!(!rx_dest1.path().join("progress_sample.bin").exists());
+
+    let mut saw_progress = false;
+    let mut final_bytes = 0;
+    while let Ok((tid, prog)) = rx_prog_rx.try_recv() {
+        assert_eq!(tid, received.id);
+        saw_progress = true;
+        final_bytes = final_bytes.max(prog.bytes_transferred);
+    }
+    assert!(saw_progress, "expected receive-side progress updates");
+    assert_eq!(final_bytes, data.len() as u64);
+
+    // 4. Real receive-side cancellation aborts an accepted incoming transfer cleanly.
+    let big_file = src_dir.path().join("cancel_me.bin");
+    // Uncompressible-ish data so upload streams across multiple chunks.
+    let big_data: Vec<u8> = (0..(4 * 1024 * 1024u32))
+        .map(|i| ((i.wrapping_mul(2654435761) >> 24) & 0xFF) as u8)
+        .collect();
+    fs::write(&big_file, &big_data).unwrap();
+
+    let (cancel_send, cancel_ev) = tokio::join!(
+        sender.send_files(target, vec![big_file], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            let id = offer.id;
+            offer.accept();
+            // Cancel immediately after accept (covers both pre-upload and mid-upload cancel).
+            assert!(receiver.cancel_incoming_transfer(id));
+            next_event(&mut rx_events, 10).await
+        }
+    );
+    assert!(
+        !matches!(cancel_send, Ok(SendOutcome::Delivered)),
+        "cancelled incoming transfer must not report Delivered to sender"
+    );
+    assert!(
+        matches!(cancel_ev, EngineEvent::TransferFailed { .. }),
+        "expected TransferFailed after cancel, got {cancel_ev:?}"
+    );
+    assert!(
+        !rx_dest2.path().join("cancel_me.bin").exists(),
+        "cancelled incoming file must never be committed"
+    );
+
+    receiver.shutdown();
+    sender.shutdown();
+}

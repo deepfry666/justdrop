@@ -336,6 +336,57 @@ impl ServiceError {
             Self::Ipc { reason } | Self::Watchdog { reason } => {
                 build_radio_or_ipc_rpc_error(code, message, reason)
             }
+            Self::Io { context, source } => {
+                let lower_ctx = context.to_ascii_lowercase();
+                if lower_ctx.contains("receive_dir") || lower_ctx.contains("receive directory") {
+                    return RpcError {
+                        code,
+                        message: message.clone(),
+                        what_happened_en: "Cannot write to the selected receive folder.".into(),
+                        why_en: format!("Writability check failed during {context}: {source}"),
+                        how_to_fix_en:
+                            "Choose a local folder you have write permission to (for example Downloads) and retry."
+                                .into(),
+                        what_happened_zh: "所选保存目录不可写。".into(),
+                        why_zh: format!("目录可写性检查失败（{context}）：{source}"),
+                        how_to_fix_zh:
+                            "请选择当前用户有写入权限的本地文件夹（例如「下载」目录）后重试。"
+                                .into(),
+                    };
+                }
+                if lower_ctx.contains("disk space")
+                    || source.kind() == std::io::ErrorKind::StorageFull
+                {
+                    return RpcError {
+                        code,
+                        message: message.clone(),
+                        what_happened_en: "Not enough free disk space to prepare this transfer."
+                            .into(),
+                        why_en: format!("{context}: {source}"),
+                        how_to_fix_en:
+                            "Free up disk space on the target drive or send fewer/smaller files at once."
+                                .into(),
+                        what_happened_zh: "磁盘可用空间不足，无法准备此次传输。".into(),
+                        why_zh: format!("{context}：{source}"),
+                        how_to_fix_zh: "请清理目标磁盘空间，或分批发送较少/较小的文件后重试。"
+                            .into(),
+                    };
+                }
+                RpcError {
+                    code,
+                    message: message.clone(),
+                    what_happened_en: "A JustDrop service operation failed.".into(),
+                    why_en: message.clone(),
+                    how_to_fix_en:
+                        "Check service logs, try Restore Wi-Fi if networking is affected, or export a redacted diagnostic bundle."
+                            .into(),
+                    what_happened_zh: "JustDrop 服务操作执行失败。".into(),
+                    why_zh: message,
+                    how_to_fix_zh:
+                        "请查看服务日志；如网络异常可执行「恢复 Wi-Fi」，或导出脱敏诊断包反馈。"
+                            .into(),
+                }
+            }
             _ => RpcError {
                 code,
                 message: message.clone(),

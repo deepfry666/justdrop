@@ -14,6 +14,13 @@ pub const PBT_APMRESUMESUSPEND: u32 = 0x0007;
 /// Win32 `PBT_APMRESUMEAUTOMATIC` (`0x0012`): operation resuming automatically from sleep/hibernate.
 pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
+/// Maximum time the Windows SCM `control_handler` waits for `PowerEvent::Suspend` cleanup
+/// (stopping radio daemons and rolling back OEM PCIe Wi-Fi) before yielding back to Windows.
+///
+/// Windows grants up to ~20s for `SERVICE_CONTROL_POWEREVENT(PBT_APMSUSPEND)`; 8 seconds
+/// avoids truncating OEM driver rollback while still returning safely within SCM limits.
+pub const SUSPEND_ACK_TIMEOUT_MS: u64 = 8_000;
+
 /// Maps a Win32 `SERVICE_CONTROL_POWEREVENT` `dwEventType` value into a portable [`PowerEvent`].
 pub const fn map_win32_power_event(event_type: u32) -> Option<PowerEvent> {
     match event_type {
@@ -242,9 +249,11 @@ pub mod scm {
                             PowerEvent::Suspend => {
                                 let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
                                 if tx.send((PowerEvent::Suspend, Some(ack_tx))).is_ok() {
-                                    // Give the runtime a bounded window to halt PCIe radio/DMA and
-                                    // release back to OEM Wi-Fi before Windows suspends processes.
-                                    let _ = ack_rx.recv_timeout(Duration::from_millis(1500));
+                                    // Give the runtime enough time to halt USB/PCIe radio and
+                                    // finish OEM Wi-Fi driver rollback before Windows suspends.
+                                    let _ = ack_rx.recv_timeout(Duration::from_millis(
+                                        super::SUSPEND_ACK_TIMEOUT_MS,
+                                    ));
                                 }
                             }
                             PowerEvent::Resume => {
@@ -320,8 +329,12 @@ pub mod scm {
             let probe = Arc::new(NativeProbe);
             let firewall = Arc::new(WindowsFirewallManager::new());
             // Issue #3: Discover sibling justdrop-radio-usb.exe / justdrop-radio-pcie.exe
-            // next to justdrop-service.exe instead of leaving binary paths None.
-            let proc_ctrl = Arc::new(OsRadioProcessController::discover_from_current_exe()?);
+            // next to justdrop-service.exe instead of leaving binary paths None, and enable
+            // fallback cleanup of orphaned radio processes by name on crash recovery.
+            let proc_ctrl = Arc::new(
+                OsRadioProcessController::discover_from_current_exe()?
+                    .with_residual_process_cleanup(true),
+            );
             // Explicitly wire OEM Wi-Fi rollback (restore-oem-wifi.ps1) and PCIe UMDF 2 regproxy
             // binder (install-regproxy.ps1 + justdrop_regproxy.dll) in production SCM mode.
             let oem_restorer = Arc::new(OsOemWifiDriverRestorer::new(
