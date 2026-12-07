@@ -180,6 +180,7 @@ struct MockUsbState {
     bulk_out_log: Vec<BulkTransferRecord>,
     bulk_in_queue: VecDeque<Vec<u8>>,
     reset_log: Vec<u8>,
+    physical_efuse: Option<Vec<u8>>,
 }
 
 /// Hardware-free mock implementation of [`UsbTransport`] for unit tests, integration tests,
@@ -232,6 +233,20 @@ impl MockUsbTransport {
         self.disconnected.store(disconnected, Ordering::Release);
     }
 
+    /// Pre-populates an 8-bit virtual register value in the mock register file.
+    pub fn set_register_u8(&self, addr: u16, index: u16, val: u8) {
+        let mut st = self.state.lock().expect("mock usb lock poisoned");
+        let base = ((index as u32) << 16) | (addr as u32);
+        st.registers.insert(base, val);
+    }
+
+    /// Reads back an 8-bit virtual register value from the mock register file.
+    pub fn read_register_u8(&self, addr: u16, index: u16) -> u8 {
+        let st = self.state.lock().expect("mock usb lock poisoned");
+        let base = ((index as u32) << 16) | (addr as u32);
+        *st.registers.get(&base).unwrap_or(&0)
+    }
+
     /// Pre-populates a 32-bit little-endian virtual register value in the mock register file.
     pub fn set_register_u32(&self, addr: u16, index: u16, val: u32) {
         let mut st = self.state.lock().expect("mock usb lock poisoned");
@@ -239,6 +254,15 @@ impl MockUsbTransport {
         for (i, b) in val.to_le_bytes().into_iter().enumerate() {
             st.registers.insert(base.wrapping_add(i as u32), b);
         }
+    }
+
+    /// Installs a virtual physical eFuse image to be served through `REG_EFUSE_CTRL` (`0x0030`)
+    /// when `rtw88` or `rtw89` drivers execute hardware eFuse read polling sequences.
+    pub fn set_physical_efuse(&self, physical_map: Vec<u8>) {
+        let mut st = self.state.lock().expect("mock usb lock poisoned");
+        st.physical_efuse = Some(physical_map);
+        // Mark eFuse autoload bit ready (`REG_SYS_EEPROM_CTRL` / `R_AX_SYS_WL_EFUSE_CTRL` BIT(5)).
+        st.registers.insert(0x000A, 1 << 5);
     }
 
     /// Reads back a 32-bit little-endian virtual register value from the mock register file.
@@ -333,6 +357,72 @@ impl UsbTransport for MockUsbTransport {
         for (i, &b) in data.iter().enumerate() {
             st.registers.insert(base.wrapping_add(i as u32), b);
         }
+
+        // Emulate self-clearing Realtek power FSM / eFuse hardware controller semantics so
+        // real driver polling sequences execute identically on MockUsbTransport without hacks.
+        if index == 0 {
+            match self.info.chipset {
+                UsbChipset::Rtl8812bu => {
+                    // Enabling LDO/power rail (`0x0020` BIT(0)) brings AON clock ready (`0x0006` BIT(1)).
+                    if value == 0x0020 && !data.is_empty() && (data[0] & 0x01) != 0 {
+                        let cur = *st.registers.get(&0x0006).unwrap_or(&0);
+                        st.registers.insert(0x0006, cur | 0x02);
+                    }
+                    // `REG_APS_FSMCO + 1` (`0x0005`): BIT(0) (ONMAC) and BIT(1) (OFFMAC) self-clear.
+                    if value == 0x0005 && !data.is_empty() && (data[0] & 0x03) != 0 {
+                        st.registers.insert(0x0005, data[0] & !0x03);
+                    } else if value == 0x0004 && data.len() >= 2 && (data[1] & 0x03) != 0 {
+                        st.registers.insert(0x0005, data[1] & !0x03);
+                    }
+                    // `REG_EFUSE_CTRL` (`0x0030`): BIT(31) cleared triggers physical eFuse byte read.
+                    if value == 0x0030
+                        && data.len() == 4
+                        && let Some(ref map) = st.physical_efuse
+                    {
+                        let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        if (raw & (1u32 << 31)) == 0 {
+                            let addr = ((raw >> 8) & 0x03FF) as usize;
+                            let byte = map.get(addr).copied().unwrap_or(0xFF);
+                            let done = (raw & !0xFF) | (1u32 << 31) | (byte as u32);
+                            for (i, b) in done.to_le_bytes().into_iter().enumerate() {
+                                st.registers.insert(0x0030 + i as u32, b);
+                            }
+                        }
+                    }
+                }
+                UsbChipset::Rtl8912au => {
+                    // `R_AX_SYS_PW_CTRL` (`0x0004`): BIT(8) ONMAC / BIT(9) OFFMAC self-clear;
+                    // BIT(16) EN_WLON asserts BIT(17) RDY_SYSPWR.
+                    if value == 0x0004 && data.len() == 4 {
+                        let mut raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        if (raw & (1 << 8)) != 0 || (raw & (1 << 16)) != 0 {
+                            raw |= 1 << 17;
+                        }
+                        raw &= !((1 << 8) | (1 << 9));
+                        for (i, b) in raw.to_le_bytes().into_iter().enumerate() {
+                            st.registers.insert(0x0004 + i as u32, b);
+                        }
+                    }
+                    // `R_AX_EFUSE_CTRL` (`0x0030`): BIT(29) cleared triggers DDV physical eFuse read.
+                    if value == 0x0030
+                        && data.len() == 4
+                        && let Some(ref map) = st.physical_efuse
+                    {
+                        let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        if (raw & (1u32 << 29)) == 0 {
+                            let addr = ((raw >> 16) & 0x07FF) as usize;
+                            let byte = map.get(addr).copied().unwrap_or(0xFF);
+                            let done = (raw & !0xFF) | (1u32 << 29) | (byte as u32);
+                            for (i, b) in done.to_le_bytes().into_iter().enumerate() {
+                                st.registers.insert(0x0030 + i as u32, b);
+                            }
+                        }
+                    }
+                }
+                UsbChipset::PreModeswitchCdrom => {}
+            }
+        }
+
         st.vendor_log.push(VendorRequestRecord {
             direction: VendorDirection::Write,
             request,

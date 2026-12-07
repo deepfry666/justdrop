@@ -45,6 +45,286 @@ pub struct ChipInfo {
     pub supports_he: bool,
 }
 
+/// Maximum number of packets aggregated in a single `rtw88` USB Bulk OUT transfer.
+pub const MAX_USB_TX_BATCH: usize = 32;
+
+/// Resolved IEEE 802.11 channel, center frequency, and primary sub-channel geometry
+/// shared by `rtw88` and `rtw89` hardware channel programming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelConfig {
+    /// Primary 20 MHz IEEE 802.11 channel number (e.g., `6`, `44`, `149`).
+    pub primary_ch: u16,
+    /// Center channel number for the configured bandwidth (e.g., `42` for ch 44@80, `155` for ch 149@80).
+    pub center_ch: u16,
+    /// Center frequency in MHz (e.g., `2437`, `5210`, `5775`).
+    pub center_freq_mhz: u16,
+    /// Channel bandwidth.
+    pub bw: ChannelBandwidth,
+    /// `true` for 2.4 GHz, `false` for 5 GHz.
+    pub is_2g: bool,
+    /// Realtek 20 MHz primary sub-channel offset (`RTW_SC_DONT_CARE=0`, `UPPER=1`, `LOWER=2`, `UPMOST=3`, `LOWEST=4`).
+    pub txsc20: u8,
+    /// Realtek 40 MHz primary sub-channel offset (`0` for 20/40 MHz, `9=UPPER`, `10=LOWER` for 80 MHz).
+    pub txsc40: u8,
+    /// `rtw89` primary 20 MHz sub-channel index (`0..=3`).
+    pub pri_ch_idx_89: u8,
+}
+
+/// Computes exact IEEE 802.11 center channel, frequency, and Realtek sub-channel codes
+/// for `(channel, bw)` (including AWDL channels 6, 44, and 149 at 20/40/80 MHz).
+pub fn compute_channel_config(channel: u16, bw: ChannelBandwidth) -> Result<ChannelConfig> {
+    validate_channel_bandwidth(channel, bw)?;
+    let is_2g = channel <= 14;
+    let invalid = || UsbRadioError::InvalidChannel {
+        channel,
+        bandwidth: bw,
+    };
+
+    let (center_ch, pri_ch_idx_89, txsc20, txsc40) = match (is_2g, bw) {
+        (_, ChannelBandwidth::Mhz20) => (channel, 0, 0, 0),
+        (true, ChannelBandwidth::Mhz40) if channel <= 7 => (channel + 2, 1, 2, 0),
+        (true, ChannelBandwidth::Mhz40) => (channel - 2, 0, 1, 0),
+        (true, ChannelBandwidth::Mhz80) => return Err(invalid()),
+        (false, ChannelBandwidth::Mhz40) => {
+            let base = if channel <= 64 {
+                36 + ((channel - 36) / 8) * 8
+            } else if channel <= 144 {
+                100 + ((channel - 100) / 8) * 8
+            } else {
+                149 + ((channel - 149) / 8) * 8
+            };
+            let is_lower = channel < base + 2;
+            (
+                base + 2,
+                u8::from(is_lower),
+                if is_lower { 2 } else { 1 },
+                0,
+            )
+        }
+        (false, ChannelBandwidth::Mhz80) => {
+            let (center, pos) = match channel {
+                36..=48 => (42, ((channel - 36) / 4) as u8),
+                52..=64 => (58, ((channel - 52) / 4) as u8),
+                100..=112 => (106, ((channel - 100) / 4) as u8),
+                116..=128 => (122, ((channel - 116) / 4) as u8),
+                132..=144 => (138, ((channel - 132) / 4) as u8),
+                149..=161 => (155, ((channel - 149) / 4) as u8),
+                _ => return Err(invalid()),
+            };
+            let (pri89, sc20, sc40) = match pos {
+                0 => (3, 4, 10), // lowest 20M inside lower 40M (e.g. ch 36, 149)
+                1 => (1, 2, 10), // upper-low 20M inside lower 40M (e.g. ch 40, 153)
+                2 => (0, 1, 9),  // lower-high 20M inside upper 40M (e.g. ch 44, 157)
+                _ => (2, 3, 9),  // upmost 20M inside upper 40M (e.g. ch 48, 161)
+            };
+            (center, pri89, sc20, sc40)
+        }
+    };
+
+    let center_freq_mhz = if is_2g {
+        if center_ch == 14 {
+            2484
+        } else {
+            2407 + center_ch * 5
+        }
+    } else {
+        5000 + center_ch * 5
+    };
+
+    Ok(ChannelConfig {
+        primary_ch: channel,
+        center_ch,
+        center_freq_mhz,
+        bw,
+        is_2g,
+        txsc20,
+        txsc40,
+        pri_ch_idx_89,
+    })
+}
+
+/// Detects an IEEE 802.11 Apple AWDL Action frame (`subtype = 0xD0` + AWDL BSSID or Apple OUI `00:17:F2`).
+pub fn is_awdl_action_frame(frame: &[u8]) -> bool {
+    if frame.len() < 24 || (frame[0] & 0xFC) != 0xD0 {
+        return false;
+    }
+    frame[16..22] == justdrop_radio_proto::AWDL_BSSID
+        || (frame.len() >= 28 && frame[25..28] == [0x00, 0x17, 0xF2])
+}
+
+/// Decodes a Realtek physical eFuse byte stream (1-byte / 2-byte TLV block headers) into a
+/// `logical_size`-byte logical eFuse map (pre-filled with `0xFF`), matching upstream BSD-3-Clause
+/// `rtw88/efuse.c:rtw_dump_logical_efuse_map` and `rtw89/efuse.c:rtw89_dump_logical_efuse_map`.
+pub fn decode_realtek_logical_efuse(
+    physical: &[u8],
+    usable_len: usize,
+    logical_size: usize,
+) -> Result<Vec<u8>> {
+    let mut logical = vec![0xFFu8; logical_size];
+    let limit = physical.len().min(usable_len);
+    let mut phy_idx = 0usize;
+
+    while phy_idx < limit {
+        let hdr1 = physical[phy_idx];
+        if hdr1 == 0xFF {
+            break;
+        }
+        let (blk_idx, word_en) = if (hdr1 & 0x1F) == 0x0F {
+            if phy_idx + 1 >= limit {
+                break;
+            }
+            let hdr2 = physical[phy_idx + 1];
+            if hdr2 == 0xFF {
+                break;
+            }
+            let blk = (((hdr2 & 0xF0) >> 1) | ((hdr1 >> 5) & 0x07)) as usize;
+            phy_idx += 2;
+            (blk, hdr2 & 0x0F)
+        } else {
+            let blk = ((hdr1 & 0xF0) >> 4) as usize;
+            phy_idx += 1;
+            (blk, hdr1 & 0x0F)
+        };
+
+        for word in 0..4usize {
+            if (word_en & (1 << word)) != 0 {
+                continue;
+            }
+            let log_idx = (blk_idx << 3) + (word << 1);
+            if phy_idx + 2 > limit || log_idx + 2 > logical_size {
+                return Err(UsbRadioError::Descriptor(format!(
+                    "malformed Realtek physical eFuse at phy=0x{phy_idx:x}, log=0x{log_idx:x}"
+                )));
+            }
+            logical[log_idx] = physical[phy_idx];
+            logical[log_idx + 1] = physical[phy_idx + 1];
+            phy_idx += 2;
+        }
+    }
+
+    Ok(logical)
+}
+
+/// Encodes `(logical_offset, bytes)` entries into a Realtek physical eFuse TLV byte stream
+/// (1-byte headers for blocks `< 16`, 2-byte extended headers for blocks `>= 16`).
+///
+/// Useful for building realistic eFuse fixtures in hardware-free tests.
+pub fn encode_realtek_physical_efuse(logical: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let num_blocks = logical.len().div_ceil(8);
+    for blk in 0..num_blocks {
+        let base = blk * 8;
+        let mut word_en = 0x0Fu8;
+        let mut words = Vec::new();
+        for w in 0..4usize {
+            let off = base + w * 2;
+            let b0 = logical.get(off).copied().unwrap_or(0xFF);
+            let b1 = logical.get(off + 1).copied().unwrap_or(0xFF);
+            if b0 != 0xFF || b1 != 0xFF {
+                word_en &= !(1u8 << w);
+                words.push((b0, b1));
+            }
+        }
+        if word_en == 0x0F {
+            continue;
+        }
+        if blk < 16 && (blk as u8) != 0x0F {
+            out.push(((blk as u8) << 4) | (word_en & 0x0F));
+        } else {
+            let hdr1 = (((blk as u8) & 0x07) << 5) | 0x0F;
+            let hdr2 = ((((blk >> 3) as u8) & 0x0F) << 4) | (word_en & 0x0F);
+            out.push(hdr1);
+            out.push(hdr2);
+        }
+        for (b0, b1) in words {
+            out.push(b0);
+            out.push(b1);
+        }
+    }
+    out.push(0xFF);
+    out
+}
+
+/// Decodes a Realtek `rtw89` 2-byte-header physical eFuse stream (skipping `sec_ctrl` prefix/suffix)
+/// into a `logical_size`-byte logical eFuse map (pre-filled with `0xFF`), matching upstream
+/// BSD-3-Clause `rtw89/efuse.c:rtw89_dump_logical_efuse_map`.
+pub fn decode_rtw89_logical_efuse(
+    physical: &[u8],
+    sec_ctrl_size: usize,
+    logical_size: usize,
+) -> Result<Vec<u8>> {
+    let mut logical = vec![0xFFu8; logical_size];
+    if physical.len() <= sec_ctrl_size.saturating_mul(2) {
+        return Ok(logical);
+    }
+    let limit = physical.len() - sec_ctrl_size;
+    let mut phy_idx = sec_ctrl_size;
+
+    while phy_idx + 1 < limit {
+        let hdr1 = physical[phy_idx];
+        let hdr2 = physical[phy_idx + 1];
+        if hdr1 == 0xFF || hdr2 == 0xFF {
+            break;
+        }
+        let blk_idx = usize::from(((hdr2 & 0xF0) >> 4) | ((hdr1 & 0x0F) << 4));
+        let word_en = hdr2 & 0x0F;
+        phy_idx += 2;
+
+        for word in 0..4usize {
+            if (word_en & (1u8 << word)) != 0 {
+                continue;
+            }
+            let log_idx = (blk_idx << 3) + (word << 1);
+            if phy_idx + 2 > limit || log_idx + 2 > logical_size {
+                return Err(UsbRadioError::Descriptor(format!(
+                    "malformed rtw89 physical eFuse at phy=0x{phy_idx:x}, log=0x{log_idx:x}"
+                )));
+            }
+            logical[log_idx] = physical[phy_idx];
+            logical[log_idx + 1] = physical[phy_idx + 1];
+            phy_idx += 2;
+        }
+    }
+
+    Ok(logical)
+}
+
+/// Encodes a logical `rtw89` eFuse map into the 2-byte-header physical stream with `sec_ctrl_size`
+/// prefix/suffix bytes for hardware-free eFuse tests.
+pub fn encode_rtw89_physical_efuse(logical: &[u8], sec_ctrl_size: usize) -> Vec<u8> {
+    let mut out = vec![0x00u8; sec_ctrl_size];
+    let num_blocks = logical.len().div_ceil(8).min(256);
+    for blk in 0..num_blocks {
+        let base = blk * 8;
+        let mut word_en = 0x0Fu8;
+        let mut words = Vec::new();
+        for w in 0..4usize {
+            let off = base + w * 2;
+            let b0 = logical.get(off).copied().unwrap_or(0xFF);
+            let b1 = logical.get(off + 1).copied().unwrap_or(0xFF);
+            if b0 != 0xFF || b1 != 0xFF {
+                word_en &= !(1u8 << w);
+                words.push((b0, b1));
+            }
+        }
+        if word_en == 0x0F {
+            continue;
+        }
+        let hdr1 = ((blk >> 4) as u8) & 0x0F;
+        let hdr2 = (((blk & 0x0F) as u8) << 4) | (word_en & 0x0F);
+        out.push(hdr1);
+        out.push(hdr2);
+        for (b0, b1) in words {
+            out.push(b0);
+            out.push(b1);
+        }
+    }
+    out.push(0xFF);
+    out.push(0xFF);
+    out.resize(out.len() + sec_ctrl_size, 0xFF);
+    out
+}
+
 /// Unified chipset driver interface implemented by [`crate::rtw88::Rtl8812buDriver`] (`rtw88`)
 /// and [`crate::rtw89::Rtl8912auDriver`] (`rtw89`).
 pub trait UsbRadioDriver: Send + Sync {
@@ -82,6 +362,22 @@ pub trait UsbRadioDriver: Send + Sync {
 
     /// Encodes and transmits a raw 802.11 frame over USB Bulk OUT.
     fn transmit_frame(&self, meta: &FrameMeta, payload: &[u8]) -> Result<()>;
+
+    /// Encodes and transmits a FIFO batch of raw 802.11 frames over USB Bulk OUT,
+    /// avoiding per-frame lock overhead and enabling hardware USB TX aggregation where supported.
+    ///
+    /// Returns `Ok(frames.len())` on full acceptance, or `Err((sent_so_far, err))` on partial stop.
+    fn transmit_frames_batch(
+        &self,
+        frames: &[(FrameMeta, &[u8])],
+    ) -> std::result::Result<usize, (usize, UsbRadioError)> {
+        for (idx, (meta, payload)) in frames.iter().enumerate() {
+            if let Err(err) = self.transmit_frame(meta, payload) {
+                return Err((idx, err));
+            }
+        }
+        Ok(frames.len())
+    }
 
     /// Reads one USB Bulk IN transfer and decodes any received 802.11 frames.
     ///
@@ -276,6 +572,7 @@ pub(crate) fn receive_usb_frames<T: UsbTransport>(
 }
 
 pub(crate) struct RxParsedDesc {
+    pub desc_size: usize,
     pub drv_info_bytes: usize,
     pub shift_bytes: usize,
     pub pkt_len: usize,
@@ -283,7 +580,7 @@ pub(crate) struct RxParsedDesc {
 }
 
 pub(crate) fn decode_rx_packets(
-    desc_size: usize,
+    min_desc_size: usize,
     family: &str,
     strip_fcs: bool,
     raw_usb_packet: &[u8],
@@ -293,8 +590,8 @@ pub(crate) fn decode_rx_packets(
     let mut cursor = 0usize;
     while cursor < raw_usb_packet.len() {
         let remaining = &raw_usb_packet[cursor..];
-        if remaining.len() < desc_size {
-            if frames.is_empty() {
+        if remaining.len() < min_desc_size {
+            if cursor == 0 {
                 return Err(UsbRadioError::Descriptor(format!(
                     "truncated {family} RX buffer: {} bytes remaining",
                     remaining.len()
@@ -303,7 +600,8 @@ pub(crate) fn decode_rx_packets(
             break;
         }
         let parsed = parse_desc(remaining)?;
-        let payload_start = desc_size
+        let payload_start = parsed
+            .desc_size
             .checked_add(parsed.drv_info_bytes)
             .and_then(|v| v.checked_add(parsed.shift_bytes))
             .ok_or_else(|| UsbRadioError::Descriptor(format!("{family} RX offset overflow")))?;
@@ -323,10 +621,16 @@ pub(crate) fn decode_rx_packets(
             if !strip_fcs {
                 meta.flags |= FrameFlags::HAS_FCS;
             }
+            if is_awdl_action_frame(clean) {
+                meta.flags |= FrameFlags::AWDL_ACTION;
+            }
             meta.payload_len = clean.len() as u32;
             frames.push(RadioFrame::new(meta, clean.to_vec()));
         }
-        let next_offset = (payload_end + 7) & !7;
+        let next_offset = payload_end
+            .checked_add(7)
+            .map(|v| v & !7)
+            .ok_or_else(|| UsbRadioError::Descriptor(format!("{family} RX alignment overflow")))?;
         if next_offset == 0 {
             break;
         }

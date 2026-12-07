@@ -173,21 +173,42 @@ impl<D: UsbRadioDriver> RadioBackend for UsbRadioAdapter<D> {
     }
 
     fn send_frame(&self, meta: &FrameMeta, payload: &[u8]) -> ProtoResult<()> {
+        self.send_frames_batch(&[(*meta, payload)])
+            .map(|_| ())
+            .map_err(|(_, e)| e)
+    }
+
+    fn send_frames_batch(
+        &self,
+        frames: &[(FrameMeta, &[u8])],
+    ) -> std::result::Result<usize, (usize, RadioError)> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
         if !self.is_running() {
             self.tx_drops.fetch_add(1, Ordering::Relaxed);
-            return Err(RadioError::NotRunning);
+            return Err((0, RadioError::NotRunning));
         }
-        let driver = self.driver.lock().map_err(|_| RadioError::Disconnected)?;
-        match driver.transmit_frame(meta, payload) {
-            Ok(()) => {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                self.tx_bytes
-                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                Ok(())
+        let driver = self
+            .driver
+            .lock()
+            .map_err(|_| (0, RadioError::Disconnected))?;
+        let record_sent = |count: usize| {
+            if count > 0 {
+                let bytes: u64 = frames[..count].iter().map(|(_, p)| p.len() as u64).sum();
+                self.tx_frames.fetch_add(count as u64, Ordering::Relaxed);
+                self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
             }
-            Err(err) => {
+        };
+        match driver.transmit_frames_batch(frames) {
+            Ok(sent) => {
+                record_sent(sent);
+                Ok(sent)
+            }
+            Err((sent, err)) => {
+                record_sent(sent);
                 self.tx_drops.fetch_add(1, Ordering::Relaxed);
-                Err(RadioError::from(err))
+                Err((sent, RadioError::from(err)))
             }
         }
     }

@@ -36,8 +36,10 @@ pub use device::{
     lookup_usb_device, modeswitch_device, parse_vid_pid_from_path,
 };
 pub use driver::{
-    AWDL_CHANNELS, CHANNELS_2_4GHZ, CHANNELS_5GHZ, ChipInfo, UsbRadioDriver,
-    all_dual_band_channels, rtw_tx_desc_checksum, strip_fcs_if_present, validate_channel_bandwidth,
+    AWDL_CHANNELS, CHANNELS_2_4GHZ, CHANNELS_5GHZ, ChannelConfig, ChipInfo, UsbRadioDriver,
+    all_dual_band_channels, compute_channel_config, decode_realtek_logical_efuse,
+    decode_rtw89_logical_efuse, encode_realtek_physical_efuse, encode_rtw89_physical_efuse,
+    is_awdl_action_frame, rtw_tx_desc_checksum, strip_fcs_if_present, validate_channel_bandwidth,
 };
 pub use error::{Result, UsbRadioError};
 pub use firmware::{
@@ -46,12 +48,14 @@ pub use firmware::{
     VerifiedFirmware, compute_sha256_hex,
 };
 pub use rtw88::{
-    RTW88_RX_DESC_SIZE, RTW88_TX_DESC_SIZE, Rtl8812buDriver, Rtw88Qsel, Rtw88RxDesc, Rtw88TxDesc,
-    rtw88_decode_rate, rtw88_encode_rate,
+    RTW88_MAX_TX_AGG_NUM, RTW88_PHY_STATUS_UNITS, RTW88_RX_DESC_SIZE, RTW88_TX_DESC_SIZE,
+    Rtl8812buDriver, Rtw88Qsel, Rtw88RxDesc, Rtw88TxDesc, Rtw8822bEfuse,
+    parse_rtw8822b_logical_efuse, rtw88_decode_rate, rtw88_encode_rate,
 };
 pub use rtw89::{
-    RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, Rtl8912auDriver, Rtw89ChDma, Rtw89RxDesc, Rtw89TxDesc,
-    rtw89_decode_rate, rtw89_encode_rate,
+    RTW89_RX_DESC_SHORT_SIZE, RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, Rtl8912auDriver, Rtw89ChDma,
+    Rtw89Efuse, Rtw89RxDesc, Rtw89TxDesc, parse_rtw89_logical_efuse, rtw89_decode_rate,
+    rtw89_encode_rate,
 };
 pub use usb::{
     BulkTransferRecord, MockUsbTransport, UsbDeviceInfo, UsbEndpointInfo, UsbEnumerator,
