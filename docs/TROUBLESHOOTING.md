@@ -49,14 +49,21 @@
 
 ---
 
-## 4. 主板内置 `Realtek 8852CE`（`10EC:C852`）使用指南
+## 4. 内置 Realtek PCIe 网卡（`RTL8852CE` / `RTL8852BE` / `RTL8922AE`）使用指南
 
-1. **是否需要关闭 Secure Boot？**
+1. **当前验证状态**：
+   - **`Realtek RTL8852CE` (`PCI\VEN_10EC&DEV_C852`, Wi-Fi 6E)**：**已实机验证**双向原生 AirDrop，默认启用 VHT80 2SS 自适应速率阶梯（最高 866.7 Mbps）、双向 ADDBA / A-MPDU、5 GHz BTC 蓝牙共存与端到端 TX 背压流控。
+   - **`Realtek RTL8852BE` (`PCI\VEN_10EC&DEV_B852`, Wi-Fi 6)** 与 **`RTL8922AE` (`PCI\VEN_10EC&DEV_8922`, Wi-Fi 7)**：已完成 BSD-3-Clause `rtw89` PCIe 芯片配置与 UMDF 2 `regproxy` 适配（Bringup 就绪）。
+2. **是否需要关闭 Secure Boot？**
    - **不需要**。`driver/regproxy` 是用户态 **UMDF 2** 驱动，`install-regproxy.ps1` 会在本机生成临时自签证书、仅将公钥写入受信任根证书并**立即销毁私钥**。
-2. **台式机插网线上网时会断网吗？**
-   - **不会**。有线网卡（如 Realtek 2.5GbE）继续正常上网，内置 `RTL8852CE` 专职跑 AWDL，实现零断网并发体验。
-3. **固件文件放哪里？**
-   - JustDrop 仓库遵循开源合规红线，不直接提交厂商二进制固件。请将来自 Linux `linux-firmware` 的 `rtw89/rtw8852c_fw-1.bin` 放置于 `%ProgramData%\JustDrop\firmware\rtw89\rtw8852c_fw-1.bin`（`justdrop-radio-pcie` 启动前会强制校验 SHA-256 与路径安全）。
+3. **台式机插网线 / 单网卡笔记本会断网吗？**
+   - **台式机插网线**：完全不断网，有线网卡继续正常上网，内置 PCIe 网卡专职跑 AWDL。
+   - **纯 Wi-Fi 笔记本**：推荐开启 **On-Demand PCIe 自动释放**（可在桌面端设置页或通过 `justdrop auto-release --enable --idle-secs 300` 开启），空闲达到阈值后自动归还原厂 Wi-Fi，发件或启用时自动重新接管；同时 Windows 进入睡眠/休眠前服务会自动停止 DMA 并归还原厂 Wi-Fi，避免唤醒断网。
+4. **固件文件放哪里？**
+   - JustDrop 仓库遵循开源合规红线，不直接提交厂商二进制固件（官方安装包会在发布流水线按 SHA-256 校验打包上游固件）。手动部署时请将来自 Linux `linux-firmware` 的对应固件放置于 `%ProgramData%\JustDrop\firmware\`：
+     - `RTL8852CE`: `rtw89/rtw8852c_fw-1.bin`
+     - `RTL8852BE`: `rtw89/rtw8852b_fw-1.bin`
+     - `RTL8922AE`: `rtw89/rtw8922a_fw-4.bin`
 
 ---
 
@@ -90,7 +97,32 @@
 
 ---
 
-## 8. 提交 Issue 前如何导出隐私脱敏诊断包？
+## 8. 传输吞吐偏低或掉速怎么排查？（`justdrop bench` 与无线电遥测）
+
+使用内置 `justdrop bench` 命令可同时完成可复现的多档体积吞吐测速与无线电日志指标汇总：
+
+```powershell
+# 1. 无硬件本地环回基准（验证协议栈与磁盘/TLS 性能基线，默认 64K,1M,4M）
+justdrop bench --mode loopback --sizes 64K,1M,4M --repeat 3
+
+# 2. 真机端到端吞吐测试 + 自动汇总无线电遥测（输出 min/avg/p95 MB/s、rpq_tx_fail、WP 回收与 VHT80/A-MPDU）
+justdrop bench --mode live `
+  --peer "[fe80::1234%12]:8771" `
+  --sizes 1M,10M,100M `
+  --repeat 3 `
+  --log-path "$env:ProgramData\JustDrop\logs\justdrop-service.log"
+
+# 如需脚本化对比不同版本，追加 --json
+```
+
+**关键遥测指标解读**：
+- **`rpq_tx_fail` 与失败率**：硬件 RPQ 上报的发送重试耗尽/超时计数。正常近距离 5 GHz 环境下应接近 `0%`（< 1%）；若显著升高，说明 5 GHz 信道干扰强或距离过远，自适应速率阶梯会自动降档，也可临时测试设置环境变量 `JUSTDROP_PCIE_RATE_MODE=ht20` 对比稳定性。
+- **`tx_wp_stale_reclaimed`**：500 ms 超时强制回收未释放的 TX WP 槽位计数。偶发 1~2 次属正常容错保护；持续飙升请检查固件版本与射频环境。
+- **VHT80 2SS / A-MPDU**：正常高速大文件传输应观察到 `ampdu=on`（默认开启，可用 `JUSTDROP_PCIE_AMPDU=0` 对比排障）且速率阶梯攀升至 `VHT80 2SS MCS7–9`（400–866.7 Mbps PHY 速率）。
+
+---
+
+## 9. 提交 Issue 前如何导出隐私脱敏诊断包？
 
 **切勿直接粘贴包含原始 MAC、IPv6、Windows 用户名或私密文件名的日志。** 请使用内置脱敏导出：
 

@@ -1,7 +1,7 @@
 //! `justdrop service-status` — Queries `\\.\pipe\JustDrop.Control.v1` or prints bilingual 3-part guidance.
 
 use crate::LangArg;
-use crate::error::{Result, format_three_part};
+use crate::error::{Result, format_three_part, sanitize_terminal_text};
 use clap::Args;
 use justdrop_diag::Locale;
 use justdrop_service::{CONTROL_PIPE_PATH, ServiceStatus};
@@ -41,6 +41,15 @@ pub struct ServiceStatusOutput {
     /// Live `ServiceStatus` snapshot when `running == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<ServiceStatus>,
+    /// Optional custom AirDrop device name when reported by `GetStatus`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Optional On-Demand PCIe auto-release policy flag when reported by `GetStatus`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_release_enabled: Option<bool>,
+    /// Optional On-Demand PCIe auto-release idle timeout in seconds when reported by `GetStatus`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_release_idle_secs: Option<u64>,
     /// Technical diagnostic detail when offline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -70,16 +79,29 @@ fn query_service_status(locale: Locale) -> ServiceStatusOutput {
             Ok(mut client) => match client.call_sync(RpcMethod::GetStatus, serde_json::Value::Null)
             {
                 Ok(resp) if resp.ok => {
-                    if let Some(val) = resp.result
-                        && let Ok(status) = serde_json::from_value::<ServiceStatus>(val)
-                    {
-                        return ServiceStatusOutput {
-                            running: true,
-                            pipe_path: CONTROL_PIPE_PATH.to_string(),
-                            status: Some(status),
-                            detail: None,
-                            guidance: None,
-                        };
+                    if let Some(val) = resp.result {
+                        let device_name = val
+                            .get("device_name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let auto_release_enabled = val
+                            .get("auto_release_enabled")
+                            .and_then(serde_json::Value::as_bool);
+                        let auto_release_idle_secs = val
+                            .get("auto_release_idle_secs")
+                            .and_then(serde_json::Value::as_u64);
+                        if let Ok(status) = serde_json::from_value::<ServiceStatus>(val) {
+                            return ServiceStatusOutput {
+                                running: true,
+                                pipe_path: CONTROL_PIPE_PATH.to_string(),
+                                status: Some(status),
+                                device_name,
+                                auto_release_enabled,
+                                auto_release_idle_secs,
+                                detail: None,
+                                guidance: None,
+                            };
+                        }
                     }
                     offline_output(
                         locale,
@@ -136,6 +158,9 @@ fn offline_output(locale: Locale, detail: String) -> ServiceStatusOutput {
         running: false,
         pipe_path: CONTROL_PIPE_PATH.to_string(),
         status: None,
+        device_name: None,
+        auto_release_enabled: None,
+        auto_release_idle_secs: None,
         detail: Some(detail),
         guidance: Some(guidance),
     }
@@ -147,10 +172,18 @@ fn render_human_output(output: &ServiceStatusOutput, locale: Locale) -> String {
         (Some(status), Locale::ZhCn) => {
             let _ = writeln!(out, "=== JustDrop 服务状态 (在线) ===");
             let _ = writeln!(out, "  控制管道:       {}", output.pipe_path);
+            if let Some(name) = &output.device_name {
+                let _ = writeln!(out, "  设备名称:       {}", sanitize_terminal_text(name));
+            }
             let _ = writeln!(out, "  无线电状态:     {}", status.state);
             let _ = writeln!(out, "  接收可见性:     {:?}", status.visibility);
             if let Some(rem) = status.everyone_remaining_secs {
                 let _ = writeln!(out, "  所有人剩余时间: {rem}s");
+            }
+            if let Some(enabled) = output.auto_release_enabled {
+                let idle = output.auto_release_idle_secs.unwrap_or(300);
+                let lbl = if enabled { "已启用" } else { "已关闭" };
+                let _ = writeln!(out, "  按需自动释放:   {lbl} (空闲 {idle}s)");
             }
             if let Some(addr) = &status.airdrop_local_addr {
                 let _ = writeln!(out, "  监听地址:       {addr}");
@@ -170,10 +203,22 @@ fn render_human_output(output: &ServiceStatusOutput, locale: Locale) -> String {
         (Some(status), Locale::EnUs) => {
             let _ = writeln!(out, "=== JustDrop Service Status (ONLINE) ===");
             let _ = writeln!(out, "  Control Pipe:       {}", output.pipe_path);
+            if let Some(name) = &output.device_name {
+                let _ = writeln!(
+                    out,
+                    "  Device Name:        {}",
+                    sanitize_terminal_text(name)
+                );
+            }
             let _ = writeln!(out, "  Radio State:        {}", status.state);
             let _ = writeln!(out, "  Visibility:         {:?}", status.visibility);
             if let Some(rem) = status.everyone_remaining_secs {
                 let _ = writeln!(out, "  Everyone Remaining: {rem}s");
+            }
+            if let Some(enabled) = output.auto_release_enabled {
+                let idle = output.auto_release_idle_secs.unwrap_or(300);
+                let lbl = if enabled { "Enabled" } else { "Disabled" };
+                let _ = writeln!(out, "  Auto-Release PCIe:  {lbl} (idle {idle}s)");
             }
             if let Some(addr) = &status.airdrop_local_addr {
                 let _ = writeln!(out, "  AirDrop Listener:   {addr}");

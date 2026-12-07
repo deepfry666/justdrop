@@ -22,7 +22,7 @@ pub mod windows_probe;
 pub use database::{
     classify_adapter, is_known_usb_wifi_or_modeswitch, lookup_exact, recommended_tier1_usb_specs,
     AdapterClassification, BusType, CatalogEntry, HardwareId, MatchKind, MilestoneStage, RadioMode,
-    RecommendedUsbSpec, SupportTier, UnsupportedReason, ADAPTER_CATALOG,
+    RecommendedUsbSpec, SupportTier, UnsupportedReason, ValidationStatus, ADAPTER_CATALOG,
 };
 pub use error::DiagError;
 pub use i18n::Locale;

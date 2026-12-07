@@ -1,6 +1,6 @@
 use crate::database::{
     BusType, HardwareId, MatchKind, MilestoneStage, RadioMode, RecommendedUsbSpec, SupportTier,
-    UnsupportedReason,
+    UnsupportedReason, ValidationStatus,
 };
 use crate::error::DiagError;
 use crate::i18n::{self, Locale};
@@ -57,6 +57,8 @@ pub struct RedactedAdapter {
     pub tier_label: String,
     pub recommended_mode: RadioMode,
     pub milestone: MilestoneStage,
+    #[serde(default)]
+    pub validation: ValidationStatus,
     pub needs_modeswitch: bool,
     pub match_kind: MatchKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -616,6 +618,7 @@ fn redact_adapter(
         tier_label: i18n::tier_label(adapter.tier, locale).to_string(),
         recommended_mode: adapter.recommended_mode,
         milestone: adapter.milestone,
+        validation: adapter.validation,
         needs_modeswitch: adapter.needs_modeswitch,
         match_kind: adapter.match_kind,
         unsupported_reason: adapter.unsupported_reason,

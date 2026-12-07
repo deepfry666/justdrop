@@ -73,6 +73,21 @@ pub enum CliError {
     /// Loopback self-verification check failed.
     #[error("loopback self-test failed: {0}")]
     LoopbackFailed(String),
+
+    /// Benchmark execution failed.
+    #[error("benchmark failed: {0}")]
+    BenchFailed(String),
+
+    /// Service Control Plane v1 RPC rejected the request or returned an error payload.
+    #[error("service RPC '{method}' failed ({code}): {message}")]
+    Rpc {
+        /// RPC method name.
+        method: String,
+        /// Machine-readable error code reported by `justdrop-service`.
+        code: String,
+        /// Human-readable error message.
+        message: String,
+    },
 }
 
 impl CliError {

@@ -292,6 +292,19 @@ fn parse_hex_u32(hex: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
+/// Hardware verification maturity for a cataloged wireless adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationStatus {
+    /// Verified end-to-end on physical Windows hardware with real Apple devices.
+    HardwareVerified,
+    /// Built-in driver and chip profile implemented; ready for physical hardware bringup.
+    BringupReady,
+    /// Cataloged hardware target awaiting a dedicated driver backend or external plugin.
+    #[default]
+    Cataloged,
+}
+
 /// Static catalog entry for a known wireless adapter or pre-modeswitch USB stub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogEntry {
@@ -305,6 +318,7 @@ pub struct CatalogEntry {
     pub tier: SupportTier,
     pub recommended_mode: RadioMode,
     pub milestone: MilestoneStage,
+    pub validation: ValidationStatus,
     pub needs_modeswitch: bool,
 }
 
@@ -319,6 +333,8 @@ pub struct AdapterClassification {
     pub wifi_generation: Option<String>,
     pub recommended_mode: RadioMode,
     pub milestone: MilestoneStage,
+    #[serde(default)]
+    pub validation: ValidationStatus,
     pub needs_modeswitch: bool,
     pub match_kind: MatchKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -401,6 +417,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -414,6 +431,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -427,6 +445,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -440,6 +459,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     // =========================================================================
@@ -456,6 +476,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -469,6 +490,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -482,6 +504,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -495,6 +518,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -508,6 +532,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -521,6 +546,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -534,6 +560,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -547,6 +574,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -560,6 +588,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -573,6 +602,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -586,6 +616,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -599,6 +630,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -612,6 +644,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     // =========================================================================
@@ -628,6 +661,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: true,
     },
     CatalogEntry {
@@ -641,6 +675,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: true,
     },
     // =========================================================================
@@ -657,6 +692,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -670,6 +706,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -683,6 +720,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -696,6 +734,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -709,6 +748,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -722,6 +762,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -735,6 +776,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -748,6 +790,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -761,6 +804,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -774,6 +818,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -787,6 +832,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -800,6 +846,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     // =========================================================================
@@ -816,6 +863,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -829,6 +877,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -842,6 +891,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -855,10 +905,11 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     // =========================================================================
-    // Tier 2: Built-in On-Demand (M3) — Realtek RTL8852CE / RTL8922AE
+    // Tier 2: Built-in On-Demand (M3) — Realtek RTL8852CE / RTL8852BE / RTL8922AE
     // =========================================================================
     CatalogEntry {
         bus: BusType::Pci,
@@ -871,6 +922,21 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::HardwareVerified,
+        needs_modeswitch: false,
+    },
+    CatalogEntry {
+        bus: BusType::Pci,
+        vendor: 0x10EC,
+        device: 0xB852,
+        vendor_name: "Realtek",
+        chipset: "Realtek RTL8852BE",
+        product_example: "Realtek Wi-Fi 6 RTL8852BE",
+        wifi_generation: "Wi-Fi 6",
+        tier: SupportTier::Tier2,
+        recommended_mode: RadioMode::BuiltInOnDemand,
+        milestone: MilestoneStage::M3,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -884,6 +950,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
     // =========================================================================
@@ -900,6 +967,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier3,
         recommended_mode: RadioMode::ExperimentalBuiltIn,
         milestone: MilestoneStage::M3Plus,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -913,6 +981,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier3,
         recommended_mode: RadioMode::ExperimentalBuiltIn,
         milestone: MilestoneStage::M3Plus,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -926,6 +995,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier3,
         recommended_mode: RadioMode::ExperimentalBuiltIn,
         milestone: MilestoneStage::M3Plus,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -939,19 +1009,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier3,
         recommended_mode: RadioMode::ExperimentalBuiltIn,
         milestone: MilestoneStage::M3Plus,
-        needs_modeswitch: false,
-    },
-    CatalogEntry {
-        bus: BusType::Pci,
-        vendor: 0x10EC,
-        device: 0xB852,
-        vendor_name: "Realtek",
-        chipset: "Realtek RTL8852BE",
-        product_example: "Realtek Wi-Fi 6 RTL8852BE",
-        wifi_generation: "Wi-Fi 6",
-        tier: SupportTier::Tier3,
-        recommended_mode: RadioMode::ExperimentalBuiltIn,
-        milestone: MilestoneStage::M3Plus,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
 ];
@@ -1004,6 +1062,7 @@ pub fn classify_adapter(
                 wifi_generation: Some(entry.wifi_generation.to_string()),
                 recommended_mode: entry.recommended_mode,
                 milestone: entry.milestone,
+                validation: entry.validation,
                 needs_modeswitch: entry.needs_modeswitch,
                 match_kind: MatchKind::ExactId,
                 unsupported_reason: None,
@@ -1030,6 +1089,7 @@ pub fn classify_adapter(
                         wifi_generation: infer_wifi_generation(&name_lower),
                         recommended_mode: RadioMode::Unsupported,
                         milestone: MilestoneStage::None,
+                        validation: ValidationStatus::Cataloged,
                         needs_modeswitch: false,
                         match_kind: MatchKind::VendorWildcard,
                         unsupported_reason: Some(UnsupportedReason::QualcommNoUserspaceDriver),
@@ -1045,6 +1105,7 @@ pub fn classify_adapter(
                         wifi_generation: infer_wifi_generation(&name_lower),
                         recommended_mode: RadioMode::Unsupported,
                         milestone: MilestoneStage::None,
+                        validation: ValidationStatus::Cataloged,
                         needs_modeswitch: false,
                         match_kind: MatchKind::VendorWildcard,
                         unsupported_reason: Some(UnsupportedReason::BroadcomNoUserspaceDriver),
@@ -1074,6 +1135,7 @@ pub fn classify_adapter(
             wifi_generation: Some("Wi-Fi 4 (802.11n)".to_string()),
             recommended_mode: RadioMode::Unsupported,
             milestone: MilestoneStage::None,
+            validation: ValidationStatus::Cataloged,
             needs_modeswitch: false,
             match_kind: MatchKind::Unmatched,
             unsupported_reason: Some(UnsupportedReason::LegacyWifiStandard),
@@ -1106,6 +1168,7 @@ pub fn classify_adapter(
         wifi_generation: infer_wifi_generation(&name_lower),
         recommended_mode: RadioMode::Unsupported,
         milestone: MilestoneStage::None,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
         match_kind: MatchKind::Unmatched,
         unsupported_reason: Some(UnsupportedReason::UnknownAdapter),
@@ -1152,6 +1215,7 @@ fn match_tier3_family_heuristic(
             wifi_generation: infer_wifi_generation(name_lower),
             recommended_mode: RadioMode::ExperimentalBuiltIn,
             milestone: MilestoneStage::M3Plus,
+            validation: ValidationStatus::Cataloged,
             needs_modeswitch: false,
             match_kind: MatchKind::FamilyHeuristic,
             unsupported_reason: None,
@@ -1170,6 +1234,7 @@ fn match_tier3_family_heuristic(
                 wifi_generation: infer_wifi_generation(name_lower),
                 recommended_mode: RadioMode::ExperimentalBuiltIn,
                 milestone: MilestoneStage::M3Plus,
+                validation: ValidationStatus::Cataloged,
                 needs_modeswitch: false,
                 match_kind: MatchKind::FamilyHeuristic,
                 unsupported_reason: None,
@@ -1193,6 +1258,7 @@ fn match_tier3_family_heuristic(
                 wifi_generation: infer_wifi_generation(name_lower),
                 recommended_mode: RadioMode::ExperimentalBuiltIn,
                 milestone: MilestoneStage::M3Plus,
+                validation: ValidationStatus::Cataloged,
                 needs_modeswitch: false,
                 match_kind: MatchKind::FamilyHeuristic,
                 unsupported_reason: None,

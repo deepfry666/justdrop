@@ -1,6 +1,7 @@
 use crate::database::{
     classify_adapter, recommended_tier1_usb_specs, AdapterClassification, BusType, HardwareId,
     MatchKind, MilestoneStage, RadioMode, RecommendedUsbSpec, SupportTier, UnsupportedReason,
+    ValidationStatus,
 };
 use crate::i18n::{self, Locale};
 use crate::probe::{
@@ -141,6 +142,8 @@ pub struct EvaluatedAdapter {
     pub tier: SupportTier,
     pub recommended_mode: RadioMode,
     pub milestone: MilestoneStage,
+    #[serde(default)]
+    pub validation: ValidationStatus,
     pub needs_modeswitch: bool,
     pub match_kind: MatchKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -477,6 +480,7 @@ fn evaluate_adapter(raw: &RawAdapter) -> EvaluatedAdapter {
         tier: class.tier,
         recommended_mode: class.recommended_mode,
         milestone: class.milestone,
+        validation: class.validation,
         needs_modeswitch: class.needs_modeswitch,
         match_kind: class.match_kind,
         unsupported_reason: class.unsupported_reason,

@@ -11,6 +11,10 @@
 //!   supporting multi-file payloads and Live Photo `.HEIC` + `.MOV` pairs.
 //! - [`commands::loopback`]: `justdrop loopback-test` — hardware-free M1 self-verification
 //!   exercising both `owly-awdl` over `MockAirMedium` and `owly-airdrop` over `[::1]`.
+//! - [`commands::bench`]: `justdrop bench` — loopback and live Named Pipe AirDrop throughput
+//!   benchmark with `justdrop-service` / `justdrop-radio-pcie` telemetry log summarization.
+//! - [`commands::control`]: Control Plane v1 RPC subcommands (`set-device-name`, `send-url`,
+//!   `auto-release`, `contacts`).
 //! - [`commands::restore_wifi`]: `justdrop restore-wifi` — one-shot Wi-Fi & `awdl0` cleanup via
 //!   `justdrop_service::WifiRestorer`.
 //! - [`commands::service_status`]: `justdrop service-status` — queries
@@ -94,6 +98,21 @@ pub enum Command {
     /// Run hardware-free M1 self-verification (AWDL over MockAirMedium + AirDrop over `[::1]`).
     LoopbackTest(commands::loopback::LoopbackArgs),
 
+    /// Run multi-size AirDrop throughput benchmarks (`--mode loopback` or `--mode live`) and summarize radio/service telemetry logs.
+    Bench(commands::bench::BenchArgs),
+
+    /// Set the custom AirDrop device name via `justdrop-service` (`SetDeviceName` RPC).
+    SetDeviceName(commands::control::SetDeviceNameArgs),
+
+    /// Send one or more `http://` / `https://` URLs to a peer via `justdrop-service` (`SendUrls` RPC).
+    SendUrl(commands::control::SendUrlArgs),
+
+    /// Query or configure On-Demand PCIe automatic OEM Wi-Fi release (`SetAutoReleasePolicy` RPC).
+    AutoRelease(commands::control::AutoReleaseArgs),
+
+    /// Manage Apple ID Contacts Only trusted contacts via `justdrop-service` (`ListContacts` / `AddContact` / `RemoveContact`).
+    Contacts(commands::control::ContactsArgs),
+
     /// Restore Wi-Fi by stopping child radio processes, removing `awdl0` firewall rules, and clearing crash markers.
     RestoreWifi(commands::restore_wifi::RestoreWifiArgs),
 
@@ -118,6 +137,11 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
         Command::Receive(args) => commands::receive::run(&args).await,
         Command::Send(args) => commands::send::run(&args).await,
         Command::LoopbackTest(args) => commands::loopback::run(&args).await,
+        Command::Bench(args) => commands::bench::run(&args).await,
+        Command::SetDeviceName(args) => commands::control::run_set_device_name(&args).await,
+        Command::SendUrl(args) => commands::control::run_send_url(&args).await,
+        Command::AutoRelease(args) => commands::control::run_auto_release(&args).await,
+        Command::Contacts(args) => commands::control::run_contacts(&args).await,
         Command::RestoreWifi(args) => commands::restore_wifi::run(&args),
         Command::ServiceStatus(args) => commands::service_status::run(&args),
         Command::IdentityStatus(args) => commands::identity_status::run(&args),

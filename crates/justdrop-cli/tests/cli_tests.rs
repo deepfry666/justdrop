@@ -499,3 +499,745 @@ fn check_update_evaluates_channels_manifest_and_sha256_verification() {
         "tampered artifact must fail SHA-256 verification"
     );
 }
+
+#[test]
+fn bench_loopback_multi_size_json_and_telemetry_log_summarizer() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("radio-service.log");
+    let sample_logs = concat!(
+        "\x1b[32m2026-12-07T01:00:01Z INFO\x1b[0m opened Rtw89PcieDriver chip=RTL8852CE vendor_id=0x10ec device_id=0xc852 batch_ioctl=true rate_mode=Auto ampdu_enabled=true\n",
+        "2026-12-07T01:00:02Z INFO AWDL A-MSDU override amsdu=true\n",
+        "2026-12-07T01:00:05Z INFO PCIe radio telemetry tx_be_ok=100 tx_mgmt_ok=10 tx_ring_full=1 tx_wp_stale_reclaimed=0 rpq_tx_done=98 rpq_tx_fail=2 rx_ok=120\n",
+        "2026-12-07T01:00:08Z INFO ADDBA negotiated BA_CAM ampdu_num=64 rate_rung=11 bw=80 VHT80 2SS MCS9 rssi_dbm=-46\n",
+        "2026-12-07T01:00:10Z WARN force-reclaimed stale unreleased PCIe TX WP slot after RPQ timeout ch_dma=0 reclaimed_seq=7 stale_ms=500\n",
+        "2026-12-07T01:00:15Z INFO PCIe radio telemetry tx_be_ok=600 tx_mgmt_ok=22 tx_ring_full=4 tx_wp_stale_reclaimed=1 rpq_tx_done=590 rpq_tx_fail=10 rx_ok=540\n",
+        "2026-12-07T01:00:16Z INFO starting outbound AirDrop file transfer transfer_id=1 target=[fe80::1%12]:8771 bytes=1048576\n",
+        "2026-12-07T01:00:17Z INFO outbound AirDrop transfer delivered transfer_id=1 target=[fe80::1%12]:8771 bytes=1048576\n",
+    );
+    fs::write(&log_path, sample_logs).expect("write synthetic telemetry log");
+    let log_str = log_path.to_str().unwrap();
+
+    let out = run_justdrop(&[
+        "bench",
+        "--mode",
+        "loopback",
+        "--sizes",
+        "64K,256K",
+        "--repeat",
+        "2",
+        "--log-path",
+        log_str,
+        "--json",
+    ]);
+    let stdout = assert_success_stdout(&out, "justdrop bench --mode loopback --json");
+    let json: Value = serde_json::from_str(&stdout).expect("valid bench JSON");
+
+    assert_eq!(json["mode"], "loopback");
+    assert_eq!(json["passed"], true);
+    assert_eq!(json["awdl_mock"]["passed"], true);
+
+    let sizes = json["sizes"].as_array().expect("sizes array");
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(sizes[0]["size_label"], "64K");
+    assert_eq!(sizes[0]["size_bytes"], 64 * 1024);
+    assert_eq!(sizes[0]["succeeded"], 2);
+    assert_eq!(sizes[0]["failed"], 0);
+    assert!(sizes[0]["avg_mb_s"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(sizes[0]["p95_mb_s"].as_f64().unwrap_or(0.0) >= sizes[0]["min_mb_s"].as_f64().unwrap());
+
+    assert_eq!(sizes[1]["size_label"], "256K");
+    assert_eq!(sizes[1]["succeeded"], 2);
+    for run in sizes[1]["runs"].as_array().unwrap() {
+        assert_eq!(run["ok"], true);
+        assert_eq!(run["sha256_verified"], true);
+    }
+
+    // Verify parsed radio/service telemetry summary.
+    let tel = &json["telemetry"];
+    assert_eq!(tel["scope"], "recent_tail");
+    assert_eq!(tel["telemetry_samples"], 2);
+    assert_eq!(tel["counters"]["tx_be_ok"], 600);
+    assert_eq!(tel["counters"]["delta_tx_be_ok"], 500);
+    assert_eq!(tel["counters"]["rpq_tx_fail"], 10);
+    assert_eq!(tel["counters"]["delta_rpq_tx_fail"], 8);
+    assert_eq!(tel["counters"]["tx_wp_stale_reclaimed"], 1);
+    assert_eq!(tel["counters"]["delta_tx_wp_stale_reclaimed"], 1);
+    assert_eq!(tel["counters"]["stale_reclaim_warn_events"], 1);
+    assert_eq!(tel["rate_ampdu"]["chip"], "RTL8852CE");
+    assert_eq!(tel["rate_ampdu"]["rate_mode"], "Auto");
+    assert_eq!(tel["rate_ampdu"]["ampdu_enabled"], true);
+    assert_eq!(tel["rate_ampdu"]["amsdu_enabled"], true);
+    assert_eq!(tel["rate_ampdu"]["peak_rung"], 11);
+    assert!(
+        tel["rate_ampdu"]["peak_rate_label"]
+            .as_str()
+            .is_some_and(|s| s.contains("VHT80 2SS MCS9"))
+    );
+    assert_eq!(tel["rate_ampdu"]["max_ampdu_agg"], 64);
+    assert_eq!(tel["rate_ampdu"]["rssi_dbm_last"], -46);
+    assert_eq!(tel["outbound_started"], 1);
+    assert_eq!(tel["outbound_delivered"], 1);
+
+    // Human-readable output smoke check.
+    let out_human = run_justdrop(&[
+        "bench",
+        "--mode",
+        "loopback",
+        "--sizes",
+        "32K",
+        "--repeat",
+        "1",
+        "--log-path",
+        log_str,
+    ]);
+    let human = assert_success_stdout(&out_human, "justdrop bench human");
+    assert!(human.contains("JustDrop AirDrop Benchmark [LOOPBACK"));
+    assert!(human.contains("rpq_tx_fail=10"));
+    assert!(human.contains("tx_wp_stale_reclaimed=1"));
+    assert!(human.contains("VHT80 2SS MCS9"));
+}
+
+#[test]
+fn bench_and_control_cli_validate_arguments_before_transport() {
+    // Missing --peer in live mode.
+    let out_no_peer = run_justdrop(&["bench", "--mode", "live"]);
+    assert!(!out_no_peer.status.success());
+
+    // Invalid payload size.
+    let out_bad_size = run_justdrop(&["bench", "--mode", "loopback", "--sizes", "0M"]);
+    assert!(!out_bad_size.status.success());
+
+    // Invalid URL schemes rejected before opening pipe.
+    let out_js_url = run_justdrop(&["send-url", "--to", "[::1]:8771", "javascript:alert(1)"]);
+    assert!(!out_js_url.status.success());
+
+    let out_file_url = run_justdrop(&[
+        "send-url",
+        "--to",
+        "[::1]:8771",
+        "file:///C:/Windows/win.ini",
+    ]);
+    assert!(!out_file_url.status.success());
+
+    // Backslash & BiDi override characters rejected before opening pipe.
+    let out_bs_url = run_justdrop(&["send-url", "--to", "[::1]:8771", r"https://\\evil.com"]);
+    assert!(!out_bs_url.status.success());
+
+    let out_bidi_name = run_justdrop(&["set-device-name", "PC\u{202E}txt"]);
+    assert!(!out_bidi_name.status.success());
+
+    // Blank device name rejected.
+    let out_blank_name = run_justdrop(&["set-device-name", "   "]);
+    assert!(!out_blank_name.status.success());
+
+    // Out-of-range auto-release idle timeout rejected by clap range parser (60..=3600).
+    let out_bad_idle = run_justdrop(&["auto-release", "--enable", "--idle-secs", "10"]);
+    assert!(!out_bad_idle.status.success());
+
+    // Non-hex contact hash rejected.
+    let out_bad_hex = run_justdrop(&["contacts", "remove", "not-valid-hex!"]);
+    assert!(!out_bad_hex.status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bench_live_mode_over_duplex_rpc_measures_throughput_and_run_window_logs() {
+    use justdrop_cli::commands::bench::{BenchArgs, BenchMode, run_live_with_session};
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, ControlRpcResponse, SendFilesResult, SequencedServiceEvent,
+        ServiceEvent, WaitEventsResult, serve_rpc_stream,
+    };
+    use std::io::Write as _;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("justdrop-service.log");
+    fs::write(
+        &log_path,
+        "2026-12-07T00:00:01Z INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=2 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=10 rpq_tx_fail=0 rx_ok=10\n",
+    )
+    .expect("write initial log");
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let log_path_srv = log_path.clone();
+
+    #[derive(Default)]
+    struct MockState {
+        next_tid: u64,
+        next_seq: u64,
+        pending_events: Vec<SequencedServiceEvent>,
+    }
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let state_srv = Arc::clone(&state);
+
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let state = Arc::clone(&state_srv);
+            let log_path = log_path_srv.clone();
+            async move {
+                match req.method.as_str() {
+                    "GetStatus" => ControlRpcResponse::ok(
+                        req.id,
+                        &serde_json::json!({
+                            "log_file_path": log_path,
+                        }),
+                    ),
+                    "SendFiles" => {
+                        let target = req.params["target"].as_str().unwrap_or("").to_string();
+                        let path_str = req.params["paths"][0].as_str().unwrap();
+                        let size = fs::metadata(path_str).expect("temp bench file exists").len();
+
+                        // Append fresh radio telemetry lines during the transfer window.
+                        let mut f = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&log_path)
+                            .expect("append log");
+                        let _ = writeln!(
+                            f,
+                            "2026-12-07T01:05:00Z INFO PCIe radio telemetry tx_be_ok=200 tx_mgmt_ok=5 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=199 rpq_tx_fail=1 rx_ok=180"
+                        );
+                        let _ = writeln!(
+                            f,
+                            "2026-12-07T01:05:01Z INFO ADDBA active VHT80 rate_rung=10 ampdu_num=64 rssi_dbm=-49"
+                        );
+
+                        let mut g = state.lock().unwrap();
+                        g.next_tid += 1;
+                        let tid = g.next_tid;
+                        g.next_seq += 1;
+                        let s1 = g.next_seq;
+                        g.pending_events.push(SequencedServiceEvent {
+                            seq: s1,
+                            event: ServiceEvent::TransferProgress {
+                                transfer_id: tid,
+                                bytes_transferred: size / 2,
+                                total_bytes: size,
+                            },
+                        });
+                        g.next_seq += 1;
+                        let s2 = g.next_seq;
+                        g.pending_events.push(SequencedServiceEvent {
+                            seq: s2,
+                            event: ServiceEvent::TransferCompleted {
+                                transfer_id: tid,
+                                committed_paths: vec![path_str.to_string()],
+                                total_bytes: size,
+                            },
+                        });
+
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &SendFilesResult {
+                                target,
+                                outcome: justdrop_core::SendOutcome::Queued,
+                                transfer_id: Some(tid),
+                            },
+                        )
+                    }
+                    "WaitEvents" => {
+                        let since_seq = req.params["since_seq"].as_u64().unwrap_or(0);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let g = state.lock().unwrap();
+                        let events: Vec<SequencedServiceEvent> = g
+                            .pending_events
+                            .iter()
+                            .filter(|e| e.seq > since_seq)
+                            .cloned()
+                            .collect();
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &WaitEventsResult {
+                                instance_id: "bench-mock-1".to_string(),
+                                latest_seq: g.next_seq,
+                                events,
+                            },
+                        )
+                    }
+                    other => ControlRpcResponse::err(
+                        req.id,
+                        &justdrop_service::ServiceError::MethodNotAllowed {
+                            method: other.to_string(),
+                        },
+                    ),
+                }
+            }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+    let args = BenchArgs {
+        mode: BenchMode::Live,
+        peer: Some("[fe80::1234%12]:8771".to_string()),
+        sizes: Some("64K,128K".to_string()),
+        repeat: 2,
+        log_paths: vec![log_path],
+        timeout_secs: 30,
+        temp_dir: Some(tmp.path().to_path_buf()),
+        pipe: CONTROL_PIPE_PATH.to_string(),
+        json: true,
+    };
+
+    let report = run_live_with_session(&args, &mut session)
+        .await
+        .expect("live bench succeeds over duplex mock");
+    drop(session);
+    let _ = server_task.await;
+
+    assert!(report.passed);
+    assert_eq!(report.mode, BenchMode::Live);
+    assert_eq!(report.peer, "[fe80::1234%12]:8771");
+    assert_eq!(report.sizes.len(), 2);
+    assert_eq!(report.sizes[0].succeeded, 2);
+    assert_eq!(report.sizes[1].succeeded, 2);
+    assert_eq!(report.total_bytes_transferred, (64 + 128) * 1024 * 2);
+    // When `TransferProgress` and `TransferCompleted` arrive in the SAME `WaitEvents` poll batch,
+    // `data_phase_mb_s` MUST be `None` rather than dividing by nanoseconds (~1,000,000 MB/s).
+    assert!(
+        report.sizes[0].avg_data_phase_mb_s.is_none(),
+        "batched progress+completed in the same poll must not emit inflated data_phase_mb_s: {:?}",
+        report.sizes[0].avg_data_phase_mb_s
+    );
+    for run in &report.sizes[0].runs {
+        assert!(run.data_phase_mb_s.is_none());
+    }
+
+    let tel = report.telemetry.expect("telemetry summary present");
+    assert_eq!(tel.scope, "run_window");
+    assert_eq!(tel.counters.rpq_tx_fail, 1);
+    assert_eq!(tel.counters.tx_wp_stale_reclaimed, 0);
+    assert_eq!(tel.rate_ampdu.peak_rung, Some(10));
+    assert_eq!(tel.rate_ampdu.max_ampdu_agg, Some(64));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_plane_rpc_subcommands_roundtrip_over_duplex_transport() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::control::{
+        AutoReleaseArgs, ContactKindArg, ContactsAction, ContactsArgs, SendUrlArgs,
+        SetDeviceNameArgs, run_auto_release_with_session, run_contacts_with_session,
+        run_send_url_with_session, run_set_device_name_with_session,
+    };
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, ControlRpcResponse, SendFilesResult, SequencedServiceEvent,
+        ServiceEvent, WaitEventsResult, serve_rpc_stream,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockControl {
+        device_name: String,
+        auto_release_enabled: bool,
+        auto_release_idle_secs: u64,
+        contacts: Vec<Value>,
+        events: Vec<SequencedServiceEvent>,
+    }
+
+    let state = Arc::new(Mutex::new(MockControl {
+        device_name: "JustDrop PC".to_string(),
+        auto_release_enabled: false,
+        auto_release_idle_secs: 300,
+        contacts: Vec::new(),
+        events: Vec::new(),
+    }));
+    let state_srv = Arc::clone(&state);
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let state = Arc::clone(&state_srv);
+            async move {
+                let mut g = state.lock().unwrap();
+                match req.method.as_str() {
+                    "SetDeviceName" => {
+                        let name = req.params["device_name"].as_str().unwrap().to_string();
+                        g.device_name = name.clone();
+                        ControlRpcResponse::ok(req.id, &serde_json::json!({ "device_name": name }))
+                    }
+                    "SendUrls" => {
+                        let target = req.params["target"].as_str().unwrap().to_string();
+                        let urls = req.params["urls"].as_array().unwrap();
+                        assert_eq!(urls.len(), 2);
+                        g.events.push(SequencedServiceEvent {
+                            seq: 1,
+                            event: ServiceEvent::TransferCompleted {
+                                transfer_id: 42,
+                                committed_paths: vec![],
+                                total_bytes: 0,
+                            },
+                        });
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &SendFilesResult {
+                                target,
+                                outcome: justdrop_core::SendOutcome::Queued,
+                                transfer_id: Some(42),
+                            },
+                        )
+                    }
+                    "WaitEvents" => {
+                        let since_seq = req.params["since_seq"].as_u64().unwrap_or(0);
+                        let events: Vec<_> = g
+                            .events
+                            .iter()
+                            .filter(|e| e.seq > since_seq)
+                            .cloned()
+                            .collect();
+                        let latest_seq = g.events.last().map_or(0, |e| e.seq);
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &WaitEventsResult {
+                                instance_id: "ctl-mock".to_string(),
+                                latest_seq,
+                                events,
+                            },
+                        )
+                    }
+                    "SetAutoReleasePolicy" => {
+                        let enabled = req.params["enabled"].as_bool().unwrap();
+                        let idle = req.params["idle_secs"].as_u64().unwrap();
+                        g.auto_release_enabled = enabled;
+                        g.auto_release_idle_secs = idle;
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &serde_json::json!({ "enabled": enabled, "idle_secs": idle }),
+                        )
+                    }
+                    "GetStatus" => ControlRpcResponse::ok(
+                        req.id,
+                        &serde_json::json!({
+                            "device_name": g.device_name,
+                            "auto_release_enabled": g.auto_release_enabled,
+                            "auto_release_idle_secs": g.auto_release_idle_secs,
+                        }),
+                    ),
+                    "AddContact" => {
+                        let label = req.params["label"].as_str().unwrap().to_string();
+                        let kind = req.params["kind"].as_str().unwrap().to_string();
+                        let hash_hex = format!("{:064x}", g.contacts.len() + 1);
+                        let entry = serde_json::json!({
+                            "label": label,
+                            "kind": kind,
+                            "hash_hex": hash_hex,
+                            "ble_short_hash_hex": "a1b2",
+                        });
+                        g.contacts.push(entry.clone());
+                        ControlRpcResponse::ok(req.id, &entry)
+                    }
+                    "ListContacts" => ControlRpcResponse::ok(
+                        req.id,
+                        &serde_json::json!({
+                            "contacts": g.contacts,
+                            "own_devices": [{
+                                "device_name": "Alex's iPhone",
+                                "cert_fingerprint_sha256": "deadbeef0123456789abcdef",
+                            }],
+                        }),
+                    ),
+                    "RemoveContact" => {
+                        let hash = req.params["hash_hex"].as_str().unwrap();
+                        let before = g.contacts.len();
+                        g.contacts.retain(|c| c["hash_hex"] != hash);
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &serde_json::json!({ "removed": g.contacts.len() < before, "hash_hex": hash }),
+                        )
+                    }
+                    other => ControlRpcResponse::err(
+                        req.id,
+                        &justdrop_service::ServiceError::MethodNotAllowed {
+                            method: other.to_string(),
+                        },
+                    ),
+                }
+            }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+
+    // 1. SetDeviceName
+    let dn_out = run_set_device_name_with_session(
+        &SetDeviceNameArgs {
+            name: "  Studio PC  ".to_string(),
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("SetDeviceName");
+    let dn_json: Value = serde_json::from_str(&dn_out).unwrap();
+    assert_eq!(dn_json["device_name"], "Studio PC");
+
+    // 2. SendUrls (with --wait)
+    let url_out = run_send_url_with_session(
+        &SendUrlArgs {
+            urls: vec![
+                "https://apple.com".to_string(),
+                "http://example.org/demo".to_string(),
+            ],
+            to: "[fe80::1%12]:8771".to_string(),
+            wait: true,
+            timeout_secs: 10,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("SendUrls");
+    let url_json: Value = serde_json::from_str(&url_out).unwrap();
+    assert_eq!(url_json["outcome"], "Delivered");
+    assert_eq!(url_json["transfer_id"], 42);
+    assert_eq!(url_json["waited"], true);
+
+    // 3. SetAutoReleasePolicy + GetStatus query
+    let ar_set = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: true,
+            disable: false,
+            enabled: None,
+            idle_secs: Some(180),
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("SetAutoReleasePolicy");
+    let ar_json: Value = serde_json::from_str(&ar_set).unwrap();
+    assert_eq!(ar_json["enabled"], true);
+    assert_eq!(ar_json["idle_secs"], 180);
+
+    let ar_query = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: false,
+            disable: false,
+            enabled: None,
+            idle_secs: None,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::ZhCn,
+            json: false,
+        },
+        &mut session,
+    )
+    .await
+    .expect("query auto-release status");
+    assert!(ar_query.contains("已启用"));
+    assert!(ar_query.contains("180s"));
+
+    // 4. Contacts: add (inferred email + explicit phone), list, remove
+    let add_email = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Alice".to_string(),
+                identifier: "alice@icloud.com".to_string(),
+                kind: None,
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("AddContact email");
+    let email_json: Value = serde_json::from_str(&add_email).unwrap();
+    assert_eq!(email_json["kind"], "email");
+    let alice_hash = email_json["hash_hex"].as_str().unwrap().to_string();
+
+    let _ = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Bob".to_string(),
+                identifier: "+14155550199".to_string(),
+                kind: Some(ContactKindArg::Phone),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("AddContact phone");
+
+    let listed = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::List,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("ListContacts");
+    let listed_json: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed_json["contacts"].as_array().unwrap().len(), 2);
+    assert_eq!(listed_json["own_devices"].as_array().unwrap().len(), 1);
+
+    let removed = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Remove {
+                hash_hex: alice_hash,
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("RemoveContact");
+    let rem_json: Value = serde_json::from_str(&removed).unwrap();
+    assert_eq!(rem_json["removed"], true);
+
+    // Removing a non-existent contact hash should clearly report "not found" in human mode.
+    let missing_out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Remove {
+                hash_hex: "ffffffffffffffff".to_string(),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: false,
+        },
+        &mut session,
+    )
+    .await
+    .expect("RemoveContact missing");
+    assert!(
+        missing_out.contains("not found"),
+        "expected 'not found' message, got: {missing_out}"
+    );
+
+    drop(session);
+    let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bench_live_mode_computes_accurate_delta_data_phase_speed_across_polls() {
+    use justdrop_cli::commands::bench::{BenchArgs, BenchMode, run_live_with_session};
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, ControlRpcResponse, SendFilesResult, SequencedServiceEvent,
+        ServiceEvent, WaitEventsResult, serve_rpc_stream,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_srv = Arc::clone(&poll_calls);
+
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let poll_srv = Arc::clone(&poll_srv);
+            async move {
+                match req.method.as_str() {
+                    "GetStatus" => ControlRpcResponse::ok(req.id, &serde_json::json!({})),
+                    "SendFiles" => ControlRpcResponse::ok(
+                        req.id,
+                        &SendFilesResult {
+                            target: req.params["target"].as_str().unwrap_or("").to_string(),
+                            outcome: justdrop_core::SendOutcome::Queued,
+                            transfer_id: Some(7),
+                        },
+                    ),
+                    "WaitEvents" => {
+                        let call_no = poll_srv.fetch_add(1, Ordering::SeqCst);
+                        let total = 256 * 1024u64;
+                        match call_no {
+                            // 0: initial seq snapshot before SendFiles
+                            0 => ControlRpcResponse::ok(
+                                req.id,
+                                &WaitEventsResult {
+                                    instance_id: "multi-poll".into(),
+                                    latest_seq: 0,
+                                    events: vec![],
+                                },
+                            ),
+                            // 1: intermediate progress (25% = 64 KiB)
+                            1 => ControlRpcResponse::ok(
+                                req.id,
+                                &WaitEventsResult {
+                                    instance_id: "multi-poll".into(),
+                                    latest_seq: 1,
+                                    events: vec![SequencedServiceEvent {
+                                        seq: 1,
+                                        event: ServiceEvent::TransferProgress {
+                                            transfer_id: 7,
+                                            bytes_transferred: 64 * 1024,
+                                            total_bytes: total,
+                                        },
+                                    }],
+                                },
+                            ),
+                            // 2: completion 40ms later (remaining 192 KiB / ~0.04s ~= 4.7 MB/s)
+                            _ => {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                ControlRpcResponse::ok(
+                                    req.id,
+                                    &WaitEventsResult {
+                                        instance_id: "multi-poll".into(),
+                                        latest_seq: 2,
+                                        events: vec![SequencedServiceEvent {
+                                            seq: 2,
+                                            event: ServiceEvent::TransferCompleted {
+                                                transfer_id: 7,
+                                                committed_paths: vec![],
+                                                total_bytes: total,
+                                            },
+                                        }],
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    other => ControlRpcResponse::err(
+                        req.id,
+                        &justdrop_service::ServiceError::MethodNotAllowed {
+                            method: other.to_string(),
+                        },
+                    ),
+                }
+            }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+    let args = BenchArgs {
+        mode: BenchMode::Live,
+        peer: Some("[fe80::1%12]:8771".to_string()),
+        sizes: Some("256K".to_string()),
+        repeat: 1,
+        log_paths: vec![],
+        timeout_secs: 10,
+        temp_dir: Some(tmp.path().to_path_buf()),
+        pipe: CONTROL_PIPE_PATH.to_string(),
+        json: true,
+    };
+    let report = run_live_with_session(&args, &mut session)
+        .await
+        .expect("multi-poll live bench succeeds");
+    drop(session);
+    let _ = server_task.await;
+
+    assert!(report.passed);
+    let dp = report.sizes[0]
+        .avg_data_phase_mb_s
+        .expect("expected data_phase_mb_s across distinct polls >= 10ms");
+    // Remaining 192 KiB (0.1875 MiB) over >= 40 ms must be well below 10 MiB/s (never inflated!).
+    assert!(
+        dp > 0.1 && dp < 10.0,
+        "expected physically bounded delta data_phase_mb_s in (0.1, 10.0), got {dp}"
+    );
+}

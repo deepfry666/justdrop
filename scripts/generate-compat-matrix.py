@@ -35,6 +35,7 @@ class Entry:
     tier: str
     recommended_mode: str
     milestone: str
+    validation: str
     needs_modeswitch: bool
 
     @property
@@ -79,6 +80,7 @@ def load_entries(source: Path) -> list[Entry]:
                 tier=parse_field(block, "tier").split("::")[-1],
                 recommended_mode=parse_field(block, "recommended_mode").split("::")[-1],
                 milestone=parse_field(block, "milestone").split("::")[-1],
+                validation=parse_field(block, "validation").split("::")[-1],
                 needs_modeswitch=parse_field(block, "needs_modeswitch") == "true",
             )
         )
@@ -96,7 +98,7 @@ TIER_META = [
     (
         "Tier2",
         "Tier 2 — 内置 PCIe / CNVi 支持（按需接管 · UMDF 2 `regproxy`）",
-        "使用主板或笔记本内置无线网卡（有线网用户零断网；纯 Wi-Fi 用户传完自动还原原厂 Wi-Fi）。其中 **Realtek RTL8852CE (`10EC:C852`)** 与 **RTL8922AE (`10EC:8922`)** 已内建 BSD-3-Clause `justdrop-radio-pcie` 后端。",
+        "使用主板或笔记本内置无线网卡（有线网用户零断网；纯 Wi-Fi 用户支持空闲自动释放与传完自动还原原厂 Wi-Fi）。其中 **Realtek RTL8852CE (`10EC:C852`)** 已完成实机双向 AirDrop 验证（VHT80 2SS + A-MPDU），**Realtek RTL8852BE (`10EC:B852`)** 与 **RTL8922AE (`10EC:8922`)** 已内建 BSD-3-Clause `justdrop-radio-pcie` 后端（Bringup 就绪）。",
     ),
     (
         "Tier3",
@@ -133,13 +135,25 @@ def render_markdown(entries: list[Entry]) -> str:
             lines.append("_（按厂商通配符规则判定：Qualcomm `17CB:*` / `168C:*`、Broadcom `14E4:*` 及未知网卡均自动归入 Tier 4。）_")
             lines.append("")
             continue
-        lines.append("| 硬件 ID | 芯片型号 | 厂商 / 代表设备 | 规格 | 里程碑 | 备注 |")
+        lines.append("| 硬件 ID | 芯片型号 | 厂商 / 代表设备 | 规格 | 里程碑 | 验证状态 / 备注 |")
         lines.append("|---|---|---|---|---|---|")
         for e in subset:
-            ms = "需先切换 USB 模式（虚拟光驱）" if e.needs_modeswitch else "—"
+            if e.needs_modeswitch:
+                note = "Bringup 就绪 · 需先切换 USB 模式（虚拟光驱）"
+            elif e.validation == "HardwareVerified":
+                note = "**已实机验证**（双向 AirDrop + VHT80 2SS / A-MPDU）"
+            elif e.validation == "BringupReady":
+                if e.bus == "Usb":
+                    note = "Bringup 就绪（内置 BSD-3-Clause WinUSB 后端）"
+                else:
+                    note = "Bringup 就绪（内置 BSD-3-Clause `rtw89` PCIe 后端）"
+            elif e.tier == "Tier2":
+                note = "已收录（待独立驱动插件）"
+            else:
+                note = "实验性收录"
             stage = "M3+" if e.milestone == "M3Plus" else ("—" if e.milestone == "None" else e.milestone)
             lines.append(
-                f"| {e.hwid} | {e.chipset} | {e.vendor_name} — {e.product_example} | {e.wifi_generation} | {stage} | {ms} |"
+                f"| {e.hwid} | {e.chipset} | {e.vendor_name} — {e.product_example} | {e.wifi_generation} | {stage} | {note} |"
             )
         lines.append("")
 

@@ -22,12 +22,14 @@
 
 为避免过度承诺，JustDrop 定义四级透明标识：
 
-| 等级 | 标签（中 / 英） | 含义 | 代表硬件 | 上线阶段 |
+| 等级 | 标签（中 / 英） | 含义 | 代表硬件 | 验证状态 |
 |---|---|---|---|---|
-| **Tier 1** | **推荐 · 独立无线电** / *Recommended (Dedicated USB)* | 专卡跑 AWDL，**完全不影响本机 Wi-Fi 上网**；基于微软签名 WinUSB，零自定义驱动风险 | Realtek RTL8912AU (Wi-Fi 6，如 BE6500UA，`USB\VID_0BDA&PID_8912`)、RTL8812BU (如 Archer T3U Plus / Nano，`USB\VID_2357&PID_012E` / `012D` / `0138`、`USB\VID_0BDA&PID_B812`，含切模前 `USB\VID_0BDA&PID_1A2B`) | **M1** |
-| **Tier 2** | **内置支持 · 按需接管** / *Built-in (On-Demand)* | 使用笔记本自带网卡，开启 AirDrop 期间临时借用网卡（支持有线网并行或传完秒还 Wi-Fi）；需 UMDF `regproxy` 与插件 | Intel AX200 / AX201 / AX210 / AX211、MediaTek MT7902 / MT7922 / MT7925、Realtek RTL8852CE / RTL8922AE | **M3** |
-| **Tier 3** | **实验性支持** / *Experimental* | 芯片家族匹配但子系统版本尚未经过完整双机回归测试，需手动在高级设置启用 | 新一代 Wi-Fi 7 变体（BE200 / BE201 等）、少见 OEM 子系统变体 | **M3+** |
-| **Tier 4** | **暂不支持** / *Unsupported* | 无公开固件或无开源用户态驱动路径（如 Qualcomm、Broadcom） | Qualcomm FastConnect / Killer 1750 / Broadcom / 老旧 802.11n 网卡 | — |
+| **Tier 1** | **推荐 · 独立无线电** / *Recommended (Dedicated USB)* | 专卡跑 AWDL，**完全不影响本机 Wi-Fi 上网**；基于微软签名 WinUSB，零自定义驱动风险 | Realtek RTL8912AU / RTL8922AU (Wi-Fi 6，如 BE6500UA，`USB\VID_0BDA&PID_8912`)、RTL8812BU / RTL8822BU (如 Archer T3U Plus / Nano，`USB\VID_2357&PID_012E` / `012D` / `0138`、`USB\VID_0BDA&PID_B812`，含切模前 `USB\VID_0BDA&PID_1A2B`) | **Bringup 就绪**（内置 BSD-3-Clause `rtw88`/`rtw89` WinUSB 后端） |
+| **Tier 2** | **内置支持 · 按需接管** / *Built-in (On-Demand)* | 使用主板或笔记本自带网卡，有线网用户零断网，单网卡支持 **空闲自动释放（On-Demand Auto-Release）** 与 **睡眠/休眠自动归还原厂 Wi-Fi**；基于 MIT UMDF 2 `regproxy`（无需关闭 Secure Boot） | **Realtek RTL8852CE (`10EC:C852`, Wi-Fi 6E)**、**Realtek RTL8852BE (`10EC:B852`, Wi-Fi 6)**、**Realtek RTL8922AE (`10EC:8922`, Wi-Fi 7)**；另收录 Intel AX200–AX211、MediaTek MT7902–MT7925 | **`RTL8852CE` 已实机验证**（VHT80 2SS + A-MPDU）；`RTL8852BE` / `RTL8922AE` **Bringup 就绪**；Intel/MTK 待独立插件 |
+| **Tier 3** | **实验性支持** / *Experimental* | 芯片家族匹配但尚未经过完整双机回归测试，需手动在高级设置启用 | Intel Wi-Fi 7 BE200 / BE201、MediaTek MT7927、少见 OEM 子系统变体 | **实验性收录** |
+| **Tier 4** | **暂不支持** / *Unsupported* | 无公开固件或无开源用户态驱动路径（如 Qualcomm、Broadcom） | Qualcomm FastConnect / Killer 1750 / Broadcom / 老旧 802.11n 网卡 | 不支持 |
+
+> 完整、与 Rust 代码单一真相源保持同步的精确硬件 ID 清单（含 `validation` 字段：`hardware_verified` / `bringup_ready` / `cataloged`）请参见自动生成的 [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md)。
 
 ---
 

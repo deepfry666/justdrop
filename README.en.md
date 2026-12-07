@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · English · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/COMPATIBILITY_MATRIX.md">Hardware Matrix</a> · <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a> · <a href="docs/LICENSING.md">Licensing</a> · <a href="docs/ROADMAP.md">Roadmap</a>
+  <a href="README.md">简体中文</a> · English · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/COMPATIBILITY_MATRIX.md">Hardware Matrix</a> · <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a> · <a href="docs/CODE_SIGNING.md">Code Signing</a> · <a href="docs/LICENSING.md">Licensing</a> · <a href="docs/ROADMAP.md">Roadmap</a>
 </p>
 
 ---
@@ -17,20 +17,25 @@
 
 JustDrop brings **native Apple AirDrop** (AWDL + BLE + mDNS + HTTPS/TLS) to Windows 10/11 with an emphasis on craft, low background resource usage, network reliability, security, and sustainable solo-developer maintenance:
 
-- **Focused**: Native Apple AirDrop ↔ Windows only—no multi-protocol bloat.
-- **Native Windows 11 Experience**: .NET 8 WinUI 3 / Fluent 2 / Mica desktop client with automatic Light & Dark theme sync, instant Simplified Chinese / English localization, quiet tray residency, on-demand main window disposal, and first-class File Explorer top-level context menu (`IExplorerCommand` + Sparse MSIX)—zero Electron, zero WebView2.
-- **Dual-Track Pluggable Radios**: Supports zero-disconnection **Tier 1 USB adapters** (Realtek RTL8812BU / RTL8912AU via Microsoft-signed WinUSB) AND built-in **Realtek RTL8852CE** (and RTL8922AE) PCIe Wi-Fi adapters via an MIT UMDF 2 `regproxy` driver + `justdrop-radio-pcie` daemon (no Secure Boot disablement, automatic hardware DMA kill-switch on process exit).
-- **Apple ID "Contacts Only"**: Zero-plaintext-password identity store using Windows DPAPI (Current User Scope) for short-lived sessions/certificates and cryptographic own-device verification.
-- **Transparent Diagnostics & One-Click Wi-Fi Recovery**: Upfront PCIe/USB/BLE scanner that never false-flags common VPN Wintun adapters (Tailscale, Clash, WireGuard), plus standalone `justdrop-restore-wifi.exe` with a dedicated Start Menu shortcut (**"JustDrop — Restore Windows Wi-Fi"**) and guaranteed OEM Wi-Fi rollback as the first step of uninstall.
-- **Strict License & Binary Hygiene**: Automated recursive-descent SPDX audit enforcing **zero GPL/AGPL/LGPL-only dependencies** and **zero `.dll`/`.bin`/`.exe`/`.sys` blobs** committed to git.
+- **Focused**: Native Apple AirDrop ↔ Windows only—supports multi-file transfers, **recursive folder sending**, Live Photos (`.HEIC` + `.MOV`), and **Safari / AirDrop URLs (`http://`/`https://`)** with zero multi-protocol bloat.
+- **Native Windows 11 Experience**: .NET 8 WinUI 3 / Fluent 2 / Mica desktop client with DWM native window chrome, GPU Composition `FluentMotion` animations (honoring `UISettings.AnimationsEnabled`), custom Device Name, URL & folder sending, persistent transfer history, automatic Light & Dark theme sync, instant Simplified Chinese / English localization, quiet tray residency (`<= 35 MB` idle budget), and first-class File Explorer top-level context menu (`IExplorerCommand` + Sparse MSIX)—zero Electron, zero WebView2.
+- **Dual-Track High-Speed Radios**:
+  - **Built-in Tier 2 PCIe** (MIT UMDF 2 `driver/regproxy` + BSD-3-Clause `justdrop-radio-pcie`): **Realtek RTL8852CE (`10EC:C852`) hardware-verified** for bidirectional AirDrop with **VHT80 2SS adaptive rate ladder (up to 866.7 Mbps)**, **bidirectional ADDBA / A-MPDU aggregation**, TX batching + backpressure + stale WP slot auto-reclaim, and 5 GHz Bluetooth Coexistence (BTC/PTA); expanded **Realtek RTL8852BE (`10EC:B852`, Wi-Fi 6)** and **RTL8922AE (`10EC:8922`, Wi-Fi 7)** bringup-ready profiles. No Secure Boot disablement, instant DMA kill-switch on exit.
+  - **Sleep/Resume & On-Demand Auto-Release**: Handles Windows `SERVICE_CONTROL_POWEREVENT` (Suspend/Resume) to halt PCIe DMA and hand back OEM Wi-Fi before sleep, plus configurable **On-Demand PCIe Auto-Release** (`60..=3600s` idle timeout, default `300s`) for single-card laptops with seamless re-acquire on send/enable.
+  - **Dedicated Tier 1 USB** (Microsoft-signed WinUSB + BSD-3-Clause `rtw88`/`rtw89`): **RTL8812BU / RTL8822BU** and **RTL8912AU / RTL8922AU** bringup-ready for zero Wi-Fi interruption.
+- **End-to-End Apple ID "Contacts Only"**: Zero-plaintext-password identity store using Windows DPAPI (Current User Scope), real `PeerIdentityClaim` verification, trusted contacts / own-device management, and Apple Continuity BLE 2-byte short contact hash advertising.
+- **Transparent Diagnostics, Benchmarking & One-Click Recovery**: Upfront PCIe/USB/BLE scanner that never false-flags common VPN Wintun adapters (Tailscale, Clash, WireGuard), built-in `justdrop bench` loopback & live throughput benchmark with radio telemetry summarizer, standalone `justdrop-restore-wifi.exe` with Start Menu shortcut (**"JustDrop — Restore Windows Wi-Fi"**), and guaranteed OEM Wi-Fi rollback as the first step of uninstall.
+- **Strict License Hygiene & SignPath-Ready Releases**: Automated recursive-descent SPDX audit enforcing **zero GPL/AGPL/LGPL-only dependencies**, **zero `.dll`/`.bin`/`.exe`/`.sys` blobs** committed to git, and optional secret-gated **SignPath OSS Authenticode** signing in `.github/workflows/release.yml` (see [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)).
 
 ---
 
 ## Current Status
 
-> **Stage: M1–M4 Software Stack, UMDF 2 Driver, WinUI 3 App, Installer & CI/Release Ready (`v0.1.0-alpha.1`) · Physical Windows Hardware Validation & Code Signing Pending**
+> **Stage: `v0.1.0-alpha.15+` · `Realtek RTL8852CE` Bidirectional AirDrop Verified · VHT80 2SS + A-MPDU Engine · Win11 Fluent 2 & Full Control Plane Ready**
 >
-> All 9 Rust crates, the .NET 8 WinUI 3 desktop client (`JustDrop.App`), Windows 11 Explorer Shell Extension (`JustDrop.ShellExt`), MIT UMDF 2 PCIe proxy driver (`driver/regproxy`), Inno Setup 6 bilingual installer, deterministic third-party notice generator, SHA-256 auto-updater, and full GitHub Actions CI/Release pipelines are implemented. Hardware-free unit, security, SPSC ring, AWDL + AirDrop loopback, C++17 `regproxy` ABI, and license compliance suites pass. Remaining gates require physical Windows hardware: Tier 1 USB 1 GB real-device transfer tests, real `RTL8852CE` UMDF 2 hardware bringup, a 50-transfer soak test, and SignPath code signing (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+> - ✅ **Physical Hardware Bidirectional AirDrop Verified**: End-to-end Windows 11 ↔ iPhone / Mac AirDrop discovery and bidirectional transfers verified on physical **Realtek RTL8852CE (`PCI\VEN_10EC&DEV_C852`)** via MIT UMDF 2 `driver/regproxy`, complete with WCPU firmware download, eFuse/RFK calibration, 5 GHz BTC/PTA coexistence, **VHT80 2SS (866.7 Mbps) adaptive rate ladder**, **bidirectional ADDBA / A-MPDU**, end-to-end TX backpressure, and stale WP slot reclamation.
+> - ✅ **Desktop, Service & CLI Completeness**: Win11 Fluent 2 native animations, custom Device Name, URL & recursive Folder sharing, Windows S3/S0ix sleep/resume safety, On-Demand PCIe Auto-Release, end-to-end Contacts Only + BLE short hashes, persistent history, `justdrop bench` + telemetry log summarizer, Inno Setup 6 installer, China mirror sync, and optional SignPath OSS signing pipeline are all implemented.
+> - 🚧 **Remaining Gates**: Sustained multi-size `RTL8852CE` live throughput & 50-transfer soak benchmarks, physical bringup validation for `RTL8852BE` / `RTL8922AE` and Tier 1 USB (`RTL8812BU` / `RTL8912AU`), and SignPath OSS production certificate onboarding (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ---
 
@@ -41,12 +46,12 @@ JustDrop brings **native Apple AirDrop** (AWDL + BLE + mDNS + HTTPS/TLS) to Wind
 | [`crates/justdrop-radio-proto`](crates/justdrop-radio-proto) | Rust · `MIT` | Radio Abstraction Layer (RAL): Named Pipe control protocol, 4+4 MiB lock-free SPSC shared-memory rings, Mock Radio |
 | [`crates/justdrop-diag`](crates/justdrop-diag) | Rust · `MIT` | PCIe/USB/BLE hardware tier scanner (VPN Wintun-safe) and consistent PII-redacted diagnostic bundles |
 | [`crates/justdrop-core`](crates/justdrop-core) | Rust · `MIT` | `owly-awdl` + `owly-airdrop` engine, SHA-256-verified Wintun (`awdl0` `fe80::/64`), WinRT BLE, safe `cpio` sandbox & MotW (`ZoneId=3`) |
-| [`crates/justdrop-radio-usb`](crates/justdrop-radio-usb) | Rust · `MIT OR BSD-3-Clause` | Tier 1 USB adapter backend (WinUSB, BSD-3-Clause `rtw88`/`rtw89` driver framework, SHA-256 firmware checks) |
-| [`crates/justdrop-radio-pcie`](crates/justdrop-radio-pcie) | Rust · `MIT OR BSD-3-Clause` | Built-in PCIe adapter backend (BSD-3-Clause `rtw89` PCIe, first-class **Realtek RTL8852CE `10EC:C852`** & `RTL8922AE`) |
-| [`crates/justdrop-identity`](crates/justdrop-identity) | Rust · `MIT` | Apple ID "Contacts Only" store: Windows DPAPI secrets, zero plaintext passwords, constant-time contact hashing & cert verification |
-| [`crates/justdrop-service`](crates/justdrop-service) | Rust · `MIT` | `JustDropService` (`DelayedAutoStart`), SDDL-protected control pipe, 10-min visibility fallback, `awdl0` firewall, SHA-256 idle-only updater & `justdrop-restore-wifi.exe` |
-| [`crates/justdrop-cli`](crates/justdrop-cli) | Rust · `MIT` | Headless CLI: `diag`, `radio-probe`, `receive`, `send`, `loopback-test`, `restore-wifi`, `identity-status`, `check-update` |
-| [`ui/JustDrop.App`](ui/JustDrop.App) | C# / WinUI 3 · `MIT` | Native Windows 11 Fluent 2 / Mica client: tray host, on-demand window disposal, 320px flyout, edge transfer cards, 181 bilingual strings |
+| [`crates/justdrop-radio-usb`](crates/justdrop-radio-usb) | Rust · `MIT OR BSD-3-Clause` | Tier 1 USB adapter backend (WinUSB, bringup-ready BSD-3-Clause `rtw88`/`rtw89` bringup/TX/RX/batching, SHA-256 firmware checks) |
+| [`crates/justdrop-radio-pcie`](crates/justdrop-radio-pcie) | Rust · `MIT OR BSD-3-Clause` | Built-in PCIe adapter backend (BSD-3-Clause `rtw89`: **RTL8852CE `10EC:C852` hardware-verified** with VHT80 2SS + A-MPDU + 5G BTC; **RTL8852BE `10EC:B852`** & **RTL8922AE `10EC:8922`** bringup-ready) |
+| [`crates/justdrop-identity`](crates/justdrop-identity) | Rust · `MIT` | Apple ID "Contacts Only" store: Windows DPAPI secrets, zero plaintext passwords, constant-time contact hashing, BLE 2-byte short hashes & cert verification |
+| [`crates/justdrop-service`](crates/justdrop-service) | Rust · `MIT` | `JustDropService` (`DelayedAutoStart`), SDDL control pipe, sleep/resume power handling, On-Demand PCIe auto-release, URL/folder transfers, 10-min visibility fallback, `awdl0` firewall, SHA-256 updater & `justdrop-restore-wifi.exe` |
+| [`crates/justdrop-cli`](crates/justdrop-cli) | Rust · `MIT` | Headless CLI: `diag`, `radio-probe`, `receive`, `send`, `loopback-test`, `bench`, `set-device-name`, `send-url`, `auto-release`, `contacts`, `restore-wifi`, `service-status`, `identity-status`, `check-update` |
+| [`ui/JustDrop.App`](ui/JustDrop.App) | C# / WinUI 3 · `MIT` | Native Windows 11 Fluent 2 / Mica client: tray host, GPU Composition animations, URL/folder sharing, auto-release settings, contacts/own-device management, persistent history & bilingual resources |
 | [`ui/JustDrop.ShellExt`](ui/JustDrop.ShellExt) | Rust COM · `MIT` | Windows 11 top-level File Explorer context menu (`IExplorerCommand`, Sparse MSIX `AppxManifest.xml`, Win10 fallback) |
 | [`driver/regproxy`](driver/regproxy) | C++ / UMDF 2 · `MIT` | User-mode PCIe register/DMA proxy (no Secure Boot disablement, `EvtFileClose` DMA kill-switch, ephemeral self-sign + key destruction, OEM rollback) |
 | [`installer/`](installer/README.md) | Inno Setup 6 / PS · `MIT` | Bilingual x64 Windows installer (`justdrop-setup.iss`) and Wintun 0.14.1 SHA-256 verifier (`verify-wintun.ps1`) |
@@ -73,6 +78,9 @@ cargo run --package justdrop-cli --bin justdrop -- radio-probe
 # Run hardware-free loopback self-test (two-node MockRadio AWDL + IPv6 AirDrop + MotW & SHA-256 verification)
 cargo run --package justdrop-cli --bin justdrop -- loopback-test
 
+# Run hardware-free multi-size loopback benchmark (default 64K,1M,4M; supports --json)
+cargo run --package justdrop-cli --bin justdrop -- bench --mode loopback --sizes 64K,1M,4M --repeat 3
+
 # Check Apple ID identity status and update manifest compatibility
 cargo run --package justdrop-cli --bin justdrop -- identity-status --json
 cargo run --package justdrop-cli --bin justdrop -- check-update --channel preview --json
@@ -98,6 +106,15 @@ dotnet build ui\JustDrop.App\JustDrop.App.csproj -c Release -p:Platform=x64
 
 # 4. Download & SHA-256 verify official Wintun 0.14.1 (see installer/README.md for full Inno Setup 6 build)
 .\installer\verify-wintun.ps1 -OutputDir dist\stage\bin -LicenseDir dist\stage\licenses
+
+# 5. Live AirDrop throughput benchmark & radio/service telemetry summarizer (RTL8852CE / USB)
+.\target\release\justdrop.exe bench --mode live --peer "[fe80::1234%12]:8771" --sizes 1M,10M,100M --repeat 3 --log-path "$env:ProgramData\JustDrop\logs\justdrop-service.log"
+
+# 6. Control Plane v1 CLI management (device name, URLs, On-Demand auto-release, contacts)
+.\target\release\justdrop.exe set-device-name "Studio Desktop" --lang en-US
+.\target\release\justdrop.exe send-url --to "[fe80::1234%12]:8771" https://example.com --wait --lang en-US
+.\target\release\justdrop.exe auto-release --enable --idle-secs 300 --lang en-US
+.\target\release\justdrop.exe contacts list --lang en-US
 ```
 
 ---
@@ -111,7 +128,8 @@ dotnet build ui\JustDrop.App\JustDrop.App.csproj -c Release -p:Platform=x64
 | [docs/LICENSING.md](docs/LICENSING.md) | Open-source component selection and MIT / BSD / GPL boundary compliance |
 | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) | Adapter compatibility tiers, detection rules, and diagnostics UX |
 | [docs/UI_DESIGN.md](docs/UI_DESIGN.md) | Fluent 2 UI spec, tray/card interactions, theming, and i18n |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Solo-developer phased milestones (M0 → M4) and pending hardware gates |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Solo-developer phased milestones (M0 → M4) and current progress |
+| [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md) | SignPath OSS Authenticode signing pipeline, checklist, and verification steps |
 | [installer/README.md](installer/README.md) | Windows x64 Inno Setup 6 installer staging and Wintun SHA-256 verification |
 | [docs/adr/0001-tech-stack.md](docs/adr/0001-tech-stack.md) | ADR-0001: Tech stack selection |
 | [docs/adr/0002-radio-abstraction.md](docs/adr/0002-radio-abstraction.md) | ADR-0002: Pluggable Radio Abstraction Layer (RAL) |

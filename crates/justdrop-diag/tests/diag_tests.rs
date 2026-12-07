@@ -5,7 +5,8 @@ use justdrop_diag::{
     HardwareId, HostMetadata, Locale, MatchKind, MilestoneStage, MockProbe, NativeProbe,
     NextAction, OsInfo, OverallVerdict, RadioMode, RawAdapter, RawSystemSnapshot,
     RedactedDiagnosticReport, RedactionSession, SecurityEnvironment, SupportTier,
-    TelemetrySnapshot, UnsupportedReason, VirtualAdapterConflict, MAX_RECENT_ERROR_LINES,
+    TelemetrySnapshot, UnsupportedReason, ValidationStatus, VirtualAdapterConflict,
+    ADAPTER_CATALOG, MAX_RECENT_ERROR_LINES,
 };
 use tempfile::tempdir;
 
@@ -212,6 +213,7 @@ fn classify_tier2_builtin_adapters() {
         ("PCI\\VEN_14C3&DEV_7922", "MediaTek MT7922"),
         ("PCI\\VEN_14C3&DEV_7925", "MediaTek MT7925"),
         ("PCI\\VEN_10EC&DEV_C852", "Realtek RTL8852CE"),
+        ("PCI\\VEN_10EC&DEV_B852", "Realtek RTL8852BE"),
         ("PCI\\VEN_10EC&DEV_8922", "Realtek RTL8922AE"),
     ];
 
@@ -223,6 +225,40 @@ fn classify_tier2_builtin_adapters() {
         assert_eq!(class.recommended_mode, RadioMode::BuiltInOnDemand);
         assert_eq!(class.milestone, MilestoneStage::M3);
         assert_eq!(class.match_kind, MatchKind::ExactId);
+    }
+
+    // Verify Realtek PCIe hardware validation maturity:
+    // RTL8852CE is hardware-verified; RTL8852BE and RTL8922AE are bringup-ready.
+    let c852 = classify_adapter(
+        HardwareId::parse("PCI\\VEN_10EC&DEV_C852").as_ref(),
+        Some("Realtek 8852CE WiFi 6E PCI-E NIC"),
+    );
+    assert_eq!(c852.validation, ValidationStatus::HardwareVerified);
+
+    let b852 = classify_adapter(
+        HardwareId::parse("PCI\\VEN_10EC&DEV_B852").as_ref(),
+        Some("Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC"),
+    );
+    assert_eq!(b852.tier, SupportTier::Tier2);
+    assert_eq!(b852.wifi_generation.as_deref(), Some("Wi-Fi 6"));
+    assert_eq!(b852.validation, ValidationStatus::BringupReady);
+
+    let a8922 = classify_adapter(
+        HardwareId::parse("PCI\\VEN_10EC&DEV_8922").as_ref(),
+        Some("Realtek 8922AE WiFi 7 PCI-E NIC"),
+    );
+    assert_eq!(a8922.validation, ValidationStatus::BringupReady);
+
+    // Guard against accidental duplicate (bus, vendor, device) entries in ADAPTER_CATALOG.
+    let mut seen = std::collections::HashSet::new();
+    for entry in ADAPTER_CATALOG {
+        assert!(
+            seen.insert((entry.bus, entry.vendor, entry.device)),
+            "duplicate ADAPTER_CATALOG entry: {:?} {:04X}:{:04X}",
+            entry.bus,
+            entry.vendor,
+            entry.device
+        );
     }
 }
 

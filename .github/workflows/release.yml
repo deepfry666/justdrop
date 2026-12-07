@@ -384,6 +384,146 @@ jobs:
           Copy-Item -LiteralPath "driver\regproxy\scripts\restore-oem-wifi.ps1" -Destination "dist\stage\driver\regproxy\scripts\restore-oem-wifi.ps1" -Force
           Write-Host "Staged WDK-built justdrop_regproxy.dll, regproxy.cat, regproxy.inf, and scripts into dist\stage\driver\regproxy."
 
+      - name: Optional SignPath Authenticode signing (staged binaries & MSIX)
+        shell: pwsh
+        env:
+          JD_VERSION: ${{ steps.meta.outputs.version }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_BINARIES_ARTIFACT_CONFIG: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_CONFIG }}
+          SIGNPATH_MSIX_PUBLISHER: ${{ vars.SIGNPATH_MSIX_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            Write-Host "::notice::SIGNPATH_API_TOKEN secret is not set; skipping SignPath Authenticode binary signing (unsigned preview release)."
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            throw "SIGNPATH_API_TOKEN is set, but SIGNPATH_ORGANIZATION_ID secret is missing."
+          }
+
+          $apiToken    = $env:SIGNPATH_API_TOKEN.Trim()
+          $orgId       = $env:SIGNPATH_ORGANIZATION_ID.Trim()
+          $project     = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG)) { "justdrop" } else { $env:SIGNPATH_PROJECT_SLUG.Trim() }
+          $policy      = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_SIGNING_POLICY_SLUG)) { "release-signing" } else { $env:SIGNPATH_SIGNING_POLICY_SLUG.Trim() }
+          $artifactCfg = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_BINARIES_ARTIFACT_CONFIG)) { "justdrop-binaries" } else { $env:SIGNPATH_BINARIES_ARTIFACT_CONFIG.Trim() }
+          $apiBase     = "https://app.signpath.io/API/v1/$orgId"
+          $headers     = @{ Authorization = "Bearer $apiToken" }
+
+          # Stage ONLY JustDrop-authored PE binaries (never re-sign WireGuard wintun.dll or vendor firmware).
+          $signInDir = "dist\signpath-binaries-in"
+          if (Test-Path -LiteralPath $signInDir) { Remove-Item -LiteralPath $signInDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$signInDir\bin", "$signInDir\app" | Out-Null
+
+          $ownedFiles = @(
+            "bin\justdrop.exe",
+            "bin\justdrop-service.exe",
+            "bin\justdrop-restore-wifi.exe",
+            "bin\justdrop-radio-usb.exe",
+            "bin\justdrop-radio-pcie.exe",
+            "bin\justdrop_shell_ext.dll",
+            "app\JustDrop.App.exe"
+          )
+          $stagedRelPaths = @()
+          foreach ($rel in $ownedFiles) {
+            $src = Join-Path "dist\stage" $rel
+            if (Test-Path -LiteralPath $src) {
+              $dst = Join-Path $signInDir $rel
+              Copy-Item -LiteralPath $src -Destination $dst -Force
+              $stagedRelPaths += $rel
+            }
+          }
+
+          # Only include Sparse MSIX in SignPath when SIGNPATH_MSIX_PUBLISHER matches the SignPath
+          # certificate Subject; otherwise signtool fails on AppxManifest Publisher mismatch.
+          $msixPublisher = if ($null -ne $env:SIGNPATH_MSIX_PUBLISHER) { $env:SIGNPATH_MSIX_PUBLISHER.Trim() } else { "" }
+          if (-not (Test-Path -LiteralPath "dist\stage\msix\JustDrop.ShellExt.msix")) {
+            if (-not [string]::IsNullOrWhiteSpace($msixPublisher)) {
+              $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+              if (-not $makeappx) { throw "Windows SDK makeappx.exe not found for SignPath MSIX packing." }
+              $msixSrc = "dist\msix-signpath-src"
+              if (Test-Path -LiteralPath $msixSrc) { Remove-Item -LiteralPath $msixSrc -Recurse -Force }
+              New-Item -ItemType Directory -Force -Path "$msixSrc\Assets", "$signInDir\msix" | Out-Null
+              Copy-Item -Path "ui\JustDrop.ShellExt\Assets\*.png" -Destination "$msixSrc\Assets\" -Force
+              [xml]$manifestXml = Get-Content -LiteralPath "ui\JustDrop.ShellExt\AppxManifest.xml" -Raw -Encoding utf8
+              $manifestXml.Package.Identity.Publisher = $msixPublisher
+              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+              [System.IO.File]::WriteAllText((Join-Path (Resolve-Path -LiteralPath $msixSrc).Path "AppxManifest.xml"), $manifestXml.OuterXml, $utf8NoBom)
+              & $makeappx.FullName pack /d $msixSrc /p "$signInDir\msix\JustDrop.ShellExt.msix" /nv /o
+              if ($LASTEXITCODE -ne 0) { throw "makeappx pack for SignPath MSIX failed (exit $LASTEXITCODE)" }
+              $stagedRelPaths += "msix\JustDrop.ShellExt.msix"
+            } else {
+              Write-Host "::notice::SIGNPATH_MSIX_PUBLISHER is not set; omitting JustDrop.ShellExt.msix from SignPath bundle to prevent AppxManifest Publisher mismatch."
+            }
+          }
+          if ($stagedRelPaths.Count -eq 0) {
+            throw "No JustDrop binaries found to submit to SignPath."
+          }
+
+          $inZip  = "dist\signpath-binaries-unsigned.zip"
+          $outZip = "dist\signpath-binaries-signed.zip"
+          if (Test-Path -LiteralPath $inZip)  { Remove-Item -LiteralPath $inZip -Force }
+          if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
+          Compress-Archive -Path "$signInDir\*" -DestinationPath $inZip -Force
+
+          Write-Host "Submitting $($stagedRelPaths.Count) JustDrop binaries to SignPath ($project / $policy / $artifactCfg)..."
+          $form = @{
+            ProjectSlug               = $project
+            SigningPolicySlug         = $policy
+            ArtifactConfigurationSlug = $artifactCfg
+            Description               = "JustDrop $($env:JD_VERSION) staged binaries (run ${{ github.run_id }})"
+            Artifact                  = (Get-Item -LiteralPath $inZip)
+          }
+          $submitResp = Invoke-WebRequest -Uri "$apiBase/SigningRequests" -Method Post -Headers $headers -Form $form
+          $locHeader  = $submitResp.Headers["Location"]
+          $location   = if ($locHeader -is [array]) { $locHeader | Select-Object -First 1 } else { $locHeader }
+          if ([string]::IsNullOrWhiteSpace($location)) {
+            throw "SignPath API did not return a Location header for binary signing request."
+          }
+          $location = "$location".Trim()
+
+          $deadline = (Get-Date).AddMinutes(15)
+          $statusObj = $null
+          while ((Get-Date) -lt $deadline) {
+            $statusObj = Invoke-RestMethod -Uri $location -Headers $headers -Method Get
+            if ($statusObj.isFinalStatus) { break }
+            Write-Host "Waiting for SignPath binary signing request (status=$($statusObj.status))..."
+            Start-Sleep -Seconds 10
+          }
+          if ($null -eq $statusObj -or $statusObj.status -ne "Completed" -or [string]::IsNullOrWhiteSpace($statusObj.signedArtifactLink)) {
+            throw "SignPath binary signing did not complete cleanly (status=$($statusObj.status))."
+          }
+
+          $downloadUri = [Uri]$statusObj.signedArtifactLink
+          if ($downloadUri.Host -ieq "app.signpath.io") {
+            # PowerShell omits Authorization on cross-host redirects by default (safe for Azure Blob SAS).
+            Invoke-WebRequest -Uri $downloadUri -Headers $headers -OutFile $outZip
+          } else {
+            Invoke-WebRequest -Uri $downloadUri -OutFile $outZip
+          }
+
+          $signOutDir = "dist\signpath-binaries-out"
+          if (Test-Path -LiteralPath $signOutDir) { Remove-Item -LiteralPath $signOutDir -Recurse -Force }
+          Expand-Archive -LiteralPath $outZip -DestinationPath $signOutDir -Force
+
+          foreach ($rel in $stagedRelPaths) {
+            $signedFile = Join-Path $signOutDir $rel
+            if (-not (Test-Path -LiteralPath $signedFile)) {
+              throw "Expected SignPath signed file missing from archive: $rel"
+            }
+            $sig = Get-AuthenticodeSignature -LiteralPath $signedFile
+            if ($sig.Status -ne "Valid" -or $null -eq $sig.TimeStamperCertificate) {
+              throw "Authenticode verification failed for $rel (Status=$($sig.Status), Timestamp=$($null -ne $sig.TimeStamperCertificate))"
+            }
+            $dest = Join-Path "dist\stage" $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+            Copy-Item -LiteralPath $signedFile -Destination $dest -Force
+          }
+          Write-Host "Verified and staged $($stagedRelPaths.Count) SignPath Authenticode-signed JustDrop binaries."
+
       - name: Build Inno Setup x64 installer (required) & portable ZIP
         id: package
         shell: pwsh
@@ -447,6 +587,82 @@ jobs:
           Write-Host "Built Inno Setup installer: $destInstaller"
 
           "primary_artifact=$primaryArtifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Optional SignPath Authenticode signing (Inno Setup installer)
+        shell: pwsh
+        env:
+          JD_VERSION: ${{ steps.meta.outputs.version }}
+          JD_PRIMARY_ARTIFACT: ${{ steps.package.outputs.primary_artifact }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_INSTALLER_ARTIFACT_CONFIG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIG }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            Write-Host "::notice::SIGNPATH_API_TOKEN secret is not set; skipping SignPath installer signing (unsigned preview release)."
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            throw "SIGNPATH_API_TOKEN is set, but SIGNPATH_ORGANIZATION_ID secret is missing."
+          }
+
+          $apiToken    = $env:SIGNPATH_API_TOKEN.Trim()
+          $orgId       = $env:SIGNPATH_ORGANIZATION_ID.Trim()
+          $project     = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG)) { "justdrop" } else { $env:SIGNPATH_PROJECT_SLUG.Trim() }
+          $policy      = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_SIGNING_POLICY_SLUG)) { "release-signing" } else { $env:SIGNPATH_SIGNING_POLICY_SLUG.Trim() }
+          $artifactCfg = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_INSTALLER_ARTIFACT_CONFIG)) { "justdrop-installer" } else { $env:SIGNPATH_INSTALLER_ARTIFACT_CONFIG.Trim() }
+          $apiBase     = "https://app.signpath.io/API/v1/$orgId"
+          $headers     = @{ Authorization = "Bearer $apiToken" }
+          $installer   = $env:JD_PRIMARY_ARTIFACT
+          if (-not (Test-Path -LiteralPath $installer)) {
+            throw "Installer artifact not found for SignPath signing: $installer"
+          }
+
+          Write-Host "Submitting $installer to SignPath ($project / $policy / $artifactCfg)..."
+          $form = @{
+            ProjectSlug               = $project
+            SigningPolicySlug         = $policy
+            ArtifactConfigurationSlug = $artifactCfg
+            Description               = "JustDrop $($env:JD_VERSION) Inno Setup x64 installer (run ${{ github.run_id }})"
+            Artifact                  = (Get-Item -LiteralPath $installer)
+          }
+          $submitResp = Invoke-WebRequest -Uri "$apiBase/SigningRequests" -Method Post -Headers $headers -Form $form
+          $locHeader  = $submitResp.Headers["Location"]
+          $location   = if ($locHeader -is [array]) { $locHeader | Select-Object -First 1 } else { $locHeader }
+          if ([string]::IsNullOrWhiteSpace($location)) {
+            throw "SignPath API did not return a Location header for installer signing request."
+          }
+          $location = "$location".Trim()
+
+          $deadline = (Get-Date).AddMinutes(15)
+          $statusObj = $null
+          while ((Get-Date) -lt $deadline) {
+            $statusObj = Invoke-RestMethod -Uri $location -Headers $headers -Method Get
+            if ($statusObj.isFinalStatus) { break }
+            Write-Host "Waiting for SignPath installer signing request (status=$($statusObj.status))..."
+            Start-Sleep -Seconds 10
+          }
+          if ($null -eq $statusObj -or $statusObj.status -ne "Completed" -or [string]::IsNullOrWhiteSpace($statusObj.signedArtifactLink)) {
+            throw "SignPath installer signing did not complete cleanly (status=$($statusObj.status))."
+          }
+
+          $signedInstaller = "dist\JustDrop-Setup-$($env:JD_VERSION)-x64.signed.exe"
+          $downloadUri = [Uri]$statusObj.signedArtifactLink
+          if ($downloadUri.Host -ieq "app.signpath.io") {
+            Invoke-WebRequest -Uri $downloadUri -Headers $headers -OutFile $signedInstaller
+          } else {
+            Invoke-WebRequest -Uri $downloadUri -OutFile $signedInstaller
+          }
+
+          $sig = Get-AuthenticodeSignature -LiteralPath $signedInstaller
+          if ($sig.Status -ne "Valid" -or $null -eq $sig.TimeStamperCertificate) {
+            throw "Authenticode verification failed for signed installer (Status=$($sig.Status), Timestamp=$($null -ne $sig.TimeStamperCertificate))"
+          }
+
+          Copy-Item -LiteralPath $signedInstaller -Destination $installer -Force
+          Write-Host "Verified SignPath Authenticode signature on $installer (Signer=$($sig.SignerCertificate.Subject))."
 
       - name: Generate SHA256SUMS.txt & UpdateManifest (update-manifest.json)
         shell: pwsh
