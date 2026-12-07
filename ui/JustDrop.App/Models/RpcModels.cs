@@ -52,11 +52,20 @@ public static class RpcMethods
     public const string DeclineTransfer = "DeclineTransfer";
     public const string CancelTransfer = "CancelTransfer";
     public const string SendFiles = "SendFiles";
+    public const string SendUrls = "SendUrls";
+    public const string SetDeviceName = "SetDeviceName";
+    public const string SetAutoReleasePolicy = "SetAutoReleasePolicy";
     public const string SetReceiveDirectory = "SetReceiveDirectory";
     public const string RestoreWifi = "RestoreWifi";
     public const string Shutdown = "Shutdown";
     public const string GetIdentityStatus = "GetIdentityStatus";
+    public const string SignInIdentity = "SignInIdentity";
     public const string SignOutIdentity = "SignOutIdentity";
+    public const string ListContacts = "ListContacts";
+    public const string AddContact = "AddContact";
+    public const string RemoveContact = "RemoveContact";
+    public const string RegisterOwnDevice = "RegisterOwnDevice";
+    public const string RemoveOwnDevice = "RemoveOwnDevice";
 
     public static readonly IReadOnlyList<string> Allowlist = new[]
     {
@@ -73,11 +82,20 @@ public static class RpcMethods
         DeclineTransfer,
         CancelTransfer,
         SendFiles,
+        SendUrls,
+        SetDeviceName,
+        SetAutoReleasePolicy,
         SetReceiveDirectory,
         RestoreWifi,
         Shutdown,
         GetIdentityStatus,
+        SignInIdentity,
         SignOutIdentity,
+        ListContacts,
+        AddContact,
+        RemoveContact,
+        RegisterOwnDevice,
+        RemoveOwnDevice,
     };
 }
 
@@ -143,6 +161,8 @@ public enum ServiceErrorCode
     WatchdogError,
     WindowsServiceError,
     IoError,
+    IdentityError,
+    UpdateError,
     ServiceOffline,
 }
 
@@ -242,6 +262,17 @@ public sealed class PeerInfo
 
     [JsonPropertyName("address")]
     public string Address { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string DeviceFontGlyph => ActiveTransferState.ClassifyDeviceModel(ModelName, ComputerName) switch
+    {
+        AppleDeviceKind.IPad => "\uE70A",
+        AppleDeviceKind.Mac => "\uE7F8",
+        _ => "\uE8EA",
+    };
+
+    [JsonIgnore]
+    public string DisplayModelName => string.IsNullOrWhiteSpace(ModelName) ? "Apple" : ModelName;
 }
 
 /// <summary>
@@ -290,6 +321,15 @@ public sealed class ServiceStatus
 
     [JsonPropertyName("log_file_path")]
     public string? LogFilePath { get; set; }
+
+    [JsonPropertyName("device_name")]
+    public string? DeviceName { get; set; }
+
+    [JsonPropertyName("auto_release_enabled")]
+    public bool? AutoReleaseEnabled { get; set; }
+
+    [JsonPropertyName("auto_release_idle_secs")]
+    public ulong? AutoReleaseIdleSecs { get; set; }
 }
 
 // ============================================================================
@@ -342,6 +382,187 @@ public sealed class SendFilesParams
 
     [JsonPropertyName("paths")]
     public List<string> Paths { get; set; } = new();
+}
+
+public sealed class SendUrlsParams
+{
+    [JsonPropertyName("target")]
+    public string Target { get; set; } = string.Empty;
+
+    [JsonPropertyName("urls")]
+    public List<string> Urls { get; set; } = new();
+}
+
+public sealed class SetDeviceNameParams
+{
+    [JsonPropertyName("device_name")]
+    public string DeviceName { get; set; } = string.Empty;
+}
+
+public sealed class SetDeviceNameResult
+{
+    [JsonPropertyName("device_name")]
+    public string DeviceName { get; set; } = string.Empty;
+}
+
+public sealed class SetAutoReleasePolicyParams
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("idle_secs")]
+    public ulong IdleSecs { get; set; } = 300;
+}
+
+public sealed class AutoReleasePolicyResult
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("idle_secs")]
+    public ulong IdleSecs { get; set; } = 300;
+}
+
+public sealed class SignInIdentityParams
+{
+    [JsonPropertyName("account_hint")]
+    public string AccountHint { get; set; } = string.Empty;
+
+    [JsonPropertyName("session_token")]
+    public string SessionToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("cert_pem")]
+    public string CertPem { get; set; } = string.Empty;
+
+    [JsonPropertyName("private_key_pem")]
+    public string PrivateKeyPem { get; set; } = string.Empty;
+
+    [JsonPropertyName("expires_at_unix")]
+    public ulong ExpiresAtUnix { get; set; }
+
+    [JsonPropertyName("account_dsid")]
+    public string? AccountDsid { get; set; }
+
+    [JsonPropertyName("self_identifiers")]
+    public List<string>? SelfIdentifiers { get; set; }
+
+    [JsonPropertyName("auto_accept_own_devices")]
+    public bool? AutoAcceptOwnDevices { get; set; }
+}
+
+public sealed class TrustedContactDto
+{
+    [JsonPropertyName("label")]
+    public string Label { get; set; } = string.Empty;
+
+    [JsonPropertyName("kind")]
+    public string Kind { get; set; } = "email";
+
+    [JsonPropertyName("hash_hex")]
+    public string HashHex { get; set; } = string.Empty;
+
+    [JsonPropertyName("ble_short_hash_hex")]
+    public string BleShortHashHex { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string KindGlyph => string.Equals(Kind, "phone", StringComparison.OrdinalIgnoreCase)
+        ? "\uE717"
+        : "\uE715";
+
+    [JsonIgnore]
+    public string ShortHashDisplay
+    {
+        get
+        {
+            var hashPart = HashHex.Length > 16 ? $"{HashHex[..16]}…" : HashHex;
+            return string.IsNullOrWhiteSpace(BleShortHashHex)
+                ? hashPart
+                : $"{Kind.ToUpperInvariant()} · BLE {BleShortHashHex} · {hashPart}";
+        }
+    }
+}
+
+public sealed class OwnDeviceDto
+{
+    [JsonPropertyName("device_name")]
+    public string DeviceName { get; set; } = string.Empty;
+
+    [JsonPropertyName("cert_fingerprint_sha256")]
+    public string CertFingerprintSha256 { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string ShortFingerprintDisplay =>
+        CertFingerprintSha256.Length > 24
+            ? $"SHA-256 {CertFingerprintSha256[..24]}…"
+            : $"SHA-256 {CertFingerprintSha256}";
+
+    [JsonIgnore]
+    public string DeviceFontGlyph => ActiveTransferState.ClassifyDeviceModel(DeviceName, DeviceName) switch
+    {
+        AppleDeviceKind.IPad => "\uE70A",
+        AppleDeviceKind.Mac => "\uE7F8",
+        _ => "\uE8EA",
+    };
+}
+
+public sealed class IdentityContactsResult
+{
+    [JsonPropertyName("contacts")]
+    public List<TrustedContactDto> Contacts { get; set; } = new();
+
+    [JsonPropertyName("own_devices")]
+    public List<OwnDeviceDto> OwnDevices { get; set; } = new();
+}
+
+public sealed class AddContactParams
+{
+    [JsonPropertyName("label")]
+    public string Label { get; set; } = string.Empty;
+
+    [JsonPropertyName("identifier")]
+    public string Identifier { get; set; } = string.Empty;
+
+    [JsonPropertyName("kind")]
+    public string Kind { get; set; } = "email";
+}
+
+public sealed class RemoveContactParams
+{
+    [JsonPropertyName("hash_hex")]
+    public string HashHex { get; set; } = string.Empty;
+}
+
+public sealed class RemoveContactResult
+{
+    [JsonPropertyName("removed")]
+    public bool Removed { get; set; }
+
+    [JsonPropertyName("hash_hex")]
+    public string HashHex { get; set; } = string.Empty;
+}
+
+public sealed class RegisterOwnDeviceParams
+{
+    [JsonPropertyName("device_name")]
+    public string DeviceName { get; set; } = string.Empty;
+
+    [JsonPropertyName("cert_pem")]
+    public string CertPem { get; set; } = string.Empty;
+}
+
+public sealed class RemoveOwnDeviceParams
+{
+    [JsonPropertyName("cert_fingerprint_sha256")]
+    public string CertFingerprintSha256 { get; set; } = string.Empty;
+}
+
+public sealed class RemoveOwnDeviceResult
+{
+    [JsonPropertyName("removed")]
+    public bool Removed { get; set; }
+
+    [JsonPropertyName("cert_fingerprint_sha256")]
+    public string CertFingerprintSha256 { get; set; } = string.Empty;
 }
 
 public sealed class WaitEventsParams
@@ -668,6 +889,20 @@ public sealed class EvaluatedAdapter
 
     [JsonPropertyName("is_wireless")]
     public bool IsWireless { get; set; }
+
+    [JsonIgnore]
+    public string BusGlyph => string.Equals(Bus, "usb", StringComparison.OrdinalIgnoreCase)
+        ? "\uE88E"
+        : "\uE701";
+
+    [JsonIgnore]
+    public string TierDisplay => Tier switch
+    {
+        "tier1" => "Tier 1 · USB",
+        "tier2" => "Tier 2 · PCIe",
+        "tier3" => "Tier 3",
+        _ => "Tier 4",
+    };
 }
 
 public sealed class BleCapabilities
@@ -775,6 +1010,14 @@ public sealed class GuidanceItem
 
     [JsonPropertyName("how_to_fix")]
     public string HowToFix { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string SeverityGlyph => Severity.ToLowerInvariant() switch
+    {
+        "error" => "\uEA39",
+        "warning" => "\uE7BA",
+        _ => "\uE946",
+    };
 }
 
 public sealed class RecommendedUsbSpec
@@ -894,6 +1137,26 @@ public sealed class TransferCompletedEvent : ServiceEvent
 
     [JsonPropertyName("total_bytes")]
     public ulong TotalBytes { get; set; }
+}
+
+public sealed class UrlsReceivedEvent : ServiceEvent
+{
+    public override string EventType => "urls_received";
+
+    [JsonPropertyName("transfer_id")]
+    public ulong TransferId { get; set; }
+
+    [JsonPropertyName("sender_name")]
+    public string SenderName { get; set; } = string.Empty;
+
+    [JsonPropertyName("urls")]
+    public List<string> Urls { get; set; } = new();
+}
+
+public sealed class UnknownServiceEvent : ServiceEvent
+{
+    public string RawEventType { get; init; } = "unknown";
+    public override string EventType => RawEventType;
 }
 
 public sealed class TransferFailedEvent : ServiceEvent
@@ -1028,6 +1291,8 @@ public sealed class ServiceErrorCodeJsonConverter : JsonConverter<ServiceErrorCo
             "watchdog_error" => ServiceErrorCode.WatchdogError,
             "windows_service_error" => ServiceErrorCode.WindowsServiceError,
             "io_error" => ServiceErrorCode.IoError,
+            "identity_error" => ServiceErrorCode.IdentityError,
+            "update_error" => ServiceErrorCode.UpdateError,
             _ => ServiceErrorCode.IpcError,
         };
     }
@@ -1052,6 +1317,8 @@ public sealed class ServiceErrorCodeJsonConverter : JsonConverter<ServiceErrorCo
             ServiceErrorCode.WatchdogError => "watchdog_error",
             ServiceErrorCode.WindowsServiceError => "windows_service_error",
             ServiceErrorCode.IoError => "io_error",
+            ServiceErrorCode.IdentityError => "identity_error",
+            ServiceErrorCode.UpdateError => "update_error",
             _ => "ipc_error",
         };
         writer.WriteStringValue(token);
@@ -1127,10 +1394,11 @@ public sealed class ServiceEventJsonConverter : JsonConverter<ServiceEvent>
             "transfer_incoming" => JsonSerializer.Deserialize<TransferIncomingEvent>(raw, options),
             "transfer_progress" => JsonSerializer.Deserialize<TransferProgressEvent>(raw, options),
             "transfer_completed" => JsonSerializer.Deserialize<TransferCompletedEvent>(raw, options),
+            "urls_received" => JsonSerializer.Deserialize<UrlsReceivedEvent>(raw, options),
             "transfer_failed" => JsonSerializer.Deserialize<TransferFailedEvent>(raw, options),
             "wifi_restored" => JsonSerializer.Deserialize<WifiRestoredEvent>(raw, options),
             "shutdown_requested" => new ShutdownRequestedEvent(),
-            var unknown => throw new JsonException($"Unknown ServiceEvent discriminator '{unknown}'."),
+            var unknown => new UnknownServiceEvent { RawEventType = unknown ?? "unknown" },
         };
     }
 

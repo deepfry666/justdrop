@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Windows.ApplicationModel.DataTransfer;
@@ -11,11 +12,14 @@ using WinRT.Interop;
 namespace JustDrop.App.Services;
 
 /// <summary>
-/// Shared drag-and-drop and WinUI 3 <see cref="FileOpenPicker"/> helpers used by both
-/// <c>OverviewPage</c> and <c>QuickFlyoutWindow</c>.
+/// Shared drag-and-drop, WinUI 3 <see cref="FileOpenPicker"/> / <see cref="FolderPicker"/>,
+/// and clipboard URL helpers used across <c>OverviewPage</c>, <c>QuickFlyoutWindow</c>,
+/// <c>SendRadarWindow</c>, and <c>SettingsPage</c>.
 /// </summary>
 public static class FilePickerHelper
 {
+    private const int MaxPemFileBytes = 256 * 1024;
+
     public static void HandleFileDragOver(DragEventArgs e)
     {
         e.AcceptedOperation = e.DataView.Contains(StandardDataFormats.StorageItems)
@@ -52,5 +56,72 @@ public static class FilePickerHelper
         foreach (var file in files)
             paths.Add(file.Path);
         return paths;
+    }
+
+    public static async Task<string?> PickSingleFolderAsync(nint ownerHwnd)
+    {
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, ownerHwnd);
+
+        var folder = await picker.PickSingleFolderAsync();
+        return folder is not null && !string.IsNullOrWhiteSpace(folder.Path)
+            ? folder.Path
+            : null;
+    }
+
+    public static async Task<string?> PickPemFileTextAsync(nint ownerHwnd)
+    {
+        var picker = new FileOpenPicker();
+        picker.FileTypeFilter.Add(".pem");
+        picker.FileTypeFilter.Add(".crt");
+        picker.FileTypeFilter.Add(".cer");
+        picker.FileTypeFilter.Add(".key");
+        picker.FileTypeFilter.Add(".txt");
+        InitializeWithWindow.Initialize(picker, ownerHwnd);
+
+        var file = await picker.PickSingleFileAsync();
+        if (file is null || string.IsNullOrWhiteSpace(file.Path))
+            return null;
+
+        try
+        {
+            var info = new FileInfo(file.Path);
+            if (!info.Exists || info.Length == 0 || info.Length > MaxPemFileBytes)
+                return null;
+
+            return await File.ReadAllTextAsync(file.Path);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static async Task<string?> TryReadClipboardUrlAsync()
+    {
+        try
+        {
+            var content = Clipboard.GetContent();
+            if (content.Contains(StandardDataFormats.WebLink))
+            {
+                var webUri = await content.GetWebLinkAsync();
+                if (SafeUrlHelper.TryValidateHttpUrl(webUri?.AbsoluteUri, out var validated) && validated is not null)
+                    return validated.AbsoluteUri;
+            }
+
+            if (content.Contains(StandardDataFormats.Text))
+            {
+                var text = await content.GetTextAsync();
+                if (SafeUrlHelper.TryValidateHttpUrl(text, out var validated) && validated is not null)
+                    return validated.AbsoluteUri;
+            }
+        }
+        catch
+        {
+            // Clipboard unavailable or locked by another application
+        }
+
+        return null;
     }
 }

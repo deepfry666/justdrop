@@ -43,6 +43,9 @@ public sealed class AppSettings
     [JsonPropertyName("device_name")]
     public string DeviceName { get; set; } = Environment.MachineName;
 
+    [JsonPropertyName("device_name_customized")]
+    public bool DeviceNameCustomized { get; set; }
+
     [JsonPropertyName("auto_start")]
     public bool AutoStart { get; set; } = true;
 
@@ -79,6 +82,12 @@ public sealed class AppSettings
 
     [JsonPropertyName("allow_pcie_takeover")]
     public bool AllowPcieTakeover { get; set; }
+
+    [JsonPropertyName("auto_release_enabled")]
+    public bool AutoReleaseEnabled { get; set; } = true;
+
+    [JsonPropertyName("auto_release_idle_secs")]
+    public ulong AutoReleaseIdleSecs { get; set; } = 300;
 
     [JsonPropertyName("compact_progress_capsule")]
     public bool CompactProgressCapsule { get; set; } = true;

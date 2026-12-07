@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -11,18 +12,27 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for the 320px Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click.
+/// ViewModel for the 336px Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click.
 /// </summary>
-public sealed partial class QuickFlyoutViewModel : ObservableObject
+public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
 {
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
+    private bool _disposed;
 
     public AppStateStore Store => _store;
     public LocalizationService Loc => _store.Localization;
 
     public string DeviceName => _store.Settings.DeviceName;
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
+    public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+    public bool AreAnimationsEnabled => _store.Theme.AreAnimationsEnabled;
+    public int SelectedVisibilityIndex => _store.VisibilityMode switch
+    {
+        ServiceVisibilityMode.ContactsOnly => 1,
+        ServiceVisibilityMode.Everyone => 2,
+        _ => 0,
+    };
     public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
     public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
     public bool IsEveryoneSelected => _store.VisibilityMode == ServiceVisibilityMode.Everyone;
@@ -37,6 +47,8 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject
     public string RadioReceiveOnlyLabel => Loc.Get("RadioReceiveOnlyBadge");
     public string DropZoneTitle => Loc.Get("FlyoutDropZoneTitle");
     public string DropZoneSubtitle => Loc.Get("FlyoutDropZoneSubtitle");
+    public string SendFolderLabel => Loc.Get("FlyoutBtnSendFolder");
+    public string SendLinkLabel => Loc.Get("FlyoutBtnSendLink");
     public string LinkCompatibilityLabel => Loc.Get("FlyoutLinkCompatibility");
     public string LinkHistoryLabel => Loc.Get("FlyoutLinkHistory");
     public string LinkSettingsLabel => Loc.Get("FlyoutLinkSettings");
@@ -45,8 +57,8 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject
     {
         _store = store;
         _windows = windows;
-        _store.PropertyChanged += (_, _) => RaiseAllProperties();
-        _store.Localization.LanguageChanged += (_, _) => RaiseAllProperties();
+        _store.PropertyChanged += OnStorePropertyChanged;
+        _store.Localization.LanguageChanged += OnLanguageChanged;
     }
 
     [RelayCommand]
@@ -94,8 +106,28 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject
         _windows.ShowSendRadar(paths);
     }
 
+    public void LaunchSendLinkRadar(string? initialUrl)
+    {
+        IReadOnlyList<string>? initialUrls = string.IsNullOrWhiteSpace(initialUrl)
+            ? null
+            : new[] { initialUrl };
+        _windows.ShowSendRadarForUrls(initialUrls);
+    }
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) => RaiseAllProperties();
+
+    private void OnLanguageChanged(object? sender, string locale) => RaiseAllProperties();
+
     private void RaiseAllProperties()
     {
         OnPropertyChanged(string.Empty);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _store.PropertyChanged -= OnStorePropertyChanged;
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
     }
 }

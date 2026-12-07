@@ -24,13 +24,21 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 {
     private const string AutoStartRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AutoStartValueName = "JustDrop";
-    private const int MaxRecentTransfers = 5;
+    private const int MaxPersistedHistoryEntries = 100;
+    private const ulong MinAutoReleaseIdleSecs = 60;
+    private const ulong MaxAutoReleaseIdleSecs = 3600;
+
+    private static readonly JsonSerializerOptions HistoryJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
 
     private readonly ControlPipeClient _rpc;
     private readonly ControlPipeClient _eventRpc;
     private readonly LocalizationService _localization;
     private readonly ThemeService _theme;
     private readonly string _settingsPath;
+    private readonly string _historyPath;
     private readonly CancellationTokenSource _cts = new();
     private readonly SynchronizationContext? _uiContext;
 
@@ -38,6 +46,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     private Task? _eventLoopTask;
     private PeriodicTimer? _countdownTimer;
     private string? _lastSyncedReceiveDir;
+    private volatile bool _pendingDeviceNameSync;
+    private volatile bool _pendingAutoReleaseSync;
     private bool _disposed;
 
     [ObservableProperty]
@@ -81,6 +91,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     public ObservableCollection<PeerInfo> Peers { get; } = new();
     public ObservableCollection<TransferHistoryItem> RecentTransfers { get; } = new();
+    public ObservableCollection<TrustedContactDto> TrustedContacts { get; } = new();
+    public ObservableCollection<OwnDeviceDto> OwnDevices { get; } = new();
 
     public event EventHandler<ActiveTransferState>? TransferCardRequested;
     public event EventHandler? TrayStateChanged;
@@ -138,8 +150,11 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "JustDrop");
         _settingsPath = Path.Combine(appDataDir, "settings.json");
+        _historyPath = Path.Combine(appDataDir, "history.json");
 
         _settings = LoadSettings();
+        _pendingDeviceNameSync = _settings.DeviceNameCustomized;
+        LoadTransferHistory();
         _localization.ApplyPreference(_settings.Language, notify: false);
         _theme.ApplySettings(_settings.Theme, _settings.AccentColor);
 
@@ -525,6 +540,261 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         return null;
     }
 
+    public async Task<SendFilesResult?> SendUrlsToPeerAsync(
+        PeerInfo peer,
+        IReadOnlyList<string> rawUrls,
+        CancellationToken ct = default)
+    {
+        var validUrls = new List<string>(rawUrls.Count);
+        foreach (var raw in rawUrls)
+        {
+            if (SafeUrlHelper.TryValidateHttpUrl(raw, out var uri) && uri is not null)
+            {
+                validUrls.Add(uri.AbsoluteUri);
+            }
+        }
+
+        if (validUrls.Count == 0)
+            return null;
+
+        var syntheticTransferId = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var outbound = new ActiveTransferState
+        {
+            TransferId = syntheticTransferId,
+            Direction = TransferDirection.Outgoing,
+            Stage = TransferCardStage.InProgress,
+            PeerName = peer.ComputerName,
+            PeerModel = peer.ModelName ?? "Apple Device",
+            DeviceKind = ActiveTransferState.ClassifyDeviceModel(peer.ModelName, peer.ComputerName),
+            Urls = validUrls,
+            TotalBytes = 0,
+            BytesTransferred = 0,
+            StartedAtUtc = DateTimeOffset.UtcNow,
+            LastUpdatedUtc = DateTimeOffset.UtcNow,
+        };
+
+        DispatchToUi(() =>
+        {
+            ActiveTransfer = outbound;
+            TransferCardRequested?.Invoke(this, outbound);
+            TrayStateChanged?.Invoke(this, EventArgs.Empty);
+        });
+
+        var target = string.IsNullOrWhiteSpace(peer.Address) ? peer.PeerId : peer.Address;
+        var result = await _rpc.SendUrlsAsync(target, validUrls, ct).ConfigureAwait(false);
+
+        if (result.Success && result.Value is not null)
+        {
+            var outcome = result.Value.Outcome;
+            var assignedId = result.Value.TransferId;
+            DispatchToUi(() =>
+            {
+                if (assignedId.HasValue)
+                {
+                    outbound.TransferId = assignedId.Value;
+                }
+                if (outcome.Kind == SendOutcomeKind.Queued)
+                {
+                    outbound.Stage = TransferCardStage.InProgress;
+                }
+                else if (outcome.Kind == SendOutcomeKind.Delivered)
+                {
+                    outbound.Stage = TransferCardStage.Completed;
+                    AddHistoryEntry(outbound, succeeded: true);
+                }
+                else
+                {
+                    outbound.Stage = TransferCardStage.Failed;
+                    outbound.FailureReason = outcome.Kind == SendOutcomeKind.Declined
+                        ? _localization.Get("TransferBtnDecline")
+                        : LocalizationService.SanitizeErrorText(outcome.FailureReason ?? string.Empty);
+                    AddHistoryEntry(outbound, succeeded: false);
+                }
+                TransferCardRequested?.Invoke(this, outbound);
+                TrayStateChanged?.Invoke(this, EventArgs.Empty);
+            });
+            return result.Value;
+        }
+
+        DispatchToUi(() =>
+        {
+            outbound.Stage = TransferCardStage.Failed;
+            outbound.FailureReason = result.Error?.WhatHappened ?? _localization.Get("TransferFailedTitle");
+            LastError = result.Error;
+            AddHistoryEntry(outbound, succeeded: false);
+            TransferCardRequested?.Invoke(this, outbound);
+            TrayStateChanged?.Invoke(this, EventArgs.Empty);
+        });
+        return null;
+    }
+
+    public async Task<RpcCallResult<SetDeviceNameResult>> SetDeviceNameAsync(
+        string deviceName,
+        CancellationToken ct = default)
+    {
+        if (!SafeUrlHelper.TryValidateDeviceName(deviceName, out var trimmed))
+        {
+            return RpcCallResult<SetDeviceNameResult>.Fail(
+                _localization.CreateThreePartError(
+                    ServiceErrorCode.InvalidParams,
+                    "SettingsDeviceNameInvalidWhat",
+                    "SettingsDeviceNameInvalidWhy",
+                    "SettingsDeviceNameInvalidFix"));
+        }
+
+        _pendingDeviceNameSync = true;
+        DispatchToUi(() =>
+        {
+            Settings.DeviceName = trimmed;
+            Settings.DeviceNameCustomized = true;
+            PersistSettingsFileOnly();
+            OnPropertyChanged(nameof(Settings));
+        });
+
+        var result = await _rpc.SetDeviceNameAsync(trimmed, ct).ConfigureAwait(false);
+        if (result.Success && result.Value is not null)
+        {
+            _pendingDeviceNameSync = false;
+            var canonical = string.IsNullOrWhiteSpace(result.Value.DeviceName)
+                ? trimmed
+                : result.Value.DeviceName;
+            DispatchToUi(() =>
+            {
+                Settings.DeviceName = canonical;
+                Settings.DeviceNameCustomized = true;
+                PersistSettingsFileOnly();
+                LastError = null;
+                OnPropertyChanged(nameof(Settings));
+            });
+            return result;
+        }
+
+        return result;
+    }
+
+    public async Task<RpcCallResult<AutoReleasePolicyResult>> SetAutoReleasePolicyAsync(
+        bool enabled,
+        ulong idleSecs,
+        CancellationToken ct = default)
+    {
+        var clamped = Math.Clamp(idleSecs, MinAutoReleaseIdleSecs, MaxAutoReleaseIdleSecs);
+        _pendingAutoReleaseSync = true;
+        DispatchToUi(() =>
+        {
+            Settings.AutoReleaseEnabled = enabled;
+            Settings.AutoReleaseIdleSecs = clamped;
+            PersistSettingsFileOnly();
+            OnPropertyChanged(nameof(Settings));
+        });
+
+        var result = await _rpc.SetAutoReleasePolicyAsync(enabled, clamped, ct).ConfigureAwait(false);
+        if (result.Success && result.Value is not null)
+        {
+            _pendingAutoReleaseSync = false;
+            DispatchToUi(() =>
+            {
+                Settings.AutoReleaseEnabled = result.Value.Enabled;
+                Settings.AutoReleaseIdleSecs = result.Value.IdleSecs;
+                PersistSettingsFileOnly();
+                LastError = null;
+                OnPropertyChanged(nameof(Settings));
+            });
+            return result;
+        }
+
+        return result;
+    }
+
+    public async Task RefreshIdentityAndContactsAsync(CancellationToken ct = default)
+    {
+        var idResult = await _rpc.GetIdentityStatusAsync(ct).ConfigureAwait(false);
+        if (idResult.Success && idResult.Value is not null)
+        {
+            ApplyIdentityStatus(idResult.Value);
+        }
+
+        var contactsResult = await _rpc.ListContactsAsync(ct).ConfigureAwait(false);
+        if (contactsResult.Success && contactsResult.Value is not null)
+        {
+            ApplyIdentityContacts(contactsResult.Value);
+        }
+    }
+
+    public async Task<RpcCallResult<IdentityStatusDto>> SignInIdentityAsync(
+        SignInIdentityParams parameters,
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.SignInIdentityAsync(parameters, ct).ConfigureAwait(false);
+        if (result.Success && result.Value is not null)
+        {
+            ApplyIdentityStatus(result.Value);
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    public async Task<RpcCallResult<TrustedContactDto>> AddContactAsync(
+        string label,
+        string identifier,
+        string kind,
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.AddContactAsync(label, identifier, kind, ct).ConfigureAwait(false);
+        if (result.Success)
+        {
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    public async Task<RpcCallResult<RemoveContactResult>> RemoveContactAsync(
+        string hashHex,
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.RemoveContactAsync(hashHex, ct).ConfigureAwait(false);
+        if (result.Success)
+        {
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    public async Task<RpcCallResult<OwnDeviceDto>> RegisterOwnDeviceAsync(
+        string deviceName,
+        string certPem,
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.RegisterOwnDeviceAsync(deviceName, certPem, ct).ConfigureAwait(false);
+        if (result.Success)
+        {
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    public async Task<RpcCallResult<RemoveOwnDeviceResult>> RemoveOwnDeviceAsync(
+        string certFingerprintSha256,
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.RemoveOwnDeviceAsync(certFingerprintSha256, ct).ConfigureAwait(false);
+        if (result.Success)
+        {
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+        }
+        return result;
+    }
+
+    public bool OpenValidatedUrl(string? rawUrl) => SafeUrlHelper.TryOpenInBrowser(rawUrl);
+
+    public void ClearTransferHistory()
+    {
+        DispatchToUi(() =>
+        {
+            RecentTransfers.Clear();
+            SaveTransferHistory();
+        });
+    }
+
     public async Task<RestoreReport?> RestoreWifiAsync(CancellationToken ct = default)
     {
         var result = await _rpc.RestoreWifiAsync(ct).ConfigureAwait(false);
@@ -616,11 +886,43 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                         AddHistoryEntry(ActiveTransfer, succeeded: true);
                         TransferCardRequested?.Invoke(this, ActiveTransfer);
 
-                        if (Settings.AutoOpenFolderOnComplete)
+                        if (Settings.AutoOpenFolderOnComplete && !ActiveTransfer.IsUrlTransfer)
                         {
                             OpenDownloadsFolder(completed.CommittedPaths.FirstOrDefault());
                         }
                     }
+                    break;
+
+                case UrlsReceivedEvent urlsEv:
+                    var validUrls = new List<string>(urlsEv.Urls.Count);
+                    foreach (var rawUrl in urlsEv.Urls)
+                    {
+                        if (SafeUrlHelper.TryValidateHttpUrl(rawUrl, out var parsed) && parsed is not null)
+                        {
+                            validUrls.Add(parsed.AbsoluteUri);
+                        }
+                    }
+                    if (validUrls.Count == 0)
+                        break;
+
+                    var senderName = string.IsNullOrWhiteSpace(urlsEv.SenderName)
+                        ? "Apple Device"
+                        : urlsEv.SenderName;
+                    var urlTransfer = new ActiveTransferState
+                    {
+                        TransferId = urlsEv.TransferId,
+                        Direction = TransferDirection.Incoming,
+                        Stage = TransferCardStage.Completed,
+                        PeerName = senderName,
+                        PeerModel = "Apple Device",
+                        DeviceKind = ActiveTransferState.ClassifyDeviceModel(null, senderName),
+                        Urls = validUrls,
+                        StartedAtUtc = DateTimeOffset.UtcNow,
+                        LastUpdatedUtc = DateTimeOffset.UtcNow,
+                    };
+                    ActiveTransfer = urlTransfer;
+                    AddHistoryEntry(urlTransfer, succeeded: true);
+                    TransferCardRequested?.Invoke(this, urlTransfer);
                     break;
 
                 case TransferFailedEvent failed:
@@ -658,19 +960,39 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         try
         {
-            var dir = Path.GetDirectoryName(_settingsPath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-
-            var tmpPath = _settingsPath + ".tmp";
-            var json = JsonSerializer.Serialize(_settings, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(tmpPath, json);
-            File.Move(tmpPath, _settingsPath, overwrite: true);
+            PersistSettingsFileOnly();
 
             ApplyAutoStartRegistry(_settings.AutoStart);
             _localization.ApplyPreference(_settings.Language);
             _theme.ApplySettings(_settings.Theme, _settings.AccentColor);
             _ = SyncReceiveDirectoryToServiceAsync(_settings.SaveDirectory, _cts.Token);
+        }
+        catch
+        {
+            // Non-fatal persistence failure
+        }
+    }
+
+    private void PersistSettingsFileOnly()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(_settingsPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var tmpPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                var json = JsonSerializer.Serialize(_settings, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(tmpPath, json);
+                File.Move(tmpPath, _settingsPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* ignore */ }
+                throw;
+            }
         }
         catch
         {
@@ -706,6 +1028,28 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         });
     }
 
+    private void ApplyIdentityContacts(IdentityContactsResult contactsResult)
+    {
+        DispatchToUi(() =>
+        {
+            TrustedContacts.Clear();
+            foreach (var c in contactsResult.Contacts)
+            {
+                TrustedContacts.Add(c);
+            }
+
+            OwnDevices.Clear();
+            foreach (var d in contactsResult.OwnDevices)
+            {
+                OwnDevices.Add(d);
+            }
+
+            Settings.AppleIdContactCount = TrustedContacts.Count;
+            Settings.AppleIdOwnDeviceCount = OwnDevices.Count;
+            OnPropertyChanged(nameof(Settings));
+        });
+    }
+
     public void SignOutAppleId()
     {
         // Wipe local DPAPI identity artifacts under %LOCALAPPDATA%\JustDrop\identity
@@ -725,13 +1069,18 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             // Ignore if already absent
         }
 
-        Settings.AppleIdSignedIn = false;
-        Settings.AppleIdAccountHint = null;
-        Settings.AppleIdOwnDeviceCount = 0;
-        Settings.AppleIdContactCount = 0;
-        Settings.AutoAcceptOwnDevices = false;
-        SaveSettings();
-        OnPropertyChanged(nameof(Settings));
+        DispatchToUi(() =>
+        {
+            TrustedContacts.Clear();
+            OwnDevices.Clear();
+            Settings.AppleIdSignedIn = false;
+            Settings.AppleIdAccountHint = null;
+            Settings.AppleIdOwnDeviceCount = 0;
+            Settings.AppleIdContactCount = 0;
+            Settings.AutoAcceptOwnDevices = false;
+            SaveSettings();
+            OnPropertyChanged(nameof(Settings));
+        });
     }
 
     public void OpenDownloadsFolder(string? specificPath = null)
@@ -776,6 +1125,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                     backoffMs = 1000;
                     ApplyServiceStatus(statusRes.Value);
                     await SyncReceiveDirectoryToServiceAsync(_settings.SaveDirectory, ct).ConfigureAwait(false);
+                    await SyncPendingSettingsToServiceAsync(ct).ConfigureAwait(false);
 
                     if (statusRes.Value.State is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie)
                     {
@@ -830,6 +1180,28 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
     }
 
+    private async Task SyncPendingSettingsToServiceAsync(CancellationToken ct)
+    {
+        if (_pendingDeviceNameSync && SafeUrlHelper.TryValidateDeviceName(_settings.DeviceName, out var trimmed))
+        {
+            var res = await _rpc.SetDeviceNameAsync(trimmed, ct).ConfigureAwait(false);
+            if (res.Success)
+            {
+                _pendingDeviceNameSync = false;
+            }
+        }
+
+        if (_pendingAutoReleaseSync)
+        {
+            var clamped = Math.Clamp(_settings.AutoReleaseIdleSecs, MinAutoReleaseIdleSecs, MaxAutoReleaseIdleSecs);
+            var res = await _rpc.SetAutoReleasePolicyAsync(_settings.AutoReleaseEnabled, clamped, ct).ConfigureAwait(false);
+            if (res.Success)
+            {
+                _pendingAutoReleaseSync = false;
+            }
+        }
+    }
+
     private async Task EventPollLoopAsync(CancellationToken ct)
     {
         ulong lastSeq = 0;
@@ -869,13 +1241,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                         {
                             foreach (var offer in pendingRes.Value)
                             {
-                                ApplyServiceEvent(new TransferIncomingEvent
-                                {
-                                    TransferId = offer.TransferId,
-                                    SenderName = offer.SenderName,
-                                    SenderModel = offer.SenderModel ?? "Apple Device",
-                                    Files = offer.FileNames,
-                                });
+                                HydratePendingOffer(offer);
                             }
                         }
 
@@ -977,6 +1343,40 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
     }
 
+    private void HydratePendingOffer(PendingOfferSummary offer)
+    {
+        DispatchToUi(() =>
+        {
+            if (ActiveTransfer is not null && ActiveTransfer.TransferId == offer.TransferId)
+                return;
+
+            var validUrls = new List<string>();
+            foreach (var rawUrl in offer.Urls)
+            {
+                if (SafeUrlHelper.TryValidateHttpUrl(rawUrl, out var uri) && uri is not null)
+                    validUrls.Add(uri.AbsoluteUri);
+            }
+
+            var transfer = new ActiveTransferState
+            {
+                TransferId = offer.TransferId,
+                Direction = TransferDirection.Incoming,
+                Stage = TransferCardStage.IncomingOffer,
+                PeerName = offer.SenderName,
+                PeerModel = offer.SenderModel ?? "Apple Device",
+                DeviceKind = ActiveTransferState.ClassifyDeviceModel(offer.SenderModel, offer.SenderName),
+                FileNames = new List<string>(offer.FileNames),
+                Urls = validUrls,
+                TotalBytes = offer.TotalBytes,
+                StartedAtUtc = DateTimeOffset.UtcNow,
+                LastUpdatedUtc = DateTimeOffset.UtcNow,
+            };
+            ActiveTransfer = transfer;
+            TransferCardRequested?.Invoke(this, transfer);
+            TrayStateChanged?.Invoke(this, EventArgs.Empty);
+        });
+    }
+
     private void ApplyServiceStatus(ServiceStatus status)
     {
         DispatchToUi(() =>
@@ -987,6 +1387,39 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             EveryoneExpiresAtUnixMs = status.EveryoneExpiresAtUnixMs;
             ActiveRadio = status.ActiveRadio;
             UnsupportedReason = status.UnsupportedReason;
+
+            var settingsChanged = false;
+            if (!_pendingDeviceNameSync
+                && !string.IsNullOrWhiteSpace(status.DeviceName)
+                && !string.Equals(Settings.DeviceName, status.DeviceName, StringComparison.Ordinal))
+            {
+                Settings.DeviceName = status.DeviceName;
+                settingsChanged = true;
+            }
+
+            if (!_pendingAutoReleaseSync)
+            {
+                if (status.AutoReleaseEnabled.HasValue && Settings.AutoReleaseEnabled != status.AutoReleaseEnabled.Value)
+                {
+                    Settings.AutoReleaseEnabled = status.AutoReleaseEnabled.Value;
+                    settingsChanged = true;
+                }
+                if (status.AutoReleaseIdleSecs.HasValue
+                    && status.AutoReleaseIdleSecs.Value >= MinAutoReleaseIdleSecs
+                    && status.AutoReleaseIdleSecs.Value <= MaxAutoReleaseIdleSecs
+                    && Settings.AutoReleaseIdleSecs != status.AutoReleaseIdleSecs.Value)
+                {
+                    Settings.AutoReleaseIdleSecs = status.AutoReleaseIdleSecs.Value;
+                    settingsChanged = true;
+                }
+            }
+
+            if (settingsChanged)
+            {
+                PersistSettingsFileOnly();
+                OnPropertyChanged(nameof(Settings));
+            }
+
             UpdateCountdownDisplay();
             OnPropertyChanged(nameof(IsAirDropEnabled));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
@@ -1029,10 +1462,21 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     private void AddHistoryEntry(ActiveTransferState transfer, bool succeeded)
     {
-        var firstName = transfer.FileNames.FirstOrDefault() ?? "AirDrop";
-        var summary = transfer.FileNames.Count <= 1
-            ? _localization.Format("TransferFileSummarySingleFmt", firstName, LocalizationService.FormatBytes(transfer.TotalBytes))
-            : _localization.Format("TransferFileSummaryMultiFmt", firstName, transfer.FileNames.Count, LocalizationService.FormatBytes(transfer.TotalBytes));
+        string summary;
+        if (transfer.IsUrlTransfer)
+        {
+            var firstUrl = transfer.PrimaryUrl ?? "https://";
+            summary = transfer.Urls.Count <= 1
+                ? firstUrl
+                : _localization.Format("TransferUrlSummaryMultiFmt", firstUrl, transfer.Urls.Count);
+        }
+        else
+        {
+            var firstName = transfer.FileNames.FirstOrDefault() ?? "AirDrop";
+            summary = transfer.FileNames.Count <= 1
+                ? _localization.Format("TransferFileSummarySingleFmt", firstName, LocalizationService.FormatBytes(transfer.TotalBytes))
+                : _localization.Format("TransferFileSummaryMultiFmt", firstName, transfer.FileNames.Count, LocalizationService.FormatBytes(transfer.TotalBytes));
+        }
 
         RecentTransfers.Insert(0, new TransferHistoryItem
         {
@@ -1043,13 +1487,70 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             Summary = summary,
             TotalBytes = transfer.TotalBytes,
             Succeeded = succeeded,
-            PrimaryPath = transfer.CommittedPaths.FirstOrDefault(),
+            PrimaryPath = transfer.IsUrlTransfer ? null : transfer.CommittedPaths.FirstOrDefault(),
+            PrimaryUrl = transfer.PrimaryUrl,
             CompletedAt = DateTimeOffset.Now,
         });
 
-        while (RecentTransfers.Count > MaxRecentTransfers)
+        while (RecentTransfers.Count > MaxPersistedHistoryEntries)
         {
             RecentTransfers.RemoveAt(RecentTransfers.Count - 1);
+        }
+
+        SaveTransferHistory();
+    }
+
+    private void LoadTransferHistory()
+    {
+        try
+        {
+            if (!File.Exists(_historyPath))
+                return;
+
+            var json = File.ReadAllText(_historyPath);
+            var loaded = JsonSerializer.Deserialize<List<TransferHistoryItem>>(json, HistoryJsonOptions);
+            if (loaded is null || loaded.Count == 0)
+                return;
+
+            foreach (var item in loaded.Take(MaxPersistedHistoryEntries))
+            {
+                if (item is not null)
+                {
+                    RecentTransfers.Add(item);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed or inaccessible history file and start cleanly
+        }
+    }
+
+    private void SaveTransferHistory()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(_historyPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var snapshot = RecentTransfers.Take(MaxPersistedHistoryEntries).ToList();
+            var tmpPath = _historyPath + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                var json = JsonSerializer.Serialize(snapshot, HistoryJsonOptions);
+                File.WriteAllText(tmpPath, json);
+                File.Move(tmpPath, _historyPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* ignore */ }
+                throw;
+            }
+        }
+        catch
+        {
+            // Non-fatal history persistence failure
         }
     }
 

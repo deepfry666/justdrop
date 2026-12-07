@@ -80,6 +80,8 @@
   <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>Radio Mode</value></data>
   <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>Drop files to send to nearby Apple devices</value></data>
   <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>Or click to pick files / folders</value></data>
+  <data name="FlyoutBtnSendFolder" xml:space="preserve"><value>Send Folder</value></data>
+  <data name="FlyoutBtnSendLink" xml:space="preserve"><value>Send Link</value></data>
   <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>Hardware Check</value></data>
   <data name="FlyoutLinkHistory" xml:space="preserve"><value>History</value></data>
   <data name="FlyoutLinkSettings" xml:space="preserve"><value>Settings</value></data>
@@ -87,16 +89,21 @@
   <!-- Ephemeral Transfer Card -->
   <data name="TransferCardTitle" xml:space="preserve"><value>JustDrop AirDrop</value></data>
   <data name="TransferFromDeviceFmt" xml:space="preserve"><value>From "{0}"</value></data>
+  <data name="TransferUrlFromDeviceFmt" xml:space="preserve"><value>Link from "{0}"</value></data>
   <data name="TransferToDeviceFmt" xml:space="preserve"><value>Sending to "{0}"</value></data>
   <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} and {1} items · {2}</value></data>
+  <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0} (+{1} links)</value></data>
   <data name="TransferBtnAccept" xml:space="preserve"><value>Accept</value></data>
   <data name="TransferBtnDecline" xml:space="preserve"><value>Decline</value></data>
   <data name="TransferBtnCancel" xml:space="preserve"><value>Cancel</value></data>
   <data name="TransferBtnOpenFolder" xml:space="preserve"><value>Open Folder</value></data>
   <data name="TransferBtnCopyImage" xml:space="preserve"><value>Copy Image</value></data>
+  <data name="TransferBtnOpenBrowser" xml:space="preserve"><value>Open in Browser</value></data>
+  <data name="TransferBtnCopyLink" xml:space="preserve"><value>Copy Link</value></data>
   <data name="TransferCopiedToast" xml:space="preserve"><value>Copied to Clipboard</value></data>
   <data name="TransferCompletedSavedFmt" xml:space="preserve"><value>Saved to {0}</value></data>
+  <data name="TransferSentCompleted" xml:space="preserve"><value>Transfer completed</value></data>
   <data name="TransferFailedTitle" xml:space="preserve"><value>Transfer Failed</value></data>
   <data name="TransferEtaSecondsFmt" xml:space="preserve"><value>~{0}s left</value></data>
   <data name="TransferEtaMinutesFmt" xml:space="preserve"><value>~{0}m {1}s left</value></data>
@@ -112,6 +119,13 @@
   <data name="RadarSendingToFmt" xml:space="preserve"><value>Starting transfer to "{0}"…</value></data>
   <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} and {1} files · {2}</value></data>
+  <data name="RadarFolderSelectedFmt" xml:space="preserve"><value>Folder: {0}</value></data>
+  <data name="RadarBtnSendFolder" xml:space="preserve"><value>Send Folder</value></data>
+  <data name="RadarBtnSendLink" xml:space="preserve"><value>Send Link</value></data>
+  <data name="RadarBtnSendFiles" xml:space="preserve"><value>Send Files</value></data>
+  <data name="RadarBtnPasteLink" xml:space="preserve"><value>Paste Link</value></data>
+  <data name="RadarUrlPlaceholder" xml:space="preserve"><value>Paste or enter https://…</value></data>
+  <data name="RadarUrlInvalidHint" xml:space="preserve"><value>Enter a valid http:// or https:// web URL before selecting a device.</value></data>
   <data name="RadarBtnRefresh" xml:space="preserve"><value>Rescan</value></data>
   <data name="RadarBtnCancel" xml:space="preserve"><value>Close</value></data>
   <data name="RadarServiceOfflineHint" xml:space="preserve"><value>Background service is offline. Enable JustDrop and try again.</value></data>
@@ -131,8 +145,11 @@
   <data name="OverviewVisibilityCardTitle.Text" xml:space="preserve"><value>Receiving Visibility</value></data>
   <data name="OverviewDropZoneTitle.Text" xml:space="preserve"><value>Drag files or folders here to send</value></data>
   <data name="OverviewDropZoneSubtitle.Text" xml:space="preserve"><value>Supports photos, Live Photos, videos, and multi-file transfers</value></data>
-  <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>Choose Files to Send</value></data>
-  <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>Recent 5 Transfers</value></data>
+  <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>Choose Files</value></data>
+  <data name="OverviewDropZoneFolderBtn.Content" xml:space="preserve"><value>Send Folder</value></data>
+  <data name="OverviewDropZoneLinkBtn.Content" xml:space="preserve"><value>Send Link</value></data>
+  <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>Recent Transfers</value></data>
+  <data name="OverviewClearHistoryBtn.Content" xml:space="preserve"><value>Clear History</value></data>
   <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>No transfers yet. Incoming and outgoing items will appear here.</value></data>
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>Open Save Folder</value></data>
   <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>Built-in PCIe mode borrows Wi-Fi only while active and restores your OEM Windows driver automatically on close or fault.</value></data>
@@ -182,6 +199,15 @@
   <data name="SettingsTitle.Text" xml:space="preserve"><value>Settings</value></data>
   <data name="SettingsSubtitle.Text" xml:space="preserve"><value>Clean, focused controls for startup, appearance, receiving, and Apple ID</value></data>
   <data name="SettingsGeneralHeader.Text" xml:space="preserve"><value>General &amp; Storage</value></data>
+  <data name="SettingsDeviceName.Header" xml:space="preserve"><value>AirDrop Device Name</value></data>
+  <data name="SettingsDeviceNameDesc.Text" xml:space="preserve"><value>Displayed to nearby iPhone, iPad, and Mac devices (1–63 characters).</value></data>
+  <data name="SettingsDeviceNamePlaceholder" xml:space="preserve"><value>Enter device name</value></data>
+  <data name="SettingsDeviceNameSaveBtn.Content" xml:space="preserve"><value>Save</value></data>
+  <data name="SettingsDeviceNameSavedFmt" xml:space="preserve"><value>Device name updated to "{0}".</value></data>
+  <data name="SettingsDeviceNameSavedOfflineFmt" xml:space="preserve"><value>Saved "{0}" locally; it will sync automatically once the service reconnects.</value></data>
+  <data name="SettingsDeviceNameInvalidWhat" xml:space="preserve"><value>Invalid device name.</value></data>
+  <data name="SettingsDeviceNameInvalidWhy" xml:space="preserve"><value>Device names must be 1 to 63 visible characters without control characters.</value></data>
+  <data name="SettingsDeviceNameInvalidFix" xml:space="preserve"><value>Enter a shorter plain-text name and click Save again.</value></data>
   <data name="SettingsAutoStart.Header" xml:space="preserve"><value>Start quietly with Windows</value></data>
   <data name="SettingsAutoStartDesc.Text" xml:space="preserve"><value>Uses DelayedAutoStart for the service while keeping idle tray memory under 35 MB.</value></data>
   <data name="SettingsSaveDir.Header" xml:space="preserve"><value>Default Save Directory</value></data>
@@ -210,12 +236,67 @@
   <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>Default Receiving Mode</value></data>
   <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>Allow on-demand takeover of built-in Tier 2 PCIe adapters (e.g., RTL8852CE / AX210)</value></data>
   <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>When no Tier 1 USB adapter is plugged in, built-in Wi-Fi is borrowed temporarily and automatically restored on stop.</value></data>
-  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · Contacts Only (M3)</value></data>
-  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>Not signed in. Sign in to enable "Contacts Only" and verified own-device auto-accept.</value></data>
+  <data name="SettingsAutoRelease.Header" xml:space="preserve"><value>Auto-release built-in PCIe Wi-Fi when idle (Single-Card Laptops)</value></data>
+  <data name="SettingsAutoReleaseDesc.Text" xml:space="preserve"><value>Automatically hands your built-in PCIe card back to OEM Windows Wi-Fi once AirDrop is idle with no active transfers, and seamlessly re-acquires it when you send or enable AirDrop.</value></data>
+  <data name="SettingsAutoReleaseIdle.Header" xml:space="preserve"><value>Idle Auto-Release Timeout</value></data>
+  <data name="SettingsAutoReleaseIdleDesc.Text" xml:space="preserve"><value>Wait time (1–60 minutes) before returning built-in PCIe Wi-Fi to Windows.</value></data>
+  <data name="SettingsAutoRelease1Min" xml:space="preserve"><value>1 minute</value></data>
+  <data name="SettingsAutoRelease3Min" xml:space="preserve"><value>3 minutes</value></data>
+  <data name="SettingsAutoRelease5Min" xml:space="preserve"><value>5 minutes (Default)</value></data>
+  <data name="SettingsAutoRelease10Min" xml:space="preserve"><value>10 minutes</value></data>
+  <data name="SettingsAutoRelease15Min" xml:space="preserve"><value>15 minutes</value></data>
+  <data name="SettingsAutoRelease30Min" xml:space="preserve"><value>30 minutes</value></data>
+  <data name="SettingsAutoRelease60Min" xml:space="preserve"><value>60 minutes</value></data>
+  <data name="SettingsAutoReleaseSavedOnFmt" xml:space="preserve"><value>PCIe auto-release enabled (returns to OEM Wi-Fi after {0} min idle).</value></data>
+  <data name="SettingsAutoReleaseSavedOff" xml:space="preserve"><value>PCIe auto-release disabled.</value></data>
+  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · Contacts Only &amp; Trusted Devices</value></data>
+  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>Not signed in. Import a short-lived session and certificate to enable "Contacts Only" and verified own-device auto-accept.</value></data>
   <data name="SettingsAppleIdSignedInFmt" xml:space="preserve"><value>Signed in ({0}) · {1} own devices · {2} contact hashes</value></data>
-  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>Security Guarantee: JustDrop never stores plaintext passwords; short-lived sessions and certificates are protected with Windows DPAPI.</value></data>
-  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>Sign Out &amp; Wipe Local Credentials</value></data>
+  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>Security Guarantee: JustDrop never asks for or stores plaintext passwords; only short-lived tokens and certificates are encrypted with Windows DPAPI.</value></data>
+  <data name="SettingsAppleIdSignInBtn.Content" xml:space="preserve"><value>Import Session…</value></data>
+  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>Sign Out &amp; Wipe</value></data>
+  <data name="SettingsAppleIdSignInSuccess" xml:space="preserve"><value>Identity session imported and encrypted with Windows DPAPI.</value></data>
+  <data name="SettingsAppleIdSignOutSuccess" xml:space="preserve"><value>Signed out and wiped all local DPAPI identity credentials.</value></data>
+  <data name="SettingsAppleIdSignInDpapiNotice" xml:space="preserve"><value>Zero plaintext passwords: enter only a short-lived session token and PEM certificate/key pair. All secrets are encrypted immediately with Windows Current-User DPAPI.</value></data>
   <data name="SettingsAutoAcceptOwnDevices.Header" xml:space="preserve"><value>Auto-accept from cryptographically verified own devices</value></data>
+  <data name="SettingsContactsTitle.Text" xml:space="preserve"><value>Trusted Contacts (Contacts Only)</value></data>
+  <data name="SettingsContactsDesc.Text" xml:space="preserve"><value>Emails and E.164 phone numbers are stored strictly as SHA-256 and 2-byte BLE short hashes.</value></data>
+  <data name="SettingsAddContactBtn.Content" xml:space="preserve"><value>Add Contact</value></data>
+  <data name="SettingsContactsEmpty.Text" xml:space="preserve"><value>No trusted contacts yet. Add an email or phone number to match nearby Apple contacts.</value></data>
+  <data name="SettingsContactKindEmail" xml:space="preserve"><value>Email Address</value></data>
+  <data name="SettingsContactKindPhone" xml:space="preserve"><value>Phone Number (E.164)</value></data>
+  <data name="SettingsContactAddedFmt" xml:space="preserve"><value>Added trusted contact "{0}" (hashed locally).</value></data>
+  <data name="SettingsContactRemoved" xml:space="preserve"><value>Removed trusted contact hash.</value></data>
+  <data name="SettingsOwnDevicesTitle.Text" xml:space="preserve"><value>Verified Own Apple Devices</value></data>
+  <data name="SettingsOwnDevicesDesc.Text" xml:space="preserve"><value>Trusted by X.509 certificate SHA-256 fingerprint (display names are never trusted).</value></data>
+  <data name="SettingsRegisterOwnDeviceBtn.Content" xml:space="preserve"><value>Register Device</value></data>
+  <data name="SettingsOwnDevicesEmpty.Text" xml:space="preserve"><value>No verified own devices registered yet.</value></data>
+  <data name="SettingsOwnDeviceAddedFmt" xml:space="preserve"><value>Registered verified device "{0}".</value></data>
+  <data name="SettingsOwnDeviceRemoved" xml:space="preserve"><value>Removed verified own device.</value></data>
+  <data name="SettingsDialogSignInTitle" xml:space="preserve"><value>Import Apple ID Session (DPAPI Protected)</value></data>
+  <data name="SettingsDialogSignInConfirmBtn" xml:space="preserve"><value>Encrypt &amp; Sign In</value></data>
+  <data name="SettingsDialogAccountHintHeader" xml:space="preserve"><value>Account Label / Hint (redacted in logs)</value></data>
+  <data name="SettingsDialogSessionTokenHeader" xml:space="preserve"><value>Short-Lived Session Token (never your password)</value></data>
+  <data name="SettingsDialogSessionTokenPlaceholder" xml:space="preserve"><value>Paste short-lived opaque session token</value></data>
+  <data name="SettingsDialogSessionExpiryHeader" xml:space="preserve"><value>Session Expiration</value></data>
+  <data name="SettingsDialogExpiry24h" xml:space="preserve"><value>24 hours</value></data>
+  <data name="SettingsDialogExpiry72h" xml:space="preserve"><value>72 hours</value></data>
+  <data name="SettingsDialogExpiry7d" xml:space="preserve"><value>7 days</value></data>
+  <data name="SettingsDialogExpiry30d" xml:space="preserve"><value>30 days</value></data>
+  <data name="SettingsDialogCertPemHeader" xml:space="preserve"><value>Identity Certificate (PEM)</value></data>
+  <data name="SettingsDialogKeyPemHeader" xml:space="preserve"><value>Identity Private Key (PEM)</value></data>
+  <data name="SettingsDialogLoadPemBtn" xml:space="preserve"><value>Load from .pem File…</value></data>
+  <data name="SettingsDialogSignInValidationError" xml:space="preserve"><value>Please provide an account hint, short-lived session token, certificate PEM, and private key PEM.</value></data>
+  <data name="SettingsDialogAddContactTitle" xml:space="preserve"><value>Add Trusted Contact</value></data>
+  <data name="SettingsDialogContactLabelHeader" xml:space="preserve"><value>Contact Display Label</value></data>
+  <data name="SettingsDialogContactLabelPlaceholder" xml:space="preserve"><value>e.g. Alice</value></data>
+  <data name="SettingsDialogContactKindHeader" xml:space="preserve"><value>Identifier Type</value></data>
+  <data name="SettingsDialogContactIdentifierHeader" xml:space="preserve"><value>Email or Phone Number</value></data>
+  <data name="SettingsDialogContactHashNote" xml:space="preserve"><value>Privacy: only the canonical SHA-256 hash and 2-byte BLE short hash are stored on disk.</value></data>
+  <data name="SettingsDialogRegisterOwnDeviceTitle" xml:space="preserve"><value>Register Verified Own Device</value></data>
+  <data name="SettingsDialogOwnDeviceNameHeader" xml:space="preserve"><value>Device Name</value></data>
+  <data name="SettingsDialogOwnDeviceNamePlaceholder" xml:space="preserve"><value>e.g. My iPhone 16 Pro</value></data>
+  <data name="SettingsDialogRequiredFieldsError" xml:space="preserve"><value>Please fill in all required fields before continuing.</value></data>
 
   <!-- About Page -->
   <data name="AboutTitle.Text" xml:space="preserve"><value>About JustDrop</value></data>

@@ -80,6 +80,8 @@
   <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>无线电模式</value></data>
   <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>拖入文件发送给附近 Apple 设备</value></data>
   <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>或点击选择文件 / 文件夹</value></data>
+  <data name="FlyoutBtnSendFolder" xml:space="preserve"><value>发送文件夹</value></data>
+  <data name="FlyoutBtnSendLink" xml:space="preserve"><value>发送链接</value></data>
   <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>硬件检测</value></data>
   <data name="FlyoutLinkHistory" xml:space="preserve"><value>传输记录</value></data>
   <data name="FlyoutLinkSettings" xml:space="preserve"><value>设置</value></data>
@@ -87,16 +89,21 @@
   <!-- Ephemeral Transfer Card -->
   <data name="TransferCardTitle" xml:space="preserve"><value>JustDrop 隔空投送</value></data>
   <data name="TransferFromDeviceFmt" xml:space="preserve"><value>来自「{0}」</value></data>
+  <data name="TransferUrlFromDeviceFmt" xml:space="preserve"><value>来自「{0}」的网页链接</value></data>
   <data name="TransferToDeviceFmt" xml:space="preserve"><value>发送到「{0}」</value></data>
   <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个项目 · {2}</value></data>
+  <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0}（共 {1} 条链接）</value></data>
   <data name="TransferBtnAccept" xml:space="preserve"><value>接受</value></data>
   <data name="TransferBtnDecline" xml:space="preserve"><value>拒绝</value></data>
   <data name="TransferBtnCancel" xml:space="preserve"><value>取消</value></data>
   <data name="TransferBtnOpenFolder" xml:space="preserve"><value>打开文件夹</value></data>
   <data name="TransferBtnCopyImage" xml:space="preserve"><value>复制图片</value></data>
+  <data name="TransferBtnOpenBrowser" xml:space="preserve"><value>在浏览器打开</value></data>
+  <data name="TransferBtnCopyLink" xml:space="preserve"><value>复制链接</value></data>
   <data name="TransferCopiedToast" xml:space="preserve"><value>已复制到剪贴板</value></data>
   <data name="TransferCompletedSavedFmt" xml:space="preserve"><value>已保存到 {0}</value></data>
+  <data name="TransferSentCompleted" xml:space="preserve"><value>发送已完成</value></data>
   <data name="TransferFailedTitle" xml:space="preserve"><value>传输未完成</value></data>
   <data name="TransferEtaSecondsFmt" xml:space="preserve"><value>约 {0} 秒</value></data>
   <data name="TransferEtaMinutesFmt" xml:space="preserve"><value>约 {0} 分 {1} 秒</value></data>
@@ -112,6 +119,13 @@
   <data name="RadarSendingToFmt" xml:space="preserve"><value>正在向「{0}」发起传输…</value></data>
   <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个文件 · {2}</value></data>
+  <data name="RadarFolderSelectedFmt" xml:space="preserve"><value>文件夹：{0}</value></data>
+  <data name="RadarBtnSendFolder" xml:space="preserve"><value>发送文件夹</value></data>
+  <data name="RadarBtnSendLink" xml:space="preserve"><value>发送链接</value></data>
+  <data name="RadarBtnSendFiles" xml:space="preserve"><value>发送文件</value></data>
+  <data name="RadarBtnPasteLink" xml:space="preserve"><value>粘贴链接</value></data>
+  <data name="RadarUrlPlaceholder" xml:space="preserve"><value>粘贴或输入 https://…</value></data>
+  <data name="RadarUrlInvalidHint" xml:space="preserve"><value>请先输入有效的 http:// 或 https:// 网页链接，再点击设备发送。</value></data>
   <data name="RadarBtnRefresh" xml:space="preserve"><value>重新扫描</value></data>
   <data name="RadarBtnCancel" xml:space="preserve"><value>关闭</value></data>
   <data name="RadarServiceOfflineHint" xml:space="preserve"><value>后台服务未运行，请先开启 JustDrop 后重试。</value></data>
@@ -131,8 +145,11 @@
   <data name="OverviewVisibilityCardTitle.Text" xml:space="preserve"><value>接收可见性</value></data>
   <data name="OverviewDropZoneTitle.Text" xml:space="preserve"><value>拖拽文件或文件夹到此处发送</value></data>
   <data name="OverviewDropZoneSubtitle.Text" xml:space="preserve"><value>支持照片、Live Photo、视频与多文件批量隔空投送</value></data>
-  <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>选择文件发送</value></data>
-  <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>最近 5 条传输记录</value></data>
+  <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>选择文件</value></data>
+  <data name="OverviewDropZoneFolderBtn.Content" xml:space="preserve"><value>发送文件夹</value></data>
+  <data name="OverviewDropZoneLinkBtn.Content" xml:space="preserve"><value>发送链接</value></data>
+  <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>最近传输记录</value></data>
+  <data name="OverviewClearHistoryBtn.Content" xml:space="preserve"><value>清空记录</value></data>
   <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>暂无传输记录。收到或发送文件后会显示在这里。</value></data>
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>打开保存目录</value></data>
   <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>内置 PCIe 网卡模式将在开启期间临时借用 Wi-Fi，关闭或异常时自动秒还 Windows 原厂驱动。</value></data>
@@ -182,6 +199,15 @@
   <data name="SettingsTitle.Text" xml:space="preserve"><value>设置</value></data>
   <data name="SettingsSubtitle.Text" xml:space="preserve"><value>精简、可控的常规、外观、接收策略与 Apple ID 选项</value></data>
   <data name="SettingsGeneralHeader.Text" xml:space="preserve"><value>常规与保存</value></data>
+  <data name="SettingsDeviceName.Header" xml:space="preserve"><value>本机隔空投送名称</value></data>
+  <data name="SettingsDeviceNameDesc.Text" xml:space="preserve"><value>向附近 iPhone、iPad 和 Mac 展示的设备名称（1–63 个字符）。</value></data>
+  <data name="SettingsDeviceNamePlaceholder" xml:space="preserve"><value>输入设备名称</value></data>
+  <data name="SettingsDeviceNameSaveBtn.Content" xml:space="preserve"><value>保存</value></data>
+  <data name="SettingsDeviceNameSavedFmt" xml:space="preserve"><value>设备名称已更新为「{0}」。</value></data>
+  <data name="SettingsDeviceNameSavedOfflineFmt" xml:space="preserve"><value>已本地保存「{0}」，后台服务重连后将自动同步。</value></data>
+  <data name="SettingsDeviceNameInvalidWhat" xml:space="preserve"><value>设备名称格式无效。</value></data>
+  <data name="SettingsDeviceNameInvalidWhy" xml:space="preserve"><value>设备名称须为 1 至 63 个可见字符，且不可包含控制字符。</value></data>
+  <data name="SettingsDeviceNameInvalidFix" xml:space="preserve"><value>请输入简洁的常规文本名称后重新点击保存。</value></data>
   <data name="SettingsAutoStart.Header" xml:space="preserve"><value>随 Windows 自动静默启动</value></data>
   <data name="SettingsAutoStartDesc.Text" xml:space="preserve"><value>后台服务延迟启动，托盘常驻内存控制在 35 MB 以内。</value></data>
   <data name="SettingsSaveDir.Header" xml:space="preserve"><value>默认保存目录</value></data>
@@ -210,12 +236,67 @@
   <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>默认接收模式</value></data>
   <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>允许按需接管内置 Tier 2 PCIe 网卡（如 RTL8852CE / AX210）</value></data>
   <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>开启后若未接入 USB 独立网卡，将在传输期间临时借用内置 Wi-Fi，结束后自动恢复。</value></data>
-  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · 仅限联系人（M3）</value></data>
-  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>未登录 Apple ID。登录后可启用“仅限联系人”与自有设备安全免确认。</value></data>
+  <data name="SettingsAutoRelease.Header" xml:space="preserve"><value>空闲时自动归还内置 PCIe 网卡（单网卡笔记本推荐）</value></data>
+  <data name="SettingsAutoReleaseDesc.Text" xml:space="preserve"><value>无传输任务且空闲超时后，自动将内置 PCIe 无线网卡归还给 Windows 原厂 Wi-Fi；再次发起发送或开启隔空投送时无感重新接管。</value></data>
+  <data name="SettingsAutoReleaseIdle.Header" xml:space="preserve"><value>空闲自动归还等待时间</value></data>
+  <data name="SettingsAutoReleaseIdleDesc.Text" xml:space="preserve"><value>无线电空闲超过该时长（1–60 分钟）后自动恢复原厂 Wi-Fi。</value></data>
+  <data name="SettingsAutoRelease1Min" xml:space="preserve"><value>1 分钟</value></data>
+  <data name="SettingsAutoRelease3Min" xml:space="preserve"><value>3 分钟</value></data>
+  <data name="SettingsAutoRelease5Min" xml:space="preserve"><value>5 分钟（默认）</value></data>
+  <data name="SettingsAutoRelease10Min" xml:space="preserve"><value>10 分钟</value></data>
+  <data name="SettingsAutoRelease15Min" xml:space="preserve"><value>15 分钟</value></data>
+  <data name="SettingsAutoRelease30Min" xml:space="preserve"><value>30 分钟</value></data>
+  <data name="SettingsAutoRelease60Min" xml:space="preserve"><value>60 分钟</value></data>
+  <data name="SettingsAutoReleaseSavedOnFmt" xml:space="preserve"><value>已启用 PCIe 空闲自动归还（空闲 {0} 分钟后恢复原厂 Wi-Fi）。</value></data>
+  <data name="SettingsAutoReleaseSavedOff" xml:space="preserve"><value>已关闭 PCIe 空闲自动归还。</value></data>
+  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · 仅限联系人与受信任设备</value></data>
+  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>未登录 Apple ID。导入短期会话与证书后可启用“仅限联系人”与自有设备安全免确认。</value></data>
   <data name="SettingsAppleIdSignedInFmt" xml:space="preserve"><value>已登录（{0}）· {1} 台自有设备 · {2} 位联系人哈希</value></data>
-  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>安全承诺：JustDrop 永不保存您的明文密码，仅使用 Windows DPAPI 加密存储短期会话与证书。</value></data>
-  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>退出 Apple ID 并清除本地凭证</value></data>
+  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>安全承诺：JustDrop 永不索取或保存您的明文密码，仅使用 Windows DPAPI 加密存储短期令牌与证书。</value></data>
+  <data name="SettingsAppleIdSignInBtn.Content" xml:space="preserve"><value>导入会话…</value></data>
+  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>退出并清除</value></data>
+  <data name="SettingsAppleIdSignInSuccess" xml:space="preserve"><value>身份会话已导入并经由 Windows DPAPI 安全加密保存。</value></data>
+  <data name="SettingsAppleIdSignOutSuccess" xml:space="preserve"><value>已退出登录并彻底清除本地 DPAPI 身份凭证。</value></data>
+  <data name="SettingsAppleIdSignInDpapiNotice" xml:space="preserve"><value>零明文密码保证：请仅填写短期不透明会话令牌与 PEM 证书/私钥，所有机密均立即交由 Windows 当前用户 DPAPI 加密保护。</value></data>
   <data name="SettingsAutoAcceptOwnDevices.Header" xml:space="preserve"><value>来自加密验证的本人设备时免确认接收</value></data>
+  <data name="SettingsContactsTitle.Text" xml:space="preserve"><value>受信任联系人（仅限联系人模式）</value></data>
+  <data name="SettingsContactsDesc.Text" xml:space="preserve"><value>邮箱与 E.164 手机号仅以 SHA-256 哈希和 2 字节 BLE 短哈希形式本地保存。</value></data>
+  <data name="SettingsAddContactBtn.Content" xml:space="preserve"><value>添加联系人</value></data>
+  <data name="SettingsContactsEmpty.Text" xml:space="preserve"><value>尚未添加受信任联系人。添加邮箱或手机号以匹配附近 Apple 设备。</value></data>
+  <data name="SettingsContactKindEmail" xml:space="preserve"><value>电子邮箱</value></data>
+  <data name="SettingsContactKindPhone" xml:space="preserve"><value>手机号码（E.164）</value></data>
+  <data name="SettingsContactAddedFmt" xml:space="preserve"><value>已添加受信任联系人「{0}」（已本地哈希化）。</value></data>
+  <data name="SettingsContactRemoved" xml:space="preserve"><value>已移除受信任联系人哈希。</value></data>
+  <data name="SettingsOwnDevicesTitle.Text" xml:space="preserve"><value>已验证的本人 Apple 设备</value></data>
+  <data name="SettingsOwnDevicesDesc.Text" xml:space="preserve"><value>通过 X.509 证书 SHA-256 指纹进行密码学校验，绝不轻信设备显示名称。</value></data>
+  <data name="SettingsRegisterOwnDeviceBtn.Content" xml:space="preserve"><value>登记本人设备</value></data>
+  <data name="SettingsOwnDevicesEmpty.Text" xml:space="preserve"><value>尚未登记任何已验证的本人设备。</value></data>
+  <data name="SettingsOwnDeviceAddedFmt" xml:space="preserve"><value>已登记本人验证设备「{0}」。</value></data>
+  <data name="SettingsOwnDeviceRemoved" xml:space="preserve"><value>已移除本人验证设备。</value></data>
+  <data name="SettingsDialogSignInTitle" xml:space="preserve"><value>导入 Apple ID 会话（DPAPI 加密保护）</value></data>
+  <data name="SettingsDialogSignInConfirmBtn" xml:space="preserve"><value>加密并登录</value></data>
+  <data name="SettingsDialogAccountHintHeader" xml:space="preserve"><value>账号标识提示（日志中自动脱敏）</value></data>
+  <data name="SettingsDialogSessionTokenHeader" xml:space="preserve"><value>短期会话令牌（切勿填写账号密码）</value></data>
+  <data name="SettingsDialogSessionTokenPlaceholder" xml:space="preserve"><value>粘贴短期不透明会话令牌</value></data>
+  <data name="SettingsDialogSessionExpiryHeader" xml:space="preserve"><value>会话有效期</value></data>
+  <data name="SettingsDialogExpiry24h" xml:space="preserve"><value>24 小时</value></data>
+  <data name="SettingsDialogExpiry72h" xml:space="preserve"><value>72 小时</value></data>
+  <data name="SettingsDialogExpiry7d" xml:space="preserve"><value>7 天</value></data>
+  <data name="SettingsDialogExpiry30d" xml:space="preserve"><value>30 天</value></data>
+  <data name="SettingsDialogCertPemHeader" xml:space="preserve"><value>身份证书（PEM 格式）</value></data>
+  <data name="SettingsDialogKeyPemHeader" xml:space="preserve"><value>身份私钥（PEM 格式）</value></data>
+  <data name="SettingsDialogLoadPemBtn" xml:space="preserve"><value>从 .pem 文件载入…</value></data>
+  <data name="SettingsDialogSignInValidationError" xml:space="preserve"><value>请完整填写账号提示、短期会话令牌、证书 PEM 与私钥 PEM。</value></data>
+  <data name="SettingsDialogAddContactTitle" xml:space="preserve"><value>添加受信任联系人</value></data>
+  <data name="SettingsDialogContactLabelHeader" xml:space="preserve"><value>联系人备注名称</value></data>
+  <data name="SettingsDialogContactLabelPlaceholder" xml:space="preserve"><value>例如：张三</value></data>
+  <data name="SettingsDialogContactKindHeader" xml:space="preserve"><value>标识类型</value></data>
+  <data name="SettingsDialogContactIdentifierHeader" xml:space="preserve"><value>电子邮箱或手机号</value></data>
+  <data name="SettingsDialogContactHashNote" xml:space="preserve"><value>隐私保护：磁盘仅保存规范化后的 SHA-256 哈希与 2 字节 BLE 短哈希。</value></data>
+  <data name="SettingsDialogRegisterOwnDeviceTitle" xml:space="preserve"><value>登记已验证本人设备</value></data>
+  <data name="SettingsDialogOwnDeviceNameHeader" xml:space="preserve"><value>设备名称</value></data>
+  <data name="SettingsDialogOwnDeviceNamePlaceholder" xml:space="preserve"><value>例如：我的 iPhone 16 Pro</value></data>
+  <data name="SettingsDialogRequiredFieldsError" xml:space="preserve"><value>请先填写所有必填项后再继续。</value></data>
 
   <!-- About Page -->
   <data name="AboutTitle.Text" xml:space="preserve"><value>关于 JustDrop</value></data>

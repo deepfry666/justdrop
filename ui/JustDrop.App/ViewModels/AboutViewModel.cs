@@ -1,7 +1,6 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -18,13 +17,14 @@ namespace JustDrop.App.ViewModels;
 /// with SHA-256 verified one-click upgrade, open-source license notices, privacy statement,
 /// and one-click <c>RestoreWifi</c>.
 /// </summary>
-public sealed partial class AboutViewModel : ObservableObject
+public sealed partial class AboutViewModel : ObservableObject, IDisposable
 {
     private readonly AppStateStore _store;
     private readonly UpdateService _updater = new();
     private UpdateManifestDto? _availableManifest;
     private string? _availableReleaseUrl;
     private bool _availableFromMirror;
+    private bool _disposed;
 
     [ObservableProperty]
     private bool _isRestoringWifi;
@@ -84,11 +84,20 @@ public sealed partial class AboutViewModel : ObservableObject
     public AboutViewModel(AppStateStore store)
     {
         _store = store;
-        _store.Localization.LanguageChanged += (_, _) =>
-        {
-            RefreshAvailableUpdateStrings();
-            OnPropertyChanged(string.Empty);
-        };
+        _store.Localization.LanguageChanged += OnLanguageChanged;
+    }
+
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        RefreshAvailableUpdateStrings();
+        OnPropertyChanged(string.Empty);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
     }
 
     [RelayCommand]
@@ -204,18 +213,7 @@ public sealed partial class AboutViewModel : ObservableObject
         var url = !string.IsNullOrWhiteSpace(_availableReleaseUrl)
             ? _availableReleaseUrl
             : "https://github.com/deepfry666/justdrop/releases";
-        try
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = url,
-                UseShellExecute = true,
-            });
-        }
-        catch
-        {
-            // Ignore shell launch error
-        }
+        SafeUrlHelper.TryOpenInBrowser(url);
     }
 
     [RelayCommand]

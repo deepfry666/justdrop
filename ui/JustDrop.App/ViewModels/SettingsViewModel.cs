@@ -1,5 +1,10 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
+using System;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
+using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using JustDrop.App.Models;
@@ -8,15 +13,49 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for <c>SettingsPage</c>: auto-start, save directory, auto-open/copy-image policy,
-/// Theme (System/Light/Dark), Accent (Brand Blue / Windows Accent), live Language
-/// (简体中文 / English), card corner, default visibility, PCIe opt-in, and Apple ID Contacts Only.
+/// ViewModel for <c>SettingsPage</c>: custom device name (<c>SetDeviceName</c>), auto-start,
+/// save directory, appearance/language, on-demand PCIe auto-release (<c>SetAutoReleasePolicy</c>),
+/// and Apple ID / Contacts Only &amp; Verified Own Devices management.
 /// </summary>
-public sealed partial class SettingsViewModel : ObservableObject
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
+    public static readonly ulong[] AutoReleaseIdlePresets = { 60, 180, 300, 600, 900, 1800, 3600 };
+
     private readonly AppStateStore _store;
+    private bool _disposed;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSaveDeviceName))]
+    private string _deviceNameInput;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSaveDeviceName))]
+    private bool _isSavingDeviceName;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSuccessFeedback))]
+    private string? _successFeedbackMessage;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasErrorFeedback))]
+    private string? _errorFeedbackTitle;
+
+    [ObservableProperty]
+    private string _errorFeedbackDetail = string.Empty;
 
     public LocalizationService Loc => _store.Localization;
+    public ObservableCollection<TrustedContactDto> TrustedContacts => _store.TrustedContacts;
+    public ObservableCollection<OwnDeviceDto> OwnDevices => _store.OwnDevices;
+
+    public bool HasSuccessFeedback => !string.IsNullOrWhiteSpace(SuccessFeedbackMessage);
+    public bool HasErrorFeedback => !string.IsNullOrWhiteSpace(ErrorFeedbackTitle);
+    public bool HasNoContacts => _store.TrustedContacts.Count == 0;
+    public bool HasNoOwnDevices => _store.OwnDevices.Count == 0;
+
+    public bool CanSaveDeviceName =>
+        !IsSavingDeviceName
+        && SafeUrlHelper.TryValidateDeviceName(DeviceNameInput, out var trimmed)
+        && !string.Equals(trimmed, _store.Settings.DeviceName, StringComparison.Ordinal);
 
     public bool AutoStart
     {
@@ -120,6 +159,35 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
     }
 
+    public bool AutoReleaseEnabled
+    {
+        get => _store.Settings.AutoReleaseEnabled;
+        set
+        {
+            if (_store.Settings.AutoReleaseEnabled == value)
+                return;
+            _store.Settings.AutoReleaseEnabled = value;
+            OnPropertyChanged();
+            _ = ApplyAutoReleasePolicyAsync(value, _store.Settings.AutoReleaseIdleSecs);
+        }
+    }
+
+    public int AutoReleaseIdleIndex
+    {
+        get => MapIdleSecsToPresetIndex(_store.Settings.AutoReleaseIdleSecs);
+        set
+        {
+            if (value < 0 || value >= AutoReleaseIdlePresets.Length)
+                return;
+            var secs = AutoReleaseIdlePresets[value];
+            if (_store.Settings.AutoReleaseIdleSecs == secs)
+                return;
+            _store.Settings.AutoReleaseIdleSecs = secs;
+            OnPropertyChanged();
+            _ = ApplyAutoReleasePolicyAsync(_store.Settings.AutoReleaseEnabled, secs);
+        }
+    }
+
     public bool AutoAcceptOwnDevices
     {
         get => _store.Settings.AutoAcceptOwnDevices;
@@ -139,15 +207,260 @@ public sealed partial class SettingsViewModel : ObservableObject
     public SettingsViewModel(AppStateStore store)
     {
         _store = store;
-        _store.Localization.LanguageChanged += (_, _) => OnPropertyChanged(string.Empty);
+        _deviceNameInput = store.Settings.DeviceName;
+        _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.PropertyChanged += OnStorePropertyChanged;
+        _store.TrustedContacts.CollectionChanged += OnContactsChanged;
+        _store.OwnDevices.CollectionChanged += OnOwnDevicesChanged;
+    }
+
+    public async Task RefreshIdentityAsync()
+    {
+        await _store.RefreshIdentityAndContactsAsync();
+        OnPropertyChanged(nameof(IsAppleIdSignedIn));
+        OnPropertyChanged(nameof(AppleIdStatusText));
+        OnPropertyChanged(nameof(HasNoContacts));
+        OnPropertyChanged(nameof(HasNoOwnDevices));
+    }
+
+    [RelayCommand]
+    public async Task SaveDeviceNameAsync()
+    {
+        if (!SafeUrlHelper.TryValidateDeviceName(DeviceNameInput, out var trimmed))
+        {
+            ShowError(
+                Loc.Get("SettingsDeviceNameInvalidWhat"),
+                $"{Loc.Get("SettingsDeviceNameInvalidWhy")}\n{Loc.Get("SettingsDeviceNameInvalidFix")}");
+            return;
+        }
+
+        IsSavingDeviceName = true;
+        ClearFeedback();
+        try
+        {
+            var result = await _store.SetDeviceNameAsync(trimmed);
+            if (result.Success && result.Value is not null)
+            {
+                DeviceNameInput = result.Value.DeviceName;
+                ShowSuccess(Loc.Format("SettingsDeviceNameSavedFmt", result.Value.DeviceName));
+            }
+            else if (result.Error is not null)
+            {
+                if (result.Error.Code == ServiceErrorCode.ServiceOffline)
+                {
+                    DeviceNameInput = trimmed;
+                    ShowSuccess(Loc.Format("SettingsDeviceNameSavedOfflineFmt", trimmed));
+                }
+                else
+                {
+                    ShowRpcError(result.Error);
+                }
+            }
+            OnPropertyChanged(nameof(CanSaveDeviceName));
+        }
+        finally
+        {
+            IsSavingDeviceName = false;
+        }
+    }
+
+    private async Task ApplyAutoReleasePolicyAsync(bool enabled, ulong idleSecs)
+    {
+        ClearFeedback();
+        var result = await _store.SetAutoReleasePolicyAsync(enabled, idleSecs);
+        if (result.Success && result.Value is not null)
+        {
+            var mins = Math.Max(1UL, result.Value.IdleSecs / 60UL);
+            ShowSuccess(result.Value.Enabled
+                ? Loc.Format("SettingsAutoReleaseSavedOnFmt", mins)
+                : Loc.Get("SettingsAutoReleaseSavedOff"));
+        }
+        else if (result.Error is not null && result.Error.Code != ServiceErrorCode.ServiceOffline)
+        {
+            ShowRpcError(result.Error);
+        }
+        OnPropertyChanged(nameof(AutoReleaseEnabled));
+        OnPropertyChanged(nameof(AutoReleaseIdleIndex));
+    }
+
+    public async Task<bool> SignInIdentityAsync(SignInIdentityParams parameters)
+    {
+        ClearFeedback();
+        parameters.AutoAcceptOwnDevices = AutoAcceptOwnDevices;
+        var result = await _store.SignInIdentityAsync(parameters);
+        if (result.Success && result.Value is not null)
+        {
+            OnPropertyChanged(nameof(IsAppleIdSignedIn));
+            OnPropertyChanged(nameof(AppleIdStatusText));
+            OnPropertyChanged(nameof(AutoAcceptOwnDevices));
+            ShowSuccess(Loc.Get("SettingsAppleIdSignInSuccess"));
+            return true;
+        }
+
+        if (result.Error is not null)
+            ShowRpcError(result.Error);
+        return false;
     }
 
     [RelayCommand]
     private async Task SignOutAppleIdAsync()
     {
+        ClearFeedback();
         await _store.SignOutAppleIdAsync();
         OnPropertyChanged(nameof(IsAppleIdSignedIn));
         OnPropertyChanged(nameof(AppleIdStatusText));
         OnPropertyChanged(nameof(AutoAcceptOwnDevices));
+        OnPropertyChanged(nameof(HasNoContacts));
+        OnPropertyChanged(nameof(HasNoOwnDevices));
+        ShowSuccess(Loc.Get("SettingsAppleIdSignOutSuccess"));
+    }
+
+    public async Task<bool> AddContactAsync(string label, string identifier, string kind)
+    {
+        ClearFeedback();
+        var result = await _store.AddContactAsync(label, identifier, kind);
+        if (result.Success && result.Value is not null)
+        {
+            ShowSuccess(Loc.Format("SettingsContactAddedFmt", result.Value.Label));
+            return true;
+        }
+
+        if (result.Error is not null)
+            ShowRpcError(result.Error);
+        return false;
+    }
+
+    public async Task RemoveContactAsync(string hashHex)
+    {
+        if (string.IsNullOrWhiteSpace(hashHex))
+            return;
+
+        ClearFeedback();
+        var result = await _store.RemoveContactAsync(hashHex);
+        if (result.Success)
+        {
+            ShowSuccess(Loc.Get("SettingsContactRemoved"));
+        }
+        else if (result.Error is not null)
+        {
+            ShowRpcError(result.Error);
+        }
+    }
+
+    public async Task<bool> RegisterOwnDeviceAsync(string deviceName, string certPem)
+    {
+        ClearFeedback();
+        var result = await _store.RegisterOwnDeviceAsync(deviceName, certPem);
+        if (result.Success && result.Value is not null)
+        {
+            ShowSuccess(Loc.Format("SettingsOwnDeviceAddedFmt", result.Value.DeviceName));
+            return true;
+        }
+
+        if (result.Error is not null)
+            ShowRpcError(result.Error);
+        return false;
+    }
+
+    public async Task RemoveOwnDeviceAsync(string certFingerprintSha256)
+    {
+        if (string.IsNullOrWhiteSpace(certFingerprintSha256))
+            return;
+
+        ClearFeedback();
+        var result = await _store.RemoveOwnDeviceAsync(certFingerprintSha256);
+        if (result.Success)
+        {
+            ShowSuccess(Loc.Get("SettingsOwnDeviceRemoved"));
+        }
+        else if (result.Error is not null)
+        {
+            ShowRpcError(result.Error);
+        }
+    }
+
+    private void ClearFeedback()
+    {
+        SuccessFeedbackMessage = null;
+        ErrorFeedbackTitle = null;
+        ErrorFeedbackDetail = string.Empty;
+    }
+
+    private void ShowSuccess(string message)
+    {
+        ErrorFeedbackTitle = null;
+        ErrorFeedbackDetail = string.Empty;
+        SuccessFeedbackMessage = message;
+    }
+
+    private void ShowError(string title, string detail)
+    {
+        SuccessFeedbackMessage = null;
+        ErrorFeedbackTitle = title;
+        ErrorFeedbackDetail = detail;
+    }
+
+    private void ShowRpcError(UserFriendlyError error)
+    {
+        ShowError(error.WhatHappened, $"{error.Why}\n{error.HowToFix}");
+    }
+
+    private static int MapIdleSecsToPresetIndex(ulong idleSecs)
+    {
+        var bestIdx = 2; // 300s (5m) default
+        var bestDiff = ulong.MaxValue;
+        for (var i = 0; i < AutoReleaseIdlePresets.Length; i++)
+        {
+            var preset = AutoReleaseIdlePresets[i];
+            var diff = preset >= idleSecs ? preset - idleSecs : idleSecs - preset;
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private void OnLanguageChanged(object? sender, string locale) =>
+        OnPropertyChanged(string.Empty);
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppStateStore.Settings) or "")
+        {
+            if (!IsSavingDeviceName && !string.Equals(DeviceNameInput, _store.Settings.DeviceName, StringComparison.Ordinal))
+            {
+                DeviceNameInput = _store.Settings.DeviceName;
+            }
+            OnPropertyChanged(nameof(CanSaveDeviceName));
+            OnPropertyChanged(nameof(AutoReleaseEnabled));
+            OnPropertyChanged(nameof(AutoReleaseIdleIndex));
+            OnPropertyChanged(nameof(IsAppleIdSignedIn));
+            OnPropertyChanged(nameof(AppleIdStatusText));
+            OnPropertyChanged(nameof(AutoAcceptOwnDevices));
+        }
+    }
+
+    private void OnContactsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        OnPropertyChanged(nameof(HasNoContacts));
+        OnPropertyChanged(nameof(AppleIdStatusText));
+    }
+
+    private void OnOwnDevicesChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        OnPropertyChanged(nameof(HasNoOwnDevices));
+        OnPropertyChanged(nameof(AppleIdStatusText));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.PropertyChanged -= OnStorePropertyChanged;
+        _store.TrustedContacts.CollectionChanged -= OnContactsChanged;
+        _store.OwnDevices.CollectionChanged -= OnOwnDevicesChanged;
     }
 }

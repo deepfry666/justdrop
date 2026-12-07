@@ -14,7 +14,7 @@ namespace JustDrop.App.ViewModels;
 
 /// <summary>
 /// Presentation wrapper for an evaluated wireless adapter card on <c>CompatibilityPage</c>,
-/// providing localized tier badges, semantic tier flags, and deduplicated chipset display.
+/// providing localized tier badges, semantic tier flags, bus icon glyph, and deduplicated chipset display.
 /// </summary>
 public sealed class AdapterDisplayItem
 {
@@ -22,6 +22,7 @@ public sealed class AdapterDisplayItem
     public string Chipset { get; init; } = string.Empty;
     public bool ShowChipset { get; init; }
     public string HardwareIdDisplay { get; init; } = string.Empty;
+    public string BusGlyph { get; init; } = "\uE701";
     public string TierBadgeText { get; init; } = string.Empty;
     public bool IsTier1 { get; init; }
     public bool IsTier2 { get; init; }
@@ -45,6 +46,9 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
 
     [ObservableProperty]
     private string _verdictBadgeText = string.Empty;
+
+    [ObservableProperty]
+    private string _verdictGlyph = "\uE950";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasVerdictNote))]
@@ -95,6 +99,9 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     public LocalizationService Loc => _store.Localization;
     public UserFriendlyError? LastError => _store.LastError;
     public bool HasError => _store.LastError is not null;
+    public string ErrorDetailMessage => LastError is null
+        ? string.Empty
+        : $"{LastError.Why}\n{LastError.HowToFix}";
 
     public CompatibilityViewModel(AppStateStore store)
     {
@@ -118,6 +125,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             ApplyReport(result);
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
         }
         finally
         {
@@ -144,6 +152,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             }
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
         }
         finally
         {
@@ -169,6 +178,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             ApplyReport(_store.LastDiagnostics);
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
         }
         finally
         {
@@ -200,6 +210,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             ApplyVerdictAndActionState(_store.LastDiagnostics);
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
         }
     }
 
@@ -244,6 +255,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
                 Chipset = adapter.Chipset,
                 ShowChipset = showChipset,
                 HardwareIdDisplay = adapter.HardwareIdDisplay,
+                BusGlyph = adapter.BusGlyph,
                 TierBadgeText = FormatTierBadge(tier),
                 IsTier1 = tier == "tier1",
                 IsTier2 = tier == "tier2",
@@ -266,6 +278,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         if (result is null)
         {
             VerdictBadgeText = Loc.Get("RadioStateOffline");
+            VerdictGlyph = "\uE7BA";
             VerdictNoteText = string.Empty;
             IsVerdictReady = false;
             IsVerdictWarning = true;
@@ -288,6 +301,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             VerdictBadgeText = report.Verdict == "ready"
                 ? Loc.Get("CompatVerdictPcieAuthRequired")
                 : Loc.Get("CompatVerdictPcieAuthReceiveOnly");
+            VerdictGlyph = "\uE7BA";
             VerdictNoteText = Loc.Get("CompatVerdictPcieAuthNote");
             IsVerdictReady = false;
             IsVerdictWarning = true;
@@ -301,6 +315,12 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
                 "receive_only" => Loc.Get("CompatVerdictReceiveOnly"),
                 "unsupported_os" => Loc.Get("CompatVerdictUnsupportedOs"),
                 _ => Loc.Get("CompatVerdictNeedsAdapter"),
+            };
+            VerdictGlyph = report.Verdict switch
+            {
+                "ready" => "\uE73E",
+                "receive_only" => "\uE7BA",
+                _ => "\uEA39",
             };
             VerdictNoteText = string.Empty;
             IsVerdictReady = report.Verdict == "ready";

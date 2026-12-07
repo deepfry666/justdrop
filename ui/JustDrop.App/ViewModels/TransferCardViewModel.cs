@@ -17,7 +17,8 @@ namespace JustDrop.App.ViewModels;
 /// <summary>
 /// ViewModel for the 3-stage ephemeral screen-edge <c>TransferCardWindow</c>:
 /// Stage 1 Incoming Offer, Stage 2 Active Progress Capsule (tabular numerals + hover Cancel),
-/// and Stage 3 Completed Toast (Open Folder / Copy Image to Clipboard + 4s auto-fade).
+/// and Stage 3 Completed Toast (Open Folder / Copy Image for files, or Open in Browser /
+/// Copy Link for Safari/AirDrop URLs with strict <c>http://</c>/<c>https://</c> validation).
 /// </summary>
 public sealed partial class TransferCardViewModel : ObservableObject
 {
@@ -37,14 +38,22 @@ public sealed partial class TransferCardViewModel : ObservableObject
     public bool IsCompleted => Transfer?.Stage == TransferCardStage.Completed;
     public bool IsFailed => Transfer?.Stage == TransferCardStage.Failed;
 
+    public bool IsUrlTransfer => Transfer?.IsUrlTransfer == true;
+    public bool ShowUrlActions => IsCompleted && IsUrlTransfer;
+    public bool ShowFileActions => IsCompleted && !IsUrlTransfer;
+
     public bool ShowCopyImageButton =>
-        IsCompleted && _store.Settings.AutoCopyImageToClipboard && Transfer?.FirstImagePath is not null;
+        ShowFileActions && _store.Settings.AutoCopyImageToClipboard && Transfer?.FirstImagePath is not null;
+
+    public string CompletedBadgeGlyph => IsUrlTransfer ? "\uE71B" : "\uE73E";
 
     public string HeaderText
     {
         get
         {
             if (Transfer is null) return Loc.Get("TransferCardTitle");
+            if (Transfer.IsUrlTransfer && Transfer.Direction == TransferDirection.Incoming)
+                return Loc.Format("TransferUrlFromDeviceFmt", Transfer.PeerName);
             return Transfer.Direction == TransferDirection.Incoming
                 ? Loc.Format("TransferFromDeviceFmt", Transfer.PeerName)
                 : Loc.Format("TransferToDeviceFmt", Transfer.PeerName);
@@ -56,6 +65,14 @@ public sealed partial class TransferCardViewModel : ObservableObject
         get
         {
             if (Transfer is null) return string.Empty;
+            if (Transfer.IsUrlTransfer)
+            {
+                var firstUrl = Transfer.PrimaryUrl ?? string.Empty;
+                return Transfer.Urls.Count <= 1
+                    ? firstUrl
+                    : Loc.Format("TransferUrlSummaryMultiFmt", firstUrl, Transfer.Urls.Count);
+            }
+
             var first = Transfer.FileNames.FirstOrDefault() ?? "AirDrop";
             var sizeText = LocalizationService.FormatBytes(Transfer.TotalBytes);
             return Transfer.FileNames.Count <= 1
@@ -68,8 +85,19 @@ public sealed partial class TransferCardViewModel : ObservableObject
     public string RateText => LocalizationService.FormatTransferRate(Transfer?.BytesPerSecond ?? 0.0);
     public string EtaText => Loc.FormatEta(Transfer?.EstimatedRemaining);
 
-    public string CompletedSavedText =>
-        Loc.Format("TransferCompletedSavedFmt", _store.Settings.SaveDirectory);
+    public string CompletedSavedText
+    {
+        get
+        {
+            if (Transfer is null)
+                return Loc.Format("TransferCompletedSavedFmt", _store.Settings.SaveDirectory);
+            if (Transfer.IsUrlTransfer)
+                return FileSummaryText;
+            if (Transfer.Direction == TransferDirection.Outgoing)
+                return Loc.Get("TransferSentCompleted");
+            return Loc.Format("TransferCompletedSavedFmt", _store.Settings.SaveDirectory);
+        }
+    }
 
     public string FailureMessageText =>
         Transfer?.FailureReason ?? Loc.Get("TransferFailedTitle");
@@ -86,6 +114,8 @@ public sealed partial class TransferCardViewModel : ObservableObject
     public string CancelLabel => Loc.Get("TransferBtnCancel");
     public string OpenFolderLabel => Loc.Get("TransferBtnOpenFolder");
     public string CopyImageLabel => CopiedBadgeVisible ? Loc.Get("TransferCopiedToast") : Loc.Get("TransferBtnCopyImage");
+    public string OpenBrowserLabel => Loc.Get("TransferBtnOpenBrowser");
+    public string CopyLinkLabel => CopiedBadgeVisible ? Loc.Get("TransferCopiedToast") : Loc.Get("TransferBtnCopyLink");
 
     public TransferCardViewModel(AppStateStore store, WindowLifecycleService windows)
     {
@@ -128,6 +158,43 @@ public sealed partial class TransferCardViewModel : ObservableObject
     {
         _store.OpenDownloadsFolder(Transfer?.CommittedPaths.FirstOrDefault());
         _windows.CloseTransferCard();
+    }
+
+    [RelayCommand]
+    private void OpenInBrowser()
+    {
+        var primaryUrl = Transfer?.PrimaryUrl;
+        if (string.IsNullOrWhiteSpace(primaryUrl))
+            return;
+
+        // Strictly enforces http:// or https:// scheme validation before Process.Start.
+        if (_store.OpenValidatedUrl(primaryUrl))
+        {
+            _windows.CloseTransferCard();
+        }
+    }
+
+    [RelayCommand]
+    private void CopyLink()
+    {
+        if (Transfer is null || Transfer.Urls.Count == 0)
+            return;
+
+        try
+        {
+            var text = string.Join(Environment.NewLine, Transfer.Urls);
+            var dataPackage = new DataPackage();
+            dataPackage.SetText(text);
+            Clipboard.SetContent(dataPackage);
+            Clipboard.Flush();
+
+            CopiedBadgeVisible = true;
+            OnPropertyChanged(nameof(CopyLinkLabel));
+        }
+        catch
+        {
+            // Ignore clipboard contention errors
+        }
     }
 
     [RelayCommand]

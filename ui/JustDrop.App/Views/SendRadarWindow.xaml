@@ -6,13 +6,13 @@
     xmlns:models="using:JustDrop.App.Models"
     Title="JustDrop">
 
-    <Grid x:Name="RootGrid" Padding="10" Background="Transparent">
+    <!-- Edge-to-edge native Windows 11 Acrylic radar popup with DWM rounded corners & shadow -->
+    <Grid x:Name="RootGrid" Background="{ThemeResource JustDropOverlaySurfaceBrush}">
         <Border
-            CornerRadius="{StaticResource JustDropCardCornerRadius}"
-            Background="{ThemeResource JustDropCardBackgroundBrush}"
+            x:Name="RadarContent"
             BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
-            BorderThickness="1"
-            Padding="16">
+            BorderThickness="0,1,0,0"
+            Padding="16,16,16,14">
 
             <Grid RowSpacing="12">
                 <Grid.RowDefinitions>
@@ -23,66 +23,182 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <!-- Header -->
-                <Grid ColumnSpacing="10">
+                <!-- Header with Graceful Concentric AirDrop Radar Pulse Rings -->
+                <Grid Grid.Row="0" ColumnSpacing="12">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <Border
-                        Width="34"
-                        Height="34"
-                        CornerRadius="17"
-                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
-                        <PathIcon
-                            Width="18"
-                            Height="18"
-                            Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
-                            Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                    </Border>
+                    <Grid Width="44" Height="44" VerticalAlignment="Center">
+                        <Ellipse
+                            x:Name="RadarPulseRing1"
+                            Width="36"
+                            Height="36"
+                            Opacity="0"
+                            Stroke="{ThemeResource JustDropRadarRingBrush}"
+                            StrokeThickness="1.5"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            IsHitTestVisible="False" />
+                        <Ellipse
+                            x:Name="RadarPulseRing2"
+                            Width="36"
+                            Height="36"
+                            Opacity="0"
+                            Stroke="{ThemeResource JustDropRadarRingBrush}"
+                            StrokeThickness="1.5"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            IsHitTestVisible="False" />
+                        <Border
+                            Width="36"
+                            Height="36"
+                            CornerRadius="18"
+                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center">
+                            <PathIcon
+                                Width="18"
+                                Height="18"
+                                Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                        </Border>
+                    </Grid>
 
                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                         <TextBlock
                             Text="{x:Bind ViewModel.TitleText, Mode=OneWay}"
                             FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="15"
+                            FontSize="14.5"
                             FontWeight="SemiBold" />
                         <TextBlock
                             Text="{x:Bind ViewModel.SubtitleText, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="11"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            FontSize="11.5"
                             TextWrapping="Wrap" />
                     </StackPanel>
 
                     <ProgressRing
                         Grid.Column="2"
-                        Width="20"
-                        Height="20"
+                        Width="18"
+                        Height="18"
+                        VerticalAlignment="Center"
                         IsActive="{x:Bind ViewModel.IsScanning, Mode=OneWay}"
                         AutomationProperties.Name="Scanning nearby Apple devices" />
                 </Grid>
 
-                <!-- Selected Files Summary Chip -->
-                <Border
-                    Grid.Row="1"
-                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                    Background="{ThemeResource JustDropSubtleSurfaceBrush}"
-                    Padding="12,8">
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <FontIcon Glyph="&#xE8A5;" FontSize="15" Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                        <TextBlock
-                            Text="{x:Bind ViewModel.FilesSummaryText, Mode=OneWay}"
-                            Style="{StaticResource JustDropTabularTextStyle}"
-                            FontSize="12"
-                            FontWeight="Medium"
-                            TextTrimming="CharacterEllipsis" />
-                    </StackPanel>
-                </Border>
+                <!-- Payload Section: Selected Files / Folder OR Send Link Input -->
+                <StackPanel Grid.Row="1" Spacing="8">
+                    <!-- Files / Folder Mode Summary Chip -->
+                    <Border
+                        Visibility="{x:Bind ViewModel.IsFileMode, Mode=OneWay}"
+                        Style="{StaticResource JustDropNestedCardStyle}"
+                        Padding="12,9">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon
+                                Glyph="{x:Bind ViewModel.PayloadIconGlyph, Mode=OneWay}"
+                                FontSize="14"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                Grid.Column="1"
+                                Text="{x:Bind ViewModel.FilesSummaryText, Mode=OneWay}"
+                                Typography.NumeralAlignment="Tabular"
+                                Style="{StaticResource JustDropTabularTextStyle}"
+                                FontSize="12"
+                                FontWeight="Medium"
+                                TextTrimming="CharacterEllipsis"
+                                VerticalAlignment="Center" />
+                            <Button
+                                Grid.Column="2"
+                                Style="{StaticResource JustDropSubtleButtonStyle}"
+                                Padding="6,4"
+                                Click="OnPickFolderClicked"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.SendFolderBtnLabel, Mode=OneWay}"
+                                AutomationProperties.Name="Pick folder to send">
+                                <FontIcon Glyph="&#xE8B7;" FontSize="13" />
+                            </Button>
+                            <Button
+                                Grid.Column="3"
+                                Style="{StaticResource JustDropSubtleButtonStyle}"
+                                Padding="6,4"
+                                Click="OnSwitchToLinkModeClicked"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.SendLinkModeLabel, Mode=OneWay}"
+                                AutomationProperties.Name="Switch to Send Link mode">
+                                <FontIcon Glyph="&#xE71B;" FontSize="13" />
+                            </Button>
+                        </Grid>
+                    </Border>
 
-                <!-- Live Discovered Apple Devices List (click to send immediately) -->
+                    <!-- Link Mode Input Card -->
+                    <Border
+                        Visibility="{x:Bind ViewModel.IsLinkMode, Mode=OneWay}"
+                        Style="{StaticResource JustDropNestedCardStyle}"
+                        Padding="10,9">
+                        <StackPanel Spacing="6">
+                            <Grid ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox
+                                    x:Name="UrlInputBox"
+                                    Grid.Column="0"
+                                    Text="{x:Bind ViewModel.UrlInputText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                    PlaceholderText="{x:Bind ViewModel.UrlPlaceholderText, Mode=OneWay}"
+                                    FontSize="12"
+                                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                    AutomationProperties.Name="Web link URL to send via AirDrop" />
+                                <Button
+                                    Grid.Column="1"
+                                    Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                    Padding="8,6"
+                                    Click="OnPasteLinkClicked"
+                                    ToolTipService.ToolTip="{x:Bind ViewModel.PasteLinkLabel, Mode=OneWay}"
+                                    AutomationProperties.Name="Paste URL from clipboard">
+                                    <FontIcon Glyph="&#xE77F;" FontSize="13" />
+                                </Button>
+                                <Button
+                                    Grid.Column="2"
+                                    Style="{StaticResource JustDropSubtleButtonStyle}"
+                                    Padding="6,6"
+                                    Click="OnPickFilesClicked"
+                                    ToolTipService.ToolTip="{x:Bind ViewModel.SendFilesModeLabel, Mode=OneWay}"
+                                    AutomationProperties.Name="Pick files to send instead">
+                                    <FontIcon Glyph="&#xE8A5;" FontSize="13" />
+                                </Button>
+                                <Button
+                                    Grid.Column="3"
+                                    Style="{StaticResource JustDropSubtleButtonStyle}"
+                                    Padding="6,6"
+                                    Click="OnPickFolderClicked"
+                                    ToolTipService.ToolTip="{x:Bind ViewModel.SendFolderBtnLabel, Mode=OneWay}"
+                                    AutomationProperties.Name="Pick folder to send instead">
+                                    <FontIcon Glyph="&#xE8B7;" FontSize="13" />
+                                </Button>
+                            </Grid>
+                            <TextBlock
+                                Visibility="{x:Bind ViewModel.HasUrlValidationError, Mode=OneWay}"
+                                Text="{x:Bind ViewModel.UrlValidationError, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="11.5"
+                                Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Live Discovered Apple Devices (Accurate iPhone / iPad / Mac Icons + Smooth Fade-In) -->
                 <ListView
                     x:Name="PeersListView"
                     Grid.Row="2"
@@ -90,14 +206,23 @@
                     IsItemClickEnabled="True"
                     SelectionMode="None"
                     ItemClick="OnPeerItemClicked"
+                    ContainerContentChanging="OnPeersContainerContentChanging"
                     AutomationProperties.Name="Discovered nearby Apple devices">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="0,3" />
+                            <Setter Property="MinHeight" Value="0" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:PeerInfo">
                             <Border
-                                Margin="0,4"
                                 Padding="12,10"
-                                CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                                Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                                CornerRadius="{StaticResource JustDropCardCornerRadius}"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1">
                                 <Grid ColumnSpacing="10">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
@@ -110,14 +235,13 @@
                                         Height="36"
                                         CornerRadius="18"
                                         Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
-                                        <PathIcon
-                                            Width="18"
-                                            Height="18"
-                                            Data="M7,2 L17,2 C18.1,2 19,2.9 19,4 L19,20 C19,21.1 18.1,22 17,22 L7,22 C5.9,22 5,21.1 5,20 L5,4 C5,2.9 5.9,2 7,2 Z M7,4 L7,19 L17,19 L17,4 L7,4 Z M10.5,20 L13.5,20 L13.5,21 L10.5,21 Z"
+                                        <FontIcon
+                                            Glyph="{x:Bind DeviceFontGlyph}"
+                                            FontSize="16"
                                             Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                                     </Border>
 
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                         <TextBlock
                                             Text="{x:Bind ComputerName}"
                                             FontFamily="{StaticResource JustDropFontFamily}"
@@ -125,16 +249,15 @@
                                             FontWeight="SemiBold"
                                             TextTrimming="CharacterEllipsis" />
                                         <TextBlock
-                                            Text="{x:Bind ModelName}"
-                                            FontFamily="{StaticResource JustDropFontFamily}"
-                                            FontSize="11"
-                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            Text="{x:Bind DisplayModelName}"
+                                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                                            FontSize="11.5" />
                                     </StackPanel>
 
                                     <FontIcon
                                         Grid.Column="2"
                                         Glyph="&#xE724;"
-                                        FontSize="14"
+                                        FontSize="13"
                                         Foreground="{ThemeResource JustDropBrandAccentBrush}"
                                         VerticalAlignment="Center" />
                                 </Grid>
@@ -145,17 +268,31 @@
 
                 <!-- Quiet 5-Second Hint When No Device Is Discovered -->
                 <Border
+                    x:Name="FiveSecondHintBanner"
                     Grid.Row="3"
                     Visibility="{x:Bind ViewModel.ShowFiveSecondHint, Mode=OneWay}"
                     CornerRadius="{StaticResource JustDropControlCornerRadius}"
                     Background="{ThemeResource JustDropStatusWarningSubtleBrush}"
-                    Padding="10,8">
-                    <TextBlock
-                        Text="{x:Bind ViewModel.NoDevicesHintText, Mode=OneWay}"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="12"
-                        Foreground="{ThemeResource JustDropStatusWarningBrush}"
-                        TextWrapping="Wrap" />
+                    Padding="12,9">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon
+                            Glyph="&#xE946;"
+                            FontSize="14"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                            VerticalAlignment="Top"
+                            Margin="0,1,0,0" />
+                        <TextBlock
+                            Grid.Column="1"
+                            Text="{x:Bind ViewModel.NoDevicesHintText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="12"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                            TextWrapping="Wrap" />
+                    </Grid>
                 </Border>
 
                 <!-- Action Buttons -->

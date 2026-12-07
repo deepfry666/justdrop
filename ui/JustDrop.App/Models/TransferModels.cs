@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace JustDrop.App.Models;
 
@@ -49,6 +50,7 @@ public sealed class ActiveTransferState
     public AppleDeviceKind DeviceKind { get; set; } = AppleDeviceKind.IPhone;
     public List<string> FileNames { get; set; } = new();
     public List<string> CommittedPaths { get; set; } = new();
+    public List<string> Urls { get; set; } = new();
     public string? ThumbnailPath { get; set; }
     public ulong BytesTransferred { get; set; }
     public ulong TotalBytes { get; set; }
@@ -57,6 +59,9 @@ public sealed class ActiveTransferState
     public DateTimeOffset StartedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset LastUpdatedUtc { get; set; } = DateTimeOffset.UtcNow;
     public string? FailureReason { get; set; }
+
+    public bool IsUrlTransfer => Urls.Count > 0;
+    public string? PrimaryUrl => Urls.FirstOrDefault();
 
     public double ProgressPercent =>
         TotalBytes == 0 ? 0.0 : Math.Clamp((double)BytesTransferred / TotalBytes * 100.0, 0.0, 100.0);
@@ -92,20 +97,70 @@ public sealed class ActiveTransferState
 }
 
 /// <summary>
-/// Compact entry shown in the Overview page recent 5 transfers list.
+/// Persisted transfer history entry stored in <c>%LocalAppData%\JustDrop\history.json</c>
+/// (capped at 100 entries) and rendered in <c>OverviewPage</c>.
 /// </summary>
 public sealed class TransferHistoryItem
 {
+    [JsonPropertyName("transfer_id")]
     public ulong TransferId { get; set; }
+
+    [JsonPropertyName("direction")]
+    [JsonConverter(typeof(JsonStringEnumConverter))]
     public TransferDirection Direction { get; set; }
+
+    [JsonPropertyName("peer_name")]
     public string PeerName { get; set; } = string.Empty;
+
+    [JsonPropertyName("device_kind")]
+    [JsonConverter(typeof(JsonStringEnumConverter))]
     public AppleDeviceKind DeviceKind { get; set; } = AppleDeviceKind.IPhone;
+
+    [JsonPropertyName("summary")]
     public string Summary { get; set; } = string.Empty;
+
+    [JsonPropertyName("total_bytes")]
     public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("succeeded")]
     public bool Succeeded { get; set; }
+
+    [JsonPropertyName("primary_path")]
     public string? PrimaryPath { get; set; }
+
+    [JsonPropertyName("primary_url")]
+    public string? PrimaryUrl { get; set; }
+
+    [JsonPropertyName("completed_at")]
     public DateTimeOffset CompletedAt { get; set; } = DateTimeOffset.Now;
-    public string CompletedAtDisplay => CompletedAt.ToString("HH:mm");
+
+    [JsonIgnore]
+    public bool IsUrlItem => !string.IsNullOrWhiteSpace(PrimaryUrl);
+
+    [JsonIgnore]
+    public string CompletedAtDisplay
+    {
+        get
+        {
+            var local = CompletedAt.ToLocalTime();
+            return local.Date == DateTimeOffset.Now.Date
+                ? local.ToString("HH:mm")
+                : local.ToString("MM-dd HH:mm");
+        }
+    }
+
+    [JsonIgnore]
+    public string DirectionGlyph => Direction == TransferDirection.Incoming ? "\uE896" : "\uE898";
+
+    [JsonIgnore]
+    public string DeviceFontGlyph => IsUrlItem
+        ? "\uE71B"
+        : DeviceKind switch
+        {
+            AppleDeviceKind.IPad => "\uE70A",
+            AppleDeviceKind.Mac => "\uE7F8",
+            _ => "\uE8EA",
+        };
 }
 
 /// <summary>

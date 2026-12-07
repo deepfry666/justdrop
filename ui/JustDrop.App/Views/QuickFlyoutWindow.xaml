@@ -3,57 +3,75 @@
     x:Class="JustDrop.App.Views.QuickFlyoutWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:JustDrop.App.Controls"
     Title="JustDrop">
 
+    <!-- Edge-to-edge native Acrylic surface (DWM provides crisp Windows 11 rounded corners & shadow) -->
     <Grid
         x:Name="RootGrid"
-        Width="320"
-        Padding="16"
-        Background="Transparent"
+        Background="{ThemeResource JustDropOverlaySurfaceBrush}"
         AllowDrop="True"
+        DragEnter="OnDropZoneDragEnter"
         DragOver="OnDropZoneDragOver"
+        DragLeave="OnDropZoneDragLeave"
         Drop="OnDropZoneDrop">
 
         <Border
-            CornerRadius="{StaticResource JustDropCardCornerRadius}"
-            Background="{ThemeResource JustDropCardBackgroundBrush}"
+            x:Name="FlyoutContent"
             BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
-            BorderThickness="1"
-            Padding="16">
+            BorderThickness="0,1,0,0"
+            Padding="16,16,16,12">
 
-            <StackPanel Spacing="14">
-                <!-- Header: JustDrop glyph + Device Name + Master Radio Toggle -->
-                <Grid ColumnSpacing="10">
+            <Grid RowSpacing="12">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <!-- Header: Brand Emblem with Breathing Status Halo + Device Name + Master Toggle -->
+                <Grid Grid.Row="0" ColumnSpacing="10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <Border
-                        Width="36"
-                        Height="36"
-                        CornerRadius="18"
-                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
-                        <PathIcon
-                            Width="20"
-                            Height="20"
-                            Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
-                            Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                    </Border>
+                    <Grid Width="38" Height="38" VerticalAlignment="Center">
+                        <Ellipse
+                            x:Name="FlyoutStatusHalo"
+                            Width="36"
+                            Height="36"
+                            Opacity="0"
+                            Stroke="{ThemeResource JustDropBrandAccentBrush}"
+                            StrokeThickness="1.5"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+                        <Border
+                            Width="36"
+                            Height="36"
+                            CornerRadius="18"
+                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                            <PathIcon
+                                Width="18"
+                                Height="18"
+                                Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                        </Border>
+                    </Grid>
 
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                         <TextBlock
                             Text="JustDrop"
                             FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="15"
+                            FontSize="14"
                             FontWeight="SemiBold" />
                         <TextBlock
                             x:Name="DeviceNameText"
                             Text="{x:Bind ViewModel.DeviceName, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="12"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
                             TextTrimming="CharacterEllipsis" />
                     </StackPanel>
 
@@ -63,13 +81,14 @@
                         MinWidth="0"
                         OnContent=""
                         OffContent=""
+                        VerticalAlignment="Center"
                         IsOn="{x:Bind ViewModel.IsAirDropEnabled, Mode=OneWay}"
                         Toggled="OnAirDropToggled"
                         AutomationProperties.Name="Toggle JustDrop AirDrop" />
                 </Grid>
 
-                <!-- Visibility Segmented Control (Off | Contacts Only | Everyone 10m + Countdown Pill) -->
-                <StackPanel Spacing="6">
+                <!-- Visibility Segmented Pill (Spring-Animated Sliding Indicator) -->
+                <StackPanel Grid.Row="1" Spacing="6">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
@@ -77,10 +96,9 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock
                             x:Name="VisibilityHeading"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="12"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
                             FontWeight="Medium"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            VerticalAlignment="Center" />
                         <Border
                             Grid.Column="1"
                             Visibility="{x:Bind ViewModel.IsCountdownVisible, Mode=OneWay}"
@@ -89,142 +107,194 @@
                             Padding="8,2">
                             <TextBlock
                                 Text="{x:Bind ViewModel.CountdownText, Mode=OneWay}"
+                                Typography.NumeralAlignment="Tabular"
                                 Style="{StaticResource JustDropTabularCaptionStyle}"
                                 Foreground="{ThemeResource JustDropBrandAccentBrush}"
                                 FontWeight="SemiBold" />
                         </Border>
                     </Grid>
 
-                    <Border
-                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                        Background="{ThemeResource JustDropSubtleSurfaceBrush}"
-                        Padding="3">
-                        <Grid ColumnSpacing="3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="1.2*" />
-                            </Grid.ColumnDefinitions>
-
-                            <ToggleButton
-                                x:Name="BtnVisOff"
-                                Grid.Column="0"
-                                Style="{StaticResource JustDropSegmentToggleStyle}"
-                                IsChecked="{x:Bind ViewModel.IsOffSelected, Mode=OneWay}"
-                                Content="{x:Bind ViewModel.VisibilityOffLabel, Mode=OneWay}"
-                                Command="{x:Bind ViewModel.SelectVisibilityCommand}"
-                                CommandParameter="Off"
-                                AutomationProperties.Name="Receiving Off" />
-                            <ToggleButton
-                                x:Name="BtnVisContacts"
-                                Grid.Column="1"
-                                Style="{StaticResource JustDropSegmentToggleStyle}"
-                                IsChecked="{x:Bind ViewModel.IsContactsSelected, Mode=OneWay}"
-                                Content="{x:Bind ViewModel.VisibilityContactsLabel, Mode=OneWay}"
-                                Command="{x:Bind ViewModel.SelectVisibilityCommand}"
-                                CommandParameter="ContactsOnly"
-                                AutomationProperties.Name="Contacts Only" />
-                            <ToggleButton
-                                x:Name="BtnVisEveryone"
-                                Grid.Column="2"
-                                Style="{StaticResource JustDropSegmentToggleStyle}"
-                                IsChecked="{x:Bind ViewModel.IsEveryoneSelected, Mode=OneWay}"
-                                Content="{x:Bind ViewModel.VisibilityEveryoneLabel, Mode=OneWay}"
-                                Command="{x:Bind ViewModel.SelectVisibilityCommand}"
-                                CommandParameter="Everyone"
-                                AutomationProperties.Name="Everyone for 10 Minutes" />
-                        </Grid>
-                    </Border>
+                    <controls:SegmentedVisibilityControl
+                        x:Name="VisibilitySegment"
+                        SelectedIndex="{x:Bind ViewModel.SelectedVisibilityIndex, Mode=OneWay}"
+                        OffLabel="{x:Bind ViewModel.VisibilityOffLabel, Mode=OneWay}"
+                        ContactsLabel="{x:Bind ViewModel.VisibilityContactsLabel, Mode=OneWay}"
+                        EveryoneLabel="{x:Bind ViewModel.VisibilityEveryoneLabel, Mode=OneWay}"
+                        AnimationsEnabled="{x:Bind ViewModel.AreAnimationsEnabled, Mode=OneWay}"
+                        SelectionRequested="OnVisibilitySelectionRequested" />
                 </StackPanel>
 
-                <!-- Radio Mode Status Chip (USB / PCIe / Idle) -->
-                <Border
-                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                    Background="{ThemeResource JustDropSubtleSurfaceBrush}"
-                    Padding="12,10">
-                    <StackPanel Spacing="4">
-                        <TextBlock
-                            Text="{x:Bind ViewModel.RadioModeLabel, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="12"
-                            FontWeight="SemiBold"
-                            TextWrapping="Wrap" />
-                        <TextBlock
-                            Visibility="{x:Bind ViewModel.IsReceiveOnly, Mode=OneWay}"
-                            Text="{x:Bind ViewModel.RadioReceiveOnlyLabel, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="11"
-                            Foreground="{ThemeResource JustDropStatusWarningBrush}" />
-                    </StackPanel>
+                <!-- Radio Mode Status Surface -->
+                <Border Grid.Row="2" Style="{StaticResource JustDropNestedCardStyle}">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <FontIcon
+                            Glyph="&#xE701;"
+                            FontSize="15"
+                            Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                            VerticalAlignment="Center" />
+
+                        <StackPanel Grid.Column="1" Spacing="2">
+                            <TextBlock
+                                Text="{x:Bind ViewModel.RadioModeLabel, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                TextWrapping="Wrap" />
+                            <TextBlock
+                                Visibility="{x:Bind ViewModel.IsReceiveOnly, Mode=OneWay}"
+                                Text="{x:Bind ViewModel.RadioReceiveOnlyLabel, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="11"
+                                Foreground="{ThemeResource JustDropStatusWarningBrush}" />
+                        </StackPanel>
+                    </Grid>
                 </Border>
 
-                <!-- Drag-and-Drop Send Zone -->
-                <Button
-                    x:Name="DropSendButton"
-                    HorizontalAlignment="Stretch"
-                    HorizontalContentAlignment="Center"
-                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                    Background="{ThemeResource JustDropDropZoneBackgroundBrush}"
-                    BorderBrush="{ThemeResource JustDropDropZoneBorderBrush}"
-                    BorderThickness="1"
-                    Padding="12,18"
-                    Click="OnPickFilesClicked"
-                    AutomationProperties.Name="Drop or select files to send with JustDrop">
-                    <StackPanel Spacing="4" HorizontalAlignment="Center">
-                        <FontIcon Glyph="&#xE898;" FontSize="20" Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                        <TextBlock
-                            Text="{x:Bind ViewModel.DropZoneTitle, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="13"
-                            FontWeight="SemiBold"
-                            TextAlignment="Center"
-                            TextWrapping="Wrap" />
-                        <TextBlock
-                            Text="{x:Bind ViewModel.DropZoneSubtitle, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="11"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                            TextAlignment="Center" />
-                    </StackPanel>
-                </Button>
-
-                <!-- Footer Quick Links: Hardware Check · History · Settings -->
-                <Grid ColumnSpacing="6">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
+                <!-- Interactive Drag-and-Drop Send Zone + Send Folder / Send Link Quick Actions -->
+                <Grid Grid.Row="3" RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
 
                     <Button
-                        Grid.Column="0"
+                        x:Name="DropSendButton"
+                        Grid.Row="0"
                         HorizontalAlignment="Stretch"
-                        Style="{StaticResource JustDropSecondaryButtonStyle}"
-                        Padding="6,6"
-                        FontSize="12"
-                        Content="{x:Bind ViewModel.LinkCompatibilityLabel, Mode=OneWay}"
-                        Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
-                        AutomationProperties.Name="Hardware Compatibility Check" />
-                    <Button
-                        Grid.Column="1"
-                        HorizontalAlignment="Stretch"
-                        Style="{StaticResource JustDropSecondaryButtonStyle}"
-                        Padding="6,6"
-                        FontSize="12"
-                        Content="{x:Bind ViewModel.LinkHistoryLabel, Mode=OneWay}"
-                        Command="{x:Bind ViewModel.OpenHistoryCommand}"
-                        AutomationProperties.Name="Transfer History" />
-                    <Button
-                        Grid.Column="2"
-                        HorizontalAlignment="Stretch"
-                        Style="{StaticResource JustDropSecondaryButtonStyle}"
-                        Padding="6,6"
-                        FontSize="12"
-                        Content="{x:Bind ViewModel.LinkSettingsLabel, Mode=OneWay}"
-                        Command="{x:Bind ViewModel.OpenSettingsCommand}"
-                        AutomationProperties.Name="Settings" />
+                        VerticalAlignment="Stretch"
+                        HorizontalContentAlignment="Center"
+                        CornerRadius="{StaticResource JustDropCardCornerRadius}"
+                        Background="{ThemeResource JustDropDropZoneBackgroundBrush}"
+                        BorderBrush="{ThemeResource JustDropDropZoneBorderBrush}"
+                        BorderThickness="1.2"
+                        Padding="12,14"
+                        Click="OnPickFilesClicked"
+                        AutomationProperties.Name="Drop or select files to send with JustDrop">
+                        <StackPanel Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Border
+                                x:Name="DropIconBadge"
+                                Width="36"
+                                Height="36"
+                                CornerRadius="18"
+                                HorizontalAlignment="Center"
+                                Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                                <FontIcon
+                                    Glyph="&#xE898;"
+                                    FontSize="16"
+                                    Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                            </Border>
+                            <TextBlock
+                                Text="{x:Bind ViewModel.DropZoneTitle, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="12.5"
+                                FontWeight="SemiBold"
+                                TextAlignment="Center"
+                                TextWrapping="Wrap" />
+                            <TextBlock
+                                Text="{x:Bind ViewModel.DropZoneSubtitle, Mode=OneWay}"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                FontSize="11"
+                                TextAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Grid Grid.Row="1" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Button
+                            Grid.Column="0"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Padding="10,7"
+                            Click="OnPickFolderClicked"
+                            AutomationProperties.Name="Select a folder to send via AirDrop">
+                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE8B7;" FontSize="13" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.SendFolderLabel, Mode=OneWay}"
+                                    FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
+                            Grid.Column="1"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Padding="10,7"
+                            Click="OnSendLinkClicked"
+                            AutomationProperties.Name="Send a web link via AirDrop">
+                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE71B;" FontSize="13" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.SendLinkLabel, Mode=OneWay}"
+                                    FontSize="12" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
                 </Grid>
-            </StackPanel>
+
+                <!-- Native Quick Settings Style Bottom Action Strip -->
+                <StackPanel Grid.Row="4" Spacing="8">
+                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                    <Grid ColumnSpacing="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Button
+                            Grid.Column="0"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropSubtleButtonStyle}"
+                            Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
+                            AutomationProperties.Name="Hardware Compatibility Check">
+                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE950;" FontSize="13" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.LinkCompatibilityLabel, Mode=OneWay}"
+                                    FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
+                            Grid.Column="1"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropSubtleButtonStyle}"
+                            Command="{x:Bind ViewModel.OpenHistoryCommand}"
+                            AutomationProperties.Name="Transfer History">
+                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE81C;" FontSize="13" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.LinkHistoryLabel, Mode=OneWay}"
+                                    FontSize="12" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button
+                            Grid.Column="2"
+                            HorizontalAlignment="Stretch"
+                            Style="{StaticResource JustDropSubtleButtonStyle}"
+                            Command="{x:Bind ViewModel.OpenSettingsCommand}"
+                            AutomationProperties.Name="Settings">
+                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE713;" FontSize="13" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.LinkSettingsLabel, Mode=OneWay}"
+                                    FontSize="12" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

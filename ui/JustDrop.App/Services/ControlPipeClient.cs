@@ -46,7 +46,7 @@ public sealed class ControlPipeClient : IDisposable
     }
 
     // ========================================================================
-    // All 18 Allowlisted Control Plane v1 RPC Methods
+    // All 27 Allowlisted Control Plane v1 RPC Methods
     // ========================================================================
 
     public Task<RpcCallResult<ServiceStatus>> GetStatusAsync(CancellationToken ct = default) =>
@@ -146,6 +146,32 @@ public sealed class ControlPipeClient : IDisposable
             new SendFilesParams { Target = target, Paths = new List<string>(paths) },
             ct);
 
+    public Task<RpcCallResult<SendFilesResult>> SendUrlsAsync(
+        string target,
+        IReadOnlyList<string> urls,
+        CancellationToken ct = default) =>
+        CallAsync<SendFilesResult>(
+            RpcMethods.SendUrls,
+            new SendUrlsParams { Target = target, Urls = new List<string>(urls) },
+            ct);
+
+    public Task<RpcCallResult<SetDeviceNameResult>> SetDeviceNameAsync(
+        string deviceName,
+        CancellationToken ct = default) =>
+        CallAsync<SetDeviceNameResult>(
+            RpcMethods.SetDeviceName,
+            new SetDeviceNameParams { DeviceName = deviceName },
+            ct);
+
+    public Task<RpcCallResult<AutoReleasePolicyResult>> SetAutoReleasePolicyAsync(
+        bool enabled,
+        ulong idleSecs,
+        CancellationToken ct = default) =>
+        CallAsync<AutoReleasePolicyResult>(
+            RpcMethods.SetAutoReleasePolicy,
+            new SetAutoReleasePolicyParams { Enabled = enabled, IdleSecs = idleSecs },
+            ct);
+
     public Task<RpcCallResult<RestoreReport>> RestoreWifiAsync(CancellationToken ct = default) =>
         CallAsync<RestoreReport>(RpcMethods.RestoreWifi, null, ct);
 
@@ -155,8 +181,51 @@ public sealed class ControlPipeClient : IDisposable
     public Task<RpcCallResult<IdentityStatusDto>> GetIdentityStatusAsync(CancellationToken ct = default) =>
         CallAsync<IdentityStatusDto>(RpcMethods.GetIdentityStatus, null, ct);
 
+    public Task<RpcCallResult<IdentityStatusDto>> SignInIdentityAsync(
+        SignInIdentityParams parameters,
+        CancellationToken ct = default) =>
+        CallAsync<IdentityStatusDto>(RpcMethods.SignInIdentity, parameters, ct);
+
     public Task<RpcCallResult<SignOutIdentityResult>> SignOutIdentityAsync(CancellationToken ct = default) =>
         CallAsync<SignOutIdentityResult>(RpcMethods.SignOutIdentity, null, ct);
+
+    public Task<RpcCallResult<IdentityContactsResult>> ListContactsAsync(CancellationToken ct = default) =>
+        CallAsync<IdentityContactsResult>(RpcMethods.ListContacts, null, ct);
+
+    public Task<RpcCallResult<TrustedContactDto>> AddContactAsync(
+        string label,
+        string identifier,
+        string kind,
+        CancellationToken ct = default) =>
+        CallAsync<TrustedContactDto>(
+            RpcMethods.AddContact,
+            new AddContactParams { Label = label, Identifier = identifier, Kind = kind },
+            ct);
+
+    public Task<RpcCallResult<RemoveContactResult>> RemoveContactAsync(
+        string hashHex,
+        CancellationToken ct = default) =>
+        CallAsync<RemoveContactResult>(
+            RpcMethods.RemoveContact,
+            new RemoveContactParams { HashHex = hashHex },
+            ct);
+
+    public Task<RpcCallResult<OwnDeviceDto>> RegisterOwnDeviceAsync(
+        string deviceName,
+        string certPem,
+        CancellationToken ct = default) =>
+        CallAsync<OwnDeviceDto>(
+            RpcMethods.RegisterOwnDevice,
+            new RegisterOwnDeviceParams { DeviceName = deviceName, CertPem = certPem },
+            ct);
+
+    public Task<RpcCallResult<RemoveOwnDeviceResult>> RemoveOwnDeviceAsync(
+        string certFingerprintSha256,
+        CancellationToken ct = default) =>
+        CallAsync<RemoveOwnDeviceResult>(
+            RpcMethods.RemoveOwnDevice,
+            new RemoveOwnDeviceParams { CertFingerprintSha256 = certFingerprintSha256 },
+            ct);
 
     // ========================================================================
     // Core Framed Request / Response Transport

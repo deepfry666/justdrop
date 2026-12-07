@@ -15,9 +15,9 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for the Explorer right-click &amp; drag-drop <c>SendRadarWindow</c>.
-/// Displays selected files summary, live fading-in nearby Apple devices, click-to-send,
-/// and the quiet 5-second fallback hint when no devices are discovered (<c>docs/UI_DESIGN.md</c> §2.3).
+/// ViewModel for the Explorer right-click, drag-drop, folder, and link <c>SendRadarWindow</c>.
+/// Supports sending local files/folders (<c>SendFiles</c>) and Safari/AirDrop web URLs
+/// (<c>SendUrls</c>, strictly validated for <c>http://</c> or <c>https://</c>).
 /// </summary>
 public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
 {
@@ -31,6 +31,20 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     private string _filesSummaryText = string.Empty;
 
     [ObservableProperty]
+    private string _payloadIconGlyph = "\uE8A5";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFileMode))]
+    private bool _isLinkMode;
+
+    [ObservableProperty]
+    private string _urlInputText = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUrlValidationError))]
+    private string? _urlValidationError;
+
+    [ObservableProperty]
     private bool _showFiveSecondHint;
 
     [ObservableProperty]
@@ -38,6 +52,9 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private string? _statusHintText;
+
+    public bool IsFileMode => !IsLinkMode;
+    public bool HasUrlValidationError => !string.IsNullOrWhiteSpace(UrlValidationError);
 
     public ObservableCollection<PeerInfo> DiscoveredPeers => _store.Peers;
     public LocalizationService Loc => _store.Localization;
@@ -49,37 +66,94 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         : Loc.Get("RadarNoDevicesHint");
     public string RefreshLabel => Loc.Get("RadarBtnRefresh");
     public string CloseLabel => Loc.Get("RadarBtnCancel");
+    public string SendFolderBtnLabel => Loc.Get("RadarBtnSendFolder");
+    public string SendLinkModeLabel => Loc.Get("RadarBtnSendLink");
+    public string SendFilesModeLabel => Loc.Get("RadarBtnSendFiles");
+    public string PasteLinkLabel => Loc.Get("RadarBtnPasteLink");
+    public string UrlPlaceholderText => Loc.Get("RadarUrlPlaceholder");
 
-    public SendRadarViewModel(AppStateStore store, WindowLifecycleService windows, IReadOnlyList<string> paths)
+    public SendRadarViewModel(
+        AppStateStore store,
+        WindowLifecycleService windows,
+        IReadOnlyList<string> initialItems,
+        bool startInLinkMode = false)
     {
         _store = store;
         _windows = windows;
-        SetFiles(paths);
+        if (startInLinkMode)
+        {
+            SetLinkMode(initialItems);
+        }
+        else
+        {
+            SetFiles(initialItems);
+        }
         _ = RunScanLoopAsync(_cts.Token);
+    }
+
+    partial void OnUrlInputTextChanged(string value)
+    {
+        if (HasUrlValidationError)
+        {
+            UrlValidationError = null;
+        }
     }
 
     public void SetFiles(IReadOnlyList<string> paths)
     {
+        IsLinkMode = false;
+        UrlValidationError = null;
         _selectedPaths = new List<string>(paths);
+
         ulong totalBytes = 0;
+        var hasDirectory = false;
         foreach (var path in _selectedPaths)
         {
             try
             {
-                if (File.Exists(path))
+                if (Directory.Exists(path))
+                {
+                    hasDirectory = true;
+                }
+                else if (File.Exists(path))
+                {
                     totalBytes += (ulong)new FileInfo(path).Length;
+                }
             }
             catch
             {
-                // Directory or unreadable file metadata
+                // Transient filesystem metadata lookup error
             }
         }
 
-        var first = Path.GetFileName(_selectedPaths.FirstOrDefault()?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) ?? string.Empty);
-        var sizeStr = LocalizationService.FormatBytes(totalBytes);
-        FilesSummaryText = _selectedPaths.Count <= 1
-            ? Loc.Format("RadarFilesSelectedSingleFmt", first, sizeStr)
-            : Loc.Format("RadarFilesSelectedMultiFmt", first, _selectedPaths.Count, sizeStr);
+        PayloadIconGlyph = hasDirectory && _selectedPaths.Count == 1 ? "\uE8B7" : "\uE8A5";
+
+        var first = Path.GetFileName(
+            _selectedPaths.FirstOrDefault()?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            ?? string.Empty);
+
+        if (hasDirectory && _selectedPaths.Count == 1)
+        {
+            FilesSummaryText = Loc.Format("RadarFolderSelectedFmt", first);
+        }
+        else
+        {
+            var sizeStr = LocalizationService.FormatBytes(totalBytes);
+            FilesSummaryText = _selectedPaths.Count <= 1
+                ? Loc.Format("RadarFilesSelectedSingleFmt", first, sizeStr)
+                : Loc.Format("RadarFilesSelectedMultiFmt", first, _selectedPaths.Count, sizeStr);
+        }
+    }
+
+    public void SetLinkMode(IReadOnlyList<string>? initialUrls = null)
+    {
+        IsLinkMode = true;
+        UrlValidationError = null;
+        var first = initialUrls?.FirstOrDefault(u => !string.IsNullOrWhiteSpace(u));
+        if (!string.IsNullOrWhiteSpace(first))
+        {
+            UrlInputText = first.Trim();
+        }
     }
 
     [RelayCommand]
@@ -101,14 +175,37 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task SendToPeerAsync(PeerInfo? peer)
     {
-        if (peer is null || _selectedPaths.Count == 0)
-            return;
+        await TrySendToPeerAsync(peer);
+    }
+
+    public async Task<bool> TrySendToPeerAsync(PeerInfo? peer)
+    {
+        if (peer is null)
+            return false;
+
+        if (IsLinkMode)
+        {
+            if (!SafeUrlHelper.TryValidateHttpUrl(UrlInputText, out var parsedUri) || parsedUri is null)
+            {
+                UrlValidationError = Loc.Get("RadarUrlInvalidHint");
+                return false;
+            }
+
+            UrlValidationError = null;
+            StatusHintText = Loc.Format("RadarSendingToFmt", peer.ComputerName);
+            _ = _store.SendUrlsToPeerAsync(peer, new[] { parsedUri.AbsoluteUri });
+            await Task.Delay(120);
+            return true;
+        }
+
+        if (_selectedPaths.Count == 0)
+            return false;
 
         StatusHintText = Loc.Format("RadarSendingToFmt", peer.ComputerName);
         var pathsCopy = new List<string>(_selectedPaths);
         _ = _store.SendFilesToPeerAsync(peer, pathsCopy);
         await Task.Delay(120);
-        // Window closes smoothly as the ephemeral TransferCardWindow takes over progress display
+        return true;
     }
 
     private async Task RunScanLoopAsync(CancellationToken ct)
