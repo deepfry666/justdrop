@@ -343,7 +343,17 @@ public sealed class WindowLifecycleService : IDisposable
         try
         {
             var hwnd = WindowNative.GetWindowHandle(window);
-            ShowWindow(hwnd, SwShowNoActivate);
+            var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
+            var appWindow = AppWindow.GetFromWindowId(windowId);
+            if (appWindow is not null)
+            {
+                // Official WinAppSDK 1.6 no-activate show keeps AppWindow.IsVisible and DesktopAcrylic in sync.
+                appWindow.Show(false);
+            }
+            else
+            {
+                ShowWindow(hwnd, SwShowNoActivate);
+            }
             SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
         }
         catch
