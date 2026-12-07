@@ -382,6 +382,7 @@ struct MockState {
     device_id: u16,
     bar: Vec<u8>,
     rtl8821ae_efuse_rom: Vec<u8>,
+    rtl8821ae_rf_regs: [u32; 256],
     dma_buffers: BTreeMap<u32, MockDmaBuffer>,
     next_handle: u32,
     next_dma_addr: u64,
@@ -477,6 +478,7 @@ impl MockRegProxyTransport {
                 device_id: info.device_id,
                 bar,
                 rtl8821ae_efuse_rom,
+                rtl8821ae_rf_regs: [0u32; 256],
                 dma_buffers: BTreeMap::new(),
                 next_handle: 1,
                 next_dma_addr,
@@ -526,6 +528,14 @@ impl MockRegProxyTransport {
     /// Reads a 32-bit BAR register directly for test assertions.
     pub fn peek_reg32(&self, offset: u32) -> u32 {
         self.peek_reg(offset, 4)
+    }
+
+    /// Reads a simulated 20-bit RTL8821AE Path A RF (6052) register for test assertions.
+    pub fn peek_rtl8821ae_rf_reg(&self, rf_addr: u8) -> u32 {
+        self.state
+            .lock()
+            .map(|s| s.rtl8821ae_rf_regs[rf_addr as usize])
+            .unwrap_or(0)
     }
 
     fn peek_reg(&self, offset: u32, width: u8) -> u32 {
@@ -698,6 +708,114 @@ impl MockRegProxyTransport {
         Ok(())
     }
 
+    /// Emulates real Realtek RTL8821AE (`10EC:8821`) hardware state transitions (eFuse read,
+    /// APS_FSMCO power-on/off handshake, 8051 MCUFWDL checksum & WINTINI_RDY, LLT self-clear,
+    /// 5 GHz TXPKT_EMPTY, Path A RF 6052 serial read/write, and PCIe TX descriptor ring completion)
+    /// so `Rtl8821aePcieDriver` runs identical hardware polling loops in `--mock` and CI.
+    fn emulate_rtl8821ae_write(guard: &mut MockState, offset: u32, width: u32, value: u32) {
+        use rtl8821ae_regs::*;
+        let write_bar32 = |bar: &mut [u8], reg: u32, val: u32| {
+            let off = reg as usize;
+            if off + 4 <= bar.len() {
+                write_bar_width(bar, off, 4, val);
+            }
+        };
+        let read_bar32 = |bar: &[u8], reg: u32| -> u32 {
+            let off = reg as usize;
+            if off + 4 <= bar.len() {
+                read_bar_width(bar, off, 4)
+            } else {
+                0
+            }
+        };
+
+        if offset == REG_EFUSE_CTRL && width == 4 && (value & EFUSE_CTRL_VALID) == 0 {
+            let addr = ((value & EFUSE_CTRL_ADDR_MASK) >> EFUSE_CTRL_ADDR_SHIFT) as usize;
+            let byte = guard.rtl8821ae_efuse_rom.get(addr).copied().unwrap_or(0xFF);
+            let resp = (value & !EFUSE_CTRL_DATA_MASK) | EFUSE_CTRL_VALID | (byte as u32);
+            write_bar32(&mut guard.bar, REG_EFUSE_CTRL, resp);
+            return;
+        }
+
+        match offset {
+            REG_LDOA15_CTRL | REG_SYS_ISO_CTRL => {
+                // Once LDO/isolation is released, assert power-ready (`APS_FSMCO_SUS_HOST`).
+                let cur = read_bar32(&guard.bar, REG_APS_FSMCO);
+                write_bar32(&mut guard.bar, REG_APS_FSMCO, cur | APS_FSMCO_SUS_HOST);
+            }
+            o if (REG_APS_FSMCO..REG_APS_FSMCO + 4).contains(&o) => {
+                let mut cur = read_bar32(&guard.bar, REG_APS_FSMCO);
+                if (cur & APS_FSMCO_APFM_ONMAC) != 0 {
+                    guard.hw_powered_on = true;
+                    cur = (cur | APS_FSMCO_SUS_HOST) & !APS_FSMCO_APFM_ONMAC;
+                }
+                if (cur & APS_FSMCO_APFM_OFF) != 0 {
+                    guard.hw_powered_on = false;
+                    cur &= !APS_FSMCO_APFM_OFF;
+                }
+                write_bar32(&mut guard.bar, REG_APS_FSMCO, cur);
+            }
+            o if (REG_MCUFWDL..REG_MCUFWDL + 4).contains(&o) => {
+                let mut cur = read_bar32(&guard.bar, REG_MCUFWDL);
+                if (cur & MCUFWDL_RDY) != 0 {
+                    cur |= MCUFWDL_WINTINI_RDY | MCUFWDL_RAM_DL_SEL;
+                }
+                write_bar32(&mut guard.bar, REG_MCUFWDL, cur);
+            }
+            REG_LLT_INIT if width == 4 => {
+                write_bar32(&mut guard.bar, REG_LLT_INIT, value & !LLT_INIT_OP_MASK);
+            }
+            REG_CCK_CHECK => {
+                if (value as u8 & CCK_CHECK_5GHZ) != 0 {
+                    let off = REG_TXPKT_EMPTY as usize;
+                    if off + 2 <= guard.bar.len() {
+                        write_bar_width(&mut guard.bar, off, 2, 0x0030);
+                    }
+                }
+            }
+            REG_BB_LSSI_PARAM_A if width == 4 => {
+                let rf_addr = ((value >> 20) & 0xFF) as usize;
+                let rf_val = value & 0x000F_FFFF;
+                guard.rtl8821ae_rf_regs[rf_addr] = rf_val;
+            }
+            REG_BB_HSSI_PARAM2 if width == 4 => {
+                let rf_addr = (value & 0xFF) as usize;
+                let rf_val = guard.rtl8821ae_rf_regs[rf_addr] & 0x000F_FFFF;
+                write_bar32(&mut guard.bar, REG_BB_HSPI_READBACK_A, rf_val);
+                write_bar32(&mut guard.bar, REG_BB_LSSI_READBACK_A, rf_val);
+            }
+            REG_PCIE_CTRL_REG if width == 2 || width == 4 => {
+                let poll = (value & 0xFFFF) as u16;
+                let ring_regs: &[(u16, u32)] = &[
+                    (PCIE_POLL_MGQ, REG_MGQ_DESA),
+                    (PCIE_POLL_BEQ, REG_BEQ_DESA),
+                ];
+                for &(bit, desa_reg) in ring_regs {
+                    if (poll & bit) == 0 {
+                        continue;
+                    }
+                    let ring_addr = read_bar32(&guard.bar, desa_reg) as u64;
+                    if ring_addr == 0 {
+                        continue;
+                    }
+                    for buf in guard.dma_buffers.values_mut() {
+                        let end = buf.device_addr.saturating_add(buf.data.len() as u64);
+                        if ring_addr >= buf.device_addr && ring_addr < end {
+                            let start = (ring_addr - buf.device_addr) as usize;
+                            let mut pos = start;
+                            while pos + R21AE_TX_DESC_SIZE <= buf.data.len() {
+                                buf.data[pos + 3] &= !TX_FLAGS0_OWN;
+                                pos += R21AE_TX_DESC_SIZE;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Emulates real Realtek `rtw89` (`RTL8852CE` V1 / `RTL8852BE` V0 / `RTL8922AE` BE) hardware
     /// self-clearing / handshake status transitions (power-on, XTAL-SI poll, BDRAM reset, WCPU
     /// FWDL path & init ready, TXBD/CH12 hw_idx) so `Rtw89PcieDriver` runs the exact same
@@ -725,18 +843,7 @@ impl MockRegProxyTransport {
         };
 
         if guard.device_id == RTL8821AE_PCI_DEVICE_ID {
-            if offset == rtl8821ae_regs::REG_EFUSE_CTRL
-                && width == 4
-                && (value & rtl8821ae_regs::EFUSE_CTRL_VALID) == 0
-            {
-                let addr = ((value & rtl8821ae_regs::EFUSE_CTRL_ADDR_MASK)
-                    >> rtl8821ae_regs::EFUSE_CTRL_ADDR_SHIFT) as usize;
-                let byte = guard.rtl8821ae_efuse_rom.get(addr).copied().unwrap_or(0xFF);
-                let resp = (value & !rtl8821ae_regs::EFUSE_CTRL_DATA_MASK)
-                    | rtl8821ae_regs::EFUSE_CTRL_VALID
-                    | (byte as u32);
-                write_bar32(&mut guard.bar, rtl8821ae_regs::REG_EFUSE_CTRL, resp);
-            }
+            Self::emulate_rtl8821ae_write(guard, offset, width, value);
             return;
         }
 

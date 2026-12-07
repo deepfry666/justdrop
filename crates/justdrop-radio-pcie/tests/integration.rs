@@ -2863,3 +2863,240 @@ fn rtl8821ae_phase0_32bit_dma_guard_and_phase1_readonly_probe() {
     );
     assert_eq!(mock_8821.active_dma_count(), 0);
 }
+
+#[test]
+fn rtl8821ae_phase2_bringup_channel_tuning_and_32bit_dma_rings() {
+    use justdrop_radio_pcie::{
+        RTL8821AE_RX_RING_LEN, RTL8821AE_TX_BE_RING_LEN, RTL8821AE_TX_MGMT_RING_LEN,
+        Rtl8821aePcieDriver, build_synthetic_rtl8821ae_fw_image, rtl8821ae_regs,
+    };
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset(
+        PcieChipset::Rtl8821ae,
+    ));
+    let mut drv = Rtl8821aePcieDriver::open(Arc::clone(&mock)).unwrap();
+    assert_eq!(drv.chipset(), PcieChipset::Rtl8821ae);
+    assert_eq!(drv.chip_info().tx_desc_size, 64);
+    assert_eq!(drv.chip_info().rx_desc_size, 32);
+    assert_eq!(drv.station_mac(), [0x02, 0x00, 0x88, 0x21, 0xAE, 0x01]);
+
+    // Wrong chipset firmware must be rejected cleanly.
+    let wrong_fw = VerifiedPcieFirmware::synthetic_for_mock(
+        PcieChipset::Rtl8852ce,
+        build_synthetic_mfw_image((0, 27, 122, 0), &[(0x0010_0000, 1, &[0x11; 1024])]),
+    )
+    .unwrap();
+    assert!(drv.init_and_load_firmware(&wrong_fw).is_err());
+
+    // Multi-page synthetic 8051 firmware (header + 4608B = 2 pages across REG_MCUFWDL_PAGE).
+    let fw_bytes = build_synthetic_rtl8821ae_fw_image(29, 3, &[0x90u8; 4608]);
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8821ae, fw_bytes).unwrap();
+    drv.init_and_load_firmware(&fw).unwrap();
+    let hdr = drv.firmware_header().expect("parsed 8051 header");
+    assert_eq!(hdr.version, 29);
+    assert_eq!(hdr.subversion, 3);
+    assert_ne!(
+        mock.peek_reg32(rtl8821ae_regs::REG_MCUFWDL) & rtl8821ae_regs::MCUFWDL_WINTINI_RDY,
+        0
+    );
+
+    // Tune AWDL 5 GHz ch 149 @ 80 MHz -> center channel 155, RF BW bits = 0x000.
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    let rf18_149 = mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_CHNLBW);
+    assert_eq!(rf18_149 & 0xFF, 155);
+    assert_eq!(rf18_149 & 0xC00, 0x000);
+    assert_eq!(
+        mock.peek_reg8(rtl8821ae_regs::REG_CCK_CHECK),
+        rtl8821ae_regs::CCK_CHECK_5GHZ
+    );
+
+    // Tune AWDL 5 GHz ch 44 @ 80 MHz -> center channel 42, DATA_SEC = (9 << 4) | 1 = 0x91.
+    drv.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
+    let rf18_44 = mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_CHNLBW);
+    assert_eq!(rf18_44 & 0xFF, 42);
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_DATA_SEC), 0x91);
+
+    // Tune 2.4 GHz ch 6 @ 20 MHz -> center channel 6, RF BW bits = 0xC00, CCK_CHECK = 0.
+    drv.set_channel(6, ChannelBandwidth::Mhz20).unwrap();
+    let rf18_6 = mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_CHNLBW);
+    assert_eq!(rf18_6 & 0xFF, 6);
+    assert_eq!(rf18_6 & 0xC00, 0xC00);
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_CCK_CHECK), 0);
+
+    // Start allocates all 32-bit rings + 4 KiB slot buffers (60 handles <= 64) strictly < 4 GiB.
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    drv.start().unwrap();
+    let expected_handles = 1
+        + RTL8821AE_RX_RING_LEN
+        + 1
+        + RTL8821AE_TX_MGMT_RING_LEN
+        + 1
+        + RTL8821AE_TX_BE_RING_LEN
+        + 1;
+    assert_eq!(mock.active_dma_count(), expected_handles);
+    assert!(expected_handles <= 64);
+    assert_ne!(mock.peek_reg32(rtl8821ae_regs::REG_RX_DESA), 0);
+    assert_ne!(mock.peek_reg32(rtl8821ae_regs::REG_MGQ_DESA), 0);
+    assert_ne!(mock.peek_reg32(rtl8821ae_regs::REG_BEQ_DESA), 0);
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_PCIE_CTRL_REG + 1), 0x00);
+
+    // Stop runs power-off + hardware DMA kill-switch and releases every DMA buffer.
+    drv.stop().unwrap();
+    assert_eq!(mock.active_dma_count(), 0);
+    assert!(mock.reset_dma_calls() >= 1);
+    assert_eq!(mock.peek_reg32(rtl8821ae_regs::REG_HIMR0), 0);
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_PCIE_CTRL_REG + 1), 0xFF);
+}
+
+#[test]
+fn rtl8821ae_phase3_tx_rx_descriptors_and_ipc_daemon_roundtrip() {
+    use justdrop_radio_pcie::{
+        Rtl8821aePcieDriver, Rtl8821aeTxDesc, build_synthetic_rtl8821ae_fw_image,
+        inject_mock_rtl8821ae_rx_frame, rtl8821ae_regs,
+    };
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset(
+        PcieChipset::Rtl8821ae,
+    ));
+    let mut drv = Rtl8821aePcieDriver::open(Arc::clone(&mock)).unwrap();
+    let fw_bytes = build_synthetic_rtl8821ae_fw_image(29, 0, &[0x90u8; 2048]);
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8821ae, fw_bytes).unwrap();
+    drv.init_and_load_firmware(&fw).unwrap();
+
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let (host_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let mut daemon = PcieRadioDaemon::new(ctrl_server, radio_rings, drv);
+    let shutdown = daemon.shutdown_handle();
+    let server_thread = std::thread::spawn(move || daemon.run(Duration::from_millis(2), 32));
+
+    let client = IpcRadioClient::connect(ctrl_client, host_rings).unwrap();
+    let caps = client.capabilities().unwrap();
+    assert!(caps.supports_5ghz);
+    assert!(caps.supports_80mhz);
+    assert!(caps.supports_vht);
+    assert!(!caps.supports_he);
+    assert!(caps.chip_name.contains("RTL8821AE"));
+
+    client.start().unwrap();
+    client.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+
+    // 1. Transmit an AWDL Action PSF frame (MGMT queue, QSEL=0x12) and a QoS Data VHT frame (BE queue).
+    let awdl_body = [
+        0x7F, 0x00, 0x17, 0xF2, 0x08, 0x08, 0x10, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04,
+    ];
+    let awdl_frame = build_dot11_frame(
+        0x00D0,
+        [0xFF; 6],
+        [0x02, 0x00, 0x88, 0x21, 0xAE, 0x01],
+        AWDL_BSSID,
+        &awdl_body,
+    );
+    let mgmt_meta = FrameMeta {
+        timestamp_us: 100,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -35,
+        rate_mbps: 12,
+        flags: FrameFlags::AWDL_ACTION | FrameFlags::INJECT_NO_ACK,
+        payload_len: awdl_frame.len() as u32,
+        crc32: 0,
+    };
+    client.send_frame(&mgmt_meta, &awdl_frame).unwrap();
+
+    let data_frame = build_dot11_frame(
+        0x0088,
+        [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02],
+        [0x02, 0x00, 0x88, 0x21, 0xAE, 0x01],
+        AWDL_BSSID,
+        &[0xAA, 0xAA, 0x03, 0x00, 0x17, 0xF2, 0x08, 0x00, 0x60, 0x00],
+    );
+    let data_meta = FrameMeta {
+        timestamp_us: 200,
+        channel: 149,
+        bandwidth: ChannelBandwidth::Mhz80,
+        rssi_dbm: -35,
+        rate_mbps: 292,
+        flags: FrameFlags::VHT | FrameFlags::SHORT_GI,
+        payload_len: data_frame.len() as u32,
+        crc32: 0,
+    };
+    client.send_frame(&data_meta, &data_frame).unwrap();
+
+    // Wait briefly for daemon TX pump to push both frames to mock PCIe rings.
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Verify 64-byte MGMT TX descriptor layout (DW0/DW1/DW7/DW10/DW12) and DMA payload bytes.
+    let mgq_base = mock.peek_reg32(rtl8821ae_regs::REG_MGQ_DESA) as u64;
+    let mgq_raw = mock
+        .read_dma_phys(mgq_base, rtl8821ae_regs::R21AE_TX_DESC_SIZE)
+        .expect("MGQ desc 0 readable");
+    let mgq_desc = Rtl8821aeTxDesc::from_le_bytes(&mgq_raw).unwrap();
+    assert_eq!(mgq_desc.pktlen as usize, awdl_frame.len());
+    assert_eq!(mgq_desc.offset as usize, rtl8821ae_regs::R21AE_TX_SW_DESC_SIZE);
+    assert_eq!(mgq_desc.txbufsize as usize, awdl_frame.len());
+    assert_eq!(
+        (mgq_desc.txdw1 >> 8) & 0x1F,
+        rtl8821ae_regs::TXDW1_QSEL_MGNT
+    );
+    assert_ne!(mgq_desc.txbufaddr, 0);
+    assert_eq!(mgq_desc.txbufaddr64, 0);
+    assert_eq!(
+        mgq_desc.nextdescaddr,
+        (mgq_base as u32) + rtl8821ae_regs::R21AE_TX_DESC_SIZE as u32
+    );
+    let dma_payload = mock
+        .read_dma_phys(mgq_desc.txbufaddr as u64, awdl_frame.len())
+        .expect("MGQ DMA payload readable");
+    assert_eq!(dma_payload, awdl_frame);
+
+    // Verify BE TX descriptor routed to QSEL=0x00 with VHT 80 MHz BW (DW5[6:5] == 2).
+    let beq_base = mock.peek_reg32(rtl8821ae_regs::REG_BEQ_DESA) as u64;
+    let beq_raw = mock
+        .read_dma_phys(beq_base, rtl8821ae_regs::R21AE_TX_DESC_SIZE)
+        .expect("BEQ desc 0 readable");
+    let beq_desc = Rtl8821aeTxDesc::from_le_bytes(&beq_raw).unwrap();
+    assert_eq!(beq_desc.pktlen as usize, data_frame.len());
+    assert_eq!((beq_desc.txdw1 >> 8) & 0x1F, rtl8821ae_regs::TXDW1_QSEL_BE);
+    assert_eq!(
+        (beq_desc.txdw5 >> rtl8821ae_regs::TXDW5_DATA_BW_SHIFT) & 0x03,
+        2
+    );
+
+    // 2. Inject a C2H report on slot 0 (must be filtered!) and an AWDL Action frame on slot 1.
+    inject_mock_rtl8821ae_rx_frame(
+        &mock,
+        0,
+        &[0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        -40,
+        rtl8821ae_regs::RIDX_OFDM6,
+        ChannelBandwidth::Mhz20,
+        true,
+    )
+    .unwrap();
+    inject_mock_rtl8821ae_rx_frame(
+        &mock,
+        1,
+        &awdl_frame,
+        -42,
+        rtl8821ae_regs::RIDX_OFDM12,
+        ChannelBandwidth::Mhz80,
+        false,
+    )
+    .unwrap();
+
+    let rx = client
+        .recv_frame_timeout(Duration::from_millis(500))
+        .unwrap()
+        .expect("AWDL Action frame should arrive over IPC while C2H is filtered");
+    assert_eq!(rx.payload, awdl_frame);
+    assert_eq!(rx.meta.rssi_dbm, -42);
+    assert_eq!(rx.meta.rate_mbps, 12);
+    assert_eq!(rx.meta.bandwidth, ChannelBandwidth::Mhz80);
+    assert!(rx.meta.flags.contains(FrameFlags::AWDL_ACTION));
+
+    client.stop().unwrap();
+    drop(client);
+    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    let _summary = server_thread.join().unwrap();
+    assert_eq!(mock.active_dma_count(), 0);
+}
