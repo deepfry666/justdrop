@@ -568,7 +568,7 @@ async fn rtl8821ae_dual_peer_awdl_channel_switching_isolation_and_ring_wraparoun
     let rf18_44 = mock_b.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_CHNLBW);
     assert_eq!(rf18_44 & 0xFF, 42);
 
-    let (netif_a, mut host_a) = ChannelNetif::new();
+    let (netif_a, host_a) = ChannelNetif::new();
     let (netif_b, mut host_b) = ChannelNetif::new();
     let node_a = AwdlNodeHandle::spawn(
         AwdlNodeConfig::fixed(MacAddr(mac_a), "rtl8821ae-ch44-a", 44),
