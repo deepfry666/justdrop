@@ -208,36 +208,50 @@ impl DiagnosticReport {
             .map(evaluate_adapter)
             .collect();
 
-        // Sort adapters: best tier first, ready before modeswitch, then by friendly name.
+        // Sort adapters: best tier first, enabled before disabled, ready before modeswitch,
+        // implemented/verified before cataloged, then by friendly name.
         adapters.sort_by(|a, b| {
             a.tier
                 .cmp(&b.tier)
+                .then_with(|| b.is_enabled.cmp(&a.is_enabled))
                 .then_with(|| a.needs_modeswitch.cmp(&b.needs_modeswitch))
+                .then_with(|| validation_rank(a.validation).cmp(&validation_rank(b.validation)))
                 .then_with(|| a.friendly_name.cmp(&b.friendly_name))
         });
 
-        let has_ready_tier1 = adapters
-            .iter()
-            .any(|a| a.tier == SupportTier::Tier1 && !a.needs_modeswitch);
+        let has_ready_tier1 = adapters.iter().any(|a| {
+            a.is_enabled
+                && a.tier == SupportTier::Tier1
+                && !a.needs_modeswitch
+                && is_implemented_validation(a.validation)
+        });
         let has_modeswitch_tier1 = adapters
             .iter()
-            .any(|a| a.tier == SupportTier::Tier1 && a.needs_modeswitch);
-        let has_tier2 = adapters.iter().any(|a| a.tier == SupportTier::Tier2);
-        let has_tier3 = adapters.iter().any(|a| a.tier == SupportTier::Tier3);
+            .any(|a| a.is_enabled && a.tier == SupportTier::Tier1 && a.needs_modeswitch);
+        let has_usable_tier2 = adapters.iter().any(|a| {
+            a.is_enabled && a.tier == SupportTier::Tier2 && is_implemented_validation(a.validation)
+        });
+        let has_enabled_tier3 = adapters
+            .iter()
+            .any(|a| a.is_enabled && a.tier == SupportTier::Tier3);
 
         let modeswitch_required = !has_ready_tier1 && has_modeswitch_tier1;
 
-        let best_tier = adapters.first().map(|a| a.tier);
+        let best_tier = adapters
+            .iter()
+            .find(|a| a.is_enabled)
+            .or_else(|| adapters.first())
+            .map(|a| a.tier);
 
         let usable_adapter = has_ready_tier1
-            || (options.allow_builtin_tier2 && has_tier2)
-            || (options.allow_experimental_tier3 && has_tier3);
+            || (options.allow_builtin_tier2 && has_usable_tier2)
+            || (options.allow_experimental_tier3 && has_enabled_tier3);
 
         let recommended_mode = if has_ready_tier1 || has_modeswitch_tier1 {
             RadioMode::DedicatedUsb
-        } else if has_tier2 {
+        } else if has_usable_tier2 {
             RadioMode::BuiltInOnDemand
-        } else if has_tier3 {
+        } else if has_enabled_tier3 {
             RadioMode::ExperimentalBuiltIn
         } else {
             RadioMode::Unsupported
@@ -260,13 +274,13 @@ impl DiagnosticReport {
             next_actions.push(NextAction::EnableDedicatedUsb);
         } else if modeswitch_required {
             next_actions.push(NextAction::SwitchUsbAdapterMode);
-        } else if has_tier2 {
+        } else if has_usable_tier2 {
             if options.allow_builtin_tier2 {
                 next_actions.push(NextAction::EnableBuiltInOnDemand);
             } else {
                 next_actions.push(NextAction::AcquireTier1UsbAdapter);
             }
-        } else if has_tier3 {
+        } else if has_enabled_tier3 {
             next_actions.push(NextAction::EnableExperimentalBuiltIn);
             next_actions.push(NextAction::AcquireTier1UsbAdapter);
         } else {
@@ -303,10 +317,7 @@ impl DiagnosticReport {
 
         let include_usb_specs = !has_ready_tier1
             && !modeswitch_required
-            && (best_tier.is_none()
-                || best_tier == Some(SupportTier::Tier4)
-                || best_tier == Some(SupportTier::Tier3)
-                || (!options.allow_builtin_tier2 && best_tier == Some(SupportTier::Tier2)));
+            && !(options.allow_builtin_tier2 && has_usable_tier2);
 
         let recommended_usb_specs = if include_usb_specs {
             recommended_tier1_usb_specs()
@@ -368,44 +379,73 @@ impl DiagnosticReport {
         }
 
         // 2. Wireless adapter checks
-        if let Some(best) = self.adapters.first() {
-            match best.tier {
-                SupportTier::Tier1 if !best.needs_modeswitch => {
-                    items.push(i18n::guidance_tier1_ready(
-                        &best.chipset,
-                        &best.hardware_id_display,
-                        locale,
-                    ));
-                }
-                SupportTier::Tier1 => {
-                    items.push(i18n::guidance_tier1_needs_modeswitch(
-                        &best.hardware_id_display,
-                        locale,
-                    ));
-                }
-                SupportTier::Tier2 => {
-                    items.push(i18n::guidance_tier2_builtin(
-                        &best.chipset,
-                        &best.hardware_id_display,
-                        self.m1_strict_mode,
-                        locale,
-                    ));
-                }
-                SupportTier::Tier3 => {
-                    items.push(i18n::guidance_tier3_experimental(
-                        &best.chipset,
-                        &best.hardware_id_display,
-                        locale,
-                    ));
-                }
-                SupportTier::Tier4 => {
-                    items.push(i18n::guidance_tier4_unsupported(
-                        &best.chipset,
-                        &best.hardware_id_display,
-                        best.unsupported_reason
-                            .unwrap_or(UnsupportedReason::UnknownAdapter),
-                        locale,
-                    ));
+        let best_adapter = self
+            .adapters
+            .iter()
+            .find(|a| a.is_enabled)
+            .or_else(|| self.adapters.first());
+        if let Some(best) = best_adapter {
+            if !best.is_enabled {
+                items.push(i18n::guidance_adapter_disabled(
+                    &best.chipset,
+                    &best.hardware_id_display,
+                    locale,
+                ));
+            } else {
+                match best.tier {
+                    SupportTier::Tier1
+                        if !best.needs_modeswitch && is_implemented_validation(best.validation) =>
+                    {
+                        items.push(i18n::guidance_tier1_ready(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier1 if !best.needs_modeswitch => {
+                        items.push(i18n::guidance_tier1_bringup_incomplete(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier1 => {
+                        items.push(i18n::guidance_tier1_needs_modeswitch(
+                            &best.hardware_id_display,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier2 if is_implemented_validation(best.validation) => {
+                        items.push(i18n::guidance_tier2_builtin(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            self.m1_strict_mode,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier2 => {
+                        items.push(i18n::guidance_tier2_cataloged_unimplemented(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier3 => {
+                        items.push(i18n::guidance_tier3_experimental(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier4 => {
+                        items.push(i18n::guidance_tier4_unsupported(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            best.unsupported_reason
+                                .unwrap_or(UnsupportedReason::UnknownAdapter),
+                            locale,
+                        ));
+                    }
                 }
             }
         } else {
@@ -436,16 +476,32 @@ impl DiagnosticReport {
             items.push(i18n::guidance_conflicting_virtual_adapters(&names, locale));
         }
 
-        // 5. SeLockMemoryPrivilege notice when Tier 2/3 PCIe mode is relevant
-        let has_pcie_candidate = self
-            .adapters
-            .iter()
-            .any(|a| matches!(a.tier, SupportTier::Tier2 | SupportTier::Tier3));
+        // 5. SeLockMemoryPrivilege notice only when an enabled, implemented PCIe candidate exists
+        let has_pcie_candidate = self.adapters.iter().any(|a| {
+            a.is_enabled
+                && matches!(a.tier, SupportTier::Tier2 | SupportTier::Tier3)
+                && is_implemented_validation(a.validation)
+        });
         if self.os.is_supported() && has_pcie_candidate && !self.security.se_lock_memory_privilege {
             items.push(i18n::guidance_missing_lock_memory(locale));
         }
 
         items
+    }
+}
+
+const fn is_implemented_validation(status: ValidationStatus) -> bool {
+    matches!(
+        status,
+        ValidationStatus::HardwareVerified | ValidationStatus::BringupReady
+    )
+}
+
+const fn validation_rank(status: ValidationStatus) -> u8 {
+    match status {
+        ValidationStatus::HardwareVerified => 0,
+        ValidationStatus::BringupReady => 1,
+        ValidationStatus::Cataloged => 2,
     }
 }
 

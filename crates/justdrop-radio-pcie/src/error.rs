@@ -4,6 +4,16 @@ use justdrop_radio_proto::{ChannelBandwidth, RadioError};
 use std::path::PathBuf;
 use thiserror::Error;
 
+fn format_search_dirs(dirs: &[PathBuf]) -> String {
+    if dirs.is_empty() {
+        return "<none>".to_string();
+    }
+    dirs.iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Unified error type for UMDF `regproxy` transport, PCIe enumeration, firmware verification,
 /// Realtek `rtw89` PCIe drivers, and the RAL daemon.
 #[derive(Debug, Error)]
@@ -58,10 +68,15 @@ pub enum PcieRadioError {
     Disconnected(String),
 
     /// Required firmware file could not be located in any configured search directory.
-    #[error("firmware '{relative_path}' not found in configured directories")]
+    #[error(
+        "firmware '{relative_path}' not found in searched directories [{}]. Run 'installer\\verify-firmware.ps1 -FetchUpstream' or place the upstream linux-firmware file under '%ProgramData%\\JustDrop\\firmware\\{relative_path}' (or '.\\firmware\\{relative_path}')",
+        format_search_dirs(.searched_dirs)
+    )]
     FirmwareNotFound {
         /// Expected relative firmware path (e.g., `rtw89/rtw8852c_fw-1.bin`).
         relative_path: String,
+        /// Configured firmware root directories that were searched.
+        searched_dirs: Vec<PathBuf>,
     },
 
     /// Firmware file failed path safety, size, or format validation.

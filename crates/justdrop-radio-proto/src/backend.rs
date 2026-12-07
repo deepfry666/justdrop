@@ -268,32 +268,58 @@ impl<C: ControlClient> RadioBackend for IpcRadioClient<C> {
     }
 }
 
+/// Dispatches a single [`ControlRequest`] against any [`RadioBackend`] implementation,
+/// returning both the wire [`ControlResponse`] and whether the backend reported a fatal
+/// hardware disconnect ([`RadioError::Disconnected`]).
+pub(crate) fn dispatch_control_request_checked<B: RadioBackend>(
+    backend: &B,
+    request: ControlRequest,
+    server_epoch: Instant,
+) -> (ControlResponse, bool) {
+    let mut disconnected = false;
+    let mut map_err = |e: RadioError| {
+        if matches!(e, RadioError::Disconnected) {
+            disconnected = true;
+        }
+        error_to_response(&e)
+    };
+    let resp = match request {
+        ControlRequest::ProbeCapabilities => backend
+            .capabilities()
+            .map_or_else(&mut map_err, ControlResponse::Capabilities),
+        ControlRequest::SetChannel { channel, bandwidth } => backend
+            .set_channel(channel, bandwidth)
+            .map_or_else(&mut map_err, |()| ControlResponse::Ack),
+        ControlRequest::SetMacAddress(mac) => backend
+            .set_mac_address(mac)
+            .map_or_else(&mut map_err, |()| ControlResponse::Ack),
+        ControlRequest::ConfigureBlockAck(cfg) => backend
+            .configure_block_ack(cfg)
+            .map_or_else(&mut map_err, |()| ControlResponse::Ack),
+        ControlRequest::StartRadio => backend
+            .start()
+            .map_or_else(&mut map_err, |()| ControlResponse::Ack),
+        ControlRequest::StopRadio => backend
+            .stop()
+            .map_or_else(&mut map_err, |()| ControlResponse::Ack),
+        ControlRequest::GetStats => backend
+            .stats()
+            .map_or_else(&mut map_err, ControlResponse::Stats),
+        ControlRequest::Heartbeat { seq, .. } => ControlResponse::HeartbeatAck {
+            seq,
+            server_timestamp_us: server_epoch.elapsed().as_micros() as u64,
+        },
+    };
+    (resp, disconnected)
+}
+
 /// Dispatches a single [`ControlRequest`] against any [`RadioBackend`] implementation.
 pub fn dispatch_control_request<B: RadioBackend>(
     backend: &B,
     request: ControlRequest,
     server_epoch: Instant,
 ) -> ControlResponse {
-    let ack = |r: Result<()>| r.map_or_else(|e| error_to_response(&e), |()| ControlResponse::Ack);
-    match request {
-        ControlRequest::ProbeCapabilities => backend
-            .capabilities()
-            .map_or_else(|e| error_to_response(&e), ControlResponse::Capabilities),
-        ControlRequest::SetChannel { channel, bandwidth } => {
-            ack(backend.set_channel(channel, bandwidth))
-        }
-        ControlRequest::SetMacAddress(mac) => ack(backend.set_mac_address(mac)),
-        ControlRequest::ConfigureBlockAck(cfg) => ack(backend.configure_block_ack(cfg)),
-        ControlRequest::StartRadio => ack(backend.start()),
-        ControlRequest::StopRadio => ack(backend.stop()),
-        ControlRequest::GetStats => backend
-            .stats()
-            .map_or_else(|e| error_to_response(&e), ControlResponse::Stats),
-        ControlRequest::Heartbeat { seq, .. } => ControlResponse::HeartbeatAck {
-            seq,
-            server_timestamp_us: server_epoch.elapsed().as_micros() as u64,
-        },
-    }
+    dispatch_control_request_checked(backend, request, server_epoch).0
 }
 
 #[derive(Default)]
@@ -367,6 +393,11 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         self.rings.rx.wait_for_data(timeout)
     }
 
+    /// Emits an unsolicited [`ControlEvent`] over the control channel.
+    pub fn send_event(&self, event: ControlEvent) -> Result<()> {
+        self.control.send_event(event)
+    }
+
     /// Processes at most one pending control request within `timeout`.
     pub fn poll_control(&self, timeout: Duration) -> Result<bool> {
         let Some((id, req)) = self.control.recv_request_timeout(timeout)? else {
@@ -375,6 +406,18 @@ impl<S: ControlServer, B: RadioBackend> IpcRadioServer<S, B> {
         let resp = dispatch_control_request(&self.backend, req, self.epoch);
         self.control.send_response(id, resp)?;
         Ok(true)
+    }
+
+    /// Processes at most one pending control request within `timeout` and reports whether
+    /// the underlying radio backend returned [`RadioError::Disconnected`] while handling it.
+    pub(crate) fn poll_control_checked(&self, timeout: Duration) -> Result<(bool, bool)> {
+        let Some((id, req)) = self.control.recv_request_timeout(timeout)? else {
+            return Ok((false, false));
+        };
+        let (resp, hw_disconnected) =
+            dispatch_control_request_checked(&self.backend, req, self.epoch);
+        self.control.send_response(id, resp)?;
+        Ok((true, hw_disconnected))
     }
 
     fn drain_rx(&mut self, max_frames: usize) -> Result<usize> {

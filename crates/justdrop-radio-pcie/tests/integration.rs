@@ -20,7 +20,7 @@ use justdrop_radio_pcie::{
     BTC_ANT_DEDICATED, BTC_ANT_SHARED, BTC_WLINK_V0_2G_STA, BTC_WLINK_V0_5G, BTC_WLINK_V0_NOLINK,
     BTC_WRFK_START, BTC_WRFK_STOP, BTC_WSCB_5GHICH, BTC_WSCB_ACTIVE, BTC_WSCB_ON, BTC_WSCB_WL_OFF,
     CXDRVINFO_CTRL, CXDRVINFO_INIT, CXDRVINFO_RFK, CXDRVINFO_ROLE, ChipSupportTier,
-    DEFAULT_TX_WP_STALE_TIMEOUT, DMA_SLOT_BYTES, FirmwareSpec,
+    DEFAULT_TX_WP_STALE_TIMEOUT, DMA_SLOT_BYTES, EXPERIMENTAL_RADIO_ENV, FirmwareSpec,
     GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR, H2C_CAT_MAC, H2C_CAT_OUTSRC, H2C_CL_BA_CAM,
     H2C_CL_BTC_SET, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG, H2C_CL_MAC_FW_OFLD,
     H2C_CL_MAC_FWDL, H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_BTC_SET_DRV_INFO, H2C_FUNC_MAC_ADDR_CAM_UPD,
@@ -899,7 +899,7 @@ fn register_and_dma_kill_switch_triggers_automatically_on_drop() {
 #[test]
 fn rtl8922ae_wifi7_driver_capabilities_and_firmware_mismatch_guard() {
     let mock = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8922ae);
-    let mut drv = Rtw89PcieDriver::open(mock).unwrap();
+    let mut drv = Rtw89PcieDriver::open(mock).unwrap().with_experimental(true);
     let i = drv.chip_info();
     assert_eq!(
         (i.name, i.vendor_id, i.device_id),
@@ -2115,7 +2115,9 @@ fn rtl8852be_pcie_v0_bringup_efuse_tx_rx_rpq_and_teardown() {
         PcieChipset::Rtl8852be,
         0x4_0000,
     ));
-    let mut drv = Rtw89PcieDriver::open(Arc::clone(&mock)).unwrap();
+    let mut drv = Rtw89PcieDriver::open(Arc::clone(&mock))
+        .unwrap()
+        .with_experimental(true);
     let info = drv.chip_info();
     assert_eq!(
         (
@@ -2342,7 +2344,9 @@ fn rtl8922ae_be_mac_v2_bringup_efuse_tx_rx_rpq_and_teardown() {
     );
 
     // Verify BE RF eFuse logical map + MMIO MAC helper.
-    let mut drv = Rtw89PcieDriver::open(Arc::clone(&mock)).unwrap();
+    let mut drv = Rtw89PcieDriver::open(Arc::clone(&mock))
+        .unwrap()
+        .with_experimental(true);
     let mmio = drv.mmio_adapter();
     assert_eq!(
         read_efuse_mac_mmio_be(&mmio, mmio_reg).unwrap(),
@@ -3332,4 +3336,48 @@ fn rtl8821ae_phase5_hardware_audit_lc_calib_dma_safety_and_irq_trait() {
 
     drv.stop().unwrap();
     assert_eq!(mock.active_dma_count(), 0);
+}
+
+#[test]
+fn id01_pcie_firmware_missing_error_lists_searched_dirs_and_guidance() {
+    let d1 = TempDir::new().unwrap();
+    let d2 = TempDir::new().unwrap();
+    let store = PcieFirmwareStore::new(vec![d1.path().to_path_buf(), d2.path().to_path_buf()]);
+    let err = store.load_verified(PcieChipset::Rtl8852ce).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains(RTW89_8852C_FW_PATH), "msg={msg}");
+    assert!(msg.contains(&d1.path().display().to_string()), "msg={msg}");
+    assert!(msg.contains(&d2.path().display().to_string()), "msg={msg}");
+    assert!(msg.contains("verify-firmware.ps1"), "msg={msg}");
+}
+
+#[test]
+fn id08_rtl8852be_and_rtl8922ae_fail_fast_without_experimental_flag() {
+    for chipset in [PcieChipset::Rtl8852be, PcieChipset::Rtl8922ae] {
+        let mock = MockRegProxyTransport::new_for_chipset(chipset);
+        let mut drv = Rtw89PcieDriver::open(mock).unwrap();
+        let fw = VerifiedPcieFirmware::synthetic_for_mock(chipset, vec![0x55; 4096]).unwrap();
+
+        for res in [
+            drv.init_and_load_firmware(&fw),
+            drv.set_channel(149, ChannelBandwidth::Mhz80),
+            drv.start(),
+        ] {
+            let err = res.expect_err("bringup-incomplete PCIe chip must fail fast by default");
+            assert!(
+                matches!(err, PcieRadioError::InvalidState(_)),
+                "chip={chipset} err={err:?}"
+            );
+            assert!(
+                err.to_string().contains(EXPERIMENTAL_RADIO_ENV),
+                "chip={chipset} err={err}"
+            );
+        }
+    }
+
+    // Hardware-verified RTL8852CE must continue working without any experimental flag.
+    let (_mock, mut drv_ce) = open_init_driver(0x10000, &[(0x0010_0000, 2, &[0x99u8; 4096])]);
+    drv_ce.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    drv_ce.start().unwrap();
+    drv_ce.stop().unwrap();
 }

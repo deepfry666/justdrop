@@ -359,22 +359,6 @@ pub struct RecommendedUsbSpec {
 pub fn recommended_tier1_usb_specs() -> Vec<RecommendedUsbSpec> {
     vec![
         RecommendedUsbSpec {
-            chipset: "Realtek RTL8912AU".into(),
-            wifi_generation: "Wi-Fi 6 / 6E (802.11ax, USB 3.0)".into(),
-            reference_vid_pid: "VID_0BDA&PID_8912".into(),
-            known_vid_pids: vec![
-                "VID_0BDA&PID_8912".into(),
-                "VID_2357&PID_0146".into(),
-                "VID_2357&PID_0141".into(),
-            ],
-            example_models: vec![
-                "TP-Link BE6500UA".into(),
-                "TP-Link Archer TXE (RTL8912AU)".into(),
-            ],
-            notes_en: "Highest throughput dedicated USB radio for M1; uses Microsoft-signed WinUSB with zero impact on built-in Wi-Fi.".into(),
-            notes_zh: "M1 最高吞吐推荐独立 USB 无线电；基于微软签名 WinUSB，完全不影响本机 Wi-Fi 上网。".into(),
-        },
-        RecommendedUsbSpec {
             chipset: "Realtek RTL8812BU".into(),
             wifi_generation: "Wi-Fi 5 (802.11ac, USB 3.0)".into(),
             reference_vid_pid: "VID_0BDA&PID_B812".into(),
@@ -395,8 +379,25 @@ pub fn recommended_tier1_usb_specs() -> Vec<RecommendedUsbSpec> {
                 "Edimax EW-7822ULC".into(),
                 "Netgear A6150".into(),
             ],
-            notes_en: "Compact, widely available plug-and-play USB 3.0 adapter; uses Microsoft-signed WinUSB with zero impact on built-in Wi-Fi.".into(),
-            notes_zh: "小巧常见、低成本即插即用 USB 3.0 适配器；基于微软签名 WinUSB，完全不影响本机 Wi-Fi 上网。".into(),
+            notes_en: "Recommended ready-to-use dedicated USB 3.0 adapter with complete BB/RF/PLL support; uses Microsoft-signed WinUSB with zero impact on built-in Wi-Fi.".into(),
+            notes_zh: "当前首选即插即用独立 USB 3.0 适配器（完整 BB/RF/PLL 支持）；基于微软签名 WinUSB，完全不影响本机 Wi-Fi 上网。".into(),
+        },
+        RecommendedUsbSpec {
+            chipset: "Realtek RTL8912AU".into(),
+            wifi_generation: "Wi-Fi 6 / 6E (802.11ax, USB 3.0 — Experimental Bringup)".into(),
+            reference_vid_pid: "VID_0BDA&PID_8912".into(),
+            known_vid_pids: vec![
+                "VID_0BDA&PID_8912".into(),
+                "VID_2357&PID_0146".into(),
+                "VID_2357&PID_0141".into(),
+                "VID_35BC&PID_0108".into(),
+            ],
+            example_models: vec![
+                "TP-Link BE6500UA".into(),
+                "TP-Link Archer TXE (RTL8912AU)".into(),
+            ],
+            notes_en: "Cataloged USB 3.0 Wi-Fi 6/6E hardware target; BB/RF/PLL bringup is still experimental (requires JUSTDROP_EXPERIMENTAL_RADIO=1). Prefer RTL8812BU for production use today.".into(),
+            notes_zh: "已收录的 USB 3.0 Wi-Fi 6/6E 目标硬件；BB/RF/PLL 仍在实验性适配中（需 JUSTDROP_EXPERIMENTAL_RADIO=1），当前正式使用请优先选择 RTL8812BU。".into(),
         },
     ]
 }
@@ -404,7 +405,7 @@ pub fn recommended_tier1_usb_specs() -> Vec<RecommendedUsbSpec> {
 /// Complete built-in hardware compatibility catalog matching `docs/COMPATIBILITY.md`.
 pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
     // =========================================================================
-    // Tier 1: Recommended Dedicated USB (M1) — Realtek RTL8912AU
+    // Tier 1: Dedicated USB (M1) — Realtek RTL8912AU (Experimental BB/RF/PLL bringup)
     // =========================================================================
     CatalogEntry {
         bus: BusType::Usb,
@@ -417,7 +418,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
-        validation: ValidationStatus::BringupReady,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -431,7 +432,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
-        validation: ValidationStatus::BringupReady,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -445,7 +446,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
-        validation: ValidationStatus::BringupReady,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -459,7 +460,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier1,
         recommended_mode: RadioMode::DedicatedUsb,
         milestone: MilestoneStage::M1,
-        validation: ValidationStatus::BringupReady,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     // =========================================================================
@@ -936,7 +937,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
-        validation: ValidationStatus::BringupReady,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     CatalogEntry {
@@ -950,7 +951,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         tier: SupportTier::Tier2,
         recommended_mode: RadioMode::BuiltInOnDemand,
         milestone: MilestoneStage::M3,
-        validation: ValidationStatus::BringupReady,
+        validation: ValidationStatus::Cataloged,
         needs_modeswitch: false,
     },
     // =========================================================================

@@ -13,7 +13,7 @@
 ;   - {#StageDir}\licenses\THIRD_PARTY_NOTICES.md
 ;   - Optional signed {#StageDir}\msix\JustDrop.ShellExt.msix
 ;   - WDK-built {#StageDir}\driver\regproxy\{justdrop_regproxy.dll,regproxy.cat} (required when /DRequireRegProxy=1)
-;   - SHA-256 verified {#StageDir}\firmware\{rtw89\rtw8852c_fw-1.bin,rtlwifi\rtl8821aefw_29.bin,LICENCE.rtlwifi_firmware.txt} (fetched at build time by verify-firmware.ps1; never in git)
+;   - SHA-256 verified {#StageDir}\firmware\{rtw88\rtw8822b_fw.bin,rtw89\rtw8852c_fw-1.bin,rtw89\rtw8852b_fw-1.bin,rtw89\rtw8922a_fw-4.bin,rtlwifi\rtl8821aefw_29.bin,LICENCE.rtlwifi_firmware.txt} (fetched at build time by verify-firmware.ps1; never in git)
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0-alpha.1"
@@ -77,8 +77,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 chinesesimplified.TypeFull=完整安装（推荐：含右键菜单与内置 PCIe Wi-Fi 支持组件）
 chinesesimplified.TypeCompact=精简安装（核心服务、WinUI 3 桌面端与 USB 无线电）
 chinesesimplified.TypeCustom=自定义安装
-chinesesimplified.CompCore=JustDrop 核心服务、WinUI 3 桌面端、CLI 与 USB 无线电（必选）
-chinesesimplified.CompShellExt=Windows 11 资源管理器一级右键菜单（Sparse MSIX）
+chinesesimplified.CompCore=JustDrop 核心服务、WinUI 3 桌面端、CLI 与 USB 无线电及固件（必选）
+chinesesimplified.CompShellExt=Windows 资源管理器右键菜单（Win11 Sparse MSIX / Win10 经典菜单）
 chinesesimplified.CompRegProxy=内置 PCIe Wi-Fi 网卡驱动代理（UMDF 2 regproxy，支持 Realtek RTL8852CE 等）
 chinesesimplified.RegProxyNotice=提示：安装程序仅将 MIT 许可的 UMDF 2 regproxy 驱动包与恢复脚本预置到安装目录，不会立即替换您的 Windows 原厂 Wi-Fi 驱动。仅当您在 JustDrop 中主动启用内置 PCIe 网卡模式时才会按需绑定，且随时可通过开始菜单「JustDrop — 恢复 Windows Wi-Fi」一键还原。
 chinesesimplified.TaskAutoStart=开机时在系统托盘静默启动 JustDrop
@@ -89,18 +89,25 @@ chinesesimplified.UninstallShortcutName=卸载 JustDrop
 chinesesimplified.LaunchApp=启动 JustDrop
 chinesesimplified.StatusRegisterService=正在注册 JustDropService 系统服务（延迟自动启动）...
 chinesesimplified.StatusConfigureFirewall=正在配置仅限 awdl0 (fe80::/64) 的 Windows 防火墙规则...
-chinesesimplified.StatusRegisterShellExt=正在注册 Windows 11 资源管理器右键菜单（Sparse MSIX）...
+chinesesimplified.StatusRegisterShellExt=正在注册 Windows 资源管理器右键菜单...
 chinesesimplified.StatusRestoreWifi=正在恢复 Windows 原厂 Wi-Fi 并清理 awdl0 防火墙规则...
 chinesesimplified.StatusRemoveService=正在停止并移除 JustDropService 系统服务...
-chinesesimplified.StatusUnregisterShellExt=正在注销 Windows 11 右键菜单（Sparse MSIX）...
+chinesesimplified.StatusUnregisterShellExt=正在注销 Windows 资源管理器右键菜单...
 chinesesimplified.DisclaimerNotice=JustDrop 为独立开源项目（MIT），与 Apple Inc.、Microsoft Corporation 及各无线网卡厂商无任何关联。
+chinesesimplified.ErrUntrustedProgramData=拒绝安装：已存在的目录「%1」由非受信任账户拥有或包含符号链接/重解析点（错误码 %2）。请以管理员身份手动删除该目录后重新运行安装程序。
+chinesesimplified.ErrHardenProgramDataAcl=无法加固目录「%1」的访问权限（退出码 %2）。JustDropService 可能会因此拒绝启动。
+chinesesimplified.ErrServiceRegister=无法注册 %1 系统服务（退出码 %2）。
+chinesesimplified.ErrServiceConfigure=无法配置 %1 系统服务（退出码 %2）。
+chinesesimplified.ErrServiceStart=无法启动 %1 系统服务（退出码 %2）。请检查 %%ProgramData%%\JustDrop\logs\justdrop-service.log。
+chinesesimplified.WarnShellExtFallback=Windows 11 一级右键菜单（Sparse MSIX）注册返回退出码 %1，已自动回退为经典资源管理器右键菜单。未签名预览版如需一级菜单，请开启 Windows 开发者模式或参阅 docs/TROUBLESHOOTING.md。
+chinesesimplified.UninstallRestoreWifiFailed=警告：卸载前自动恢复 Windows 原厂 Wi-Fi 失败（退出码 %1）。为避免无线网卡停留在 regproxy 绑定状态导致断网，卸载已安全中止，并保留恢复工具与回滚记录（%2）。请先从开始菜单运行「JustDrop — 恢复 Windows Wi-Fi」确认 Wi-Fi 恢复正常后，再重新卸载。
 
 ; --- English ---
 english.TypeFull=Full installation (recommended: includes Explorer menu & built-in PCIe Wi-Fi component)
 english.TypeCompact=Compact installation (core service, WinUI 3 app & USB radio)
 english.TypeCustom=Custom installation
-english.CompCore=JustDrop Core Service, WinUI 3 App, CLI & USB Radio (Required)
-english.CompShellExt=Windows 11 File Explorer Top-Level Context Menu (Sparse MSIX)
+english.CompCore=JustDrop Core Service, WinUI 3 App, CLI, USB Radio & Firmware (Required)
+english.CompShellExt=Windows File Explorer Context Menu (Win11 Sparse MSIX / Win10 Classic Fallback)
 english.CompRegProxy=Built-in PCIe Wi-Fi Proxy Driver (UMDF 2 regproxy for Realtek RTL8852CE, etc.)
 english.RegProxyNotice=Notice: Setup only stages the MIT-licensed UMDF 2 regproxy driver package and rollback scripts into the install folder; it does NOT modify your OEM Windows Wi-Fi driver during installation. Binding happens only when you opt in to PCIe mode inside JustDrop, and you can revert anytime via "JustDrop — Restore Windows Wi-Fi" in the Start Menu.
 english.TaskAutoStart=Start JustDrop silently in the system tray at Windows sign-in
@@ -111,11 +118,18 @@ english.UninstallShortcutName=Uninstall JustDrop
 english.LaunchApp=Launch JustDrop
 english.StatusRegisterService=Registering JustDropService Windows Service (DelayedAutoStart)...
 english.StatusConfigureFirewall=Configuring awdl0-only (fe80::/64) Windows Firewall rules...
-english.StatusRegisterShellExt=Registering Windows 11 File Explorer context menu (Sparse MSIX)...
+english.StatusRegisterShellExt=Registering Windows File Explorer context menu...
 english.StatusRestoreWifi=Restoring Windows OEM Wi-Fi and removing awdl0 firewall rules...
 english.StatusRemoveService=Stopping and deleting JustDropService...
-english.StatusUnregisterShellExt=Unregistering Windows 11 File Explorer context menu (Sparse MSIX)...
+english.StatusUnregisterShellExt=Unregistering Windows File Explorer context menu...
 english.DisclaimerNotice=JustDrop is an independent open-source project (MIT), not affiliated with Apple Inc., Microsoft Corporation, or adapter vendors.
+english.ErrUntrustedProgramData=Refusing to install: pre-existing "%1" is owned by an untrusted account or contains a symlink/reparse point (code %2). Please remove it manually as Administrator and re-run Setup.
+english.ErrHardenProgramDataAcl=Failed to harden ACL on "%1" (exit code %2). JustDropService may refuse to start.
+english.ErrServiceRegister=Failed to register %1 Windows Service (exit code %2).
+english.ErrServiceConfigure=Failed to configure %1 Windows Service (exit code %2).
+english.ErrServiceStart=Failed to start %1 Windows Service (exit code %2). Check %%ProgramData%%\JustDrop\logs\justdrop-service.log.
+english.WarnShellExtFallback=Windows 11 top-level context menu (Sparse MSIX) registration returned exit code %1. JustDrop automatically registered the classic File Explorer context menu fallback instead. Unsigned preview builds require Windows Developer Mode for the Win11 top-level menu; see docs/TROUBLESHOOTING.md.
+english.UninstallRestoreWifiFailed=Warning: Automatic Windows OEM Wi-Fi restoration failed before uninstall (exit code %1). To prevent your Wi-Fi adapter from staying bound to regproxy without internet, uninstall has been safely aborted and recovery tools plus rollback metadata (%2) have been preserved. Run "JustDrop — Restore Windows Wi-Fi" from the Start Menu until Wi-Fi is restored, then retry uninstall.
 
 [Types]
 Name: "full"; Description: "{cm:TypeFull}"
@@ -137,6 +151,7 @@ Name: "{commonappdata}\JustDrop"; Permissions: system-full admins-full users-rea
 Name: "{commonappdata}\JustDrop\logs"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\diagnostics"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\firmware"; Permissions: system-full admins-full users-readexec
+Name: "{commonappdata}\JustDrop\firmware\rtw88"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\firmware\rtw89"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\firmware\rtlwifi"; Permissions: system-full admins-full users-readexec
 
@@ -169,17 +184,27 @@ Source: "{#RepoRoot}\driver\regproxy\regproxy.inf"; DestDir: "{app}\driver\regpr
 Source: "{#RepoRoot}\driver\regproxy\scripts\install-regproxy.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
 Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
 #ifdef RequireRegProxy
+; Core USB + shared Realtek firmware (installed for BOTH Full and Compact installations)
+Source: "{#StageDir}\firmware\rtw88\rtw8822b_fw.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw88"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\firmware\rtw89\rtw8922a_fw-4.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: core; Flags: ignoreversion
+Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: core; Flags: ignoreversion
+; Built-in PCIe UMDF 2 regproxy driver & PCIe-specific firmware
 Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
 Source: "{#StageDir}\firmware\rtw89\rtw8852c_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion
+Source: "{#StageDir}\firmware\rtw89\rtw8852b_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion
 Source: "{#StageDir}\firmware\rtlwifi\rtl8821aefw_29.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtlwifi"; Components: regproxy; Flags: ignoreversion
-Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: regproxy; Flags: ignoreversion
 #else
+; Core USB + shared Realtek firmware (installed for BOTH Full and Compact installations)
+Source: "{#StageDir}\firmware\rtw88\rtw8822b_fw.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw88"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\firmware\rtw89\rtw8922a_fw-4.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
+; Built-in PCIe UMDF 2 regproxy driver & PCIe-specific firmware
 Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace skipifsourcedoesntexist
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\firmware\rtw89\rtw8852c_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\firmware\rtw89\rtw8852b_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\firmware\rtlwifi\rtl8821aefw_29.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtlwifi"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 #endif
 
 ; --- Licenses & Third-Party Notices ---
@@ -190,7 +215,7 @@ Source: "{#RepoRoot}\crates\justdrop-radio-usb\NOTICE.md"; DestDir: "{app}\licen
 Source: "{#RepoRoot}\crates\justdrop-radio-pcie\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-radio-pcie-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#RepoRoot}\crates\justdrop-identity\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "justdrop-identity-NOTICE.md"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\licenses\WINTUN-LICENSE.txt"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#StageDir}\licenses\LICENCE.rtlwifi_firmware.txt"; DestDir: "{app}\licenses"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\licenses\LICENCE.rtlwifi_firmware.txt"; DestDir: "{app}\licenses"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
@@ -200,8 +225,8 @@ Name: "{group}\{cm:UninstallShortcutName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
-; Optional silent tray auto-start at Windows sign-in (standard user HKCU Run key, zero UAC)
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JustDrop"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
+; Optional silent tray auto-start at Windows sign-in (HKLM Run works for all users under PrivilegesRequired=admin, zero UAC at sign-in)
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JustDrop"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 ; Note: ProgramData ACL hardening (icacls), JustDropService registration (sc.exe), and
@@ -216,18 +241,10 @@ Filename: "{app}\{#MyAppExeName}"; \
   Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
-; STEP 1 (FIRST!): Restore Windows OEM Wi-Fi, stop radio daemons, and remove awdl0 firewall rules
-Filename: "{app}\justdrop-restore-wifi.exe"; \
-  Parameters: "--quiet --oem-script ""{app}\driver\regproxy\scripts\restore-oem-wifi.ps1"""; \
-  RunOnceId: "JustDropRestoreWifiWithOem"; \
-  Check: RegProxyRollbackScriptExists; \
-  Flags: runhidden waituntilterminated
-
-Filename: "{app}\justdrop-restore-wifi.exe"; \
-  Parameters: "--quiet"; \
-  RunOnceId: "JustDropRestoreWifiCore"; \
-  Check: not RegProxyRollbackScriptExists; \
-  Flags: runhidden waituntilterminated
+; Note: Mandatory OEM Wi-Fi restoration (`justdrop-restore-wifi.exe --quiet`) runs FIRST in
+; `[Code] CurUninstallStepChanged(usUninstall)` with strict exit-code and rollback-file checks;
+; if restoration fails, uninstall aborts BEFORE `[UninstallRun]`, `[Files]` removal, or
+; `{commonappdata}\JustDrop` deletion so Wi-Fi recovery tools and rollback metadata stay intact.
 
 ; Belt-and-suspenders firewall rule cleanup (ensures zero residual rules even if service was stopped)
 Filename: "powershell.exe"; \
@@ -235,25 +252,23 @@ Filename: "powershell.exe"; \
   RunOnceId: "JustDropRemoveFirewallRules"; \
   Flags: runhidden waituntilterminated
 
-; STEP 2: Stop and delete JustDropService cleanly
+; Stop and delete JustDropService cleanly
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""if (Get-Service -Name '{#MyServiceName}' -ErrorAction SilentlyContinue) {{ sc.exe stop '{#MyServiceName}' | Out-Null; Start-Sleep -Milliseconds 800; sc.exe delete '{#MyServiceName}' | Out-Null }"""; \
   RunOnceId: "JustDropDeleteService"; \
   Flags: runhidden waituntilterminated
 
-; STEP 3: Unregister Windows 11 Sparse MSIX File Explorer context menu
+; Unregister Windows 11 Sparse MSIX File Explorer context menu across all user profiles
 Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\unregister-sparse-package.ps1"""; \
-  RunOnceId: "JustDropUnregisterShellExt"; \
-  Check: UnregisterShellExtScriptExists; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Get-AppxPackage -AllUsers -Name 'JustDrop.ShellExt' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue"""; \
+  RunOnceId: "JustDropUnregisterShellExtAllUsers"; \
   Flags: runhidden waituntilterminated
 
 [UninstallDelete]
-; Remove runtime logs, crash markers, SYSTEM per-SID DPAPI identity blobs (Issue #19), and temporary directories
-Type: filesandordirs; Name: "{commonappdata}\JustDrop"
+; Note: `{commonappdata}\JustDrop` is deleted in `[Code] CurUninstallStepChanged(usPostUninstall)`
+; ONLY after Wi-Fi restoration succeeds and `regproxy-rollback.json` is confirmed cleared.
+; Per-user `%LOCALAPPDATA%\JustDrop\Activation` is cleaned safely across user profiles in `[Code]`.
 Type: filesandordirs; Name: "{sys}\config\systemprofile\AppData\Local\JustDrop"
-Type: filesandordirs; Name: "{localappdata}\JustDrop\Activation"
-Type: dirifempty; Name: "{localappdata}\JustDrop"
 Type: dirifempty; Name: "{app}\driver\regproxy\scripts"
 Type: dirifempty; Name: "{app}\driver\regproxy"
 Type: dirifempty; Name: "{app}\driver"
@@ -262,14 +277,98 @@ Type: dirifempty; Name: "{app}\licenses"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+var
+  RestoreWifiSucceeded: Boolean;
+
 function RegProxyRollbackScriptExists(): Boolean;
 begin
   Result := FileExists(ExpandConstant('{app}\driver\regproxy\scripts\restore-oem-wifi.ps1'));
 end;
 
-function UnregisterShellExtScriptExists(): Boolean;
+function BoolStr(B: Boolean): String;
 begin
-  Result := FileExists(ExpandConstant('{app}\scripts\unregister-sparse-package.ps1'));
+  if B then
+    Result := 'true'
+  else
+    Result := 'false';
+end;
+
+function IsWindows11(): Boolean;
+var
+  Ver: TWindowsVersion;
+begin
+  GetWindowsVersionEx(Ver);
+  Result := (Ver.Major > 10) or ((Ver.Major = 10) and (Ver.Build >= 22000));
+end;
+
+function IsDeveloperModeEnabled(): Boolean;
+var
+  DevMode: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKEY_LOCAL_MACHINE,
+    'SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock',
+    'AllowDevelopmentWithoutDevLicense', DevMode) and (DevMode = 1);
+end;
+
+procedure CleanupLegacyPerUserRunKey();
+begin
+  if RegValueExists(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'JustDrop') then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'JustDrop');
+  end;
+end;
+
+procedure RegisterClassicShellMenuFallback();
+var
+  DllPath: String;
+begin
+  DllPath := ExpandConstant('{app}\JustDrop.ShellExt.dll');
+  if not FileExists(DllPath) then
+  begin
+    Log('WARNING: Skipping classic Explorer context menu registration; DLL missing at ' + DllPath);
+    Exit;
+  end;
+
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\CLSID\{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}',
+    '', 'JustDrop File Explorer Context Menu');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\CLSID\{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}\InprocServer32',
+    '', DllPath);
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\CLSID\{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}\InprocServer32',
+    'ThreadingModel', 'Apartment');
+
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\*\shell\JustDropSend',
+    'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\*\shell\JustDropSend',
+    'MultiSelectModel', 'Player');
+
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\Directory\shell\JustDropSend',
+    'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\Directory\shell\JustDropSend',
+    'MultiSelectModel', 'Player');
+
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
+    'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
+    'MultiSelectModel', 'Player');
+
+  Log('Registered classic File Explorer context menu fallback pointing to ' + DllPath);
+end;
+
+procedure UnregisterClassicShellMenuFallback();
+begin
+  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'Software\Classes\*\shell\JustDropSend');
+  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'Software\Classes\Directory\shell\JustDropSend');
+  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'Software\Classes\AllFilesystemObjects\shell\JustDropSend');
+  RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'Software\Classes\CLSID\{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
@@ -340,7 +439,7 @@ begin
     'if ($rp) { exit 4 }; exit 0"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    Result := 'Refusing to install: pre-existing "' + DataDir + '" is owned by an untrusted account or contains a symlink/reparse point (code ' + IntToStr(ResultCode) + '). Please remove it manually as Administrator and re-run Setup.';
+    Result := FmtMessage(CustomMessage('ErrUntrustedProgramData'), [DataDir, IntToStr(ResultCode)]);
   end;
 end;
 
@@ -362,7 +461,7 @@ begin
   if not Exec('icacls.exe', '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
     Log('ERROR: icacls /inheritance:r /grant:r failed on ' + DataDir + ' (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to harden ACL on ' + DataDir + ' (exit code ' + IntToStr(ResultCode) + '). JustDropService may refuse to start.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrHardenProgramDataAcl'), [DataDir, IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
   end;
   if not Exec('icacls.exe', '"' + DataDir + '\*" /reset /T /C', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
@@ -372,7 +471,7 @@ end;
 
 procedure RegisterAndStartJustDropService();
 var
-  SvcBin, SvcArgs, ScVerb, FailAction: String;
+  SvcBin, SvcArgs, ScVerb, ErrMsgKey: String;
   QueryCode, ResultCode: Integer;
 begin
   // Issue #13: Invoke sc.exe directly with separate `option=` and value arguments so
@@ -383,18 +482,18 @@ begin
   if Exec('sc.exe', 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, QueryCode) and (QueryCode = 0) then
   begin
     ScVerb := 'config';
-    FailAction := 'configure';
+    ErrMsgKey := 'ErrServiceConfigure';
   end
   else
   begin
     ScVerb := 'create';
-    FailAction := 'register';
+    ErrMsgKey := 'ErrServiceRegister';
   end;
 
   if not Exec('sc.exe', ScVerb + ' ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
     Log('ERROR: sc.exe ' + ScVerb + ' failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to ' + FailAction + ' {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage(ErrMsgKey), ['{#MyServiceName}', IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
     Exit;
   end;
 
@@ -404,13 +503,14 @@ begin
   if not Exec('sc.exe', 'start {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or ((ResultCode <> 0) and (ResultCode <> 1056)) then
   begin
     Log('ERROR: sc.exe start failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to start {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + '). Check %ProgramData%\JustDrop\logs\justdrop-service.log.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrServiceStart'), ['{#MyServiceName}', IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
   end;
 end;
 
 procedure RegisterSparseShellExtension();
 var
   AppDir, ScriptPath, MsixPath, ManifestPath, Params: String;
+  HasSignedMsix, HasDevMode: Boolean;
   ResultCode: Integer;
 begin
   if not WizardIsComponentSelected('shellext') then
@@ -420,23 +520,74 @@ begin
   ScriptPath := AppDir + '\scripts\register-sparse-package.ps1';
   MsixPath := AppDir + '\JustDrop.ShellExt.msix';
   ManifestPath := AppDir + '\AppxManifest.xml';
+  HasSignedMsix := FileExists(MsixPath);
+  HasDevMode := IsDeveloperModeEnabled();
 
-  if FileExists(MsixPath) then
-    Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -ExternalLocation "' + AppDir + '" -MsixPath "' + MsixPath + '"'
-  else
-    Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -ExternalLocation "' + AppDir + '" -ManifestPath "' + ManifestPath + '"';
-
-  if not ExecAsOriginalUser('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  // Only invoke Sparse MSIX registration on Windows 11 when either a signed MSIX is present
+  // or Windows Developer Mode is enabled. On Windows 10 or standard Win11 preview installs
+  // without Developer Mode, cleanly apply the classic Explorer context menu fallback with
+  // the dynamic {app}\JustDrop.ShellExt.dll path instead of showing an error dialog.
+  if IsWindows11() and (HasSignedMsix or HasDevMode) then
   begin
-    Log('WARNING: Sparse MSIX registration failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Windows 11 File Explorer context menu registration returned exit code ' + IntToStr(ResultCode) + '. Unsigned preview builds require Windows Developer Mode, or see docs/TROUBLESHOOTING.md.', mbInformation, MB_OK, IDOK);
+    if HasSignedMsix then
+      Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -ExternalLocation "' + AppDir + '" -MsixPath "' + MsixPath + '"'
+    else
+      Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -ExternalLocation "' + AppDir + '" -ManifestPath "' + ManifestPath + '"';
+
+    if ExecAsOriginalUser('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    begin
+      Log('Sparse MSIX File Explorer context menu registered successfully.');
+      Exit;
+    end;
+
+    Log('WARNING: Sparse MSIX registration failed (exit=' + IntToStr(ResultCode) + '); applying classic context menu fallback.');
+    RegisterClassicShellMenuFallback();
+    SuppressibleMsgBox(FmtMessage(CustomMessage('WarnShellExtFallback'), [IntToStr(ResultCode)]), mbInformation, MB_OK, IDOK);
+  end
+  else
+  begin
+    Log('Sparse MSIX prerequisites not met (Win11=' + BoolStr(IsWindows11()) + ', SignedMsix=' + BoolStr(HasSignedMsix) + ', DevMode=' + BoolStr(HasDevMode) + '); registering classic Explorer context menu fallback.');
+    RegisterClassicShellMenuFallback();
   end;
+end;
+
+procedure CleanupPerUserActivationDirs();
+var
+  ResultCode: Integer;
+begin
+  // Safely clean %LOCALAPPDATA%\JustDrop\Activation across user profiles (skipping symlinks/reparse points)
+  // because PrivilegesRequired=admin means {localappdata} may point to an elevated admin account rather than the standard user.
+  Exec('powershell.exe',
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$profiles = Get-ChildItem ''HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'' -ErrorAction SilentlyContinue | ' +
+    '  Where-Object { $_.PSChildName -like ''S-1-5-21-*'' }; ' +
+    'foreach ($p in $profiles) { ' +
+    '  $root = (Get-ItemProperty -LiteralPath $p.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath; ' +
+    '  if ([string]::IsNullOrWhiteSpace($root)) { continue }; ' +
+    '  $jd = Join-Path $root ''AppData\Local\JustDrop''; ' +
+    '  $act = Join-Path $jd ''Activation''; ' +
+    '  if (Test-Path -LiteralPath $act) { ' +
+    '    $it = Get-Item -LiteralPath $act -Force -ErrorAction SilentlyContinue; ' +
+    '    if ($it -and (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) { ' +
+    '      Remove-Item -LiteralPath $act -Recurse -Force -ErrorAction SilentlyContinue; ' +
+    '    } ' +
+    '  } ' +
+    '  if (Test-Path -LiteralPath $jd) { ' +
+    '    $it2 = Get-Item -LiteralPath $jd -Force -ErrorAction SilentlyContinue; ' +
+    '    if ($it2 -and (($it2.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) { ' +
+    '      $rem = @(Get-ChildItem -LiteralPath $jd -Force -ErrorAction SilentlyContinue); ' +
+    '      if ($rem.Count -eq 0) { Remove-Item -LiteralPath $jd -Force -ErrorAction SilentlyContinue } ' +
+    '    } ' +
+    '  } ' +
+    '}"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    CleanupLegacyPerUserRunKey();
     HardenProgramDataDirectory();
     RegisterAndStartJustDropService();
     RegisterSparseShellExtension();
@@ -445,12 +596,79 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  ResultCode: Integer;
+  RestoreExe, OemScript, Params, RollbackJson, DataDir: String;
+  ExecOk, RestoreOk: Boolean;
+  ResultCode, PsCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    // Ensure tray client and service are stopped cleanly before uninstalling files and Sparse MSIX (Issue #14)
+    RestoreWifiSucceeded := False;
+
+    // 1. Stop tray client and JustDropService cleanly before restoring Wi-Fi and removing binaries.
     Exec('taskkill.exe', '/F /IM JustDrop.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     StopJustDropServiceAndWait();
+
+    // 2. Run mandatory OEM Wi-Fi restoration BEFORE [Files] removal or ProgramData deletion.
+    RestoreExe := ExpandConstant('{app}\justdrop-restore-wifi.exe');
+    OemScript := ExpandConstant('{app}\driver\regproxy\scripts\restore-oem-wifi.ps1');
+    RollbackJson := ExpandConstant('{commonappdata}\JustDrop\regproxy-rollback.json');
+
+    if FileExists(RestoreExe) then
+    begin
+      if RegProxyRollbackScriptExists() then
+        Params := '--quiet --oem-script "' + OemScript + '"'
+      else
+        Params := '--quiet';
+
+      ResultCode := -1;
+      ExecOk := Exec(RestoreExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      RestoreOk := ExecOk and (ResultCode = 0) and (not FileExists(RollbackJson));
+
+      // Belt-and-suspenders fallback: if regproxy-rollback.json still exists, invoke restore-oem-wifi.ps1 directly.
+      if (not RestoreOk) and FileExists(OemScript) and FileExists(RollbackJson) then
+      begin
+        Log('WARNING: justdrop-restore-wifi.exe did not clear regproxy-rollback.json (exit=' + IntToStr(ResultCode) + '); retrying restore-oem-wifi.ps1 directly.');
+        PsCode := -1;
+        if Exec('powershell.exe',
+          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + OemScript + '"',
+          '', SW_HIDE, ewWaitUntilTerminated, PsCode) and (PsCode = 0) and (not FileExists(RollbackJson)) then
+        begin
+          RestoreOk := True;
+          ResultCode := 0;
+        end
+        else if PsCode <> 0 then
+        begin
+          ResultCode := PsCode;
+        end;
+      end;
+
+      if not RestoreOk then
+      begin
+        Log('ERROR: Wi-Fi restoration failed during uninstall (exit=' + IntToStr(ResultCode) + '). Aborting uninstall to preserve recovery tools and ' + RollbackJson);
+        SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), [IntToStr(ResultCode), RollbackJson]), mbError, MB_OK, IDOK);
+        Abort();
+      end;
+    end
+    else if FileExists(RollbackJson) then
+    begin
+      Log('ERROR: justdrop-restore-wifi.exe missing while ' + RollbackJson + ' still exists. Aborting uninstall.');
+      SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), ['-1', RollbackJson]), mbError, MB_OK, IDOK);
+      Abort();
+    end;
+
+    RestoreWifiSucceeded := True;
+    UnregisterClassicShellMenuFallback();
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    CleanupLegacyPerUserRunKey();
+    CleanupPerUserActivationDirs();
+
+    DataDir := ExpandConstant('{commonappdata}\JustDrop');
+    RollbackJson := ExpandConstant('{commonappdata}\JustDrop\regproxy-rollback.json');
+    if RestoreWifiSucceeded and (not FileExists(RollbackJson)) and DirExists(DataDir) then
+    begin
+      DelTree(DataDir, True, True, True);
+    end;
   end;
 end;

@@ -1111,6 +1111,25 @@ enum RegOp {
     Mask8(u32, u8, u8),
 }
 
+/// Environment variable enabling experimental PCIe radio chipsets whose silicon BB/RF/PLL
+/// bringup is incomplete (`RTL8852BE` and `RTL8922AE`). Set `JUSTDROP_EXPERIMENTAL_RADIO=1`
+/// to bypass the fail-fast guard during lab bringup.
+pub const EXPERIMENTAL_RADIO_ENV: &str = "JUSTDROP_EXPERIMENTAL_RADIO";
+
+/// Returns `true` if [`EXPERIMENTAL_RADIO_ENV`] is explicitly set to a truthy value
+/// (`1`, `true`, `yes`, or `on`, case-insensitive).
+pub fn is_experimental_radio_enabled() -> bool {
+    matches!(
+        std::env::var(EXPERIMENTAL_RADIO_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 /// Realtek `RTL8852CE` (`10EC:C852`), `RTL8852BE` (`10EC:B852`), & `RTL8922AE` (`10EC:8922`)
 /// user-mode PCIe `rtw89` driver operating over [`RegProxyTransport`].
 pub struct Rtw89PcieDriver<T: RegProxyTransport> {
@@ -1138,6 +1157,7 @@ pub struct Rtw89PcieDriver<T: RegProxyTransport> {
     counters: AtomicRadioCounters,
     tx_wp_stale_timeout_us: AtomicU64,
     strip_fcs: bool,
+    experimental_enabled: bool,
 }
 
 impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
@@ -1222,7 +1242,39 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             counters,
             tx_wp_stale_timeout_us: AtomicU64::new(DEFAULT_TX_WP_STALE_TIMEOUT.as_micros() as u64),
             strip_fcs: true,
+            experimental_enabled: false,
         })
+    }
+
+    /// Explicitly enables or disables experimental bringup-incomplete operations for
+    /// `RTL8852BE` / `RTL8922AE` (equivalent to setting `JUSTDROP_EXPERIMENTAL_RADIO=1`).
+    pub fn with_experimental(mut self, enabled: bool) -> Self {
+        self.experimental_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` if experimental bringup mode is enabled via [`Self::with_experimental`]
+    /// or `JUSTDROP_EXPERIMENTAL_RADIO=1`.
+    pub fn is_experimental_enabled(&self) -> bool {
+        self.experimental_enabled || is_experimental_radio_enabled()
+    }
+
+    fn ensure_bringup_ready(&self, operation: &str) -> Result<()> {
+        if matches!(
+            self.chipset,
+            PcieChipset::Rtl8852be | PcieChipset::Rtl8922ae
+        ) && !self.is_experimental_enabled()
+        {
+            return Err(PcieRadioError::InvalidState(format!(
+                "{} PCIe radio bringup is incomplete (BB/RF/PLL initialization and RF channel \
+                 tuning are not yet verified on live silicon; refusing '{operation}' to avoid \
+                 silent no-op operation). Use a hardware-verified RTL8852CE PCIe card or a \
+                 Tier 1 RTL8812BU USB adapter, or set {EXPERIMENTAL_RADIO_ENV}=1 for \
+                 experimental lab bringup.",
+                self.chipset
+            )));
+        }
+        Ok(())
     }
 
     /// Returns the static table-driven [`ChipProfile`] active for this adapter.
@@ -3983,6 +4035,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
     }
 
     fn init_and_load_firmware(&mut self, fw: &VerifiedPcieFirmware) -> Result<()> {
+        self.ensure_bringup_ready("init_and_load_firmware")?;
         if fw.chipset != self.chipset {
             return Err(PcieRadioError::FirmwareInvalid {
                 path: fw.source_path.clone(),
@@ -4160,6 +4213,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
     }
 
     fn set_channel(&mut self, channel: u16, bw: ChannelBandwidth) -> Result<()> {
+        self.ensure_bringup_ready("set_channel")?;
         validate_channel_bandwidth(channel, bw)?;
         let efuse = self.efuse.lock().map(|g| g.clone()).unwrap_or_default();
         let mmio = self.mmio_adapter();
@@ -4212,6 +4266,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtw89PcieDriver<T> {
 
     fn start(&mut self) -> Result<()> {
         use RegOp::*;
+        self.ensure_bringup_ready("start")?;
         if !self.initialized.load(Ordering::Acquire) {
             return Err(PcieRadioError::InvalidState(
                 "PCIe driver must initialize and load firmware before start()".to_string(),

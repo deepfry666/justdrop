@@ -44,8 +44,9 @@ pub use driver::{
 pub use error::{Result, UsbRadioError};
 pub use firmware::{
     FirmwareManifest, FirmwareProbeStatus, FirmwareSpec, FirmwareStore, MAX_FIRMWARE_BYTES,
-    MIN_FIRMWARE_BYTES, REALTEK_FIRMWARE_LICENSE_FILE, RTW88_8822B_FW_PATH, RTW89_8922A_FW_PATH,
-    VerifiedFirmware, compute_sha256_hex,
+    MIN_FIRMWARE_BYTES, REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL,
+    RTW88_8822B_FW_PATH, RTW88_8822B_FW_SHA256, RTW88_8822B_FW_UPSTREAM_URL, RTW89_8922A_FW_PATH,
+    RTW89_8922A_FW_SHA256, RTW89_8922A_FW_UPSTREAM_URL, VerifiedFirmware, compute_sha256_hex,
 };
 pub use rtw88::{
     RTW88_MAX_TX_AGG_NUM, RTW88_PHY_STATUS_UNITS, RTW88_RX_DESC_SIZE, RTW88_TX_DESC_SIZE,
@@ -53,14 +54,17 @@ pub use rtw88::{
     parse_rtw8822b_logical_efuse, rtw88_decode_rate, rtw88_encode_rate,
 };
 pub use rtw89::{
-    RTW89_RX_DESC_SHORT_SIZE, RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE, Rtl8912auDriver, Rtw89ChDma,
-    Rtw89Efuse, Rtw89RxDesc, Rtw89TxDesc, parse_rtw89_logical_efuse, rtw89_decode_rate,
-    rtw89_encode_rate,
+    EXPERIMENTAL_RADIO_ENV, RTW89_RX_DESC_SHORT_SIZE, RTW89_RX_DESC_SIZE, RTW89_TX_DESC_SIZE,
+    Rtl8912auDriver, Rtw89ChDma, Rtw89Efuse, Rtw89RxDesc, Rtw89TxDesc,
+    is_experimental_radio_enabled, parse_rtw89_logical_efuse, rtw89_decode_rate, rtw89_encode_rate,
 };
 pub use usb::{
     BulkTransferRecord, MockUsbTransport, UsbDeviceInfo, UsbEndpointInfo, UsbEnumerator,
     UsbTransport, VendorDirection, VendorRequestRecord,
 };
-pub use winusb::WinUsbEnumerator;
+pub use winusb::{
+    ASYNC_RX_QUEUE_CAPACITY, AsyncRxPump, WinUsbEnumerator, format_non_winusb_driver_error,
+    is_disconnect_win32_code,
+};
 #[cfg(windows)]
-pub use winusb::WinUsbTransport;
+pub use winusb::{WinUsbTransport, query_usb_driver_service, try_eject_modeswitch_cdrom};

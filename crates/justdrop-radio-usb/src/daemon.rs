@@ -290,6 +290,12 @@ impl DaemonLog for UsbDaemonLog {
         tracing::info!("RAL control peer disconnected; stopping USB radio cleanly");
     }
 
+    fn on_device_disconnected(&self) {
+        tracing::error!(
+            "USB radio hardware disconnected; emitted DeviceDisconnected event and stopping daemon"
+        );
+    }
+
     fn on_tick_error(&self, err: &RadioError) {
         tracing::warn!("RAL daemon tick error: {err}");
     }
@@ -327,6 +333,11 @@ impl<S: ControlServer, D: UsbRadioDriver> UsbRadioDaemon<S, D> {
     /// Returns cumulative daemon activity counters.
     pub fn summary(&self) -> DaemonSummary {
         self.inner.summary()
+    }
+
+    /// Returns `true` if the daemon exited due to physical USB hardware disconnection.
+    pub fn device_disconnected(&self) -> bool {
+        self.inner.device_disconnected()
     }
 
     /// Processes at most one control RPC request and pumps up to `max_batch` TX/RX frames.

@@ -217,7 +217,7 @@ fn run_mock_daemon(cli: &Cli) -> ExitCode {
             run_mock_self_check(ctrl_client, ctrl_server, host_rings, radio_rings, driver)
         }
         UsbChipset::Rtl8912au => {
-            let mut driver = Rtl8912auDriver::new(transport);
+            let mut driver = Rtl8912auDriver::new(transport).with_experimental(true);
             if let Err(err) = driver.init_and_load_firmware(&synthetic_fw) {
                 tracing::error!("mock RTL8912AU init failed: {err}");
                 return ExitCode::FAILURE;
@@ -270,8 +270,10 @@ fn run_mock_self_check<D: UsbRadioDriver + 'static>(
 #[cfg(windows)]
 fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
     use justdrop_radio_proto::{DEFAULT_RING_CAPACITY, DuplexRingEndpoint, ShmRegion};
-    use justdrop_radio_usb::WinUsbTransport;
     use justdrop_radio_usb::daemon::windows_pipe::NamedPipeControlServer;
+    use justdrop_radio_usb::{
+        WinUsbTransport, query_usb_driver_service, try_eject_modeswitch_cdrom,
+    };
 
     let enumerator = WinUsbEnumerator::new();
     let devices = match enumerator.enumerate() {
@@ -286,29 +288,72 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
     if let Some(cdrom) = devices.iter().find(|d| d.chipset.needs_modeswitch())
         && !devices.iter().any(|d| d.chipset.is_ready_radio())
     {
-        tracing::info!(
-            vid_pid = %cdrom.vid_pid_string(),
-            "detected pre-modeswitch virtual CD-ROM; sending Realtek modeswitch CBW"
-        );
-        match WinUsbTransport::open(cdrom.clone()) {
-            Ok(transport) => match modeswitch_device(&transport) {
-                Ok(outcome) => {
-                    tracing::info!(
-                        ?outcome,
-                        "modeswitch CBW sent; waiting for USB Wi-Fi re-enumeration"
-                    );
-                }
+        let bound_service = query_usb_driver_service(&cdrom.device_path);
+        let is_winusb = bound_service
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("winusb"));
+
+        if is_winusb {
+            tracing::info!(
+                vid_pid = %cdrom.vid_pid_string(),
+                "detected WinUSB-bound pre-modeswitch virtual CD-ROM; sending Realtek modeswitch CBW"
+            );
+            match WinUsbTransport::open(cdrom.clone()) {
+                Ok(transport) => match modeswitch_device(&transport) {
+                    Ok(outcome) => {
+                        tracing::info!(
+                            ?outcome,
+                            "modeswitch CBW sent; waiting for USB Wi-Fi re-enumeration"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!("modeswitch failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
                 Err(err) => {
-                    tracing::error!("modeswitch failed: {err}");
+                    tracing::error!("failed to open pre-modeswitch device: {err}");
                     return ExitCode::FAILURE;
                 }
-            },
-            Err(err) => {
-                tracing::error!("failed to open pre-modeswitch device: {err}");
-                return ExitCode::FAILURE;
+            }
+        } else {
+            tracing::info!(
+                vid_pid = %cdrom.vid_pid_string(),
+                driver = bound_service.as_deref().unwrap_or("usbstor"),
+                "detected pre-modeswitch virtual CD-ROM under mass-storage driver; sending IOCTL_STORAGE_EJECT_MEDIA"
+            );
+            match try_eject_modeswitch_cdrom(cdrom) {
+                Ok(true) => {
+                    tracing::info!(
+                        vid_pid = %cdrom.vid_pid_string(),
+                        "ejected virtual CD-ROM via IOCTL_STORAGE_EJECT_MEDIA; waiting for USB Wi-Fi re-enumeration"
+                    );
+                }
+                Ok(false) => {
+                    tracing::error!(
+                        vid_pid = %cdrom.vid_pid_string(),
+                        driver = bound_service.as_deref().unwrap_or("unknown"),
+                        "adapter is in virtual CD-ROM mode (not bound to winusb.sys) and no matching CD-ROM interface was found to eject. \
+                         Eject the Realtek virtual CD-ROM drive in File Explorer so it switches to Wi-Fi mode, then bind WinUSB to the Wi-Fi interface."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    tracing::error!("virtual CD-ROM modeswitch eject failed: {err}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+
+        // Poll up to 6 seconds for the switched Wi-Fi interface to re-enumerate.
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(500));
+            if let Ok(refreshed) = enumerator.enumerate()
+                && refreshed.iter().any(|d| d.chipset.is_ready_radio())
+            {
+                break;
+            }
+        }
     }
 
     let devices = match enumerator.enumerate() {
@@ -385,6 +430,13 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
             }
             let mut daemon = UsbRadioDaemon::new(control_server, radio_rings, driver);
             let summary = daemon.run(Duration::from_millis(5), 64);
+            if summary.device_disconnected {
+                tracing::error!(
+                    ?summary,
+                    "RTL8812BU adapter disconnected; exiting with failure status"
+                );
+                return ExitCode::FAILURE;
+            }
             tracing::info!(?summary, "RTL8812BU RAL daemon stopped cleanly");
             ExitCode::SUCCESS
         }
@@ -396,6 +448,13 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
             }
             let mut daemon = UsbRadioDaemon::new(control_server, radio_rings, driver);
             let summary = daemon.run(Duration::from_millis(5), 64);
+            if summary.device_disconnected {
+                tracing::error!(
+                    ?summary,
+                    "RTL8912AU adapter disconnected; exiting with failure status"
+                );
+                return ExitCode::FAILURE;
+            }
             tracing::info!(?summary, "RTL8912AU RAL daemon stopped cleanly");
             ExitCode::SUCCESS
         }
