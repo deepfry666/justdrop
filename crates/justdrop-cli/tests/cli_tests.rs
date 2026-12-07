@@ -202,17 +202,30 @@ fn radio_probe_mock_json_lists_tier1_chipsets_and_modeswitch() {
     assert_eq!(cdrom["needs_modeswitch"], true);
     assert_eq!(cdrom["ready_radio"], false);
 
-    // Also verify Tier 2 PCIe Realtek adapters (RTL8852CE / RTL8922AE) are reported.
+    // Also verify Tier 2 PCIe Realtek adapters (RTL8852CE / RTL8852BE / RTL8922AE) are reported.
     let pcie = json["pcie_adapters"]
         .as_array()
         .expect("pcie_adapters array");
-    assert_eq!(pcie.len(), 2);
+    assert_eq!(pcie.len(), 3);
+    assert_eq!(json["pcie_catalog_size"], 3);
     let rtl8852ce = pcie
         .iter()
         .find(|a| a["chipset_name"] == "RTL8852CE")
         .expect("RTL8852CE missing from radio-probe");
     assert_eq!(rtl8852ce["pci_id"], "10EC:C852");
     assert_eq!(rtl8852ce["capabilities"]["supports_he"], true);
+
+    let rtl8852be = pcie
+        .iter()
+        .find(|a| a["chipset_name"] == "RTL8852BE")
+        .expect("RTL8852BE missing from radio-probe");
+    assert_eq!(rtl8852be["pci_id"], "10EC:B852");
+    assert_eq!(rtl8852be["wifi_generation"], "Wi-Fi 6");
+    assert_eq!(rtl8852be["capabilities"]["supports_he"], true);
+    assert_eq!(
+        rtl8852be["capabilities"]["firmware_rel_path"],
+        "rtw89/rtw8852b_fw-1.bin"
+    );
 
     let rtl8922ae = pcie
         .iter()
@@ -1240,4 +1253,266 @@ async fn bench_live_mode_computes_accurate_delta_data_phase_speed_across_polls()
         dp > 0.1 && dp < 10.0,
         "expected physically bounded delta data_phase_mb_s in (0.1, 10.0), got {dp}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_plane_cli_roundtrips_against_live_service_runtime() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::control::{
+        AutoReleaseArgs, ContactKindArg, ContactsAction, ContactsArgs, SendUrlArgs,
+        SetDeviceNameArgs, run_auto_release_with_session, run_contacts_with_session,
+        run_send_url_with_session, run_set_device_name_with_session,
+    };
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_core::RecordingMotwWriter;
+    use justdrop_diag::{
+        BleCapabilities, HostMetadata, MockProbe, OsInfo, RawSystemSnapshot, SecurityEnvironment,
+        TelemetrySnapshot,
+    };
+    use justdrop_identity::{InMemorySecretStore, encode_pem_block, unix_now};
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, MockFirewallManager, MockRadioProcessController, ServiceConfig,
+        ServiceRuntime, serve_rpc_stream,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+
+    let snapshot = RawSystemSnapshot {
+        collected_at_utc: "2026-12-07T00:00:00Z".into(),
+        os: OsInfo {
+            platform: "windows".into(),
+            product_name: "Windows 11 Pro".into(),
+            major: 10,
+            minor: 0,
+            build: 22631,
+            display_version: Some("23H2".into()),
+            arch: "x86_64".into(),
+        },
+        adapters: Vec::new(),
+        ble: BleCapabilities {
+            adapter_present: true,
+            adapter_name: Some("Bluetooth".into()),
+            is_low_energy_supported: true,
+            is_peripheral_role_supported: true,
+            is_advertisement_offload_supported: true,
+            is_radio_on: true,
+            bluetooth_service_running: Some(true),
+            probe_error: None,
+        },
+        conflicting_virtual_adapters: Vec::new(),
+        security: SecurityEnvironment {
+            is_elevated: false,
+            se_lock_memory_privilege: false,
+        },
+        host: HostMetadata::default(),
+        telemetry: TelemetrySnapshot::default(),
+    };
+
+    let runtime = ServiceRuntime::with_motw_and_identity(
+        cfg,
+        Arc::new(MockProbe::new(snapshot)),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+        Arc::new(InMemorySecretStore::new()),
+    )
+    .expect("construct live ServiceRuntime");
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_srv = Arc::clone(&runtime);
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let rt = Arc::clone(&rt_srv);
+            async move { rt.handle_rpc(req).await }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+
+    // 1. SetDeviceName -> verified via live GetStatus
+    let dn_out = run_set_device_name_with_session(
+        &SetDeviceNameArgs {
+            name: "  ThinkPad AirDrop  ".to_string(),
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live SetDeviceName");
+    let dn_json: Value = serde_json::from_str(&dn_out).unwrap();
+    assert_eq!(dn_json["device_name"], "ThinkPad AirDrop");
+
+    let status_val = session
+        .call_result("GetStatus", Value::Null)
+        .await
+        .expect("live GetStatus");
+    assert_eq!(status_val["device_name"], "ThinkPad AirDrop");
+
+    // 2. SetAutoReleasePolicy -> persisted and read back via GetStatus
+    let ar_set = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: true,
+            disable: false,
+            enabled: None,
+            idle_secs: Some(240),
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live SetAutoReleasePolicy");
+    let ar_json: Value = serde_json::from_str(&ar_set).unwrap();
+    assert_eq!(ar_json["enabled"], true);
+    assert_eq!(ar_json["idle_secs"], 240);
+
+    let ar_query = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: false,
+            disable: false,
+            enabled: None,
+            idle_secs: None,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live auto-release GetStatus query");
+    let ar_q_json: Value = serde_json::from_str(&ar_query).unwrap();
+    assert_eq!(ar_q_json["enabled"], true);
+    assert_eq!(ar_q_json["idle_secs"], 240);
+
+    // 3. SignInIdentity + Contacts add/list/remove against live ServiceRuntime
+    let dummy_der = vec![0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+    let cert_pem = encode_pem_block("CERTIFICATE", &dummy_der);
+    let key_pem = encode_pem_block("PRIVATE KEY", &dummy_der);
+    let _ = session
+        .call_result(
+            "SignInIdentity",
+            serde_json::json!({
+                "account_hint": "owner@icloud.com",
+                "session_token": "live-test-short-lived-token",
+                "cert_pem": cert_pem,
+                "private_key_pem": key_pem,
+                "expires_at_unix": unix_now() + 86_400,
+            }),
+        )
+        .await
+        .expect("live SignInIdentity");
+
+    let add_out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Alice".to_string(),
+                identifier: "Alice@iCloud.com".to_string(),
+                kind: None,
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live AddContact email");
+    let add_json: Value = serde_json::from_str(&add_out).unwrap();
+    assert_eq!(add_json["kind"], "email");
+    let alice_hash = add_json["hash_hex"].as_str().unwrap().to_string();
+    assert_eq!(alice_hash.len(), 64);
+
+    let _ = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Bob".to_string(),
+                identifier: "+14155550199".to_string(),
+                kind: Some(ContactKindArg::Phone),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live AddContact phone");
+
+    let list_out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::List,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live ListContacts");
+    let list_json: Value = serde_json::from_str(&list_out).unwrap();
+    assert_eq!(list_json["contacts"].as_array().unwrap().len(), 2);
+
+    let rem_out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Remove {
+                hash_hex: alice_hash,
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live RemoveContact existing");
+    let rem_json: Value = serde_json::from_str(&rem_out).unwrap();
+    assert_eq!(rem_json["removed"], true);
+
+    let missing_out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Remove {
+                hash_hex: "0".repeat(64),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: false,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live RemoveContact missing");
+    assert!(missing_out.contains("not found"));
+
+    // 4. SendUrls hits the live ServiceRuntime allowlisted RPC (returns structured NotRunning while Idle)
+    let send_err = run_send_url_with_session(
+        &SendUrlArgs {
+            urls: vec!["https://apple.com".to_string()],
+            to: "[fe80::1%12]:8771".to_string(),
+            wait: false,
+            timeout_secs: 5,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect_err("live SendUrls while Idle should return structured RPC error");
+    assert!(
+        send_err.to_string().contains("not_running")
+            || send_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("not running"),
+        "expected NotRunning RPC error, got: {send_err}"
+    );
+
+    drop(session);
+    let _ = server_task.await;
 }

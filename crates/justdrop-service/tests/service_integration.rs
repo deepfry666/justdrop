@@ -23,17 +23,18 @@ use justdrop_service::{
     MockOemWifiDriverRestorer, MockPcieRegproxyBinder, MockRadioProcessController,
     OemWifiDriverRestorer, OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
     OwnDeviceSummary, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    PcieRegproxyBinder, PeerInfo, PowerEvent, PreflightPolicy, RTW89_8852C_FIRMWARE_REL_PATH,
-    RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState, RadioProcessController, RadioStateMachine,
-    RadioTakeoverKind, RemoveContactResult, RemoveOwnDeviceResult, RestoreReport, RestoreTrigger,
-    RpcError, RpcMethod, SendFilesResult, ServiceConfig, ServiceError, ServiceErrorCode,
-    ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus, ServiceVisibilityMode,
-    SetDeviceNameResult, SignOutIdentityResult, VisibilityConfig, VisibilityController,
-    VisibilityStatusResult, WifiRestorer, WindowsServiceConfig, build_peer_identity_claim,
-    build_peer_identity_claim_with_anchors, expected_pcie_firmware_rel_path, map_win32_power_event,
-    normalize_pci_bind_hardware_id, rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown,
-    validate_airdrop_url, validate_control_pipe_sddl, validate_device_name,
-    validate_pci_hardware_id, validate_user_owned_path, verify_pcie_firmware_present,
+    PcieRegproxyBinder, PeerInfo, PowerEvent, PreflightPolicy, RTW89_8852B_FIRMWARE_REL_PATH,
+    RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState,
+    RadioProcessController, RadioStateMachine, RadioTakeoverKind, RemoveContactResult,
+    RemoveOwnDeviceResult, RestoreReport, RestoreTrigger, RpcError, RpcMethod, SendFilesResult,
+    ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime, ServiceStartType,
+    ServiceStatus, ServiceVisibilityMode, SetDeviceNameResult, SignOutIdentityResult,
+    VisibilityConfig, VisibilityController, VisibilityStatusResult, WifiRestorer,
+    WindowsServiceConfig, build_peer_identity_claim, build_peer_identity_claim_with_anchors,
+    expected_pcie_firmware_rel_path, map_win32_power_event, normalize_pci_bind_hardware_id,
+    rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown, validate_airdrop_url,
+    validate_control_pipe_sddl, validate_device_name, validate_pci_hardware_id,
+    validate_user_owned_path, verify_pcie_firmware_present,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1330,6 +1331,10 @@ fn pci_hardware_id_validation_rejects_injection_and_normalizes_ven_dev() {
         r"PCI\VEN_10EC&DEV_C852"
     );
     assert_eq!(
+        normalize_pci_bind_hardware_id(r"pci\ven_10ec&dev_b852&subsys_b85210ec&rev_00").unwrap(),
+        r"PCI\VEN_10EC&DEV_B852"
+    );
+    assert_eq!(
         normalize_pci_bind_hardware_id(r"PCI\VEN_10EC&DEV_8922").unwrap(),
         r"PCI\VEN_10EC&DEV_8922"
     );
@@ -1429,6 +1434,10 @@ fn pcie_firmware_presence_helper_validates_rtw89_blobs_and_rejects_invalid_files
         Some(RTW89_8852C_FIRMWARE_REL_PATH)
     );
     assert_eq!(
+        expected_pcie_firmware_rel_path(r"PCI\VEN_10EC&DEV_B852&SUBSYS_B85210EC&REV_00"),
+        Some(RTW89_8852B_FIRMWARE_REL_PATH)
+    );
+    assert_eq!(
         expected_pcie_firmware_rel_path(r"PCI\VEN_10EC&DEV_8922"),
         Some(RTW89_8922A_FIRMWARE_REL_PATH)
     );
@@ -1471,6 +1480,25 @@ fn pcie_firmware_presence_helper_validates_rtw89_blobs_and_rejects_invalid_files
         .expect("RTL8852CE firmware should be found");
     assert_eq!(found.relative_path, RTW89_8852C_FIRMWARE_REL_PATH);
     assert_eq!(found.found_path.as_deref(), Some(fw_file.as_path()));
+
+    // Missing RTL8852BE firmware fails with localized bilingual error naming rtw8852b_fw-1.bin,
+    // and passes once a valid regular file is provisioned.
+    let err_b = verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_B852&SUBSYS_B85210EC", &dirs)
+        .expect_err("missing RTL8852BE firmware MUST fail");
+    let rpc_b = err_b.to_rpc_error();
+    assert!(rpc_b.why_en.contains("rtw89/rtw8852b_fw-1.bin"));
+    assert!(
+        rpc_b
+            .how_to_fix_zh
+            .contains(r"C:\ProgramData\JustDrop\firmware\rtw89\rtw8852b_fw-1.bin")
+    );
+    let fw_file_b = fw_root.join("rtw89").join("rtw8852b_fw-1.bin");
+    std::fs::write(&fw_file_b, vec![0x5Au8; 4096]).unwrap();
+    let found_b = verify_pcie_firmware_present(r"PCI\VEN_10EC&DEV_B852", &dirs)
+        .unwrap()
+        .expect("RTL8852BE firmware should be found");
+    assert_eq!(found_b.relative_path, RTW89_8852B_FIRMWARE_REL_PATH);
+    assert_eq!(found_b.found_path.as_deref(), Some(fw_file_b.as_path()));
 
     #[cfg(unix)]
     {

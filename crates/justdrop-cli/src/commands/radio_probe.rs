@@ -21,7 +21,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Args)]
 pub struct RadioProbeArgs {
     /// Use simulated Tier 1 USB (`RTL8912AU`, `RTL8812BU`, pre-modeswitch `0BDA:1A2B`) and
-    /// Tier 2 PCIe (`RTL8852CE`, `RTL8922AE`) devices instead of probing physical hardware.
+    /// Tier 2 PCIe (`RTL8852CE`, `RTL8852BE`, `RTL8922AE`) devices instead of probing physical hardware.
     #[arg(long)]
     pub mock: bool,
 
@@ -89,7 +89,7 @@ pub struct ProbedUsbAdapter {
     pub firmware_status: Option<FirmwareProbeStatus>,
 }
 
-/// One detected Tier 2 PCIe Wi-Fi adapter entry (`RTL8852CE` / `RTL8922AE` via UMDF `regproxy`).
+/// One detected Tier 2 PCIe Wi-Fi adapter entry (`RTL8852CE` / `RTL8852BE` / `RTL8922AE` via UMDF `regproxy`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbedPcieAdapter {
     /// Formatted `VEN:DEV` uppercase hex string (e.g. `10EC:C852`).
@@ -100,13 +100,13 @@ pub struct ProbedPcieAdapter {
     pub device_id: u16,
     /// Classified PCIe chipset enum.
     pub chipset: PcieChipset,
-    /// Human-readable chipset name (`RTL8852CE` / `RTL8922AE`).
+    /// Human-readable chipset name (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`).
     pub chipset_name: String,
     /// Vendor name from the verified Tier 2 PCIe catalog.
     pub vendor_name: String,
     /// Representative product description.
     pub product_name: String,
-    /// Wi-Fi generation label (`"Wi-Fi 6E"` or `"Wi-Fi 7"`).
+    /// Wi-Fi generation label (`"Wi-Fi 6"`, `"Wi-Fi 6E"`, or `"Wi-Fi 7"`).
     pub wifi_generation: String,
     /// OS or synthetic mock UMDF `regproxy` device interface path.
     pub device_path: String,
@@ -127,7 +127,7 @@ pub struct RadioProbeReport {
     pub adapters: Vec<ProbedUsbAdapter>,
     /// Number of verified VID/PID entries in the built-in Tier 1 USB catalog.
     pub catalog_size: usize,
-    /// Detected Tier 2 PCIe Wi-Fi adapters (`RTL8852CE` / `RTL8922AE`).
+    /// Detected Tier 2 PCIe Wi-Fi adapters (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`).
     pub pcie_adapters: Vec<ProbedPcieAdapter>,
     /// Number of verified PCIe VEN/DEV entries in the built-in Tier 2 Realtek catalog.
     pub pcie_catalog_size: usize,
@@ -152,10 +152,14 @@ pub fn run(args: &RadioProbeArgs) -> Result<String> {
     };
 
     let pcie_devices: Vec<PcieDeviceInfo> = if args.mock {
-        [PcieChipset::Rtl8852ce, PcieChipset::Rtl8922ae]
-            .into_iter()
-            .filter_map(|chip| MockRegProxyTransport::new_for_chipset(chip).pcie_device_info())
-            .collect()
+        [
+            PcieChipset::Rtl8852ce,
+            PcieChipset::Rtl8852be,
+            PcieChipset::Rtl8922ae,
+        ]
+        .into_iter()
+        .filter_map(|chip| MockRegProxyTransport::new_for_chipset(chip).pcie_device_info())
+        .collect()
     } else {
         WinRegProxyEnumerator::new().enumerate()?
     };
@@ -360,7 +364,7 @@ fn render_human_report(report: &RadioProbeReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Catalog coverage: {} Tier 1 USB entries (RTL8812BU / RTL8912AU / 0BDA:1A2B), {} Tier 2 PCIe entries (RTL8852CE / RTL8922AE)",
+        "Catalog coverage: {} Tier 1 USB entries (RTL8812BU / RTL8912AU / 0BDA:1A2B), {} Tier 2 PCIe entries (RTL8852CE / RTL8852BE / RTL8922AE)",
         report.catalog_size, report.pcie_catalog_size
     );
     let _ = writeln!(out);
@@ -408,7 +412,7 @@ fn render_human_report(report: &RadioProbeReport) -> String {
     if report.pcie_adapters.is_empty() {
         let _ = writeln!(
             out,
-            "  No Tier 2 PCIe Wi-Fi adapters (RTL8852CE / RTL8922AE) bound to regproxy detected."
+            "  No Tier 2 PCIe Wi-Fi adapters (RTL8852CE / RTL8852BE / RTL8922AE) bound to regproxy detected."
         );
     } else {
         let _ = writeln!(

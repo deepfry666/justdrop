@@ -45,6 +45,9 @@ pub const DEFAULT_PNP_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200
 /// Expected relative firmware path for Realtek RTL8852CE (`PCI\VEN_10EC&DEV_C852`).
 pub const RTW89_8852C_FIRMWARE_REL_PATH: &str = "rtw89/rtw8852c_fw-1.bin";
 
+/// Expected relative firmware path for Realtek RTL8852BE (`PCI\VEN_10EC&DEV_B852`).
+pub const RTW89_8852B_FIRMWARE_REL_PATH: &str = "rtw89/rtw8852b_fw-1.bin";
+
 /// Expected relative firmware path for Realtek RTL8922AE (`PCI\VEN_10EC&DEV_8922`).
 pub const RTW89_8922A_FIRMWARE_REL_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 
@@ -1164,6 +1167,8 @@ pub fn expected_pcie_firmware_rel_path(hardware_id: &str) -> Option<&'static str
     let upper = hardware_id.to_ascii_uppercase();
     if upper.contains("VEN_10EC") && upper.contains("DEV_C852") {
         Some(RTW89_8852C_FIRMWARE_REL_PATH)
+    } else if upper.contains("VEN_10EC") && upper.contains("DEV_B852") {
+        Some(RTW89_8852B_FIRMWARE_REL_PATH)
     } else if upper.contains("VEN_10EC") && upper.contains("DEV_8922") {
         Some(RTW89_8922A_FIRMWARE_REL_PATH)
     } else {
