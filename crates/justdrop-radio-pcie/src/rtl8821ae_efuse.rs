@@ -131,7 +131,7 @@ pub fn read_efuse_physical_byte<T: RegProxyTransport + ?Sized>(
     phys_addr: u16,
 ) -> Result<u8> {
     if (phys_addr as usize) >= EFUSE_MAX_PHYSICAL_LEN {
-        return Err(PcieRadioError::Protocol(format!(
+        return Err(PcieRadioError::InvalidState(format!(
             "RTL8821AE eFuse physical address {phys_addr:#x} out of range (max {EFUSE_MAX_PHYSICAL_LEN})"
         )));
     }
@@ -155,7 +155,7 @@ pub fn read_efuse_physical_byte<T: RegProxyTransport + ?Sized>(
         }
     }
 
-    Err(PcieRadioError::Timeout(format!(
+    Err(PcieRadioError::Transport(format!(
         "timed out reading RTL8821AE physical eFuse byte at {phys_addr:#05x}"
     )))
 }
@@ -202,7 +202,7 @@ where
             let logical_addr = block_offset * 8 + word_idx * 2;
             if logical_addr + 1 >= EFUSE_LOGICAL_MAP_LEN || phys_addr + 1 >= EFUSE_MAX_PHYSICAL_LEN
             {
-                return Err(PcieRadioError::Protocol(format!(
+                return Err(PcieRadioError::InvalidState(format!(
                     "RTL8821AE eFuse entry out of bounds: logical={logical_addr:#x} phys={phys_addr:#x}"
                 )));
             }

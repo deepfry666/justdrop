@@ -1145,7 +1145,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             },
         )?;
         if entry.chipset == PcieChipset::Rtl8821ae {
-            return Err(PcieRadioError::Protocol(
+            return Err(PcieRadioError::InvalidState(
                 "RTL8821AE (10EC:8821) uses the experimental rtlwifi backend, not Rtw89PcieDriver"
                     .to_string(),
             ));
@@ -1174,7 +1174,7 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             PcieChipset::Rtl8852be => [0x02, 0x00, 0x88, 0x52, 0xBE, 0x01],
             PcieChipset::Rtl8922ae => [0x02, 0x00, 0x89, 0x22, 0xAE, 0x01],
             PcieChipset::Rtl8821ae => {
-                return Err(PcieRadioError::Protocol(
+                return Err(PcieRadioError::InvalidState(
                     "RTL8821AE (10EC:8821) uses the experimental rtlwifi backend, not Rtw89PcieDriver"
                         .to_string(),
                 ));
