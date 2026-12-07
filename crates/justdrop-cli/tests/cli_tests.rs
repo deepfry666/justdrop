@@ -2098,12 +2098,16 @@ async fn review43_send_verbatim_drive_prefix_and_contacts_country_code_roundtrip
         strip_windows_verbatim_drive_prefix(r"\\?\UNC\server\share\secret.txt"),
         r"\\?\UNC\server\share\secret.txt"
     );
+    let test_caller = CallerIdentity {
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
     assert!(
         validate_user_owned_path(
             Path::new(&strip_windows_verbatim_drive_prefix(
                 r"\\?\UNC\server\share\secret.txt"
             )),
-            &CallerIdentity::default(),
+            &test_caller,
             false
         )
         .is_err(),
@@ -2119,7 +2123,7 @@ async fn review43_send_verbatim_drive_prefix_and_contacts_country_code_roundtrip
     let normalized = PathBuf::from(strip_windows_verbatim_drive_prefix(
         &canon.to_string_lossy(),
     ));
-    validate_user_owned_path(&normalized, &CallerIdentity::default(), false)
+    validate_user_owned_path(&normalized, &test_caller, false)
         .expect("canonicalized local file after strip_windows_verbatim_drive_prefix must pass validate_user_owned_path");
 
     // 2. #43 #9a: `justdrop contacts add --country-code +82` forwards `default_country_code`
