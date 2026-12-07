@@ -732,7 +732,8 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         self.transport
             .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
         self.transport
-            .write_dma(desc_handle, desc_off, &bytes[0..4])
+            .write_dma(desc_handle, desc_off, &bytes[0..4])?;
+        Ok(())
     }
 
     fn write_tx_desc_ordered(
@@ -747,7 +748,8 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         self.transport
             .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
         self.transport
-            .write_dma(desc_handle, desc_off, &bytes[0..4])
+            .write_dma(desc_handle, desc_off, &bytes[0..4])?;
+        Ok(())
     }
 
     fn alloc_rx_ring(&self, ring_len: usize) -> Result<RxRingState> {
