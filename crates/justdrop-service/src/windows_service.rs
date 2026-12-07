@@ -242,9 +242,11 @@ pub mod scm {
                             PowerEvent::Suspend => {
                                 let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
                                 if tx.send((PowerEvent::Suspend, Some(ack_tx))).is_ok() {
-                                    // Give the runtime a bounded window to halt PCIe radio/DMA and
-                                    // release back to OEM Wi-Fi before Windows suspends processes.
-                                    let _ = ack_rx.recv_timeout(Duration::from_millis(1500));
+                                    // Give the runtime a sufficient window (up to 12s, well within
+                                    // Windows' 20s PBT_APMSUSPEND budget) to halt radio/DMA and
+                                    // finish `restore-oem-wifi.ps1` (which sleeps 2s + PnP rollback)
+                                    // before Windows suspends processes.
+                                    let _ = ack_rx.recv_timeout(Duration::from_secs(12));
                                 }
                             }
                             PowerEvent::Resume => {

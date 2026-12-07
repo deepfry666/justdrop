@@ -33,9 +33,9 @@ pub mod windows_service;
 pub use acl::WindowsSecurityAttributes;
 pub use acl::{
     AllowedTrustee, CONTROL_PIPE_SDDL, FORBIDDEN_ALLOW_TRUSTEES, IU_SAFE_PIPE_RIGHTS_MASK,
-    PRIVATE_STAGING_DIR_SDDL, PROGRAMDATA_DIR_SDDL, ParsedAce, ValidatedSddl,
-    ensure_hardened_service_dir, ensure_private_staging_dir, validate_control_pipe_sddl,
-    verify_hardened_service_dir,
+    PRIVATE_STAGING_DIR_SDDL, PROGRAMDATA_DIR_SDDL, ParsedAce, USER_WRITABLE_RECEIVE_DIR_SDDL,
+    ValidatedSddl, ensure_hardened_service_dir, ensure_private_staging_dir,
+    ensure_user_writable_receive_dir, validate_control_pipe_sddl, verify_hardened_service_dir,
 };
 pub use error::{Result, RpcError, ServiceError, ServiceErrorCode};
 #[cfg(windows)]
@@ -59,10 +59,10 @@ pub use ipc::{
     PeerInfo, PendingOfferSummary, RegisterOwnDeviceParams, RemoveContactParams,
     RemoveContactResult, RemoveOwnDeviceParams, RemoveOwnDeviceResult, RpcMethod,
     RunDiagnosticsParams, SendFilesParams, SendUrlsParams, SequencedServiceEvent, ServiceEvent,
-    SetAutoReleasePolicyParams, SetDeviceNameParams, SetDeviceNameResult,
-    SetReceiveDirectoryParams, SetVisibilityParams, SignInIdentityParams, TransferIdParams,
-    WaitEventsParams, WaitEventsResult, read_rpc_frame, serve_rpc_stream,
-    serve_rpc_stream_until_shutdown, write_rpc_frame,
+    SetAutoAcceptOwnDevicesParams, SetAutoAcceptOwnDevicesResult, SetAutoReleasePolicyParams,
+    SetDeviceNameParams, SetDeviceNameResult, SetReceiveDirectoryParams, SetVisibilityParams,
+    SignInIdentityParams, TransferIdParams, WaitEventsParams, WaitEventsResult, read_rpc_frame,
+    serve_rpc_stream, serve_rpc_stream_until_shutdown, write_rpc_frame,
 };
 pub use runtime::{
     ActiveOutboundTransferGuard, DiagnosticsRpcResult, ExportedDiagnosticsResult, PowerEvent,
@@ -98,8 +98,8 @@ pub use watchdog::{
     discover_installed_oem_wifi_script, discover_installed_regproxy_driver_dir,
     discover_installed_regproxy_script, discover_regproxy_driver_dir_in_dir,
     discover_regproxy_script_in_dir, expected_pcie_firmware_rel_path,
-    normalize_pci_bind_hardware_id, render_restore_report, validate_pci_hardware_id,
-    verify_pcie_firmware_present,
+    normalize_pci_bind_hardware_id, render_restore_report, stop_justdrop_service_if_running,
+    validate_pci_hardware_id, verify_pcie_firmware_present,
 };
 pub use windows_service::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, ServiceStartType,

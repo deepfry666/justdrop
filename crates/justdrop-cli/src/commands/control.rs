@@ -12,7 +12,9 @@ use crate::error::{CliError, Result, sanitize_terminal_text};
 use clap::{Args, Subcommand, ValueEnum};
 use justdrop_core::SendOutcome;
 use justdrop_diag::Locale;
-use justdrop_service::{CONTROL_PIPE_PATH, SendFilesResult, WaitEventsParams};
+use justdrop_service::{
+    CONTROL_PIPE_PATH, PeerInfo, SendFilesResult, ServiceStatus, WaitEventsParams,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -455,20 +457,41 @@ pub async fn run_auto_release_with_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let is_mutation =
-        args.enable || args.disable || args.enabled.is_some() || args.idle_secs.is_some();
+    let has_enabled_flag = args.enable || args.disable || args.enabled.is_some();
+    let has_idle_flag = args.idle_secs.is_some();
+    let is_mutation = has_enabled_flag || has_idle_flag;
 
     let policy = if is_mutation {
+        // When only one of enabled / idle_secs is provided, query GetStatus first so we
+        // preserve the other existing setting instead of overwriting it with defaults (`SC-15`).
+        let (cur_enabled, cur_idle) = if !has_enabled_flag || !has_idle_flag {
+            let status_val = session
+                .call_result("GetStatus", serde_json::Value::Null)
+                .await?;
+            let e = status_val
+                .get("auto_release_enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let i = status_val
+                .get("auto_release_idle_secs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(DEFAULT_AUTO_RELEASE_IDLE_SECS);
+            (e, i)
+        } else {
+            (false, DEFAULT_AUTO_RELEASE_IDLE_SECS)
+        };
         let enabled = if args.disable {
             false
         } else if args.enable {
             true
+        } else if let Some(explicit) = args.enabled {
+            explicit
         } else {
-            args.enabled.unwrap_or(true)
+            cur_enabled
         };
         let idle_secs = args
             .idle_secs
-            .unwrap_or(DEFAULT_AUTO_RELEASE_IDLE_SECS)
+            .unwrap_or(cur_idle)
             .clamp(MIN_AUTO_RELEASE_IDLE_SECS, MAX_AUTO_RELEASE_IDLE_SECS);
         let value = session
             .call_result(
@@ -697,23 +720,22 @@ where
             if args.json {
                 return Ok(serde_json::to_string_pretty(&val)?);
             }
-            let hash_preview = val
+            let hash_full = val
                 .get("hash_hex")
                 .and_then(serde_json::Value::as_str)
-                .map(|h| h.chars().take(16).collect::<String>())
-                .unwrap_or_else(|| "ok".to_string());
+                .unwrap_or("ok");
             Ok(match locale {
                 Locale::ZhCn => format!(
-                    "已添加信任联系人 '{}' ({}, hash={}...)\n",
+                    "已添加信任联系人 '{}' ({}, hash={})\n",
                     sanitize_terminal_text(clean_label),
                     resolved_kind.as_wire_str(),
-                    hash_preview
+                    sanitize_terminal_text(hash_full)
                 ),
                 Locale::EnUs => format!(
-                    "Added trusted contact '{}' ({}, hash={}...)\n",
+                    "Added trusted contact '{}' ({}, hash={})\n",
                     sanitize_terminal_text(clean_label),
                     resolved_kind.as_wire_str(),
-                    hash_preview
+                    sanitize_terminal_text(hash_full)
                 ),
             })
         }
@@ -784,13 +806,12 @@ fn render_contacts_list(list: &ListContactsResult, locale: Locale) -> String {
                 let _ = writeln!(out, "    （暂无）");
             } else {
                 for c in &list.contacts {
-                    let prefix: String = c.hash_hex.chars().take(16).collect();
                     let _ = writeln!(
                         out,
-                        "    - {:<18} [{:<5}] hash={}... ble={}",
+                        "    - {:<18} [{:<5}] hash={} ble={}",
                         sanitize_terminal_text(&c.label),
                         sanitize_terminal_text(&c.kind),
-                        prefix,
+                        sanitize_terminal_text(&c.hash_hex),
                         sanitize_terminal_text(&c.ble_short_hash_hex)
                     );
                 }
@@ -800,12 +821,11 @@ fn render_contacts_list(list: &ListContactsResult, locale: Locale) -> String {
                 let _ = writeln!(out, "    （暂无）");
             } else {
                 for d in &list.own_devices {
-                    let fp: String = d.cert_fingerprint_sha256.chars().take(16).collect();
                     let _ = writeln!(
                         out,
-                        "    - {:<24} cert_sha256={}...",
+                        "    - {:<24} cert_sha256={}",
                         sanitize_terminal_text(&d.device_name),
-                        fp
+                        sanitize_terminal_text(&d.cert_fingerprint_sha256)
                     );
                 }
             }
@@ -817,13 +837,12 @@ fn render_contacts_list(list: &ListContactsResult, locale: Locale) -> String {
                 let _ = writeln!(out, "    (none)");
             } else {
                 for c in &list.contacts {
-                    let prefix: String = c.hash_hex.chars().take(16).collect();
                     let _ = writeln!(
                         out,
-                        "    - {:<18} [{:<5}] hash={}... ble={}",
+                        "    - {:<18} [{:<5}] hash={} ble={}",
                         sanitize_terminal_text(&c.label),
                         sanitize_terminal_text(&c.kind),
-                        prefix,
+                        sanitize_terminal_text(&c.hash_hex),
                         sanitize_terminal_text(&c.ble_short_hash_hex)
                     );
                 }
@@ -833,16 +852,249 @@ fn render_contacts_list(list: &ListContactsResult, locale: Locale) -> String {
                 let _ = writeln!(out, "    (none)");
             } else {
                 for d in &list.own_devices {
-                    let fp: String = d.cert_fingerprint_sha256.chars().take(16).collect();
                     let _ = writeln!(
                         out,
-                        "    - {:<24} cert_sha256={}...",
+                        "    - {:<24} cert_sha256={}",
                         sanitize_terminal_text(&d.device_name),
-                        fp
+                        sanitize_terminal_text(&d.cert_fingerprint_sha256)
                     );
                 }
             }
         }
     }
     out
+}
+
+// ============================================================================
+// 5. `justdrop peers`, `justdrop enable`, `justdrop disable` (`SC-13`)
+// ============================================================================
+
+/// Arguments for `justdrop peers`.
+#[derive(Debug, Clone, Args)]
+pub struct PeersArgs {
+    /// Control plane Named Pipe path (Windows).
+    #[arg(long, default_value = CONTROL_PIPE_PATH)]
+    pub pipe: String,
+
+    /// Output language (`zh-CN` or `en-US`).
+    #[arg(long, value_enum, default_value_t = LangArg::ZhCn)]
+    pub lang: LangArg,
+
+    /// Emit machine-readable JSON instead of formatted text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Executes `justdrop peers` over the configured Named Pipe.
+pub async fn run_peers(args: &PeersArgs) -> Result<String> {
+    let mut session = connect_windows_pipe(&args.pipe).await?;
+    run_peers_with_session(args, &mut session).await
+}
+
+/// Executes `justdrop peers` over an established [`RpcSession`].
+pub async fn run_peers_with_session<S>(
+    args: &PeersArgs,
+    session: &mut RpcSession<S>,
+) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let val = session
+        .call_result("ListPeers", serde_json::Value::Null)
+        .await?;
+    let peers: Vec<PeerInfo> = serde_json::from_value(val)?;
+    if args.json {
+        return Ok(serde_json::to_string_pretty(&peers)?);
+    }
+
+    let mut out = String::new();
+    match Locale::from(args.lang) {
+        Locale::ZhCn => {
+            let _ = writeln!(out, "=== 附近 AirDrop 设备 ({}) ===", peers.len());
+            if peers.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  （未发现附近设备；请确认已运行 `justdrop enable` 且附近 Apple 设备屏幕亮起）"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {:<20} {:<24} {:<16} 地址",
+                    "设备 ID", "名称", "型号"
+                );
+                let _ = writeln!(out, "  {}", "-".repeat(88));
+                for p in &peers {
+                    let model = p.model_name.as_deref().unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "  {:<20} {:<24} {:<16} {}",
+                        sanitize_terminal_text(&p.peer_id),
+                        sanitize_terminal_text(&p.computer_name),
+                        sanitize_terminal_text(model),
+                        sanitize_terminal_text(&p.address)
+                    );
+                }
+            }
+        }
+        Locale::EnUs => {
+            let _ = writeln!(out, "=== Nearby AirDrop Peers ({}) ===", peers.len());
+            if peers.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  (no peers discovered; ensure `justdrop enable` is active and nearby Apple devices are awake)"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {:<20} {:<24} {:<16} Address",
+                    "Peer ID", "Name", "Model"
+                );
+                let _ = writeln!(out, "  {}", "-".repeat(88));
+                for p in &peers {
+                    let model = p.model_name.as_deref().unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "  {:<20} {:<24} {:<16} {}",
+                        sanitize_terminal_text(&p.peer_id),
+                        sanitize_terminal_text(&p.computer_name),
+                        sanitize_terminal_text(model),
+                        sanitize_terminal_text(&p.address)
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Arguments for `justdrop enable`.
+#[derive(Debug, Clone, Args)]
+pub struct EnableArgs {
+    /// Explicitly authorize built-in Tier 2 PCIe Wi-Fi adapter takeover.
+    #[arg(long)]
+    pub allow_pcie: bool,
+
+    /// Explicitly authorize experimental Tier 3 built-in PCIe adapter takeover (e.g. RTL8821AE).
+    #[arg(long)]
+    pub allow_experimental_tier3: bool,
+
+    /// Control plane Named Pipe path (Windows).
+    #[arg(long, default_value = CONTROL_PIPE_PATH)]
+    pub pipe: String,
+
+    /// Output language (`zh-CN` or `en-US`).
+    #[arg(long, value_enum, default_value_t = LangArg::ZhCn)]
+    pub lang: LangArg,
+
+    /// Emit machine-readable JSON instead of formatted text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Executes `justdrop enable` over the configured Named Pipe.
+pub async fn run_enable(args: &EnableArgs) -> Result<String> {
+    let mut session = connect_windows_pipe(&args.pipe).await?;
+    run_enable_with_session(args, &mut session).await
+}
+
+/// Executes `justdrop enable` over an established [`RpcSession`].
+pub async fn run_enable_with_session<S>(
+    args: &EnableArgs,
+    session: &mut RpcSession<S>,
+) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let val = session
+        .call_result(
+            "EnableAirDrop",
+            json!({
+                "allow_pcie_takeover": args.allow_pcie || args.allow_experimental_tier3,
+                "allow_experimental_tier3": args.allow_experimental_tier3,
+            }),
+        )
+        .await?;
+    let status: ServiceStatus = serde_json::from_value(val)?;
+    if args.json {
+        return Ok(serde_json::to_string_pretty(&status)?);
+    }
+
+    let mut out = String::new();
+    match Locale::from(args.lang) {
+        Locale::ZhCn => {
+            let _ = writeln!(out, "=== 已开启 JustDrop AirDrop ===");
+            let _ = writeln!(out, "  无线电状态: {}", status.state);
+            if let Some(radio) = &status.active_radio {
+                let _ = writeln!(
+                    out,
+                    "  使用网卡:   {} ({})",
+                    sanitize_terminal_text(&radio.adapter_name),
+                    sanitize_terminal_text(&radio.chipset)
+                );
+            }
+            if let Some(addr) = &status.airdrop_local_addr {
+                let _ = writeln!(out, "  监听地址:   {addr}");
+            }
+        }
+        Locale::EnUs => {
+            let _ = writeln!(out, "=== JustDrop AirDrop Enabled ===");
+            let _ = writeln!(out, "  Radio State: {}", status.state);
+            if let Some(radio) = &status.active_radio {
+                let _ = writeln!(
+                    out,
+                    "  Adapter:     {} ({})",
+                    sanitize_terminal_text(&radio.adapter_name),
+                    sanitize_terminal_text(&radio.chipset)
+                );
+            }
+            if let Some(addr) = &status.airdrop_local_addr {
+                let _ = writeln!(out, "  Listener:    {addr}");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Arguments for `justdrop disable`.
+#[derive(Debug, Clone, Args)]
+pub struct DisableArgs {
+    /// Control plane Named Pipe path (Windows).
+    #[arg(long, default_value = CONTROL_PIPE_PATH)]
+    pub pipe: String,
+
+    /// Output language (`zh-CN` or `en-US`).
+    #[arg(long, value_enum, default_value_t = LangArg::ZhCn)]
+    pub lang: LangArg,
+
+    /// Emit machine-readable JSON instead of formatted text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Executes `justdrop disable` over the configured Named Pipe.
+pub async fn run_disable(args: &DisableArgs) -> Result<String> {
+    let mut session = connect_windows_pipe(&args.pipe).await?;
+    run_disable_with_session(args, &mut session).await
+}
+
+/// Executes `justdrop disable` over an established [`RpcSession`].
+pub async fn run_disable_with_session<S>(
+    args: &DisableArgs,
+    session: &mut RpcSession<S>,
+) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let val = session
+        .call_result("DisableAirDrop", serde_json::Value::Null)
+        .await?;
+    let status: ServiceStatus = serde_json::from_value(val)?;
+    if args.json {
+        return Ok(serde_json::to_string_pretty(&status)?);
+    }
+
+    Ok(match Locale::from(args.lang) {
+        Locale::ZhCn => format!("已关闭 JustDrop AirDrop（当前状态：{}）。\n", status.state),
+        Locale::EnUs => format!("Disabled JustDrop AirDrop (state: {}).\n", status.state),
+    })
 }

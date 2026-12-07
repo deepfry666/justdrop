@@ -225,11 +225,19 @@ impl FirewallRuleSpec {
 
     /// Builds a strictly validated `powershell.exe` argument vector removing a
     /// JustDrop-managed firewall rule by exact display name.
+    ///
+    /// Ignores `ObjectNotFound` when the rule is already absent, while propagating real
+    /// failures (such as `Access Denied` under a non-elevated token) with a non-zero exit code.
     pub fn build_windows_remove_rule_args(rule_name: &str) -> Result<Vec<String>> {
         validate_rule_name(rule_name)?;
         let command = format!(
-            "Remove-NetFirewallRule -DisplayName '{}' -ErrorAction SilentlyContinue",
-            rule_name.trim()
+            "$ErrorActionPreference = 'Stop'; \
+             $rules = @(); \
+             try {{ $rules = @(Get-NetFirewallRule -DisplayName '{name}' -ErrorAction Stop) }} \
+             catch [Microsoft.Management.Infrastructure.CimException] {{ if ($_.CategoryInfo.Category -ne 'ObjectNotFound') {{ throw }} }}; \
+             if ($rules.Count -gt 0) {{ $rules | Remove-NetFirewallRule -ErrorAction Stop; Write-Output 'REMOVED' }} \
+             else {{ Write-Output 'NOT_FOUND' }}",
+            name = rule_name.trim()
         );
         Ok(vec![
             "-NoProfile".into(),
@@ -493,7 +501,20 @@ impl FirewallManager for WindowsFirewallManager {
         for name in names {
             let args = FirewallRuleSpec::build_windows_remove_rule_args(&name)?;
             let out = Self::run_powershell(&args)?;
-            if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() {
+                return Err(ServiceError::Watchdog {
+                    reason: format!(
+                        "Remove-NetFirewallRule '{}' failed (code {:?}): {} {}",
+                        name,
+                        out.status.code(),
+                        stdout.trim(),
+                        stderr.trim()
+                    ),
+                });
+            }
+            if stdout.lines().any(|line| line.trim() == "REMOVED") {
                 removed.push(name);
             }
         }
