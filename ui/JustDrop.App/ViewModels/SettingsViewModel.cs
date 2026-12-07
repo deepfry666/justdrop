@@ -94,6 +94,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => _store.Settings.MinimizeToTrayOnClose ? 0 : 1;
         set
         {
+            if (value < 0 || value > 1) return;
             var minimize = value != 1;
             if (_store.Settings.MinimizeToTrayOnClose == minimize)
                 return;
@@ -108,19 +109,37 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public bool AutoOpenFolderOnComplete
     {
         get => _store.Settings.AutoOpenFolderOnComplete;
-        set { _store.Settings.AutoOpenFolderOnComplete = value; _store.SaveSettings(); OnPropertyChanged(); }
+        set
+        {
+            if (_store.Settings.AutoOpenFolderOnComplete == value) return;
+            _store.Settings.AutoOpenFolderOnComplete = value;
+            _store.SaveSettings();
+            OnPropertyChanged();
+        }
     }
 
     public bool AutoCopyImageToClipboard
     {
         get => _store.Settings.AutoCopyImageToClipboard;
-        set { _store.Settings.AutoCopyImageToClipboard = value; _store.SaveSettings(); OnPropertyChanged(); }
+        set
+        {
+            if (_store.Settings.AutoCopyImageToClipboard == value) return;
+            _store.Settings.AutoCopyImageToClipboard = value;
+            _store.SaveSettings();
+            OnPropertyChanged();
+        }
     }
 
     public bool CompactProgressCapsule
     {
         get => _store.Settings.CompactProgressCapsule;
-        set { _store.Settings.CompactProgressCapsule = value; _store.SaveSettings(); OnPropertyChanged(); }
+        set
+        {
+            if (_store.Settings.CompactProgressCapsule == value) return;
+            _store.Settings.CompactProgressCapsule = value;
+            _store.SaveSettings();
+            OnPropertyChanged();
+        }
     }
 
     public int ThemeIndex
@@ -128,7 +147,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.Theme;
         set
         {
-            if (value < 0 || value > 2) return;
+            if (value < 0 || value > 2 || (int)_store.Settings.Theme == value) return;
             _store.Settings.Theme = (ThemePreference)value;
             _store.SaveSettings();
             OnPropertyChanged();
@@ -140,7 +159,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.AccentColor;
         set
         {
-            if (value < 0 || value > 1) return;
+            if (value < 0 || value > 1 || (int)_store.Settings.AccentColor == value) return;
             _store.Settings.AccentColor = (AccentColorPreference)value;
             _store.SaveSettings();
             OnPropertyChanged();
@@ -152,7 +171,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.Language;
         set
         {
-            if (value < 0 || value > 2) return;
+            if (value < 0 || value > 2 || (int)_store.Settings.Language == value) return;
             _store.Settings.Language = (LanguagePreference)value;
             _store.SaveSettings();
             OnPropertyChanged(string.Empty);
@@ -164,7 +183,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.TransferCardCorner;
         set
         {
-            if (value < 0 || value > 3) return;
+            if (value < 0 || value > 3 || (int)_store.Settings.TransferCardCorner == value) return;
             _store.Settings.TransferCardCorner = (TransferCardCorner)value;
             _store.SaveSettings();
             OnPropertyChanged();
@@ -176,7 +195,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.DefaultVisibility;
         set
         {
-            if (value < 0 || value > 2) return;
+            if (value < 0 || value > 2 || (int)_store.Settings.DefaultVisibility == value) return;
             _store.Settings.DefaultVisibility = (ServiceVisibilityMode)value;
             _store.SaveSettings();
             OnPropertyChanged();

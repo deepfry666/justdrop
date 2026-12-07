@@ -31,6 +31,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _sizeCalcCts;
     private List<string> _selectedPaths = new();
     private DateTimeOffset _scanStartedAt = DateTimeOffset.UtcNow;
+    private bool _wasRadioReady;
     private bool _disposed;
 
     [ObservableProperty]
@@ -112,6 +113,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     {
         _store = store;
         _windows = windows;
+        _wasRadioReady = _store.IsRadioReady;
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.Localization.LanguageChanged += OnLanguageChanged;
         _store.Peers.CollectionChanged += OnPeersChanged;
@@ -415,13 +417,17 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
             or nameof(AppStateStore.RadioState)
             or nameof(AppStateStore.ActiveRadio)
             or nameof(AppStateStore.IsAirDropEnabled)
+            or nameof(AppStateStore.IsRadioReady)
             or "")
         {
-            if (_store.IsRadioReady && !_store.Peers.Any())
+            var isRadioReadyNow = _store.IsRadioReady;
+            if (!_wasRadioReady && isRadioReadyNow)
             {
                 _scanStartedAt = DateTimeOffset.UtcNow;
                 ShowFiveSecondHint = false;
             }
+            _wasRadioReady = isRadioReadyNow;
+
             UpdateScanningState();
             OnPropertyChanged(nameof(ShowEnableAirDropBanner));
             OnPropertyChanged(nameof(ShowReceiveOnlyWarning));

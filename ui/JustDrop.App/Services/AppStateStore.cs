@@ -207,13 +207,13 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         // Calibrate AutoStart from Windows Registry on startup without modifying the registry
         if (TryReadAutoStartRegistry(out var regAutoStart))
         {
-            _settings.AutoStart = regAutoStart;
+            Settings.AutoStart = regAutoStart;
         }
 
-        _pendingDeviceNameSync = _settings.DeviceNameCustomized;
+        _pendingDeviceNameSync = Settings.DeviceNameCustomized;
         LoadTransferHistory();
-        _localization.ApplyPreference(_settings.Language, notify: false);
-        _theme.ApplySettings(_settings.Theme, _settings.AccentColor);
+        _localization.ApplyPreference(Settings.Language, notify: false);
+        _theme.ApplySettings(Settings.Theme, Settings.AccentColor);
 
         _rpc.ConnectionStateChanged += (_, connected) =>
         {
@@ -479,11 +479,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         bool promptContactsIfEmpty = true,
         CancellationToken ct = default)
     {
-        if (mode == ServiceVisibilityMode.ContactsOnly && !HasContactsOrIdentity)
+        if (mode == ServiceVisibilityMode.ContactsOnly
+            && !await InvokeOnUiAsync(() => HasContactsOrIdentity).ConfigureAwait(false))
         {
             // Refresh once from backend in case contacts were added outside this session
             await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
-            if (!HasContactsOrIdentity)
+            if (!await InvokeOnUiAsync(() => HasContactsOrIdentity).ConfigureAwait(false))
             {
                 if (promptContactsIfEmpty)
                 {
@@ -616,7 +617,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     public async Task<bool> DeclineTransferAsync(ulong transferId, CancellationToken ct = default)
     {
         var result = await _rpc.DeclineTransferAsync(transferId, ct).ConfigureAwait(false);
-        DispatchToUi(() =>
+        await InvokeOnUiAsync(() =>
         {
             _transfersById.Remove(transferId);
             if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
@@ -625,7 +626,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             }
             if (!result.Success) LastError = result.Error;
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
-        });
+        }).ConfigureAwait(false);
         return result.Success;
     }
 
@@ -654,7 +655,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
 
         var result = await _rpc.CancelTransferAsync(transferId, ct).ConfigureAwait(false);
-        DispatchToUi(() =>
+        await InvokeOnUiAsync(() =>
         {
             _transfersById.Remove(transferId);
             if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
@@ -666,7 +667,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 LastError = result.Error;
             }
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
-        });
+        }).ConfigureAwait(false);
         return result.Success;
     }
 
@@ -797,7 +798,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             var outcome = result.Value.Outcome;
             var assignedId = result.Value.TransferId;
-            ulong? cancelAfterAssignId = null;
 
             DispatchToUi(() =>
             {
@@ -814,8 +814,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 {
                     if (assignedId.HasValue)
                     {
-                        cancelAfterAssignId = assignedId.Value;
                         _transfersById.Remove(assignedId.Value);
+                        _ = _rpc.CancelTransferAsync(assignedId.Value, _cts.Token);
                     }
                     _bufferedTransferEvents.Remove(outbound.TransferId);
                     TrayStateChanged?.Invoke(this, EventArgs.Empty);
@@ -865,11 +865,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
-
-            if (cancelAfterAssignId.HasValue)
-            {
-                _ = _rpc.CancelTransferAsync(cancelAfterAssignId.Value, _cts.Token);
-            }
 
             return result.Value;
         }
@@ -1061,13 +1056,13 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var idResult = await _rpc.GetIdentityStatusAsync(ct).ConfigureAwait(false);
         if (idResult.Success && idResult.Value is not null)
         {
-            ApplyIdentityStatus(idResult.Value);
+            await ApplyIdentityStatusAsync(idResult.Value).ConfigureAwait(false);
         }
 
         var contactsResult = await _rpc.ListContactsAsync(ct).ConfigureAwait(false);
         if (contactsResult.Success && contactsResult.Value is not null)
         {
-            ApplyIdentityContacts(contactsResult.Value);
+            await ApplyIdentityContactsAsync(contactsResult.Value).ConfigureAwait(false);
         }
     }
 
@@ -1078,7 +1073,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var result = await _rpc.SignInIdentityAsync(parameters, ct).ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
-            ApplyIdentityStatus(result.Value);
+            await ApplyIdentityStatusAsync(result.Value).ConfigureAwait(false);
             await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
         }
         return result;
@@ -1224,10 +1219,18 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         DispatchToUi(() =>
         {
+            var prevAirDropEnabled = IsAirDropEnabled;
+            var prevRadioReady = IsRadioReady;
+            var prevBuiltInWifi = IsUsingBuiltInWifiMode;
+
             ApplyServiceEventUi(ev);
-            OnPropertyChanged(nameof(IsAirDropEnabled));
-            OnPropertyChanged(nameof(IsRadioReady));
-            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
+
+            if (IsAirDropEnabled != prevAirDropEnabled)
+                OnPropertyChanged(nameof(IsAirDropEnabled));
+            if (IsRadioReady != prevRadioReady)
+                OnPropertyChanged(nameof(IsRadioReady));
+            if (IsUsingBuiltInWifiMode != prevBuiltInWifi)
+                OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
     }
@@ -1503,8 +1506,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         try
         {
             PersistSettingsFileOnly();
-            _localization.ApplyPreference(_settings.Language);
-            _theme.ApplySettings(_settings.Theme, _settings.AccentColor);
+            _localization.ApplyPreference(Settings.Language);
+            _theme.ApplySettings(Settings.Theme, Settings.AccentColor);
         }
         catch
         {
@@ -1517,17 +1520,17 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (widthDip < 400 || heightDip < 300)
             return;
 
-        _settings.WindowWidth = widthDip;
-        _settings.WindowHeight = heightDip;
-        _settings.WindowMaximized = maximized;
+        Settings.WindowWidth = widthDip;
+        Settings.WindowHeight = heightDip;
+        Settings.WindowMaximized = maximized;
         PersistSettingsFileOnly();
     }
 
     public void DismissOnboarding()
     {
-        if (_settings.OnboardingDismissed)
+        if (Settings.OnboardingDismissed)
             return;
-        _settings.OnboardingDismissed = true;
+        Settings.OnboardingDismissed = true;
         PersistSettingsFileOnly();
         DispatchToUi(() => OnPropertyChanged(nameof(Settings)));
     }
@@ -1549,7 +1552,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             return false;
         }
 
-        _settings.AutoStart = enable;
+        Settings.AutoStart = enable;
         PersistSettingsFileOnly();
         OnPropertyChanged(nameof(Settings));
         return true;
@@ -1566,7 +1569,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             var tmpPath = _settingsPath + $".{Guid.NewGuid():N}.tmp";
             try
             {
-                var json = JsonSerializer.Serialize(_settings, new JsonSerializerOptions { WriteIndented = true });
+                var json = JsonSerializer.Serialize(Settings, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(tmpPath, json);
                 File.Move(tmpPath, _settingsPath, overwrite: true);
             }
@@ -1587,16 +1590,16 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var rpcRes = await _rpc.SignOutIdentityAsync(ct).ConfigureAwait(false);
         if (rpcRes.Success && rpcRes.Value is not null)
         {
-            ApplyIdentityStatus(rpcRes.Value.Status);
+            await ApplyIdentityStatusAsync(rpcRes.Value.Status).ConfigureAwait(false);
         }
 
         SignOutAppleId();
         await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
     }
 
-    private void ApplyIdentityStatus(IdentityStatusDto status)
+    private Task ApplyIdentityStatusAsync(IdentityStatusDto status)
     {
-        DispatchToUi(() =>
+        return InvokeOnUiAsync(() =>
         {
             Settings.AppleIdSignedIn = status.Kind is IdentityStatusKind.Active or IdentityStatusKind.ExpiringSoon;
             Settings.AppleIdAccountHint = status.AccountHintRedacted;
@@ -1611,9 +1614,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         });
     }
 
-    private void ApplyIdentityContacts(IdentityContactsResult contactsResult)
+    private Task ApplyIdentityContactsAsync(IdentityContactsResult contactsResult)
     {
-        DispatchToUi(() =>
+        return InvokeOnUiAsync(() =>
         {
             TrustedContacts.Clear();
             foreach (var c in contactsResult.Contacts)
@@ -1729,7 +1732,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 {
                     backoffMs = 1000;
                     ApplyServiceStatus(statusRes.Value);
-                    await SyncReceiveDirectoryOnConnectAsync(_settings.SaveDirectory, ct).ConfigureAwait(false);
+                    await SyncReceiveDirectoryOnConnectAsync(Settings.SaveDirectory, ct).ConfigureAwait(false);
                     await SyncPendingSettingsToServiceAsync(ct).ConfigureAwait(false);
 
                     if (!_hasHydratedIdentityForConnection)
@@ -1739,15 +1742,18 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                     }
 
                     // Apply configured DefaultVisibility once when radio is active and currently Off
+                    var defaultVis = Settings.DefaultVisibility;
                     if (!_defaultVisibilityAppliedForSession
                         && statusRes.Value.State is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie
                         && statusRes.Value.Visibility == ServiceVisibilityMode.Off
-                        && _settings.DefaultVisibility != ServiceVisibilityMode.Off)
+                        && defaultVis != ServiceVisibilityMode.Off)
                     {
                         _defaultVisibilityAppliedForSession = true;
-                        if (_settings.DefaultVisibility != ServiceVisibilityMode.ContactsOnly || HasContactsOrIdentity)
+                        var canApplyContactsOnly = defaultVis != ServiceVisibilityMode.ContactsOnly
+                            || await InvokeOnUiAsync(() => HasContactsOrIdentity).ConfigureAwait(false);
+                        if (canApplyContactsOnly)
                         {
-                            await SetVisibilityAsync(_settings.DefaultVisibility, promptContactsIfEmpty: false, ct: ct)
+                            await SetVisibilityAsync(defaultVis, promptContactsIfEmpty: false, ct: ct)
                                 .ConfigureAwait(false);
                         }
                     }
@@ -1823,7 +1829,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     private async Task SyncPendingSettingsToServiceAsync(CancellationToken ct)
     {
-        if (_pendingDeviceNameSync && SafeUrlHelper.TryValidateDeviceName(_settings.DeviceName, out var trimmed))
+        if (_pendingDeviceNameSync && SafeUrlHelper.TryValidateDeviceName(Settings.DeviceName, out var trimmed))
         {
             var res = await _rpc.SetDeviceNameAsync(trimmed, ct).ConfigureAwait(false);
             if (res.Success || res.Error?.Code != ServiceErrorCode.ServiceOffline)
@@ -1834,8 +1840,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
         if (_pendingAutoReleaseSync)
         {
-            var clamped = Math.Clamp(_settings.AutoReleaseIdleSecs, MinAutoReleaseIdleSecs, MaxAutoReleaseIdleSecs);
-            var res = await _rpc.SetAutoReleasePolicyAsync(_settings.AutoReleaseEnabled, clamped, ct).ConfigureAwait(false);
+            var clamped = Math.Clamp(Settings.AutoReleaseIdleSecs, MinAutoReleaseIdleSecs, MaxAutoReleaseIdleSecs);
+            var res = await _rpc.SetAutoReleasePolicyAsync(Settings.AutoReleaseEnabled, clamped, ct).ConfigureAwait(false);
             if (res.Success || res.Error?.Code != ServiceErrorCode.ServiceOffline)
             {
                 _pendingAutoReleaseSync = false;
@@ -2021,6 +2027,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         DispatchToUi(() =>
         {
+            var prevAirDropEnabled = IsAirDropEnabled;
+            var prevRadioReady = IsRadioReady;
+            var prevBuiltInWifi = IsUsingBuiltInWifiMode;
+            var prevPcieAuth = IsPcieAuthorizationRequired;
+            var prevTier3Auth = IsExperimentalTier3AuthorizationRequired;
+
             IsServiceConnected = true;
             // Automatically clear transient offline / pipe-broken errors once service reconnects
             if (LastError?.Code is ServiceErrorCode.ServiceOffline or ServiceErrorCode.IpcError)
@@ -2031,7 +2043,10 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             RadioState = status.State;
             VisibilityMode = status.Visibility;
             EveryoneExpiresAtUnixMs = status.EveryoneExpiresAtUnixMs;
-            ActiveRadio = status.ActiveRadio;
+            if (!AreActiveRadiosEqual(ActiveRadio, status.ActiveRadio))
+            {
+                ActiveRadio = status.ActiveRadio;
+            }
             UnsupportedReason = status.UnsupportedReason;
 
             var settingsChanged = false;
@@ -2067,13 +2082,32 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             }
 
             UpdateCountdownDisplay();
-            OnPropertyChanged(nameof(IsAirDropEnabled));
-            OnPropertyChanged(nameof(IsRadioReady));
-            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
-            OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
-            OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
+
+            // Only emit computed PropertyChanged notifications when values actually transition
+            if (IsAirDropEnabled != prevAirDropEnabled)
+                OnPropertyChanged(nameof(IsAirDropEnabled));
+            if (IsRadioReady != prevRadioReady)
+                OnPropertyChanged(nameof(IsRadioReady));
+            if (IsUsingBuiltInWifiMode != prevBuiltInWifi)
+                OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
+            if (IsPcieAuthorizationRequired != prevPcieAuth)
+                OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+            if (IsExperimentalTier3AuthorizationRequired != prevTier3Auth)
+                OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
+    }
+
+    private static bool AreActiveRadiosEqual(ActiveRadioInfo? a, ActiveRadioInfo? b)
+    {
+        if (ReferenceEquals(a, b))
+            return true;
+        if (a is null || b is null)
+            return false;
+        return a.ReceiveOnly == b.ReceiveOnly
+            && string.Equals(a.AdapterName, b.AdapterName, StringComparison.Ordinal)
+            && string.Equals(a.Chipset, b.Chipset, StringComparison.Ordinal)
+            && string.Equals(a.HardwareId, b.HardwareId, StringComparison.Ordinal);
     }
 
     private void UpdateCountdownDisplay()
@@ -2369,6 +2403,29 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             action();
         }
+    }
+
+    private Task InvokeOnUiAsync(Action action)
+    {
+        if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _uiContext.Post(_ =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
+        }
+        action();
+        return Task.CompletedTask;
     }
 
     private Task<T> InvokeOnUiAsync<T>(Func<T> func)

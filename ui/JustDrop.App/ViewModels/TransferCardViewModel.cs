@@ -202,16 +202,24 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
     private async Task DeclineAsync()
     {
         if (Transfer is null) return;
-        await _store.DeclineTransferAsync(Transfer.TransferId);
-        _windows.CloseTransferCard();
+        var targetId = Transfer.TransferId;
+        await _store.DeclineTransferAsync(targetId);
+        if (_store.ActiveTransfer is null || _store.ActiveTransfer.TransferId == targetId)
+        {
+            _windows.CloseTransferCard();
+        }
     }
 
     [RelayCommand]
     private async Task CancelAsync()
     {
         if (Transfer is null) return;
-        await _store.CancelTransferAsync(Transfer.TransferId);
-        _windows.CloseTransferCard();
+        var targetId = Transfer.TransferId;
+        await _store.CancelTransferAsync(targetId);
+        if (_store.ActiveTransfer is null || _store.ActiveTransfer.TransferId == targetId)
+        {
+            _windows.CloseTransferCard();
+        }
     }
 
     [RelayCommand]

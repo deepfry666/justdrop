@@ -15,7 +15,7 @@ namespace JustDrop.App.Views;
 
 public sealed partial class OverviewPage : Page, IReleasablePage
 {
-    private const double TwoColumnThresholdDip = 700.0;
+    private const double TwoColumnThresholdDip = 780.0;
 
     public OverviewViewModel ViewModel { get; private set; } = null!;
     private AppStateStore? _store;

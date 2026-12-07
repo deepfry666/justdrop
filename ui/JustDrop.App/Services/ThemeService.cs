@@ -168,6 +168,7 @@ public sealed class ThemeService
         {
             UpdateThemeAccent(dict, "Light", lightAccent, subtleAlpha: 0x18, dropBgAlpha: 0x08, dropActiveBgAlpha: 0x1A, dropBorderAlpha: 0x44, radarAlpha: 0x66, heroTintAlpha: 0x0B);
             UpdateThemeAccent(dict, "Dark", darkAccent, subtleAlpha: 0x24, dropBgAlpha: 0x12, dropActiveBgAlpha: 0x28, dropBorderAlpha: 0x55, radarAlpha: 0x80, heroTintAlpha: 0x16);
+            UpdateThemeAccent(dict, "Default", darkAccent, subtleAlpha: 0x24, dropBgAlpha: 0x12, dropActiveBgAlpha: 0x28, dropBorderAlpha: 0x55, radarAlpha: 0x80, heroTintAlpha: 0x16);
         }
     }
 

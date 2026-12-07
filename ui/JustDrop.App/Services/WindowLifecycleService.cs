@@ -22,6 +22,7 @@ namespace JustDrop.App.Services;
 public sealed class WindowLifecycleService : IDisposable
 {
     private const int TaskbarGapDip = 12;
+    private const long QuickFlyoutReopenDebounceMs = 280;
 
     private readonly AppStateStore _store;
     private readonly Action _exitApplication;
@@ -32,6 +33,7 @@ public sealed class WindowLifecycleService : IDisposable
     private SendRadarWindow? _sendRadarWindow;
     private ulong? _lastCardTransferId;
     private TransferCardStage? _lastCardStage;
+    private long _quickFlyoutClosedAtTickMs;
     private bool _isExiting;
     private bool _disposed;
 
@@ -89,10 +91,21 @@ public sealed class WindowLifecycleService : IDisposable
             return;
         }
 
+        // Guard against mousedown Deactivated-close followed immediately by mouseup NIN_SELECT reopen
+        if (Environment.TickCount64 - _quickFlyoutClosedAtTickMs < QuickFlyoutReopenDebounceMs)
+        {
+            return;
+        }
+
         var flyout = new QuickFlyoutWindow(_store, this);
         _quickFlyoutWindow = flyout;
+        flyout.Dismissing += (_, _) =>
+        {
+            _quickFlyoutClosedAtTickMs = Environment.TickCount64;
+        };
         flyout.Closed += (_, _) =>
         {
+            _quickFlyoutClosedAtTickMs = Environment.TickCount64;
             if (ReferenceEquals(_quickFlyoutWindow, flyout))
                 _quickFlyoutWindow = null;
             ReclaimWindowMemory();
@@ -100,12 +113,13 @@ public sealed class WindowLifecycleService : IDisposable
 
         PositionNearAnchorOrCorner(flyout, 344, 512, anchorX, anchorY, TransferCardCorner.BottomRight);
         flyout.Activate();
-        NativeWindowChrome.BringWindowToForeground(flyout);
+        NativeWindowChrome.BringWindowToForeground(flyout, showInSwitchers: false);
     }
 
     public void CloseQuickFlyout()
     {
         if (_quickFlyoutWindow is null) return;
+        _quickFlyoutClosedAtTickMs = Environment.TickCount64;
         var win = _quickFlyoutWindow;
         _quickFlyoutWindow = null;
         _ = win.DismissGracefullyAsync();
@@ -127,9 +141,9 @@ public sealed class WindowLifecycleService : IDisposable
             ReclaimWindowMemory();
         };
 
-        PositionContextMenuNearAnchor(menu, 244, 412, anchorX, anchorY);
+        PositionContextMenuNearAnchor(menu, 252, 452, anchorX, anchorY);
         menu.Activate();
-        NativeWindowChrome.BringWindowToForeground(menu);
+        NativeWindowChrome.BringWindowToForeground(menu, showInSwitchers: false);
     }
 
     public void CloseTrayContextMenu()
@@ -189,7 +203,7 @@ public sealed class WindowLifecycleService : IDisposable
             var width = isCompact ? 360 : 384;
             var height = transfer.Stage switch
             {
-                TransferCardStage.InProgress => isCompact ? 104 : 136,
+                TransferCardStage.InProgress => isCompact ? 118 : 136,
                 TransferCardStage.Failed => 136,
                 _ => 152,
             };

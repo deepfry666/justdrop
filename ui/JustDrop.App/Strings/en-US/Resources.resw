@@ -264,7 +264,7 @@
   <data name="SettingsSaveDir.Header" xml:space="preserve"><value>Save Folder</value></data>
   <data name="SettingsBrowseBtn.Content" xml:space="preserve"><value>Change Folder</value></data>
   <data name="SettingsSaveDirSavedFmt" xml:space="preserve"><value>Save folder updated to: {0}</value></data>
-  <data name="SettingsSaveDirSavedOfflineFmt" xml:space="preserve"><value>Save folder recorded; it will sync once the service connects.</value></data>
+  <data name="SettingsSaveDirSavedOfflineFmt" xml:space="preserve"><value>Saved "{0}" locally; it will sync once the service connects.</value></data>
   <data name="SettingsSaveDirFailedWhat" xml:space="preserve"><value>Could not use the selected folder.</value></data>
   <data name="SettingsSaveDirFailedWhy" xml:space="preserve"><value>The folder is not writable, is a restricted link, or is outside your user profile.</value></data>
   <data name="SettingsSaveDirFailedFix" xml:space="preserve"><value>Choose a writable local folder in your user profile and try again.</value></data>
@@ -354,10 +354,11 @@
   <data name="SettingsDialogContactLabelPlaceholder" xml:space="preserve"><value>e.g. Alice or My iPhone</value></data>
   <data name="SettingsDialogContactIdentifierHeader" xml:space="preserve"><value>Apple ID Email or Phone Number</value></data>
   <data name="SettingsDialogContactIdentifierPlaceholder" xml:space="preserve"><value>e.g. name@icloud.com or +8613800138000</value></data>
-  <data name="SettingsDialogContactAutoDetectHint" xml:space="preserve"><value>Automatically detects email addresses and phone numbers.</value></data>
+  <data name="SettingsDialogContactAutoDetectHint" xml:space="preserve"><value>Automatically detects email addresses and phone numbers (include country code like +1 or +86).</value></data>
   <data name="SettingsDialogContactDetectedEmail" xml:space="preserve"><value>Detected as email contact</value></data>
   <data name="SettingsDialogContactDetectedPhone" xml:space="preserve"><value>Detected as international phone number</value></data>
   <data name="SettingsDialogContactDetectedPhoneDefaultCodeFmt" xml:space="preserve"><value>Detected as phone number (default country code {0})</value></data>
+  <data name="SettingsDialogContactPhoneCountryCodeHint" xml:space="preserve"><value>Please include a country code (e.g. +1 or +86).</value></data>
   <data name="SettingsDialogContactInvalidHint" xml:space="preserve"><value>Please enter a valid email address or phone number.</value></data>
   <data name="SettingsDialogContactHashNote" xml:space="preserve"><value>Privacy: emails and phone numbers are stored only as one-way encrypted digests on this PC.</value></data>
   <data name="SettingsDialogRegisterOwnDeviceTitle" xml:space="preserve"><value>Register Own Device</value></data>

@@ -28,8 +28,8 @@ internal interface IReleasablePage
 
 /// <summary>
 /// Fluent 2 main window with <see cref="MicaKind.BaseAlt"/> backdrop, DPI-aware adaptive initial
-/// sizing &amp; minimum-size enforcement (780×580 DIP via both <see cref="OverlappedPresenter"/>
-/// and Win32 <c>WM_GETMINMAXINFO</c>), persistent bounds, and close-to-tray background residency.
+/// sizing &amp; minimum-size enforcement (780×580 DIP via DPI-aware Win32 <c>WM_GETMINMAXINFO</c>),
+/// persistent bounds, and close-to-tray background residency.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -46,7 +46,9 @@ public sealed partial class MainWindow : Window
     private bool _hasLoadedInitialPage;
     private bool _allowActualClose;
     private bool _isHiddenToTray;
+    private bool _animationsPaused;
     private bool _pendingInitialMaximize;
+    private bool _lastKnownMaximized;
     private bool _lastHaloActive;
     private bool _lastHaloAnimEnabled;
     private int _lastRestoredWidthDip;
@@ -217,6 +219,7 @@ public sealed partial class MainWindow : Window
 
         _appWindow.MoveAndResize(new RectInt32(x, y, targetW, targetH));
 
+        _lastKnownMaximized = _store.Settings.WindowMaximized;
         if (_store.Settings.WindowMaximized)
         {
             if (startHidden)
@@ -258,6 +261,7 @@ public sealed partial class MainWindow : Window
                 }
 
                 SetAnimationsPaused(false);
+                _lastKnownMaximized = presenter.State == OverlappedPresenterState.Maximized;
                 if (presenter.State == OverlappedPresenterState.Restored)
                 {
                     var hwnd = WindowNative.GetWindowHandle(this);
@@ -280,7 +284,14 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var isMaximized = _appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized };
+            var isMaximized = _pendingInitialMaximize
+                ? true
+                : _appWindow.Presenter is OverlappedPresenter presenter
+                    ? (presenter.State == OverlappedPresenterState.Minimized
+                        ? _lastKnownMaximized
+                        : presenter.State == OverlappedPresenterState.Maximized)
+                    : _lastKnownMaximized;
+
             if (!isMaximized && !_isHiddenToTray && _appWindow.IsVisible
                 && _appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
             {
@@ -306,6 +317,7 @@ public sealed partial class MainWindow : Window
 
     private void SetAnimationsPaused(bool paused)
     {
+        _animationsPaused = paused;
         UpdatePaneStatusFooter(forceRefresh: true);
         if (ContentFrame.Content is IReleasablePage page)
         {
@@ -354,7 +366,7 @@ public sealed partial class MainWindow : Window
         PaneRadioStatusText.Text = _store.BuildRadioModeLabel();
 
         var isReady = _store.IsRadioReady;
-        var shouldPulse = isReady && !_isHiddenToTray;
+        var shouldPulse = isReady && !_isHiddenToTray && !_animationsPaused;
         var animEnabled = _store.Theme.AreAnimationsEnabled;
 
         var dotColor = isReady

@@ -23,6 +23,7 @@ public sealed partial class TrayContextMenuWindow : Window
     private readonly WindowLifecycleService _windows;
     private readonly Action _exitAction;
     private bool _hasAnimatedIn;
+    private bool _actionDispatched;
     private bool _isDismissing;
     private bool _isClosed;
 
@@ -145,56 +146,73 @@ public sealed partial class TrayContextMenuWindow : Window
         _store.Theme.UnregisterWindow(this);
     }
 
+    private bool TryBeginMenuAction()
+    {
+        if (_actionDispatched || _isDismissing || _isClosed)
+            return false;
+        _actionDispatched = true;
+        return true;
+    }
+
     private async void OnVisOffClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         await _store.SetVisibilityAsync(ServiceVisibilityMode.Off);
     }
 
     private async void OnVisContactsClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         await _store.SetVisibilityAsync(ServiceVisibilityMode.ContactsOnly);
     }
 
     private async void OnVisEveryoneClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         await _store.SetVisibilityAsync(ServiceVisibilityMode.Everyone);
     }
 
     private async void OnOpenMainClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         _windows.ShowMainWindow("Overview");
     }
 
     private async void OnOpenDownloadsClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         _store.OpenDownloadsFolder();
     }
 
     private async void OnCompatibilityClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         _windows.ShowMainWindow("Compatibility");
     }
 
     private async void OnRestoreWifiClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         await _store.RestoreWifiAsync(emitTrayNotification: true);
     }
 
     private async void OnSettingsClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         _windows.ShowMainWindow("Settings");
     }
 
     private async void OnExitClicked(object sender, RoutedEventArgs e)
     {
+        if (!TryBeginMenuAction()) return;
         await DismissGracefullyAsync();
         _exitAction();
     }

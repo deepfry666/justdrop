@@ -26,32 +26,28 @@ public readonly record struct MonitorWorkMetrics(
 
 /// <summary>
 /// Disposable handle managing a Win32 <c>SetWindowSubclass</c> hook for DPI-aware
-/// <c>WM_GETMINMAXINFO</c> minimum window sizing and <c>WM_DPICHANGED</c> presenter synchronization.
+/// <c>WM_GETMINMAXINFO</c> minimum window sizing across Windows 10 and Windows 11.
 /// </summary>
 public sealed class WindowMinSizeGuard : IDisposable
 {
     private const uint WmGetMinMaxInfo = 0x0024;
-    private const uint WmDpiChanged = 0x02E0;
     private const uint WmNcDestroy = 0x0082;
     private static readonly UIntPtr SubclassId = new(0x4A44_4D49); // "JDMI"
 
     private readonly IntPtr _hwnd;
-    private readonly AppWindow _appWindow;
     private readonly int _minWidthDip;
     private readonly int _minHeightDip;
     // Keep delegate rooted for the lifetime of the subclass to prevent GC collection
     private readonly SubclassProc _subclassProc;
     private bool _installed;
 
-    private WindowMinSizeGuard(IntPtr hwnd, AppWindow appWindow, int minWidthDip, int minHeightDip)
+    private WindowMinSizeGuard(IntPtr hwnd, int minWidthDip, int minHeightDip)
     {
         _hwnd = hwnd;
-        _appWindow = appWindow;
         _minWidthDip = minWidthDip;
         _minHeightDip = minHeightDip;
         _subclassProc = HandleSubclassMessage;
 
-        UpdatePresenterMinimumSize();
         _installed = SetWindowSubclass(_hwnd, _subclassProc, SubclassId, UIntPtr.Zero);
     }
 
@@ -61,30 +57,11 @@ public sealed class WindowMinSizeGuard : IDisposable
         {
             var hwnd = WindowNative.GetWindowHandle(window);
             if (hwnd == IntPtr.Zero) return null;
-            var appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
-            if (appWindow is null) return null;
-            return new WindowMinSizeGuard(hwnd, appWindow, minWidthDip, minHeightDip);
+            return new WindowMinSizeGuard(hwnd, minWidthDip, minHeightDip);
         }
         catch
         {
             return null;
-        }
-    }
-
-    public void UpdatePresenterMinimumSize()
-    {
-        try
-        {
-            var (minW, minH) = ComputeClampedPhysicalMinSize(_hwnd, _minWidthDip, _minHeightDip);
-            if (_appWindow.Presenter is OverlappedPresenter presenter)
-            {
-                presenter.PreferredMinimumWidth = minW;
-                presenter.PreferredMinimumHeight = minH;
-            }
-        }
-        catch
-        {
-            // Graceful fallback when presenter is unavailable
         }
     }
 
@@ -111,13 +88,6 @@ public sealed class WindowMinSizeGuard : IDisposable
             {
                 // Ignore transient marshalling fault
             }
-            return result;
-        }
-
-        if (uMsg == WmDpiChanged)
-        {
-            var result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-            UpdatePresenterMinimumSize();
             return result;
         }
 
@@ -231,15 +201,17 @@ public static class NativeWindowChrome
 
     /// <summary>
     /// Restores a hidden or minimized window and reliably transfers Windows foreground focus.
+    /// Pass <paramref name="showInSwitchers"/> = <c>false</c> for transient tray popups so they
+    /// never leak into the Windows taskbar or Alt+Tab switcher.
     /// </summary>
-    public static void BringWindowToForeground(Window window)
+    public static void BringWindowToForeground(Window window, bool showInSwitchers = true)
     {
         if (!TryGetWindowAndAppWindow(window, out var hwnd, out var appWindow) || appWindow is null)
             return;
 
         try
         {
-            appWindow.IsShownInSwitchers = true;
+            appWindow.IsShownInSwitchers = showInSwitchers;
             appWindow.Show();
 
             if (appWindow.Presenter is OverlappedPresenter presenter

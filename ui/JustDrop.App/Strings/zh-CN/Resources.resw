@@ -264,7 +264,7 @@
   <data name="SettingsSaveDir.Header" xml:space="preserve"><value>文件保存位置</value></data>
   <data name="SettingsBrowseBtn.Content" xml:space="preserve"><value>更改位置</value></data>
   <data name="SettingsSaveDirSavedFmt" xml:space="preserve"><value>文件保存位置已更新为：{0}</value></data>
-  <data name="SettingsSaveDirSavedOfflineFmt" xml:space="preserve"><value>已记录保存位置，服务连接后将自动同步。</value></data>
+  <data name="SettingsSaveDirSavedOfflineFmt" xml:space="preserve"><value>已记录保存位置「{0}」，服务连接后将自动同步。</value></data>
   <data name="SettingsSaveDirFailedWhat" xml:space="preserve"><value>无法使用该文件夹作为保存位置。</value></data>
   <data name="SettingsSaveDirFailedWhy" xml:space="preserve"><value>所选路径不可写入、包含受限链接或不在当前用户目录范围内。</value></data>
   <data name="SettingsSaveDirFailedFix" xml:space="preserve"><value>请选择当前用户有写入权限的本地文件夹后重试。</value></data>
@@ -358,6 +358,7 @@
   <data name="SettingsDialogContactDetectedEmail" xml:space="preserve"><value>已识别为邮箱联系人</value></data>
   <data name="SettingsDialogContactDetectedPhone" xml:space="preserve"><value>已识别为国际手机号</value></data>
   <data name="SettingsDialogContactDetectedPhoneDefaultCodeFmt" xml:space="preserve"><value>已识别为手机号（默认区号 {0}）</value></data>
+  <data name="SettingsDialogContactPhoneCountryCodeHint" xml:space="preserve"><value>请包含国际区号（例如 +86 或 +1）。</value></data>
   <data name="SettingsDialogContactInvalidHint" xml:space="preserve"><value>请输入有效的邮箱地址或手机号码。</value></data>
   <data name="SettingsDialogContactHashNote" xml:space="preserve"><value>隐私说明：邮箱与手机号仅在本机进行单向加密保存，不会上传至任何服务器。</value></data>
   <data name="SettingsDialogRegisterOwnDeviceTitle" xml:space="preserve"><value>登记本人设备</value></data>

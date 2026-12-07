@@ -72,6 +72,70 @@
             <SolidColorBrush x:Key="JustDropRadarRingBrush" Color="#800A84FF" />
             <SolidColorBrush x:Key="JustDropHeroTintBrush" Color="#160A84FF" />
         </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Default">
+            <!-- Default fallback mirrors Dark palette per WinUI 3 ThemeDictionaries convention -->
+            <Color x:Key="JustDropBrandAccentColor">#FF0A84FF</Color>
+            <Color x:Key="JustDropBrandAccentHoverColor">#FF409CFF</Color>
+            <SolidColorBrush x:Key="JustDropBrandAccentBrush" Color="{StaticResource JustDropBrandAccentColor}" />
+            <SolidColorBrush x:Key="JustDropBrandAccentHoverBrush" Color="{StaticResource JustDropBrandAccentHoverColor}" />
+
+            <SolidColorBrush x:Key="JustDropStatusReadyBrush" Color="#FF30D158" />
+            <SolidColorBrush x:Key="JustDropStatusReadySubtleBrush" Color="#2430D158" />
+            <SolidColorBrush x:Key="JustDropStatusActiveBrush" Color="#FF0A84FF" />
+            <SolidColorBrush x:Key="JustDropStatusActiveSubtleBrush" Color="#240A84FF" />
+            <SolidColorBrush x:Key="JustDropStatusWarningBrush" Color="#FFFFB340" />
+            <SolidColorBrush x:Key="JustDropStatusWarningSubtleBrush" Color="#24FF9F0A" />
+            <SolidColorBrush x:Key="JustDropStatusErrorBrush" Color="#FFFF6961" />
+            <SolidColorBrush x:Key="JustDropStatusErrorSubtleBrush" Color="#22FF453A" />
+            <SolidColorBrush x:Key="JustDropStatusIdleBrush" Color="#FF9CA3AF" />
+            <SolidColorBrush x:Key="JustDropStatusIdleSubtleBrush" Color="#1F9CA3AF" />
+
+            <SolidColorBrush x:Key="JustDropOverlaySurfaceBrush" Color="#6E202126" />
+            <SolidColorBrush x:Key="JustDropHighlightStrokeBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="JustDropSegmentTrackBrush" Color="#16FFFFFF" />
+            <SolidColorBrush x:Key="JustDropSegmentPillBrush" Color="#F0303238" />
+            <SolidColorBrush x:Key="JustDropSegmentPillBorderBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="JustDropSubtleSurfaceBrush" Color="#0DFFFFFF" />
+            <SolidColorBrush x:Key="JustDropDropZoneBorderBrush" Color="#550A84FF" />
+            <SolidColorBrush x:Key="JustDropDropZoneActiveBorderBrush" Color="#FF0A84FF" />
+            <SolidColorBrush x:Key="JustDropDropZoneBackgroundBrush" Color="#120A84FF" />
+            <SolidColorBrush x:Key="JustDropDropZoneActiveBackgroundBrush" Color="#280A84FF" />
+            <SolidColorBrush x:Key="JustDropRadarRingBrush" Color="#800A84FF" />
+            <SolidColorBrush x:Key="JustDropHeroTintBrush" Color="#160A84FF" />
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="HighContrast">
+            <!-- Windows High Contrast accessibility tokens (prevents XamlParseException in HC themes) -->
+            <Color x:Key="JustDropBrandAccentColor">#FF1AEBFF</Color>
+            <Color x:Key="JustDropBrandAccentHoverColor">#FF1AEBFF</Color>
+            <SolidColorBrush x:Key="JustDropBrandAccentBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropBrandAccentHoverBrush" Color="{ThemeResource SystemColorHotlightColor}" />
+
+            <SolidColorBrush x:Key="JustDropStatusReadyBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropStatusReadySubtleBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropStatusActiveBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropStatusActiveSubtleBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropStatusWarningBrush" Color="{ThemeResource SystemColorHotlightColor}" />
+            <SolidColorBrush x:Key="JustDropStatusWarningSubtleBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropStatusErrorBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropStatusErrorSubtleBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropStatusIdleBrush" Color="{ThemeResource SystemColorGrayTextColor}" />
+            <SolidColorBrush x:Key="JustDropStatusIdleSubtleBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+
+            <SolidColorBrush x:Key="JustDropOverlaySurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="JustDropHighlightStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="JustDropSegmentTrackBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropSegmentPillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="JustDropSegmentPillBorderBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropSubtleSurfaceBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropDropZoneBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="JustDropDropZoneActiveBorderBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropDropZoneBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="JustDropDropZoneActiveBackgroundBrush" Color="{ThemeResource SystemColorButtonFaceColor}" />
+            <SolidColorBrush x:Key="JustDropRadarRingBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="JustDropHeroTintBrush" Color="{ThemeResource SystemColorWindowColor}" />
+        </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
 
     <!-- Modern Fluent 2 Geometry Tokens -->

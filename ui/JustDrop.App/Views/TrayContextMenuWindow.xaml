@@ -17,7 +17,10 @@
             BorderThickness="0,1,0,0"
             Padding="8,8">
 
-            <StackPanel Spacing="2">
+            <ScrollViewer
+                VerticalScrollBarVisibility="Auto"
+                HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Spacing="2">
                 <!-- Status Header Pill -->
                 <Grid Padding="10,6,10,8" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
@@ -212,7 +215,8 @@
                         <TextBlock x:Name="ExitText" Grid.Column="1" Foreground="{ThemeResource JustDropStatusErrorBrush}" VerticalAlignment="Center" />
                     </Grid>
                 </Button>
-            </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
     </Grid>
 </Window>

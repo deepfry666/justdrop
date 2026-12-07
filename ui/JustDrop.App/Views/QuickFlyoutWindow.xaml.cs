@@ -21,6 +21,8 @@ public sealed partial class QuickFlyoutWindow : Window
 {
     private readonly AppStateStore _store;
     public QuickFlyoutViewModel ViewModel { get; }
+    public bool IsDismissing => _isDismissing;
+    public event EventHandler? Dismissing;
     private bool _suppressToggleCallback;
     private bool _isDismissing;
     private bool _isClosed;
@@ -56,6 +58,7 @@ public sealed partial class QuickFlyoutWindow : Window
             return;
 
         _isDismissing = true;
+        Dismissing?.Invoke(this, EventArgs.Empty);
         FluentMotion.StopPulseRing(FlyoutStatusHalo);
         await FluentMotion.AnimateOverlayExitAsync(
             FlyoutContent,

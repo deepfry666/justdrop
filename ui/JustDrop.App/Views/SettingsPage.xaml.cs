@@ -76,7 +76,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
     private void OnLanguageChanged(object? sender, string locale)
     {
         if (!_isReleased)
-            ApplyLocalizedText();
+            ApplyLocalizedText(refreshComboDisplays: true);
     }
 
     private void OnSuccessInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
@@ -89,7 +89,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         ViewModel.ClearErrorFeedback();
     }
 
-    private void ApplyLocalizedText()
+    private void ApplyLocalizedText(bool refreshComboDisplays = false)
     {
         var loc = ViewModel.Loc;
         PageTitleText.Text = loc.Get("SettingsTitle.Text");
@@ -175,6 +175,28 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         OwnDevicesCardDesc.Text = loc.Get("SettingsOwnDevicesDesc.Text");
         RegisterOwnDeviceBtn.Content = loc.Get("SettingsRegisterOwnDeviceBtn.Content");
         OwnDevicesEmptyText.Text = loc.Get("SettingsOwnDevicesEmpty.Text");
+
+        if (refreshComboDisplays)
+        {
+            // Force WinUI 3 closed ComboBox ContentPresenters to refresh updated ComboBoxItem labels
+            RefreshComboBoxSelectedDisplay(CloseBehaviorCombo);
+            RefreshComboBoxSelectedDisplay(ThemeCombo);
+            RefreshComboBoxSelectedDisplay(AccentCombo);
+            RefreshComboBoxSelectedDisplay(LanguageCombo);
+            RefreshComboBoxSelectedDisplay(CardCornerCombo);
+            RefreshComboBoxSelectedDisplay(DefaultVisCombo);
+            RefreshComboBoxSelectedDisplay(AutoReleaseIdleCombo);
+        }
+    }
+
+    private static void RefreshComboBoxSelectedDisplay(ComboBox combo)
+    {
+        var idx = combo.SelectedIndex;
+        if (idx >= 0 && idx < combo.Items.Count)
+        {
+            combo.SelectedIndex = -1;
+            combo.SelectedIndex = idx;
+        }
     }
 
     private async void OnDeviceNameKeyDown(object sender, KeyRoutedEventArgs e)
@@ -395,7 +417,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     return;
                 }
 
-                if (TryParseContactIdentifier(input, loc.IsChinese, out var kind, out var countryCode, out _))
+                if (TryParseContactIdentifier(input, loc.IsChinese, out var kind, out var countryCode, out _, out var missingCountryCode))
                 {
                     if (kind == "email")
                     {
@@ -412,7 +434,9 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 }
                 else
                 {
-                    detectedHint.Text = loc.Get("SettingsDialogContactInvalidHint");
+                    detectedHint.Text = missingCountryCode
+                        ? loc.Get("SettingsDialogContactPhoneCountryCodeHint")
+                        : loc.Get("SettingsDialogContactInvalidHint");
                 }
             };
 
@@ -458,10 +482,12 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     return;
                 }
 
-                if (!TryParseContactIdentifier(identifierBox.Text, loc.IsChinese, out parsedKind, out parsedCountryCode, out parsedIdentifier))
+                if (!TryParseContactIdentifier(identifierBox.Text, loc.IsChinese, out parsedKind, out parsedCountryCode, out parsedIdentifier, out var missingCountryCode))
                 {
                     args.Cancel = true;
-                    validationText.Text = loc.Get("SettingsDialogContactInvalidHint");
+                    validationText.Text = missingCountryCode
+                        ? loc.Get("SettingsDialogContactPhoneCountryCodeHint")
+                        : loc.Get("SettingsDialogContactInvalidHint");
                     validationText.Visibility = Visibility.Visible;
                 }
             };
@@ -483,11 +509,13 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         bool isChineseLocale,
         out string kind,
         out string? defaultCountryCode,
-        out string normalized)
+        out string normalized,
+        out bool missingCountryCode)
     {
         kind = "email";
         defaultCountryCode = null;
         normalized = string.Empty;
+        missingCountryCode = false;
 
         var trimmed = raw.Trim();
         if (string.IsNullOrEmpty(trimmed))
@@ -543,10 +571,18 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
         if (cleaned.Length >= 7 && cleaned.Length <= 15)
         {
-            kind = "phone";
-            defaultCountryCode = isChineseLocale ? "+86" : null;
-            normalized = cleaned;
-            return true;
+            if (isChineseLocale)
+            {
+                kind = "phone";
+                defaultCountryCode = "+86";
+                normalized = cleaned;
+                return true;
+            }
+
+            // Outside Chinese locale, require an explicit E.164 country code prefix (e.g. +1, +86)
+            // so the backend never rejects an ambiguous bare local phone number.
+            missingCountryCode = true;
+            return false;
         }
 
         return false;
