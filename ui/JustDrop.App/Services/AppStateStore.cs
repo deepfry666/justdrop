@@ -280,9 +280,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     private bool HasActiveOrPendingTransfer()
     {
-        if (ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
-            return true;
-
         foreach (var item in _transfersById.Values)
         {
             if (item.Stage is TransferCardStage.InProgress or TransferCardStage.IncomingOffer)
@@ -293,7 +290,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     private ActiveTransferState? GetPrimaryInProgressTransfer()
     {
-        if (ActiveTransfer is { Stage: TransferCardStage.InProgress } active)
+        if (ActiveTransfer is { Stage: TransferCardStage.InProgress } active
+            && _transfersById.ContainsKey(active.TransferId))
             return active;
 
         foreach (var id in _transferOrder)
@@ -690,7 +688,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             return true;
         }
 
-        DispatchToUi(() => LastError = result.Error);
+        DispatchToUi(() =>
+        {
+            LastError = result.Error;
+            RemoveActiveTrackingOnUi(transferId);
+            TrayStateChanged?.Invoke(this, EventArgs.Empty);
+        });
         return false;
     }
 
@@ -764,11 +767,19 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         DispatchToUi(() =>
         {
+            if (closedTransferId.HasValue
+                && _transfersById.TryGetValue(closedTransferId.Value, out var tracked)
+                && tracked.Stage is TransferCardStage.Completed or TransferCardStage.Failed)
+            {
+                RemoveActiveTrackingOnUi(closedTransferId.Value);
+            }
+
             if (ActiveTransfer is not null
                 && (closedTransferId is null || ActiveTransfer.TransferId == closedTransferId.Value))
             {
                 if (ActiveTransfer.Stage is TransferCardStage.Completed or TransferCardStage.Failed)
                 {
+                    RemoveActiveTrackingOnUi(ActiveTransfer.TransferId);
                     ActiveTransfer = null;
                 }
             }
@@ -1383,12 +1394,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
             if (_settings.DefaultVisibility != _lastDefaultVisibility)
             {
-                var nextDefault = _settings.DefaultVisibility;
-                _lastDefaultVisibility = nextDefault;
+                _lastDefaultVisibility = _settings.DefaultVisibility;
                 if (IsServiceConnected)
                 {
+                    // SettingsViewModel awaits SetVisibilityAsync directly with user feedback;
+                    // mark session applied here without firing a duplicate SetVisibility RPC.
                     _defaultVisibilityAppliedThisSession = true;
-                    _ = SetVisibilityAsync(nextDefault, _cts.Token);
                 }
             }
         }
@@ -1453,18 +1464,41 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         DispatchToUi(() =>
         {
-            Settings.AppleIdSignedIn = status.Kind is IdentityStatusKind.Active or IdentityStatusKind.ExpiringSoon;
+            var nextSignedIn = status.Kind is IdentityStatusKind.Active or IdentityStatusKind.ExpiringSoon;
+            var changed = Settings.AppleIdSignedIn != nextSignedIn
+                || !string.Equals(Settings.AppleIdAccountHint, status.AccountHintRedacted, StringComparison.Ordinal)
+                || Settings.AppleIdOwnDeviceCount != status.OwnDeviceCount
+                || Settings.AppleIdContactCount != status.ContactCount;
+
+            Settings.AppleIdSignedIn = nextSignedIn;
             Settings.AppleIdAccountHint = status.AccountHintRedacted;
             Settings.AppleIdOwnDeviceCount = status.OwnDeviceCount;
             Settings.AppleIdContactCount = status.ContactCount;
-            if (!Settings.AppleIdSignedIn)
+
+            if (!nextSignedIn)
             {
-                Settings.AutoAcceptOwnDevices = false;
+                if (Settings.AutoAcceptOwnDevices)
+                {
+                    Settings.AutoAcceptOwnDevices = false;
+                    changed = true;
+                }
                 _lastConfirmedAutoAcceptOwnDevices = false;
-                TrustedContacts.Clear();
-                OwnDevices.Clear();
+                if (TrustedContacts.Count > 0)
+                {
+                    TrustedContacts.Clear();
+                    changed = true;
+                }
+                if (OwnDevices.Count > 0)
+                {
+                    OwnDevices.Clear();
+                    changed = true;
+                }
             }
-            OnPropertyChanged(nameof(Settings));
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(Settings));
+            }
         });
     }
 
