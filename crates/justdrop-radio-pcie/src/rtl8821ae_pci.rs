@@ -117,9 +117,8 @@ impl Rtl8821aeTxDesc {
     /// Serializes this descriptor into the exact 64-byte little-endian hardware layout.
     pub fn to_le_bytes(&self) -> [u8; R21AE_TX_DESC_SIZE] {
         let mut out = [0u8; R21AE_TX_DESC_SIZE];
-        let dw0 = (self.pktlen as u32)
-            | ((self.offset as u32) << 16)
-            | ((self.flags0 as u32) << 24);
+        let dw0 =
+            (self.pktlen as u32) | ((self.offset as u32) << 16) | ((self.flags0 as u32) << 24);
         let dw7 = (self.txbufsize as u32) | ((self.txdw7_hi as u32) << 16);
         out[0..4].copy_from_slice(&dw0.to_le_bytes());
         out[4..8].copy_from_slice(&self.txdw1.to_le_bytes());
@@ -759,7 +758,8 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         let mut raw = [0u8; 4];
         while ring.queued > 0 {
             let off = (ring.tail * R21AE_TX_DESC_SIZE) as u32;
-            self.transport.read_dma(ring.desc_ring.handle, off, &mut raw)?;
+            self.transport
+                .read_dma(ring.desc_ring.handle, off, &mut raw)?;
             if (raw[3] & TX_FLAGS0_OWN) != 0 {
                 break;
             }
@@ -933,7 +933,12 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                 .runtime
                 .lock()
                 .map_err(|_| PcieRadioError::InvalidState("runtime lock poisoned".to_string()))?;
-            (rt.current_channel, rt.current_bw, rt.station_mac, rt.sniffer_mode)
+            (
+                rt.current_channel,
+                rt.current_bw,
+                rt.station_mac,
+                rt.sniffer_mode,
+            )
         };
 
         self.program_mac_and_rx_filter(mac, sniffer)?;
@@ -1257,10 +1262,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
     }
 
     fn counters(&self) -> PcieRadioCounters {
-        self.runtime
-            .lock()
-            .map(|r| r.counters)
-            .unwrap_or_default()
+        self.runtime.lock().map(|r| r.counters).unwrap_or_default()
     }
 }
 

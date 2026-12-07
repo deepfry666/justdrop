@@ -786,10 +786,8 @@ impl MockRegProxyTransport {
             }
             REG_PCIE_CTRL_REG if width == 2 || width == 4 => {
                 let poll = (value & 0xFFFF) as u16;
-                let ring_regs: &[(u16, u32)] = &[
-                    (PCIE_POLL_MGQ, REG_MGQ_DESA),
-                    (PCIE_POLL_BEQ, REG_BEQ_DESA),
-                ];
+                let ring_regs: &[(u16, u32)] =
+                    &[(PCIE_POLL_MGQ, REG_MGQ_DESA), (PCIE_POLL_BEQ, REG_BEQ_DESA)];
                 for &(bit, desa_reg) in ring_regs {
                     if (poll & bit) == 0 {
                         continue;

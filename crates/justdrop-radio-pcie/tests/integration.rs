@@ -3032,7 +3032,10 @@ fn rtl8821ae_phase3_tx_rx_descriptors_and_ipc_daemon_roundtrip() {
         .expect("MGQ desc 0 readable");
     let mgq_desc = Rtl8821aeTxDesc::from_le_bytes(&mgq_raw).unwrap();
     assert_eq!(mgq_desc.pktlen as usize, awdl_frame.len());
-    assert_eq!(mgq_desc.offset as usize, rtl8821ae_regs::R21AE_TX_SW_DESC_SIZE);
+    assert_eq!(
+        mgq_desc.offset as usize,
+        rtl8821ae_regs::R21AE_TX_SW_DESC_SIZE
+    );
     assert_eq!(mgq_desc.txbufsize as usize, awdl_frame.len());
     assert_eq!(
         (mgq_desc.txdw1 >> 8) & 0x1F,

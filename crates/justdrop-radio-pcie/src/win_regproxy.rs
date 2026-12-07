@@ -997,7 +997,13 @@ mod platform {
                 // SAFETY: Calling `AllocateUserPhysicalPages2` with valid `count`, `pfns`, and
                 // `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE` (counts are in 2 MiB blocks).
                 let ok = unsafe {
-                    alloc_pages2(proc_handle, &mut count, pfns.as_mut_ptr(), &mut large_param, 1)
+                    alloc_pages2(
+                        proc_handle,
+                        &mut count,
+                        pfns.as_mut_ptr(),
+                        &mut large_param,
+                        1,
+                    )
                 };
                 if ok != 0 && count > 0 {
                     pfns.truncate(count);
@@ -1091,9 +1097,7 @@ mod platform {
             min_block_bytes: usize,
         ) -> Result<Vec<AweMappedBlock>> {
             let proc_handle = unsafe { GetCurrentProcess() };
-            let min_pages = min_block_bytes
-                .max(AWE_PAGE_BYTES)
-                .div_ceil(AWE_PAGE_BYTES);
+            let min_pages = min_block_bytes.max(AWE_PAGE_BYTES).div_ceil(AWE_PAGE_BYTES);
             // Request up to 64 runs / 128 pages (512 KiB) in one probe so compact 4 KiB rings &
             // packet buffers fit in a single Windows 10 probe cycle.
             let max_runs = needed.clamp(1, 64).max(32);
@@ -2426,7 +2430,10 @@ mod tests {
         // [0x200..0x203] splits into [0x200, 0x201, 0x202] + [0x203] (dropped < 2),
         // [0x100, 0x101] kept, [0x300] dropped, high PFNs rejected.
         let (kept, excess) = select_contiguous_4k_runs(&candidates, 8, 2, 3, 16, true);
-        assert_eq!(kept, vec![vec![0x0200, 0x0201, 0x0202], vec![0x0100, 0x0101]]);
+        assert_eq!(
+            kept,
+            vec![vec![0x0200, 0x0201, 0x0202], vec![0x0100, 0x0101]]
+        );
         let kept_count: usize = kept.iter().map(Vec::len).sum();
         assert_eq!(kept_count + excess.len(), candidates.len());
         assert!(excess.contains(&pfn_high));
