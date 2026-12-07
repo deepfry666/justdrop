@@ -165,8 +165,8 @@ fn run(cli: &Cli) -> Result<(String, bool), Box<dyn std::error::Error>> {
                 .oem_script
                 .clone()
                 .or_else(discover_installed_oem_wifi_script);
-            let proc_ctrl = OsRadioProcessController::new(None)?
-                .with_residual_process_cleanup(true);
+            let proc_ctrl =
+                OsRadioProcessController::new(None)?.with_residual_process_cleanup(true);
             let r = WifiRestorer::new(
                 CrashMarkerStore::new(&real_marker_path),
                 default_firewall(),
@@ -194,12 +194,8 @@ fn run(cli: &Cli) -> Result<(String, bool), Box<dyn std::error::Error>> {
         return Ok((serde_json::to_string_pretty(&payload)?, succeeded));
     }
 
-    let mut rendered = render_restore_report(
-        &report,
-        locale,
-        cli.dry_run,
-        real_crash_marker_present,
-    );
+    let mut rendered =
+        render_restore_report(&report, locale, cli.dry_run, real_crash_marker_present);
     if via_service_pipe {
         let note = match locale {
             Locale::ZhCn => "  执行方式:           已通过运行中的 JustDrop 服务完成恢复\n",

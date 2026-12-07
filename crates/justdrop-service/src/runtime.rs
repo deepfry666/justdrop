@@ -13,10 +13,10 @@ use crate::ipc::{
     MIN_AUTO_RELEASE_IDLE_SECS, OwnDeviceSummary, PeerInfo, PendingOfferSummary,
     RegisterOwnDeviceParams, RemoveContactParams, RemoveContactResult, RemoveOwnDeviceParams,
     RemoveOwnDeviceResult, RpcMethod, RunDiagnosticsParams, SendFilesParams, SendUrlsParams,
-    SequencedServiceEvent, ServiceEvent, SetAutoAcceptOwnDevicesParams,
-    SetAutoReleasePolicyParams, SetDeviceNameParams, SetDeviceNameResult,
-    SetReceiveDirectoryParams, SetVisibilityParams, SignInIdentityParams, TransferIdParams,
-    WaitEventsParams, WaitEventsResult, default_auto_release_idle_secs, serve_rpc_stream,
+    SequencedServiceEvent, ServiceEvent, SetAutoAcceptOwnDevicesParams, SetAutoReleasePolicyParams,
+    SetDeviceNameParams, SetDeviceNameResult, SetReceiveDirectoryParams, SetVisibilityParams,
+    SignInIdentityParams, TransferIdParams, WaitEventsParams, WaitEventsResult,
+    default_auto_release_idle_secs, serve_rpc_stream,
 };
 use crate::state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -838,7 +838,9 @@ impl ServiceRuntime {
                     guard.startup_recovery = Some(report);
                 }
                 Err(err) => {
-                    tracing::error!("startup crash recovery failed (returned safely to Idle): {err}");
+                    tracing::error!(
+                        "startup crash recovery failed (returned safely to Idle): {err}"
+                    );
                     return Err(err);
                 }
             }
@@ -1022,7 +1024,7 @@ impl ServiceRuntime {
         now: Instant,
         max_idle: Duration,
     ) -> Result<Vec<u64>> {
-        let (reaped, engine_opt) = {
+        let reaped = {
             let mut guard = self.lock_inner()?;
             let stale: Vec<u64> = guard
                 .active_incoming_transfers
@@ -1034,25 +1036,27 @@ impl ServiceRuntime {
             if stale.is_empty() {
                 return Ok(Vec::new());
             }
+            let engine_opt = guard.airdrop_engine.clone();
             for &id in &stale {
                 guard.active_incoming_transfers.remove(&id);
                 guard.transfer_senders.remove(&id);
-                self.record_event_locked(
-                    &mut guard,
-                    ServiceEvent::TransferFailed {
-                        transfer_id: id,
-                        reason: "incoming transfer timed out waiting for sender upload".to_string(),
-                    },
-                );
+                let signalled = engine_opt
+                    .as_ref()
+                    .is_some_and(|e| e.cancel_incoming_transfer(id));
+                if !signalled {
+                    self.record_event_locked(
+                        &mut guard,
+                        ServiceEvent::TransferFailed {
+                            transfer_id: id,
+                            reason: "incoming transfer timed out waiting for sender upload"
+                                .to_string(),
+                        },
+                    );
+                }
             }
             guard.last_activity_at = now;
-            (stale, guard.airdrop_engine.clone())
+            stale
         };
-        if let Some(engine) = engine_opt {
-            for &id in &reaped {
-                let _ = engine.cancel_incoming_transfer(id);
-            }
-        }
         self.visibility_wake.notify_one();
         Ok(reaped)
     }
@@ -2050,9 +2054,7 @@ impl ServiceRuntime {
             parse_params(params, "SetAutoAcceptOwnDevices")?;
         let mut guard = self.lock_inner()?;
         Self::switch_identity_for_caller_locked(&mut guard, caller)?;
-        guard
-            .identity
-            .set_auto_accept_own_devices(parsed.enabled)?;
+        guard.identity.set_auto_accept_own_devices(parsed.enabled)?;
         Ok(AutoAcceptOwnDevicesResult {
             enabled: parsed.enabled,
         })
@@ -2583,10 +2585,8 @@ impl ServiceRuntime {
                 .lock_inner()
                 .map(|g| g.node_salt.clone())
                 .unwrap_or_else(|_| default_host_node_salt(&self.config.settings_path));
-            live_mac = owly_awdl::MacAddr(derive_unique_awdl_mac(
-                &node_salt,
-                &radio_info.hardware_id,
-            ));
+            live_mac =
+                owly_awdl::MacAddr(derive_unique_awdl_mac(&node_salt, &radio_info.hardware_id));
             let wintun_cfg = justdrop_core::WintunConfig::new(
                 dll_path,
                 justdrop_core::WINTUN_0_14_1_AMD64_SHA256,
@@ -2849,18 +2849,19 @@ impl ServiceRuntime {
                 self.status()
             }
             RadioLifecycleState::RunningUsb => {
+                // Transition RunningUsb -> Restoring under the runtime lock before releasing
+                // the child radio process so the 3s `poll_radio_health` watchdog cannot race
+                // into a half-stopped USB session.
                 {
                     let mut guard = self.lock_inner()?;
                     guard.stop_dataplane();
+                    self.transition_locked(
+                        &mut guard,
+                        RadioLifecycleState::Restoring,
+                        "stopping AirDrop USB backend",
+                    )?;
                 }
-                let _ = self.restorer.restore_wifi(RestoreTrigger::Shutdown)?;
-                let mut guard = self.lock_inner()?;
-                self.transition_locked(
-                    &mut guard,
-                    RadioLifecycleState::Idle,
-                    "AirDrop USB backend stopped cleanly",
-                )?;
-                drop(guard);
+                let _ = self.finish_restore_wifi_from_restoring(RestoreTrigger::Shutdown)?;
                 self.status()
             }
             other => Err(ServiceError::InvalidStateTransition {
@@ -4309,7 +4310,10 @@ fn probe_directory_writable(dir: &Path) -> Result<()> {
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe_path = dir.join(format!(".justdrop-write-probe-{}-{seq}.tmp", std::process::id()));
+    let probe_path = dir.join(format!(
+        ".justdrop-write-probe-{}-{seq}.tmp",
+        std::process::id()
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(windows)]
@@ -5456,7 +5460,9 @@ async fn run_awdl_peer_discover_loop(
                 continue;
             }
 
-            let port = runtime.peer_port_by_ip(peer_ip).unwrap_or(APPLE_AIRDROP_PORT);
+            let port = runtime
+                .peer_port_by_ip(peer_ip)
+                .unwrap_or(APPLE_AIRDROP_PORT);
             let addr = SocketAddrV6::new(peer_ip, port, 0, scope_id);
             due_targets.push((mac, addr));
         }

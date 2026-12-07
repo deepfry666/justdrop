@@ -42,8 +42,7 @@ pub const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
 /// reparse points; allowing these tags avoids false rejections while keeping symlinks,
 /// directory junctions, and mount points strictly blocked.
 pub const fn is_windows_cloud_reparse_tag(reparse_tag: u32) -> bool {
-    ((reparse_tag & !0x0000_F000) == IO_REPARSE_TAG_CLOUD)
-        || reparse_tag == IO_REPARSE_TAG_ONEDRIVE
+    ((reparse_tag & !0x0000_F000) == IO_REPARSE_TAG_CLOUD) || reparse_tag == IO_REPARSE_TAG_ONEDRIVE
 }
 
 /// Returns `true` when `reparse_tag` MUST be rejected as a symlink, mount point,
@@ -75,6 +74,19 @@ pub fn format_windows_extended_path(raw: &str) -> String {
         return format!(r"\\?\{normalized}");
     }
     normalized
+}
+
+/// Returns an extended-length `\\?\` path on Windows when the UTF-16 length reaches
+/// 240 code units; returns the original path borrowed without allocation on non-Windows.
+pub(crate) fn long_path_for_fs(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        std::borrow::Cow::Owned(windows_long_path_buf(path))
+    }
+    #[cfg(not(windows))]
+    {
+        std::borrow::Cow::Borrowed(path)
+    }
 }
 
 #[cfg(windows)]
@@ -177,7 +189,9 @@ pub(crate) fn is_disallowed_reparse_point(path: &Path, meta: &fs::Metadata) -> b
 /// `target` is free of symlinks and disallowed Windows NTFS reparse points (OneDrive
 /// Cloud Files reparse points are permitted).
 pub fn verify_no_reparse_or_symlink(root: &Path, target: &Path) -> Result<()> {
-    let root_meta = fs::symlink_metadata(root).map_err(|e| CoreError::io("stat dest_root", e))?;
+    let root_fs = long_path_for_fs(root);
+    let root_meta =
+        fs::symlink_metadata(&*root_fs).map_err(|e| CoreError::io("stat dest_root", e))?;
     if is_disallowed_reparse_point(root, &root_meta) || !root_meta.is_dir() {
         return Err(CoreError::SymlinkEscape);
     }
@@ -193,7 +207,8 @@ pub fn verify_no_reparse_or_symlink(root: &Path, target: &Path) -> Result<()> {
         match comp {
             std::path::Component::Normal(part) => {
                 cursor.push(part);
-                match fs::symlink_metadata(&cursor) {
+                let cursor_fs = long_path_for_fs(&cursor);
+                match fs::symlink_metadata(&*cursor_fs) {
                     Ok(meta) => {
                         if is_disallowed_reparse_point(&cursor, &meta) {
                             return Err(CoreError::SymlinkEscape);
@@ -256,14 +271,15 @@ impl IsolatedStaging {
         motw: Arc<dyn MotwWriter>,
     ) -> Result<Self> {
         let dest_root = dest_root.as_ref().to_path_buf();
-        if !dest_root.exists() {
-            fs::create_dir_all(&dest_root).map_err(|e| CoreError::io("create dest_root", e))?;
+        let dest_root_fs = long_path_for_fs(&dest_root);
+        if !dest_root_fs.exists() {
+            fs::create_dir_all(&*dest_root_fs).map_err(|e| CoreError::io("create dest_root", e))?;
         }
         verify_no_reparse_or_symlink(&dest_root, &dest_root)?;
 
         let staging_dir = tempfile::Builder::new()
             .prefix(".justdrop-staging-")
-            .tempdir_in(&dest_root)
+            .tempdir_in(&*dest_root_fs)
             .map_err(|e| CoreError::io("create staging dir", e))?;
 
         Ok(Self {
@@ -321,7 +337,8 @@ impl IsolatedStaging {
         let safe = sanitize_relative_path(raw_rel, &self.limits)?;
         self.record_entry(&safe)?;
         let full = safe.join_onto(self.staging_dir.path());
-        fs::create_dir_all(&full).map_err(|e| CoreError::io("create staged dir", e))?;
+        fs::create_dir_all(&*long_path_for_fs(&full))
+            .map_err(|e| CoreError::io("create staged dir", e))?;
         Ok(safe)
     }
 
@@ -347,7 +364,8 @@ impl IsolatedStaging {
     fn open_staged_file(&mut self, safe: SafeRelPath) -> Result<StagedFileWriter<'_>> {
         let full = safe.join_onto(self.staging_dir.path());
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
+            fs::create_dir_all(&*long_path_for_fs(parent))
+                .map_err(|e| CoreError::io("create staged parent", e))?;
         }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -357,7 +375,7 @@ impl IsolatedStaging {
             opts.mode(0o644);
         }
         let file = opts
-            .open(&full)
+            .open(&*long_path_for_fs(&full))
             .map_err(|e| CoreError::io("create staged file", e))?;
 
         self.staged_files.push(safe.clone());
@@ -402,7 +420,8 @@ impl IsolatedStaging {
 
     fn ingest_path_recursive(&mut self, root: &Path, current: &Path) -> Result<()> {
         verify_no_reparse_or_symlink(root, current)?;
-        let meta = fs::symlink_metadata(current)
+        let current_fs = long_path_for_fs(current);
+        let meta = fs::symlink_metadata(&*current_fs)
             .map_err(|e| CoreError::io("stat quarantined entry", e))?;
         if is_disallowed_reparse_point(current, &meta) {
             return Err(CoreError::UnsupportedEntryType {
@@ -419,9 +438,9 @@ impl IsolatedStaging {
 
         if meta.is_dir() {
             self.create_dir(&rel_str)?;
-            let mut children: Vec<PathBuf> = fs::read_dir(current)
+            let mut children: Vec<PathBuf> = fs::read_dir(&*current_fs)
                 .map_err(|e| CoreError::io("read quarantined dir", e))?
-                .map(|r| r.map(|e| e.path()))
+                .map(|r| r.map(|e| current.join(e.file_name())))
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(|e| CoreError::io("iterate quarantined dir", e))?;
             children.sort();
@@ -446,16 +465,21 @@ impl IsolatedStaging {
             // 64 KiB copy on cross-volume moves or multi-link NTFS files.
             let full = safe.join_onto(self.staging_dir.path());
             if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
+                fs::create_dir_all(&*long_path_for_fs(parent))
+                    .map_err(|e| CoreError::io("create staged parent", e))?;
             }
             if pre_nlink == 1 {
                 match move_no_clobber(current, &full) {
                     Ok(()) => {
+                        let full_fs = long_path_for_fs(&full);
                         let res = (|| -> Result<u64> {
-                            let moved = fs::symlink_metadata(&full)
+                            let moved = fs::symlink_metadata(&*full_fs)
                                 .map_err(|e| CoreError::io("stat moved staged file", e))?;
                             let n = file_link_count(&full, &moved).unwrap_or(u64::MAX);
-                            if is_disallowed_reparse_point(&full, &moved) || !moved.is_file() || n > 1 {
+                            if is_disallowed_reparse_point(&full, &moved)
+                                || !moved.is_file()
+                                || n > 1
+                            {
                                 let k = if n > 1 {
                                     format!("hardlink (nlink={n})")
                                 } else {
@@ -466,7 +490,7 @@ impl IsolatedStaging {
                             self.check_file_quotas(moved.len(), moved.len())
                         })();
                         self.total_bytes = res.inspect_err(|_| {
-                            let _ = fs::remove_file(&full);
+                            let _ = fs::remove_file(&*full_fs);
                         })?;
                         self.staged_files.push(safe);
                         return Ok(());
@@ -481,7 +505,7 @@ impl IsolatedStaging {
             }
 
             let mut src =
-                File::open(current).map_err(|e| CoreError::io("open quarantined file", e))?;
+                File::open(&*current_fs).map_err(|e| CoreError::io("open quarantined file", e))?;
             let mut writer = self.open_staged_file(safe)?;
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -516,10 +540,8 @@ impl IsolatedStaging {
         }
 
         let need_post_commit_stamp = !self.motw.pre_commit_is_sufficient();
-        let live_photo_top_pairs = find_top_level_live_photo_pairs(
-            self.staging_dir.path(),
-            &self.top_level_order,
-        );
+        let live_photo_top_pairs =
+            find_top_level_live_photo_pairs(self.staging_dir.path(), &self.top_level_order);
 
         let mut committed_by_idx: Vec<Option<PathBuf>> = vec![None; self.top_level_order.len()];
         let mut committed_files = Vec::with_capacity(self.staged_files.len());
@@ -653,17 +675,18 @@ fn rel_path_to_unix_string(rel: &Path) -> Result<String> {
 
 fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     verify_no_reparse_or_symlink(dest_root, current)?;
+    let current_fs = long_path_for_fs(current);
     let meta =
-        fs::symlink_metadata(current).map_err(|e| CoreError::io("stat committed entry", e))?;
+        fs::symlink_metadata(&*current_fs).map_err(|e| CoreError::io("stat committed entry", e))?;
     if is_disallowed_reparse_point(current, &meta) {
         return Err(CoreError::SymlinkEscape);
     }
     if meta.is_file() {
         out.push(current.to_path_buf());
     } else if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(current)
+        let mut children: Vec<PathBuf> = fs::read_dir(&*current_fs)
             .map_err(|e| CoreError::io("read committed dir", e))?
-            .map(|r| r.map(|e| e.path()))
+            .map(|r| r.map(|e| current.join(e.file_name())))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|e| CoreError::io("iterate committed dir", e))?;
         children.sort();
@@ -689,7 +712,7 @@ fn find_top_level_live_photo_pairs(
 
     for (idx, name) in top_level_order.iter().enumerate() {
         let path = staging_dir.join(name);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(meta) = fs::symlink_metadata(&*long_path_for_fs(&path)) else {
             continue;
         };
         if !meta.is_file() {
@@ -747,7 +770,9 @@ fn move_live_photo_pair_no_clobber(
         let target_a = dest_root.join(&cand_a);
         let target_b = dest_root.join(&cand_b);
 
-        if fs::symlink_metadata(&target_a).is_ok() || fs::symlink_metadata(&target_b).is_ok() {
+        if fs::symlink_metadata(&*long_path_for_fs(&target_a)).is_ok()
+            || fs::symlink_metadata(&*long_path_for_fs(&target_b)).is_ok()
+        {
             continue;
         }
 
@@ -807,7 +832,8 @@ fn file_link_count(path: &Path, _: &fs::Metadata) -> Result<u64> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let file = File::open(path).map_err(|e| CoreError::io("open file for link count", e))?;
+    let file = File::open(&*long_path_for_fs(path))
+        .map_err(|e| CoreError::io("open file for link count", e))?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` is a valid open handle and `info` is a valid out-parameter.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(

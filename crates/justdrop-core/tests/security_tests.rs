@@ -70,15 +70,19 @@ fn sanitizes_apple_windows_illegal_chars_while_strict_validator_rejects_ads() {
         ":stream",
     ];
     for raw in strict_ads {
-        let err = validate_component(raw, &limits)
-            .expect_err(&format!("validate_component must reject ADS component: {raw:?}"));
+        let err = validate_component(raw, &limits).expect_err(&format!(
+            "validate_component must reject ADS component: {raw:?}"
+        ));
         assert_eq!(err.code(), ErrorCode::AlternateDataStream);
     }
 
     // `sanitize_relative_path` safely replaces Apple/macOS Windows-illegal characters
     // (`: < > " | ? *`) with `_` and trims trailing `.` / spaces so whole batches are not rejected.
     let cases = [
-        ("截屏 2026-04-01 12:30:00.png", "截屏 2026-04-01 12_30_00.png"),
+        (
+            "截屏 2026-04-01 12:30:00.png",
+            "截屏 2026-04-01 12_30_00.png",
+        ),
         ("photo.jpg:Zone.Identifier", "photo.jpg_Zone.Identifier"),
         ("folder/report<1>:final?.pdf", "folder/report_1__final_.pdf"),
         ("a|b\"c*d>e.txt", "a_b_c_d_e.txt"),
@@ -88,12 +92,18 @@ fn sanitizes_apple_windows_illegal_chars_while_strict_validator_rejects_ads() {
     ];
     for (raw, expected) in cases {
         let safe = sanitize_relative_path(raw, &limits)
-            .expect(&format!("sanitize_relative_path should clean {raw:?}"));
+            .unwrap_or_else(|e| panic!("sanitize_relative_path should clean {raw:?}: {e}"));
         assert_eq!(safe.to_string(), expected);
         // Resulting component must satisfy strict validation!
         for comp in safe.components() {
             assert!(validate_component(comp, &limits).is_ok());
         }
+    }
+
+    // Drive prefixes must stay rejected even behind a leading `./` prefix.
+    for drive_path in ["C:/foo", "C:foo", "./C:/foo", "./D:bar.txt"] {
+        let err = sanitize_relative_path(drive_path, &limits).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathTraversal);
     }
 
     // Degenerate all-dot/space names and reserved names hidden behind trailing dots/spaces remain blocked.

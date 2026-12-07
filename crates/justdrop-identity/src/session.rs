@@ -456,10 +456,11 @@ impl<S: SecretStore> IdentityManager<S> {
     pub fn load_session_at(&mut self, now_unix: u64) -> Result<IdentityStatus> {
         // Always load standalone local trusted contacts for the active user scope.
         if let Some(raw_contacts) = self.store.load(&self.contacts_secret_key)? {
-            let book: ContactBook =
-                serde_json::from_slice(&raw_contacts).map_err(|_| IdentityError::Serialization {
+            let book: ContactBook = serde_json::from_slice(&raw_contacts).map_err(|_| {
+                IdentityError::Serialization {
                     reason: "failed to deserialize persisted local trusted contacts".to_string(),
-                })?;
+                }
+            })?;
             self.local_contacts = book;
         } else {
             self.local_contacts = ContactBook::new();
@@ -882,9 +883,7 @@ impl<S: SecretStore> IdentityManager<S> {
     }
 
     fn persist_local_contacts(&self) -> Result<()> {
-        if self.local_contacts.contact_count() == 0
-            && self.local_contacts.own_device_count() == 0
-        {
+        if self.local_contacts.contact_count() == 0 && self.local_contacts.own_device_count() == 0 {
             return self.store.delete(&self.contacts_secret_key);
         }
         let serialized =

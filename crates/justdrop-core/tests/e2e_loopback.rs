@@ -683,6 +683,49 @@ async fn airdrop_e2e_discover_shielded_when_off_and_receive_progress_and_cancel(
         "cancelled incoming file must never be committed"
     );
 
+    // Verify no leftover `.justdrop-intake-*` sandbox remains after cancel.
+    let leftover_intakes: Vec<_> = fs::read_dir(rx_dest2.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".justdrop-intake-"))
+        })
+        .collect();
+    assert!(
+        leftover_intakes.is_empty(),
+        "cancelled upload must clean up intake dir, found {leftover_intakes:?}"
+    );
+
+    // 5. Full >= 2 MiB (3 MiB) high-entropy incompressible upload exercises rustls 16 KiB
+    //    received_plaintext draining without overflowing `read_tls()` and matches SHA-256.
+    let hi_entropy_file = src_dir.path().join("high_entropy_3mib.bin");
+    let hi_size = 3 * 1024 * 1024usize;
+    let mut hi_bytes = Vec::with_capacity(hi_size);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    while hi_bytes.len() < hi_size {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        hi_bytes.extend_from_slice(&z.to_le_bytes());
+    }
+    hi_bytes.truncate(hi_size);
+    fs::write(&hi_entropy_file, &hi_bytes).unwrap();
+    let expected_sha = sha256_file(&hi_entropy_file);
+
+    let (hi_send, hi_recv) = tokio::join!(
+        sender.send_files(target, vec![hi_entropy_file], RECEIVER_FLAGS, None),
+        accept_next_transfer(&mut rx_events, None),
+    );
+    assert_eq!(hi_send.unwrap(), SendOutcome::Delivered);
+    assert_eq!(hi_recv.total_bytes, hi_size as u64);
+    let committed_hi = rx_dest2.path().join("high_entropy_3mib.bin");
+    assert!(committed_hi.exists());
+    assert_eq!(sha256_file(&committed_hi), expected_sha);
+
     receiver.shutdown();
     sender.shutdown();
 }

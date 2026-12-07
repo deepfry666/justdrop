@@ -52,7 +52,9 @@ pub const fn tier_label(tier: SupportTier, locale: Locale) -> &'static str {
 pub const fn radio_mode_label(mode: RadioMode, locale: Locale) -> &'static str {
     match (mode, locale) {
         (RadioMode::DedicatedUsb, Locale::ZhCn) => "独立 USB 网卡（不影响现有 Wi-Fi）",
-        (RadioMode::DedicatedUsb, Locale::EnUs) => "Dedicated USB Adapter (Zero Wi-Fi Interruption)",
+        (RadioMode::DedicatedUsb, Locale::EnUs) => {
+            "Dedicated USB Adapter (Zero Wi-Fi Interruption)"
+        }
         (RadioMode::BuiltInOnDemand, Locale::ZhCn) => "内置网卡按需使用（停用后自动恢复 Wi-Fi）",
         (RadioMode::BuiltInOnDemand, Locale::EnUs) => {
             "Built-in On-Demand Mode (Auto-Restores Wi-Fi)"
@@ -109,7 +111,9 @@ pub const fn next_action_label(action: NextAction, locale: Locale) -> &'static s
         (NextAction::SwitchUsbAdapterMode, Locale::EnUs) => {
             "Switch USB Adapter Out of Virtual CD-ROM Mode"
         }
-        (NextAction::EnableBuiltInOnDemand, Locale::ZhCn) => "使用内置无线网卡（停用后自动恢复 Wi-Fi）",
+        (NextAction::EnableBuiltInOnDemand, Locale::ZhCn) => {
+            "使用内置无线网卡（停用后自动恢复 Wi-Fi）"
+        }
         (NextAction::EnableBuiltInOnDemand, Locale::EnUs) => {
             "Use Built-in Wi-Fi Adapter (Auto-Restores Wi-Fi)"
         }
@@ -123,13 +127,13 @@ pub const fn next_action_label(action: NextAction, locale: Locale) -> &'static s
         (NextAction::CleanConflictingVirtualAdapters, Locale::EnUs) => {
             "Clean Up Conflicting Virtual Network Adapters"
         }
-        (NextAction::AcquireTier1UsbAdapter, Locale::ZhCn) => {
-            "查看推荐的独立 USB 无线网卡参考规格"
-        }
+        (NextAction::AcquireTier1UsbAdapter, Locale::ZhCn) => "查看推荐的独立 USB 无线网卡参考规格",
         (NextAction::AcquireTier1UsbAdapter, Locale::EnUs) => {
             "View Recommended Dedicated USB Adapter Specs"
         }
-        (NextAction::UpgradeWindows, Locale::ZhCn) => "升级至 Windows 10 (2004+) 或 Windows 11 64 位",
+        (NextAction::UpgradeWindows, Locale::ZhCn) => {
+            "升级至 Windows 10 (2004+) 或 Windows 11 64 位"
+        }
         (NextAction::UpgradeWindows, Locale::EnUs) => {
             "Upgrade to 64-bit Windows 10 (2004+) or Windows 11"
         }

@@ -229,16 +229,8 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
         });
     }
 
-    // Check Windows drive-letter prefix (e.g. "C:foo" or "C:/foo") before sanitizing colons
-    // so drive-relative/drive-absolute traversal attempts remain strictly rejected.
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(CoreError::PathTraversal {
-            reason: "Windows drive-letter prefix".to_string(),
-        });
-    }
-
-    // Strip a single standard AirDrop/cpio `./` prefix (e.g., `./IMG_0001.HEIC`).
+    // Strip a single standard AirDrop/cpio `./` prefix (e.g., `./IMG_0001.HEIC`) BEFORE
+    // checking Windows drive-letter prefixes so `./C:/foo` is rejected identically to `C:/foo`.
     let stripped = raw.strip_prefix("./").unwrap_or(raw);
     if stripped.is_empty() || stripped == "." {
         return Err(CoreError::PathTraversal {
@@ -248,6 +240,12 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
     if stripped.starts_with('/') || stripped.ends_with('/') {
         return Err(CoreError::PathTraversal {
             reason: "leading or trailing slash".to_string(),
+        });
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(CoreError::PathTraversal {
+            reason: "Windows drive-letter prefix".to_string(),
         });
     }
 

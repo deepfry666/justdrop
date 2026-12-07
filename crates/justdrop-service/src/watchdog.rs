@@ -1769,17 +1769,6 @@ impl WifiRestorer {
             None
         };
 
-        let crash_marker_cleared = self.marker_store.clear()?;
-
-        let oem_note_en = oem_driver_rollback
-            .as_ref()
-            .map(|r| format!(", oem_driver_rollback={} ({})", r.restored, r.method))
-            .unwrap_or_default();
-        let oem_note_zh = oem_driver_rollback
-            .as_ref()
-            .map(|r| format!("，原厂驱动回滚={}（{}）", r.restored, r.method))
-            .unwrap_or_default();
-
         let oem_ok = match (previous_mode, &oem_driver_rollback) {
             (Some(RadioTakeoverKind::Pcie), Some(r)) => r.restored,
             (Some(RadioTakeoverKind::Pcie), None) => false,
@@ -1789,6 +1778,23 @@ impl WifiRestorer {
         let reboot_required = oem_driver_rollback
             .as_ref()
             .is_some_and(|r| r.reboot_required);
+
+        // Preserve the crash marker when OEM Wi-Fi driver rollback did not succeed so
+        // reboot / next service startup retries automatic recovery.
+        let crash_marker_cleared = if oem_ok {
+            self.marker_store.clear()?
+        } else {
+            false
+        };
+
+        let oem_note_en = oem_driver_rollback
+            .as_ref()
+            .map(|r| format!(", oem_driver_rollback={} ({})", r.restored, r.method))
+            .unwrap_or_default();
+        let oem_note_zh = oem_driver_rollback
+            .as_ref()
+            .map(|r| format!("，原厂驱动回滚={}（{}）", r.restored, r.method))
+            .unwrap_or_default();
 
         let status_tail_en = if !oem_ok {
             "WARNING: OEM Wi-Fi driver rollback did NOT complete; run justdrop-restore-wifi.exe as Administrator."

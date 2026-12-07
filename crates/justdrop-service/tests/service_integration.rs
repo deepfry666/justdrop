@@ -16,11 +16,11 @@ use justdrop_identity::{
     cert_sha256_fingerprint, encode_pem_block, unix_now,
 };
 use justdrop_service::{
-    ALLOWED_RPC_METHODS, AutoReleasePolicyResult, CONTROL_PIPE_PATH,
-    CONTROL_PIPE_SDDL, ContactIdentifierKind, ContactSummary, ControlRpcClient, ControlRpcRequest,
-    ControlRpcResponse, CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult,
-    DuplexRpcTransport, ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection,
-    FirewallManager, FirewallProtocol, FirewallRuleSpec, ListContactsResult, MockFirewallManager,
+    ALLOWED_RPC_METHODS, AutoReleasePolicyResult, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL,
+    ContactIdentifierKind, ContactSummary, ControlRpcClient, ControlRpcRequest, ControlRpcResponse,
+    CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult, DuplexRpcTransport,
+    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
+    FirewallProtocol, FirewallRuleSpec, ListContactsResult, MockFirewallManager,
     MockOemWifiDriverRestorer, MockPcieRegproxyBinder, MockRadioProcessController,
     OemWifiDriverRestorer, OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
     OwnDeviceSummary, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
@@ -614,12 +614,16 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
     proc_ctrl.set_running_pid(Some(9999));
     proc_ctrl.set_virtual_adapter_active(true);
 
+    let oem = Arc::new(MockOemWifiDriverRestorer::new());
+    let binder = Arc::new(MockPcieRegproxyBinder::new());
     // Starting ServiceRuntime must automatically detect the stale marker and recover Wi-Fi!
-    let rt = ServiceRuntime::new(
+    let rt = ServiceRuntime::with_pcie_backends(
         cfg,
         Arc::new(MockProbe::new(tier2_pcie_snapshot())),
         Arc::clone(&fw) as Arc<dyn FirewallManager>,
         Arc::clone(&proc_ctrl) as Arc<dyn justdrop_service::RadioProcessController>,
+        Some(Arc::clone(&oem) as Arc<dyn OemWifiDriverRestorer>),
+        Some(Arc::clone(&binder) as Arc<dyn PcieRegproxyBinder>),
     )
     .expect("startup recovery should succeed cleanly");
 
@@ -3869,8 +3873,7 @@ async fn incoming_transfer_total_bytes_progress_cancel_and_orphan_reaper() {
         let mut completed = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
-            let Ok(Ok(ev)) =
-                tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+            let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
             else {
                 break;
             };
@@ -3882,12 +3885,8 @@ async fn incoming_transfer_total_bytes_progress_cancel_and_orphan_reaper() {
                 } => {
                     assert_eq!(total_bytes, data.len() as u64);
                     transfer_id = Some(id);
-                    let _: TransferActionResult = rpc_ok(
-                        &rt,
-                        RpcMethod::AcceptTransfer,
-                        json!({ "transfer_id": id }),
-                    )
-                    .await;
+                    let _: TransferActionResult =
+                        rpc_ok(&rt, RpcMethod::AcceptTransfer, json!({ "transfer_id": id })).await;
                 }
                 ServiceEvent::TransferProgress {
                     transfer_id: id,
@@ -3929,8 +3928,7 @@ async fn incoming_transfer_total_bytes_progress_cancel_and_orphan_reaper() {
         let mut saw_failed = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
-            let Ok(Ok(ev)) =
-                tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+            let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
             else {
                 break;
             };
@@ -3939,18 +3937,10 @@ async fn incoming_transfer_total_bytes_progress_cancel_and_orphan_reaper() {
                     transfer_id: id, ..
                 } => {
                     transfer_id = Some(id);
-                    let _: TransferActionResult = rpc_ok(
-                        &rt,
-                        RpcMethod::AcceptTransfer,
-                        json!({ "transfer_id": id }),
-                    )
-                    .await;
-                    let cancelled: TransferActionResult = rpc_ok(
-                        &rt,
-                        RpcMethod::CancelTransfer,
-                        json!({ "transfer_id": id }),
-                    )
-                    .await;
+                    let _: TransferActionResult =
+                        rpc_ok(&rt, RpcMethod::AcceptTransfer, json!({ "transfer_id": id })).await;
+                    let cancelled: TransferActionResult =
+                        rpc_ok(&rt, RpcMethod::CancelTransfer, json!({ "transfer_id": id })).await;
                     assert_eq!(cancelled.action, "cancelled");
                 }
                 ServiceEvent::TransferFailed {
@@ -3962,7 +3952,10 @@ async fn incoming_transfer_total_bytes_progress_cancel_and_orphan_reaper() {
                 _ => {}
             }
         }
-        assert!(saw_failed, "expected TransferFailed after incoming CancelTransfer");
+        assert!(
+            saw_failed,
+            "expected TransferFailed after incoming CancelTransfer"
+        );
     };
     let (send_res2, ()) = tokio::join!(send_fut2, cancel_fut);
     assert!(!matches!(send_res2, Ok(SendOutcome::Delivered)));
@@ -3985,7 +3978,12 @@ async fn receive_dir_persists_validates_writability_and_cleans_orphan_staging_di
     let orphan_staging = tmp.path().join("downloads/.justdrop-staging-stale");
     let orphan_owly = tmp.path().join("downloads/.owly-staging-stale");
     let user_file = tmp.path().join("downloads/keep_me.txt");
-    for d in [&orphan_outbound, &orphan_intake, &orphan_staging, &orphan_owly] {
+    for d in [
+        &orphan_outbound,
+        &orphan_intake,
+        &orphan_staging,
+        &orphan_owly,
+    ] {
         std::fs::create_dir_all(d).unwrap();
         std::fs::write(d.join("junk.bin"), b"stale").unwrap();
     }
@@ -3998,7 +3996,10 @@ async fn receive_dir_persists_validates_writability_and_cleans_orphan_staging_di
     assert!(!orphan_intake.exists());
     assert!(!orphan_staging.exists());
     assert!(!orphan_owly.exists());
-    assert!(user_file.exists(), "startup cleanup must never touch user files");
+    assert!(
+        user_file.exists(),
+        "startup cleanup must never touch user files"
+    );
 
     // SetReceiveDirectory persists to service_settings.json across restart.
     let res: SetReceiveDirectoryResult = rpc_ok(
@@ -4008,7 +4009,10 @@ async fn receive_dir_persists_validates_writability_and_cleans_orphan_staging_di
     )
     .await;
     assert_eq!(res.receive_dir, custom_rx);
-    assert_eq!(rt.status().unwrap().receive_dir.as_deref(), Some(custom_rx.as_path()));
+    assert_eq!(
+        rt.status().unwrap().receive_dir.as_deref(),
+        Some(custom_rx.as_path())
+    );
 
     // Place an orphan intake inside custom_rx too and restart against same data_dir.
     let custom_orphan = custom_rx.join(".justdrop-intake-old");
@@ -4026,7 +4030,11 @@ async fn receive_dir_persists_validates_writability_and_cleans_orphan_staging_di
     let low_err = check_required_disk_space(500 * 1024 * 1024, 100 * 1024 * 1024).unwrap_err();
     let rpc_err_obj = low_err.to_rpc_error();
     assert!(rpc_err_obj.what_happened_zh.contains("磁盘可用空间不足"));
-    assert!(rpc_err_obj.what_happened_en.contains("Not enough free disk space"));
+    assert!(
+        rpc_err_obj
+            .what_happened_en
+            .contains("Not enough free disk space")
+    );
     assert!(check_required_disk_space(10 * 1024 * 1024, 200 * 1024 * 1024).is_ok());
 
     // Cleanup helper is idempotent when directories are missing.
@@ -4077,7 +4085,10 @@ async fn everyone_countdown_defers_pcie_auto_release_and_set_visibility_reacquir
         !pcie.rt.poll_auto_release_at(t_mid).unwrap(),
         "5-min idle auto-release MUST NOT interrupt an active 10-min Everyone countdown"
     );
-    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+    assert_eq!(
+        pcie.rt.status().unwrap().state,
+        RadioLifecycleState::RunningPcie
+    );
     assert!(mock_ble.is_advertising());
 
     // At T+605s (Everyone expired -> Off): auto-release fires, visibility is Off, BLE stopped!
@@ -4096,7 +4107,10 @@ async fn everyone_countdown_defers_pcie_auto_release_and_set_visibility_reacquir
     )
     .await;
     assert_eq!(vis_back.mode, ServiceVisibilityMode::Everyone);
-    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::RunningPcie);
+    assert_eq!(
+        pcie.rt.status().unwrap().state,
+        RadioLifecycleState::RunningPcie
+    );
     assert!(mock_ble.is_advertising());
 
     // Switching to ContactsOnly then letting 300s idle elapse resets visibility to Off too!
@@ -4121,7 +4135,9 @@ async fn everyone_countdown_defers_pcie_auto_release_and_set_visibility_reacquir
 async fn usb_suspend_resume_radio_health_watchdog_and_restore_report_fields() {
     use justdrop_service::{SUSPEND_ACK_TIMEOUT_MS, parse_reboot_required_marker};
 
-    assert!(SUSPEND_ACK_TIMEOUT_MS >= 5_000);
+    const {
+        assert!(SUSPEND_ACK_TIMEOUT_MS >= 5_000);
+    }
     assert!(parse_reboot_required_marker(
         "line 1\nJUSTDROP_REBOOT_REQUIRED=true\nline 3"
     ));
@@ -4154,6 +4170,52 @@ async fn usb_suspend_resume_radio_health_watchdog_and_restore_report_fields() {
     proc_ctrl.set_running_pid(None);
     assert!(rt.poll_radio_health().unwrap());
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+
+    // 4. Failed OEM Wi-Fi rollback MUST preserve the PCIe crash marker so reboot retries recovery.
+    struct FailingOemRestorer;
+    impl OemWifiDriverRestorer for FailingOemRestorer {
+        fn restore_oem_driver(
+            &self,
+            _hardware_id: Option<&str>,
+        ) -> justdrop_service::Result<justdrop_service::OemDriverRestoreResult> {
+            Ok(justdrop_service::OemDriverRestoreResult {
+                attempted: true,
+                restored: false,
+                reboot_required: true,
+                method: "mock_fail".to_string(),
+                detail: "simulated regproxy still bound".to_string(),
+            })
+        }
+    }
+    let fail_marker_path = tmp.path().join("failed_restore.marker.json");
+    let fail_store = CrashMarkerStore::new(&fail_marker_path);
+    fail_store
+        .write(&CrashMarker::new(
+            RadioTakeoverKind::Pcie,
+            "Realtek 8852CE",
+            r"PCI\VEN_10EC&DEV_C852",
+            Some(4242),
+        ))
+        .unwrap();
+    let fail_restorer = WifiRestorer::new(
+        CrashMarkerStore::new(&fail_marker_path),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+    )
+    .with_oem_restorer(Arc::new(FailingOemRestorer));
+    let fail_report = fail_restorer
+        .restore_wifi(RestoreTrigger::StartupCrashRecovery)
+        .unwrap();
+    assert!(!fail_report.succeeded);
+    assert!(fail_report.reboot_required);
+    assert!(
+        !fail_report.crash_marker_cleared,
+        "crash marker must NOT be cleared when OEM rollback failed"
+    );
+    assert!(
+        fail_store.exists(),
+        "crash marker file must remain on disk for retry after reboot"
+    );
 }
 
 #[tokio::test]
@@ -4167,7 +4229,11 @@ async fn standalone_contacts_china_country_code_set_auto_accept_and_peer_identit
     let mac1 = derive_unique_awdl_mac("salt-pc-1", r"PCI\VEN_10EC&DEV_C852");
     let mac2 = derive_unique_awdl_mac("salt-pc-2", r"PCI\VEN_10EC&DEV_C852");
     assert_ne!(mac1, mac2);
-    assert_eq!(mac1[0] & 0x03, 0x02, "must be locally-administered unicast MAC");
+    assert_eq!(
+        mac1[0] & 0x03,
+        0x02,
+        "must be locally-administered unicast MAC"
+    );
     assert_ne!(
         derive_unique_sender_id("salt-pc-1", "JustDrop PC"),
         derive_unique_sender_id("salt-pc-2", "JustDrop PC")

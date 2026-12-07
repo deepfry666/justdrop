@@ -6,7 +6,7 @@
 use crate::error::{CoreError, Result};
 use crate::motw::MotwWriter;
 use crate::security::{LivePhotoPair, ReceiveLimits, collision_name, sanitize_relative_path};
-use crate::staging::{IsolatedStaging, verify_no_reparse_or_symlink};
+use crate::staging::{IsolatedStaging, long_path_for_fs, verify_no_reparse_or_symlink};
 use owly_airdrop::driver::mdns::{Browse, Mdns, Registration};
 use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::{self, Identity};
@@ -330,6 +330,9 @@ pub enum EngineEvent {
 struct AsyncTlsServerStream {
     tcp: TcpStream,
     tls: ServerConnection,
+    read_buf: Box<[u8; 16 * 1024]>,
+    read_pos: usize,
+    read_len: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
 }
@@ -341,6 +344,9 @@ impl AsyncTlsServerStream {
         let mut stream = Self {
             tcp,
             tls,
+            read_buf: Box::new([0u8; 16 * 1024]),
+            read_pos: 0,
+            read_len: 0,
             write_buf: Vec::new(),
             write_pos: 0,
         };
@@ -349,11 +355,22 @@ impl AsyncTlsServerStream {
             if !stream.tls.is_handshaking() {
                 break;
             }
-            let n = stream.read_ciphertext_once().await?;
-            if n == 0 {
+            if stream.read_pos == stream.read_len {
+                let n = stream.tcp.read(&mut stream.read_buf[..]).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection during TLS handshake",
+                    ));
+                }
+                stream.read_pos = 0;
+                stream.read_len = n;
+            }
+            let consumed = stream.feed_buffered_ciphertext_once()?;
+            if consumed == 0 && stream.tls.is_handshaking() {
                 return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "peer closed connection during TLS handshake",
+                    io::ErrorKind::InvalidData,
+                    "TLS handshake stalled with unconsumed ciphertext",
                 ));
             }
         }
@@ -385,28 +402,29 @@ impl AsyncTlsServerStream {
         Ok(())
     }
 
-    async fn read_ciphertext_once(&mut self) -> io::Result<usize> {
-        let mut cipher = [0u8; 16 * 1024];
-        let n = self.tcp.read(&mut cipher).await?;
-        if n == 0 {
-            return Ok(0);
+    /// Feeds one bounded step of buffered ciphertext into `rustls` and processes any complete
+    /// records. Callers MUST drain `self.tls.reader()` before invoking this again so rustls's
+    /// 16 KiB `received_plaintext` buffer never overflows on incompressible uploads.
+    fn feed_buffered_ciphertext_once(&mut self) -> io::Result<usize> {
+        let mut slice = &self.read_buf[self.read_pos..self.read_len];
+        let consumed = self.tls.read_tls(&mut slice)?;
+        self.read_pos += consumed;
+        if self.read_pos == self.read_len {
+            self.read_pos = 0;
+            self.read_len = 0;
         }
-        let mut slice = &cipher[..n];
-        while !slice.is_empty() {
-            let consumed = self.tls.read_tls(&mut slice)?;
-            if consumed == 0 {
-                break;
-            }
-            self.tls
-                .process_new_packets()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        }
+        self.tls
+            .process_new_packets()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.buffer_tls_writes()?;
-        Ok(n)
+        Ok(consumed)
     }
 
     /// Cancellation-safe read of decrypted application plaintext.
     async fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         loop {
             match self.tls.reader().read(out) {
                 Ok(n) => return Ok(n),
@@ -414,7 +432,17 @@ impl AsyncTlsServerStream {
                 Err(e) => return Err(e),
             }
             self.drain_write_buf().await?;
-            let n = self.read_ciphertext_once().await?;
+            if self.read_pos < self.read_len {
+                let consumed = self.feed_buffered_ciphertext_once()?;
+                if consumed > 0 {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS deframer stalled with buffered ciphertext",
+                ));
+            }
+            let n = self.tcp.read(&mut self.read_buf[..]).await?;
             if n == 0 {
                 match self.tls.reader().read(out) {
                     Ok(m) => return Ok(m),
@@ -422,6 +450,8 @@ impl AsyncTlsServerStream {
                     Err(e) => return Err(e),
                 }
             }
+            self.read_pos = 0;
+            self.read_len = n;
         }
     }
 
@@ -444,35 +474,37 @@ impl AsyncTlsServerStream {
 
 /// Per-upload sanitized intake sandbox created inside the live destination directory.
 ///
-/// Dropping `UploadIntake` before commit removes `.justdrop-intake-*` and any partial files.
+/// Field declaration order is load-bearing on Windows (Rust drops fields in declaration
+/// order per RFC 1857): `file` MUST remain declared before `dir` so the open file handle is
+/// closed before `TempDir::drop` executes `remove_dir_all`.
 struct UploadIntake {
+    file: Option<tokio::fs::File>,
     dir: tempfile::TempDir,
     dest_root: PathBuf,
     limits: ReceiveLimits,
-    file: Option<tokio::fs::File>,
     top_level: Vec<PathBuf>,
     seen_top: HashSet<String>,
 }
 
 impl UploadIntake {
     async fn new(dest_root: PathBuf, limits: ReceiveLimits) -> io::Result<Self> {
-        tokio::fs::create_dir_all(&dest_root).await?;
+        tokio::fs::create_dir_all(&*long_path_for_fs(&dest_root)).await?;
         let dest_for_temp = dest_root.clone();
         let dir = tokio::task::spawn_blocking(move || {
             verify_no_reparse_or_symlink(&dest_for_temp, &dest_for_temp)
                 .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
             tempfile::Builder::new()
                 .prefix(".justdrop-intake-")
-                .tempdir_in(&dest_for_temp)
+                .tempdir_in(&*long_path_for_fs(&dest_for_temp))
         })
         .await
         .map_err(io::Error::other)??;
 
         Ok(Self {
+            file: None,
             dir,
             dest_root,
             limits,
-            file: None,
             top_level: Vec::new(),
             seen_top: HashSet::new(),
         })
@@ -489,7 +521,7 @@ impl UploadIntake {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         self.record_top(safe.top_level());
         let full = safe.join_onto(self.dir.path());
-        tokio::fs::create_dir_all(full).await
+        tokio::fs::create_dir_all(&*long_path_for_fs(&full)).await
     }
 
     async fn create_file(&mut self, raw_rel: &str) -> io::Result<()> {
@@ -499,14 +531,14 @@ impl UploadIntake {
         self.record_top(safe.top_level());
         let mut full = safe.join_onto(self.dir.path());
         if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(&*long_path_for_fs(parent)).await?;
         }
         let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o644);
 
-        match opts.open(&full).await {
+        match opts.open(&*long_path_for_fs(&full)).await {
             Ok(f) => {
                 self.file = Some(f);
                 Ok(())
@@ -517,13 +549,18 @@ impl UploadIntake {
                 let file_name = full
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid file name")
+                    })?
                     .to_string();
-                let parent = full.parent().map(Path::to_path_buf).unwrap_or_else(|| self.dir.path().to_path_buf());
+                let parent = full
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.dir.path().to_path_buf());
                 for attempt in 1..1_000u32 {
                     let cand = collision_name(&file_name, attempt);
                     full = parent.join(&cand);
-                    match opts.open(&full).await {
+                    match opts.open(&*long_path_for_fs(&full)).await {
                         Ok(f) => {
                             if parent == self.dir.path() {
                                 self.record_top(&cand);
@@ -695,8 +732,11 @@ impl ReceiverShared {
         let mut cfg = ReceiverProtoConfig::new(name);
         cfg.model_name = self.base_config.model_name.clone();
         cfg.ask_timeout = self.base_config.ask_timeout;
-        cfg.limits.extract.max_entries =
-            self.base_config.receive_limits.max_files.min(u32::MAX as usize) as u32;
+        cfg.limits.extract.max_entries = self
+            .base_config
+            .receive_limits
+            .max_files
+            .min(u32::MAX as usize) as u32;
         cfg.limits.extract.max_total = self.base_config.receive_limits.max_total_bytes;
         Arc::new(cfg)
     }
@@ -793,7 +833,9 @@ async fn fail_connection(
         .await;
     let _ = tls.shutdown().await;
     if id != 0 {
-        let _ = events.send(InternalReceiverEvent::Failed { id, reason }).await;
+        let _ = events
+            .send(InternalReceiverEvent::Failed { id, reason })
+            .await;
     }
     Ok(())
 }
@@ -953,7 +995,8 @@ async fn run_connection(
                     }
                     ReceiverProtoEvent::UploadStarted => {
                         let dest_root = shared.current_destination_dir();
-                        match UploadIntake::new(dest_root, shared.base_config.receive_limits).await {
+                        match UploadIntake::new(dest_root, shared.base_config.receive_limits).await
+                        {
                             Ok(s) => {
                                 staging = Some(s);
                                 window = (0, Instant::now() + RATE_WINDOW);
@@ -1082,7 +1125,9 @@ async fn run_connection(
                 drop(_cancel_guard.take());
                 drop(staging.take());
                 held.update(|s| s.busy = false);
-                if answer.take().is_some() {
+                if let Some(mut ans_rx) = answer.take()
+                    && !matches!(ans_rx.try_recv(), Ok(Answer::Accept))
+                {
                     conn.decline();
                     let _ = shared.events.try_send(InternalReceiverEvent::Withdrawn { id });
                     let _ = tls.shutdown().await;

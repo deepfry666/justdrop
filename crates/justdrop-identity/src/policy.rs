@@ -227,8 +227,9 @@ pub(crate) fn evaluate_incoming_peer(
         VisibilityMode::Everyone => {
             let Some(ctx) = session else {
                 let matched_contact_id = if claim.has_cryptographic_proof() {
-                    active_local
-                        .and_then(|book| book.find_matching_contact_id(&claim.verified_contact_hashes))
+                    active_local.and_then(|book| {
+                        book.find_matching_contact_id(&claim.verified_contact_hashes)
+                    })
                 } else {
                     None
                 };
@@ -270,8 +271,9 @@ pub(crate) fn evaluate_incoming_peer(
                 .contact_book
                 .find_matching_contact_id(&claim.verified_contact_hashes)
                 .or_else(|| {
-                    active_local
-                        .and_then(|book| book.find_matching_contact_id(&claim.verified_contact_hashes))
+                    active_local.and_then(|book| {
+                        book.find_matching_contact_id(&claim.verified_contact_hashes)
+                    })
                 });
             AccessDecision::RequireUserPrompt {
                 matched_contact_id,
@@ -329,8 +331,9 @@ pub(crate) fn evaluate_incoming_peer(
                 .contact_book
                 .find_matching_contact_id(&claim.verified_contact_hashes)
                 .or_else(|| {
-                    active_local
-                        .and_then(|book| book.find_matching_contact_id(&claim.verified_contact_hashes))
+                    active_local.and_then(|book| {
+                        book.find_matching_contact_id(&claim.verified_contact_hashes)
+                    })
                 })
             {
                 return AccessDecision::RequireUserPrompt {

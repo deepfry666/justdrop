@@ -389,7 +389,8 @@ fn standalone_trusted_contacts_work_without_apple_id_session_and_preserve_securi
 
     // 1. Signed out with NO local contacts still rejects ContactsOnly with IdentitySignedOut.
     let cn_phone = ContactHash::from_phone("13800138000", Some("+86")).unwrap();
-    let cms_claim = PeerIdentityClaim::verified_cms(vec![cn_phone], ContactHash::from_bytes([0x55; 32]));
+    let cms_claim =
+        PeerIdentityClaim::verified_cms(vec![cn_phone], ContactHash::from_bytes([0x55; 32]));
     assert_eq!(
         mgr.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &cms_claim, T0),
         AccessDecision::Reject(RejectReason::IdentitySignedOut)
@@ -409,16 +410,26 @@ fn standalone_trusted_contacts_work_without_apple_id_session_and_preserve_securi
     );
 
     // 3. Reloading from SecretStore restores standalone local contacts (isolated per user SID).
-    let mut reloaded =
-        IdentityManager::for_user_sid(TestFileSecretStore::new_test_only(dir.path()), "S-1-5-21-1001")
-            .unwrap();
-    assert_eq!(reloaded.load_session_at(T0).unwrap(), IdentityStatus::SignedOut);
+    let mut reloaded = IdentityManager::for_user_sid(
+        TestFileSecretStore::new_test_only(dir.path()),
+        "S-1-5-21-1001",
+    )
+    .unwrap();
+    assert_eq!(
+        reloaded.load_session_at(T0).unwrap(),
+        IdentityStatus::SignedOut
+    );
     assert_eq!(reloaded.all_trusted_contacts().len(), 1);
 
-    let mut other_user =
-        IdentityManager::for_user_sid(TestFileSecretStore::new_test_only(dir.path()), "S-1-5-21-1002")
-            .unwrap();
-    assert_eq!(other_user.load_session_at(T0).unwrap(), IdentityStatus::SignedOut);
+    let mut other_user = IdentityManager::for_user_sid(
+        TestFileSecretStore::new_test_only(dir.path()),
+        "S-1-5-21-1002",
+    )
+    .unwrap();
+    assert_eq!(
+        other_user.load_session_at(T0).unwrap(),
+        IdentityStatus::SignedOut
+    );
     assert!(other_user.all_trusted_contacts().is_empty());
 
     // 4. ContactsOnly with verified CMS hash matches local contact -> RequireUserPrompt (never auto-accept!).
@@ -439,10 +450,8 @@ fn standalone_trusted_contacts_work_without_apple_id_session_and_preserve_securi
 
     // 6. Verified CMS peer whose hash does NOT match local contacts -> Reject(UnknownSender).
     let stranger_hash = ContactHash::from_email("stranger@example.com").unwrap();
-    let stranger = PeerIdentityClaim::verified_cms(
-        vec![stranger_hash],
-        ContactHash::from_bytes([0x66; 32]),
-    );
+    let stranger =
+        PeerIdentityClaim::verified_cms(vec![stranger_hash], ContactHash::from_bytes([0x66; 32]));
     assert_eq!(
         reloaded.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &stranger, T0),
         AccessDecision::Reject(RejectReason::UnknownSender)
