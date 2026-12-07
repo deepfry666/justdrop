@@ -79,8 +79,19 @@
   <data name="FlyoutDeviceNameLabel" xml:space="preserve"><value>本机可见名称</value></data>
   <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>接收可见性</value></data>
   <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>无线电模式</value></data>
-  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>拖入文件发送给附近 Apple 设备</value></data>
-  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>或点击选择文件 / 文件夹</value></data>
+  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>选择或拖入文件发送给附近设备</value></data>
+  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>点击选文件，或点右上角图钉固定后拖入</value></data>
+  <data name="FlyoutDropZonePinnedSubtitle" xml:space="preserve"><value>已固定在顶层 · 可直接从资源管理器拖入文件或文件夹</value></data>
+  <data name="FlyoutPinTooltip" xml:space="preserve"><value>固定在顶层以便从资源管理器拖入文件</value></data>
+  <data name="FlyoutUnpinTooltip" xml:space="preserve"><value>取消固定（失焦时自动收起）</value></data>
+  <data name="FlyoutPinAutomation" xml:space="preserve"><value>固定快捷浮层在顶层</value></data>
+  <data name="FlyoutUnpinAutomation" xml:space="preserve"><value>取消固定快捷浮层</value></data>
+  <data name="FlyoutPcieAuthHint" xml:space="preserve"><value>内置 PCIe 网卡需授权后方可临时借用，也可接入独立 USB 网卡。</value></data>
+  <data name="FlyoutTier3AuthHint" xml:space="preserve"><value>检测到实验性 Tier 3 网卡，需手动确认后启用。</value></data>
+  <data name="FlyoutOpenSettingsAction" xml:space="preserve"><value>前往设置</value></data>
+  <data name="FlyoutDropZoneAutomation" xml:space="preserve"><value>拖入或点击选择要通过 JustDrop 发送的文件</value></data>
+  <data name="FlyoutSendFolderAutomation" xml:space="preserve"><value>选择要通过隔空投送发送的文件夹</value></data>
+  <data name="FlyoutSendLinkAutomation" xml:space="preserve"><value>通过隔空投送发送网页链接</value></data>
   <data name="FlyoutBtnSendFolder" xml:space="preserve"><value>发送文件夹</value></data>
   <data name="FlyoutBtnSendLink" xml:space="preserve"><value>发送链接</value></data>
   <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>硬件检测</value></data>
@@ -92,6 +103,25 @@
   <data name="TransferFromDeviceFmt" xml:space="preserve"><value>来自「{0}」</value></data>
   <data name="TransferUrlFromDeviceFmt" xml:space="preserve"><value>来自「{0}」的网页链接</value></data>
   <data name="TransferToDeviceFmt" xml:space="preserve"><value>发送到「{0}」</value></data>
+  <data name="TransferSentToDeviceFmt" xml:space="preserve"><value>已发送到「{0}」</value></data>
+  <data name="TransferSendFailedToDeviceFmt" xml:space="preserve"><value>发送到「{0}」失败</value></data>
+  <data name="TransferReceiveFailedFromDeviceFmt" xml:space="preserve"><value>接收来自「{0}」失败</value></data>
+  <data name="TransferWaitingForRecipient" xml:space="preserve"><value>等待对方接受…</value></data>
+  <data name="TransferSendingLinkStatus" xml:space="preserve"><value>正在发送网页链接…</value></data>
+  <data name="TransferPreparingStatus" xml:space="preserve"><value>正在准备接收…</value></data>
+  <data name="TransferAcceptFailedFallback" xml:space="preserve"><value>无法接受此传输请求，请确认后台服务正常运行或让对方重新发送。</value></data>
+  <data name="TransferOfferExpiredError" xml:space="preserve"><value>该传输请求已过期或已被对方取消。</value></data>
+  <data name="TransferBtnClose" xml:space="preserve"><value>关闭</value></data>
+  <data name="TransferThumbnailAutomation" xml:space="preserve"><value>来件图片预览</value></data>
+  <data name="TransferDeclineAutomation" xml:space="preserve"><value>拒绝此隔空投送传输</value></data>
+  <data name="TransferAcceptAutomation" xml:space="preserve"><value>接受此隔空投送传输</value></data>
+  <data name="TransferCancelAutomation" xml:space="preserve"><value>取消当前隔空投送传输</value></data>
+  <data name="TransferProgressAutomation" xml:space="preserve"><value>隔空投送传输进度</value></data>
+  <data name="TransferCloseAutomation" xml:space="preserve"><value>关闭传输通知卡片</value></data>
+  <data name="TransferCopyLinkAutomation" xml:space="preserve"><value>复制收到的链接到剪贴板</value></data>
+  <data name="TransferOpenBrowserAutomation" xml:space="preserve"><value>在默认浏览器打开收到的链接</value></data>
+  <data name="TransferCopyImageAutomation" xml:space="preserve"><value>复制收到的图片到剪贴板</value></data>
+  <data name="TransferOpenFolderAutomation" xml:space="preserve"><value>打开下载保存目录</value></data>
   <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个项目 · {2}</value></data>
   <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0}（共 {1} 条链接）</value></data>
@@ -119,8 +149,23 @@
   <data name="RadarClickToSend" xml:space="preserve"><value>点击设备立即发送</value></data>
   <data name="RadarSendingToFmt" xml:space="preserve"><value>正在向「{0}」发起传输…</value></data>
   <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
-  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个文件 · {2}</value></data>
+  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} 及另外 {1} 个文件 · {2}</value></data>
   <data name="RadarFolderSelectedFmt" xml:space="preserve"><value>文件夹：{0}</value></data>
+  <data name="RadarFoldersSelectedMultiFmt" xml:space="preserve"><value>文件夹：{0} 及另外 {1} 个文件夹</value></data>
+  <data name="RadarMixedItemsSelectedFmt" xml:space="preserve"><value>{0} 及另外 {1} 个项目（含文件夹）</value></data>
+  <data name="RadarWakingRadioHint" xml:space="preserve"><value>正在自动唤醒 JustDrop 无线电…</value></data>
+  <data name="RadarRadioOffHint" xml:space="preserve"><value>无线电未开启，请先在托盘浮层或主窗口开启 JustDrop 后重新扫描。</value></data>
+  <data name="RadarPcieAuthRequiredHint" xml:space="preserve"><value>内置 PCIe 网卡尚未授权接管，请先在主窗口「概览」或「兼容性检测」授权启用。</value></data>
+  <data name="RadarReceiveOnlyHint" xml:space="preserve"><value>当前蓝牙不支持主动 BLE 唤醒广播，仅支持接收，可能无法发现附近待机设备。</value></data>
+  <data name="RadarScanningAutomation" xml:space="preserve"><value>正在搜索附近 Apple 设备</value></data>
+  <data name="RadarPickFolderAutomation" xml:space="preserve"><value>选择要发送的文件夹</value></data>
+  <data name="RadarSwitchLinkAutomation" xml:space="preserve"><value>切换到发送链接模式</value></data>
+  <data name="RadarUrlInputAutomation" xml:space="preserve"><value>要通过隔空投送发送的网页链接</value></data>
+  <data name="RadarPasteUrlAutomation" xml:space="preserve"><value>从剪贴板粘贴链接</value></data>
+  <data name="RadarPickFilesAutomation" xml:space="preserve"><value>改为选择要发送的文件</value></data>
+  <data name="RadarPeersListAutomation" xml:space="preserve"><value>附近已发现的 Apple 设备列表</value></data>
+  <data name="RadarRescanAutomation" xml:space="preserve"><value>重新扫描附近 Apple 设备</value></data>
+  <data name="RadarCloseAutomation" xml:space="preserve"><value>关闭设备雷达窗口</value></data>
   <data name="RadarBtnSendFolder" xml:space="preserve"><value>发送文件夹</value></data>
   <data name="RadarBtnSendLink" xml:space="preserve"><value>发送链接</value></data>
   <data name="RadarBtnSendFiles" xml:space="preserve"><value>发送文件</value></data>
@@ -133,6 +178,7 @@
 
   <!-- MainWindow Navigation (4 pages ONLY) -->
   <data name="MainWindowTitle" xml:space="preserve"><value>JustDrop</value></data>
+  <data name="MainNavAutomation" xml:space="preserve"><value>JustDrop 主导航</value></data>
   <data name="NavOverview.Content" xml:space="preserve"><value>概览</value></data>
   <data name="NavCompatibility.Content" xml:space="preserve"><value>兼容性检测</value></data>
   <data name="NavSettings.Content" xml:space="preserve"><value>设置</value></data>
@@ -157,6 +203,11 @@
   <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>授权并开启内置 PCIe 模式</value></data>
   <data name="OverviewAuthorizeExperimentalTier3Btn" xml:space="preserve"><value>开启实验性 Tier 3 并启用</value></data>
   <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>查看兼容性检测</value></data>
+  <data name="OverviewHistoryFailedBadge" xml:space="preserve"><value>未完成</value></data>
+  <data name="OverviewClearHistoryDialogTitle" xml:space="preserve"><value>清空最近传输记录？</value></data>
+  <data name="OverviewClearHistoryDialogBodyFmt" xml:space="preserve"><value>将永久删除最近的 {0} 条传输记录（不会删除磁盘上已保存的文件），此操作无法撤销。</value></data>
+  <data name="OverviewClearHistoryConfirmBtn" xml:space="preserve"><value>清空记录</value></data>
+  <data name="OverviewRecentListAutomation" xml:space="preserve"><value>最近隔空投送传输记录</value></data>
 
   <!-- Compatibility Page -->
   <data name="CompatTitle.Text" xml:space="preserve"><value>硬件兼容性检测</value></data>
@@ -204,6 +255,12 @@
   <data name="CompatEnableExperimentalTier3Btn" xml:space="preserve"><value>授权并启用实验性 Tier 3 网卡</value></data>
   <data name="CompatEnableExperimentalTier3AuthorizedBtn" xml:space="preserve"><value>启用实验性 Tier 3 网卡（按需接管）</value></data>
   <data name="CompatExperimentalTier3ToggleLabel.Text" xml:space="preserve"><value>启用实验性 Tier 3 内置 PCIe 支持（如 Realtek RTL8821AE，需先确认实验风险）</value></data>
+  <data name="CompatExportWriteFailedTitle" xml:space="preserve"><value>无法写入诊断包文件</value></data>
+  <data name="CompatExportWriteFailedDetailFmt" xml:space="preserve"><value>无法保存到「{0}」（{1}）。请检查桌面目录写入权限或 Windows Defender 受控文件夹访问设置后重试。</value></data>
+  <data name="CompatOfflineEmptyTitle" xml:space="preserve"><value>尚未获取到硬件诊断报告</value></data>
+  <data name="CompatOfflineEmptyDesc" xml:space="preserve"><value>后台服务当前未连接或检测未完成。请确认「JustDrop AirDrop Service」已启动后点击下方按钮重新检测。</value></data>
+  <data name="CompatAdaptersEmptyText" xml:space="preserve"><value>未检测到任何无线网卡。</value></data>
+  <data name="CompatProgressAutomation" xml:space="preserve"><value>正在运行硬件兼容性检测</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>设置</value></data>
@@ -309,6 +366,14 @@
   <data name="SettingsDialogOwnDeviceNameHeader" xml:space="preserve"><value>设备名称</value></data>
   <data name="SettingsDialogOwnDeviceNamePlaceholder" xml:space="preserve"><value>例如：我的 iPhone 16 Pro</value></data>
   <data name="SettingsDialogRequiredFieldsError" xml:space="preserve"><value>请先填写所有必填项后再继续。</value></data>
+  <data name="SettingsDefaultVisibilitySavedFmt" xml:space="preserve"><value>默认接收模式已更新为「{0}」并同步到后台服务。</value></data>
+  <data name="SettingsDefaultVisibilitySavedOfflineFmt" xml:space="preserve"><value>默认接收模式已本地保存为「{0}」，后台服务重连后将自动应用。</value></data>
+  <data name="SettingsAutoAcceptSavedOn" xml:space="preserve"><value>已启用验证本人设备免确认接收。</value></data>
+  <data name="SettingsAutoAcceptSavedOff" xml:space="preserve"><value>已关闭验证本人设备免确认接收。</value></data>
+  <data name="SettingsDialogOperationFailed" xml:space="preserve"><value>操作未能完成，请检查输入或确认后台服务在线后重试。</value></data>
+  <data name="SettingsRequiresSignInTooltip" xml:space="preserve"><value>请先导入 Apple ID 会话后再管理联系人或本人设备</value></data>
+  <data name="SettingsRemoveContactAutomation" xml:space="preserve"><value>移除受信任联系人</value></data>
+  <data name="SettingsRemoveOwnDeviceAutomation" xml:space="preserve"><value>移除已验证的本人设备</value></data>
 
   <!-- About Page -->
   <data name="AboutTitle.Text" xml:space="preserve"><value>关于 JustDrop</value></data>
@@ -341,6 +406,9 @@
   <data name="AboutLicensesTitle.Text" xml:space="preserve"><value>开源许可证与致谢</value></data>
   <data name="AboutLicensesBody.Text" xml:space="preserve"><value>JustDrop 核心及本 WinUI 3 应用基于 MIT 许可证开源。致谢 owly-awdl / owly-airdrop (MIT)、Wintun (WireGuard)、winawdl (MIT UMDF regproxy 架构)、WirDrop (MIT DPAPI 身份设计)、Microsoft Windows App SDK (MIT) 与 CommunityToolkit.Mvvm (MIT)。</value></data>
   <data name="AboutRepoLink.Content" xml:space="preserve"><value>查看项目主页与文档</value></data>
+  <data name="AboutRestoreWifiFailedFallback" xml:space="preserve"><value>未能恢复 Windows Wi-Fi，请确认后台服务正在运行后重试。</value></data>
+  <data name="AboutCheckingUpdatesAutomation" xml:space="preserve"><value>正在检查更新</value></data>
+  <data name="AboutDownloadProgressAutomation" xml:space="preserve"><value>更新包下载进度</value></data>
 
   <!-- Bilingual 3-part Errors (never raw Win32 hex codes) -->
   <data name="ErrorOfflineWhat" xml:space="preserve"><value>无法连接到 JustDrop 后台系统服务。</value></data>

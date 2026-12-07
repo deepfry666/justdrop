@@ -6,10 +6,14 @@ using System.Threading.Tasks;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Graphics;
+using WinRT.Interop;
 
 namespace JustDrop.App.Views;
 
@@ -45,6 +49,7 @@ public sealed partial class TransferCardWindow : Window
         _autoDismissTimer.Interval = TimeSpan.FromSeconds(4);
         _autoDismissTimer.Tick += OnAutoDismissTick;
 
+        ViewModel.StageLocallyChanged += OnStageLocallyChanged;
         RootGrid.Loaded += OnRootLoaded;
         Closed += OnWindowClosed;
     }
@@ -54,6 +59,8 @@ public sealed partial class TransferCardWindow : Window
         _isClosed = true;
         _isDismissing = true;
         _autoDismissTimer.Stop();
+        ViewModel.StageLocallyChanged -= OnStageLocallyChanged;
+        ViewModel.Dispose();
         _store.Theme.UnregisterWindow(this);
     }
 
@@ -72,13 +79,94 @@ public sealed partial class TransferCardWindow : Window
             AnimateStageTransition(transfer.Stage);
         }
 
-        if (transfer.Stage is TransferCardStage.Completed or TransferCardStage.Failed)
+        if (transfer.Stage == TransferCardStage.Failed)
         {
-            _autoDismissTimer.Interval = transfer.IsUrlTransfer && transfer.Stage == TransferCardStage.Completed
-                ? TimeSpan.FromSeconds(8)
-                : TimeSpan.FromSeconds(4);
+            ScheduleFailedHeightAdjustment(ViewModel.FailureMessageText);
+        }
+
+        ScheduleAutoDismissIfTerminal(transfer.Stage, transfer.IsUrlTransfer);
+    }
+
+    private void OnStageLocallyChanged(object? sender, TransferCardStage stage)
+    {
+        if (_isClosed) return;
+
+        _autoDismissTimer.Stop();
+        var stageChanged = _lastStage != stage;
+        _lastStage = stage;
+
+        if (stageChanged && _hasAnimatedIn)
+        {
+            AnimateStageTransition(stage);
+        }
+
+        if (stage == TransferCardStage.Failed)
+        {
+            ScheduleFailedHeightAdjustment(ViewModel.FailureMessageText);
+        }
+
+        ScheduleAutoDismissIfTerminal(stage, ViewModel.IsUrlTransfer);
+    }
+
+    private void ScheduleAutoDismissIfTerminal(TransferCardStage stage, bool isUrlTransfer)
+    {
+        if (stage is not (TransferCardStage.Completed or TransferCardStage.Failed))
+            return;
+
+        _autoDismissTimer.Interval = stage switch
+        {
+            TransferCardStage.Failed => TimeSpan.FromSeconds(7),
+            TransferCardStage.Completed when isUrlTransfer => TimeSpan.FromSeconds(8),
+            _ => TimeSpan.FromSeconds(4),
+        };
+        if (!_isPointerHovering)
+        {
             _autoDismissTimer.Start();
         }
+    }
+
+    private void ScheduleFailedHeightAdjustment(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message) || message.Length < 60)
+            return;
+
+        var targetDip = message.Length > 140 ? 196 : 172;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosed || _lastStage != TransferCardStage.Failed)
+                return;
+
+            try
+            {
+                var hwnd = WindowNative.GetWindowHandle(this);
+                var id = Win32Interop.GetWindowIdFromWindow(hwnd);
+                var appWindow = AppWindow.GetFromWindowId(id);
+                var scale = RootGrid.XamlRoot?.RasterizationScale is > 0 ? RootGrid.XamlRoot.RasterizationScale : 1.0;
+                var targetHeightPx = (int)Math.Round(targetDip * scale);
+                var currentSize = appWindow.Size;
+                if (currentSize.Height >= targetHeightPx)
+                    return;
+
+                var pos = appWindow.Position;
+                var deltaH = targetHeightPx - currentSize.Height;
+                var isTopCorner = _store.Settings.TransferCardCorner is TransferCardCorner.TopLeft or TransferCardCorner.TopRight;
+                var newY = isTopCorner ? pos.Y : pos.Y - deltaH;
+
+                var displayArea = DisplayArea.GetFromWindowId(id, DisplayAreaFallback.Primary);
+                if (displayArea is not null)
+                {
+                    var work = displayArea.WorkArea;
+                    targetHeightPx = Math.Min(targetHeightPx, Math.Max(120, work.Height - 24));
+                    newY = Math.Clamp(newY, work.Y, work.Y + work.Height - targetHeightPx);
+                }
+
+                appWindow.MoveAndResize(new RectInt32(pos.X, newY, currentSize.Width, targetHeightPx));
+            }
+            catch
+            {
+                // Non-fatal if window is closing concurrently
+            }
+        });
     }
 
     /// <summary>
@@ -170,16 +258,12 @@ public sealed partial class TransferCardWindow : Window
     private void OnCardPointerEntered(object sender, PointerRoutedEventArgs e)
     {
         _isPointerHovering = true;
-        HoverCancelButton.IsHitTestVisible = true;
-        FluentMotion.AnimateOpacity(HoverCancelButton, 1.0f, _store.Theme.AreAnimationsEnabled, 140);
         _autoDismissTimer.Stop();
     }
 
     private void OnCardPointerExited(object sender, PointerRoutedEventArgs e)
     {
         _isPointerHovering = false;
-        HoverCancelButton.IsHitTestVisible = false;
-        FluentMotion.AnimateOpacity(HoverCancelButton, 0.0f, _store.Theme.AreAnimationsEnabled, 160);
         if (ViewModel.IsCompleted || ViewModel.IsFailed)
         {
             _autoDismissTimer.Start();

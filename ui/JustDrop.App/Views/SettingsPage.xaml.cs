@@ -7,6 +7,7 @@ using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Navigation;
@@ -157,6 +158,58 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         OwnDevicesCardDesc.Text = loc.Get("SettingsOwnDevicesDesc.Text");
         RegisterOwnDeviceBtn.Content = loc.Get("SettingsRegisterOwnDeviceBtn.Content");
         OwnDevicesEmptyText.Text = loc.Get("SettingsOwnDevicesEmpty.Text");
+
+        var requiresSignInTip = loc.Get("SettingsRequiresSignInTooltip");
+        ToolTipService.SetToolTip(AddContactBtn, requiresSignInTip);
+        ToolTipService.SetToolTip(RegisterOwnDeviceBtn, requiresSignInTip);
+
+        AutomationProperties.SetName(DeviceNameTextBox, loc.Get("SettingsDeviceName.Header"));
+        AutomationProperties.SetName(SaveDeviceNameBtn, loc.Get("SettingsDeviceNameSaveBtn.Content"));
+        AutomationProperties.SetName(AutoStartToggle, loc.Get("SettingsAutoStart.Header"));
+        AutomationProperties.SetName(BrowseDirButton, loc.Get("SettingsBrowseBtn.Content"));
+        AutomationProperties.SetName(AutoOpenToggle, loc.Get("SettingsAutoOpenFolder.Header"));
+        AutomationProperties.SetName(AutoCopyImageToggle, loc.Get("SettingsAutoCopyImage.Header"));
+        AutomationProperties.SetName(CompactCapsuleToggle, loc.Get("SettingsCompactCapsule.Header"));
+        AutomationProperties.SetName(ThemeCombo, loc.Get("SettingsTheme.Header"));
+        AutomationProperties.SetName(AccentCombo, loc.Get("SettingsAccent.Header"));
+        AutomationProperties.SetName(LanguageCombo, loc.Get("SettingsLanguage.Header"));
+        AutomationProperties.SetName(CardCornerCombo, loc.Get("SettingsCardCorner.Header"));
+        AutomationProperties.SetName(DefaultVisCombo, loc.Get("SettingsDefaultVisibility.Header"));
+        AutomationProperties.SetName(AllowPcieToggle, loc.Get("SettingsAllowPcie.Header"));
+        AutomationProperties.SetName(AllowExperimentalTier3Toggle, loc.Get("SettingsAllowExperimentalTier3.Header"));
+        AutomationProperties.SetName(AutoReleaseToggle, loc.Get("SettingsAutoRelease.Header"));
+        AutomationProperties.SetName(AutoReleaseIdleCombo, loc.Get("SettingsAutoReleaseIdle.Header"));
+        AutomationProperties.SetName(SignInAppleIdBtn, loc.Get("SettingsAppleIdSignInBtn.Content"));
+        AutomationProperties.SetName(SignOutAppleIdBtn, loc.Get("SettingsAppleIdSignOutBtn.Content"));
+        AutomationProperties.SetName(AutoAcceptOwnToggle, loc.Get("SettingsAutoAcceptOwnDevices.Header"));
+        AutomationProperties.SetName(AddContactBtn, loc.Get("SettingsAddContactBtn.Content"));
+        AutomationProperties.SetName(RegisterOwnDeviceBtn, loc.Get("SettingsRegisterOwnDeviceBtn.Content"));
+    }
+
+    private void OnSuccessFeedbackClosed(InfoBar sender, object args)
+    {
+        ViewModel?.ClearSuccessFeedback();
+    }
+
+    private void OnErrorFeedbackClosed(InfoBar sender, object args)
+    {
+        ViewModel?.ClearErrorFeedback();
+    }
+
+    private void OnRemoveContactButtonLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && ViewModel is not null)
+        {
+            AutomationProperties.SetName(btn, ViewModel.Loc.Get("SettingsRemoveContactAutomation"));
+        }
+    }
+
+    private void OnRemoveOwnDeviceButtonLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && ViewModel is not null)
+        {
+            AutomationProperties.SetName(btn, ViewModel.Loc.Get("SettingsRemoveOwnDeviceAutomation"));
+        }
     }
 
     private async void OnDeviceNameKeyDown(object sender, KeyRoutedEventArgs e)
@@ -264,6 +317,18 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     keyPemBox.Text = text.Trim();
             };
 
+            var autoAcceptCheck = new CheckBox
+            {
+                Content = loc.Get("SettingsAutoAcceptOwnDevices.Header"),
+                IsChecked = ViewModel.AutoAcceptOwnDevices,
+            };
+
+            var busyBar = new ProgressBar
+            {
+                IsIndeterminate = true,
+                Visibility = Visibility.Collapsed,
+            };
+
             var validationText = CreateValidationTextBlock();
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 420 };
@@ -275,6 +340,8 @@ public sealed partial class SettingsPage : Page, IReleasablePage
             panel.Children.Add(loadCertBtn);
             panel.Children.Add(keyPemBox);
             panel.Children.Add(loadKeyBtn);
+            panel.Children.Add(autoAcceptCheck);
+            panel.Children.Add(busyBar);
             panel.Children.Add(validationText);
 
             var scroll = new ScrollViewer
@@ -296,7 +363,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Content = scroll,
             };
 
-            dialog.PrimaryButtonClick += (_, args) =>
+            dialog.PrimaryButtonClick += async (_, args) =>
             {
                 if (string.IsNullOrWhiteSpace(accountHintBox.Text)
                     || string.IsNullOrWhiteSpace(sessionTokenBox.Password)
@@ -306,30 +373,61 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     args.Cancel = true;
                     validationText.Text = loc.Get("SettingsDialogSignInValidationError");
                     validationText.Visibility = Visibility.Visible;
+                    scroll.ChangeView(null, scroll.ScrollableHeight, null);
+                    return;
+                }
+
+                var deferral = args.GetDeferral();
+                dialog.IsPrimaryButtonEnabled = false;
+                busyBar.Visibility = Visibility.Visible;
+                validationText.Visibility = Visibility.Collapsed;
+                try
+                {
+                    var expiryHours = lifetimeCombo.SelectedItem is ComboBoxItem { Tag: int hours } ? hours : 24;
+                    var expiresAtUnix = (ulong)DateTimeOffset.UtcNow.AddHours(expiryHours).ToUnixTimeSeconds();
+                    var accountHint = accountHintBox.Text.Trim();
+                    var selfIdentifiers = accountHint.Contains('@', StringComparison.Ordinal)
+                        ? new List<string> { accountHint }
+                        : null;
+
+                    var (ok, errorText) = await ViewModel.SignInIdentityForDialogAsync(new SignInIdentityParams
+                    {
+                        AccountHint = accountHint,
+                        SessionToken = sessionTokenBox.Password.Trim(),
+                        CertPem = certPemBox.Text.Trim(),
+                        PrivateKeyPem = keyPemBox.Text.Trim(),
+                        ExpiresAtUnix = expiresAtUnix,
+                        SelfIdentifiers = selfIdentifiers,
+                        AutoAcceptOwnDevices = autoAcceptCheck.IsChecked == true,
+                    });
+
+                    if (!ok)
+                    {
+                        args.Cancel = true;
+                        validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
+                        validationText.Visibility = Visibility.Visible;
+                        scroll.ChangeView(null, scroll.ScrollableHeight, null);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    args.Cancel = true;
+                    var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
+                    validationText.Text = string.IsNullOrWhiteSpace(sanitized)
+                        ? loc.Get("SettingsDialogOperationFailed")
+                        : sanitized;
+                    validationText.Visibility = Visibility.Visible;
+                    scroll.ChangeView(null, scroll.ScrollableHeight, null);
+                }
+                finally
+                {
+                    busyBar.Visibility = Visibility.Collapsed;
+                    dialog.IsPrimaryButtonEnabled = true;
+                    deferral.Complete();
                 }
             };
 
-            var result = await dialog.ShowAsync();
-            if (result != ContentDialogResult.Primary)
-                return;
-
-            var expiryHours = lifetimeCombo.SelectedItem is ComboBoxItem { Tag: int hours } ? hours : 24;
-            var expiresAtUnix = (ulong)DateTimeOffset.UtcNow.AddHours(expiryHours).ToUnixTimeSeconds();
-            var accountHint = accountHintBox.Text.Trim();
-            var selfIdentifiers = accountHint.Contains('@', StringComparison.Ordinal)
-                ? new List<string> { accountHint }
-                : null;
-
-            await ViewModel.SignInIdentityAsync(new SignInIdentityParams
-            {
-                AccountHint = accountHint,
-                SessionToken = sessionTokenBox.Password.Trim(),
-                CertPem = certPemBox.Text.Trim(),
-                PrivateKeyPem = keyPemBox.Text.Trim(),
-                ExpiresAtUnix = expiresAtUnix,
-                SelfIdentifiers = selfIdentifiers,
-                AutoAcceptOwnDevices = ViewModel.AutoAcceptOwnDevices,
-            });
+            await dialog.ShowAsync();
         }
         finally
         {
@@ -339,7 +437,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnAddContactClicked(object sender, RoutedEventArgs e)
     {
-        if (_isDialogOpen || XamlRoot is null)
+        if (_isDialogOpen || XamlRoot is null || !ViewModel.IsAppleIdSignedIn)
             return;
 
         _isDialogOpen = true;
@@ -382,6 +480,12 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Opacity = 0.78,
             };
 
+            var busyBar = new ProgressBar
+            {
+                IsIndeterminate = true,
+                Visibility = Visibility.Collapsed,
+            };
+
             var validationText = CreateValidationTextBlock();
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 360 };
@@ -389,6 +493,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
             panel.Children.Add(kindCombo);
             panel.Children.Add(identifierBox);
             panel.Children.Add(hashNote);
+            panel.Children.Add(busyBar);
             panel.Children.Add(validationText);
 
             var dialog = new ContentDialog
@@ -402,22 +507,52 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Content = panel,
             };
 
-            dialog.PrimaryButtonClick += (_, args) =>
+            dialog.PrimaryButtonClick += async (_, args) =>
             {
                 if (string.IsNullOrWhiteSpace(labelBox.Text) || string.IsNullOrWhiteSpace(identifierBox.Text))
                 {
                     args.Cancel = true;
                     validationText.Text = loc.Get("SettingsDialogRequiredFieldsError");
                     validationText.Visibility = Visibility.Visible;
+                    return;
+                }
+
+                var deferral = args.GetDeferral();
+                dialog.IsPrimaryButtonEnabled = false;
+                busyBar.Visibility = Visibility.Visible;
+                validationText.Visibility = Visibility.Collapsed;
+                try
+                {
+                    var kind = kindCombo.SelectedItem is ComboBoxItem { Tag: string tag } ? tag : "email";
+                    var (ok, errorText) = await ViewModel.AddContactForDialogAsync(
+                        labelBox.Text.Trim(),
+                        identifierBox.Text.Trim(),
+                        kind);
+                    if (!ok)
+                    {
+                        args.Cancel = true;
+                        validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
+                        validationText.Visibility = Visibility.Visible;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    args.Cancel = true;
+                    var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
+                    validationText.Text = string.IsNullOrWhiteSpace(sanitized)
+                        ? loc.Get("SettingsDialogOperationFailed")
+                        : sanitized;
+                    validationText.Visibility = Visibility.Visible;
+                }
+                finally
+                {
+                    busyBar.Visibility = Visibility.Collapsed;
+                    dialog.IsPrimaryButtonEnabled = true;
+                    deferral.Complete();
                 }
             };
 
-            var result = await dialog.ShowAsync();
-            if (result != ContentDialogResult.Primary)
-                return;
-
-            var kind = kindCombo.SelectedItem is ComboBoxItem { Tag: string tag } ? tag : "email";
-            await ViewModel.AddContactAsync(labelBox.Text.Trim(), identifierBox.Text.Trim(), kind);
+            await dialog.ShowAsync();
         }
         finally
         {
@@ -435,7 +570,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnRegisterOwnDeviceClicked(object sender, RoutedEventArgs e)
     {
-        if (_isDialogOpen || XamlRoot is null)
+        if (_isDialogOpen || XamlRoot is null || !ViewModel.IsAppleIdSignedIn)
             return;
 
         _isDialogOpen = true;
@@ -472,12 +607,19 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     certPemBox.Text = text.Trim();
             };
 
+            var busyBar = new ProgressBar
+            {
+                IsIndeterminate = true,
+                Visibility = Visibility.Collapsed,
+            };
+
             var validationText = CreateValidationTextBlock();
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 380 };
             panel.Children.Add(deviceNameBox);
             panel.Children.Add(certPemBox);
             panel.Children.Add(loadCertBtn);
+            panel.Children.Add(busyBar);
             panel.Children.Add(validationText);
 
             var dialog = new ContentDialog
@@ -491,21 +633,50 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Content = panel,
             };
 
-            dialog.PrimaryButtonClick += (_, args) =>
+            dialog.PrimaryButtonClick += async (_, args) =>
             {
                 if (string.IsNullOrWhiteSpace(deviceNameBox.Text) || string.IsNullOrWhiteSpace(certPemBox.Text))
                 {
                     args.Cancel = true;
                     validationText.Text = loc.Get("SettingsDialogRequiredFieldsError");
                     validationText.Visibility = Visibility.Visible;
+                    return;
+                }
+
+                var deferral = args.GetDeferral();
+                dialog.IsPrimaryButtonEnabled = false;
+                busyBar.Visibility = Visibility.Visible;
+                validationText.Visibility = Visibility.Collapsed;
+                try
+                {
+                    var (ok, errorText) = await ViewModel.RegisterOwnDeviceForDialogAsync(
+                        deviceNameBox.Text.Trim(),
+                        certPemBox.Text.Trim());
+                    if (!ok)
+                    {
+                        args.Cancel = true;
+                        validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
+                        validationText.Visibility = Visibility.Visible;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    args.Cancel = true;
+                    var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
+                    validationText.Text = string.IsNullOrWhiteSpace(sanitized)
+                        ? loc.Get("SettingsDialogOperationFailed")
+                        : sanitized;
+                    validationText.Visibility = Visibility.Visible;
+                }
+                finally
+                {
+                    busyBar.Visibility = Visibility.Collapsed;
+                    dialog.IsPrimaryButtonEnabled = true;
+                    deferral.Complete();
                 }
             };
 
-            var result = await dialog.ShowAsync();
-            if (result != ContentDialogResult.Primary)
-                return;
-
-            await ViewModel.RegisterOwnDeviceAsync(deviceNameBox.Text.Trim(), certPemBox.Text.Trim());
+            await dialog.ShowAsync();
         }
         finally
         {

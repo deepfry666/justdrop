@@ -5,6 +5,7 @@ using System.ComponentModel;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
@@ -105,9 +106,24 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         VerdictTitle.Text = loc.Get("CompatVerdictTitle.Text");
         ExperimentalTier3ToggleLabel.Text = loc.Get("CompatExperimentalTier3ToggleLabel.Text");
         AdaptersTitle.Text = loc.Get("CompatAdaptersTitle.Text");
+        AdaptersEmptyText.Text = loc.Get("CompatAdaptersEmptyText");
         BleTitle.Text = loc.Get("CompatBleTitle.Text");
         GuidanceTitle.Text = loc.Get("CompatGuidanceTitle.Text");
         RecommendedUsbTitle.Text = loc.Get("CompatRecommendedUsbTitle.Text");
+        OfflineEmptyTitle.Text = loc.Get("CompatOfflineEmptyTitle");
+        OfflineEmptyDesc.Text = loc.Get("CompatOfflineEmptyDesc");
+        OfflineRetryBtn.Content = loc.Get("CompatRefreshBtn.Content");
+
+        AutomationProperties.SetName(RefreshBtn, loc.Get("CompatRefreshBtn.Content"));
+        AutomationProperties.SetName(ExportBtn, loc.Get("CompatExportBtn.Content"));
+        AutomationProperties.SetName(DiagnosticsProgressBar, loc.Get("CompatProgressAutomation"));
+        AutomationProperties.SetName(CompatExperimentalTier3Toggle, loc.Get("CompatExperimentalTier3ToggleLabel.Text"));
+        AutomationProperties.SetName(OfflineRetryBtn, loc.Get("CompatRefreshBtn.Content"));
+    }
+
+    private void OnExportFeedbackClosed(InfoBar sender, object args)
+    {
+        ViewModel?.ClearExportFeedback();
     }
 
     private void UpdateVerdictVisuals(bool popBadge)

@@ -1,13 +1,17 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
+using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Numerics;
 using System.Threading.Tasks;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using WinRT.Interop;
 
@@ -21,6 +25,7 @@ namespace JustDrop.App.Views;
 public sealed partial class SendRadarWindow : Window
 {
     private readonly AppStateStore _store;
+    private readonly HashSet<string> _animatedPeerKeys = new(StringComparer.Ordinal);
     private bool _hasAnimatedIn;
     private bool _isDismissing;
     private bool _isClosed;
@@ -44,6 +49,7 @@ public sealed partial class SendRadarWindow : Window
         _store.Theme.RegisterWindow(this, isMainWindow: false);
 
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        ViewModel.DiscoveredPeers.CollectionChanged += OnDiscoveredPeersChanged;
         RootGrid.Loaded += OnRootLoaded;
         Closed += OnWindowClosed;
     }
@@ -86,9 +92,30 @@ public sealed partial class SendRadarWindow : Window
         {
             SyncRadarPulse();
         }
-        else if (e.PropertyName == nameof(SendRadarViewModel.ShowFiveSecondHint) && ViewModel.ShowFiveSecondHint)
+        else if (e.PropertyName is nameof(SendRadarViewModel.IsHintBannerVisible) or nameof(SendRadarViewModel.ShowFiveSecondHint)
+            && ViewModel.IsHintBannerVisible)
         {
             FluentMotion.AnimateStageCrossfade(FiveSecondHintBanner, _store.Theme.AreAnimationsEnabled, slideY: 6f);
+        }
+    }
+
+    private void OnDiscoveredPeersChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Reset)
+        {
+            _animatedPeerKeys.Clear();
+            return;
+        }
+
+        if (e.Action == NotifyCollectionChangedAction.Remove && e.OldItems is not null)
+        {
+            foreach (var obj in e.OldItems)
+            {
+                if (obj is PeerInfo removed)
+                {
+                    _animatedPeerKeys.Remove(SendRadarViewModel.GetPeerKey(removed));
+                }
+            }
         }
     }
 
@@ -109,10 +136,22 @@ public sealed partial class SendRadarWindow : Window
 
     private void OnPeersContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (!args.InRecycleQueue && args.ItemContainer is UIElement container)
+        if (args.InRecycleQueue || args.ItemContainer is not UIElement container)
+            return;
+
+        if (args.Item is PeerInfo peer)
         {
-            FluentMotion.AnimateListItemEntrance(container, args.ItemIndex, _store.Theme.AreAnimationsEnabled);
+            var key = SendRadarViewModel.GetPeerKey(peer);
+            if (!string.IsNullOrEmpty(key) && _animatedPeerKeys.Add(key))
+            {
+                FluentMotion.AnimateListItemEntrance(container, args.ItemIndex, _store.Theme.AreAnimationsEnabled);
+                return;
+            }
         }
+
+        var visual = ElementCompositionPreview.GetElementVisual(container);
+        visual.Opacity = 1.0f;
+        visual.Properties.InsertVector3("Translation", Vector3.Zero);
     }
 
     private async Task DismissGracefullyAsync()
@@ -140,6 +179,7 @@ public sealed partial class SendRadarWindow : Window
         _isDismissing = true;
         _store.Theme.UnregisterWindow(this);
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        ViewModel.DiscoveredPeers.CollectionChanged -= OnDiscoveredPeersChanged;
         FluentMotion.StopPulseRing(RadarPulseRing1);
         FluentMotion.StopPulseRing(RadarPulseRing2);
         ViewModel.Dispose();

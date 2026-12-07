@@ -16,14 +16,15 @@ namespace JustDrop.App.ViewModels;
 
 /// <summary>
 /// ViewModel for the 3-stage ephemeral screen-edge <c>TransferCardWindow</c>:
-/// Stage 1 Incoming Offer, Stage 2 Active Progress Capsule (tabular numerals + hover Cancel),
-/// and Stage 3 Completed Toast (Open Folder / Copy Image for files, or Open in Browser /
-/// Copy Link for Safari/AirDrop URLs with strict <c>http://</c>/<c>https://</c> validation).
+/// Stage 1 Incoming Offer, Stage 2 Active Progress Capsule (tabular numerals + accessible Cancel),
+/// Stage 3 Completed Toast (incoming Open Folder / Copy Image or Open in Browser / Copy Link),
+/// and Stage 4 Failed Notice with manual Close.
 /// </summary>
-public sealed partial class TransferCardViewModel : ObservableObject
+public sealed partial class TransferCardViewModel : ObservableObject, IDisposable
 {
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
+    private bool _disposed;
 
     [ObservableProperty]
     private ActiveTransferState? _transfer;
@@ -31,16 +32,27 @@ public sealed partial class TransferCardViewModel : ObservableObject
     [ObservableProperty]
     private bool _copiedBadgeVisible;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRespondToOffer))]
+    private bool _isAccepting;
+
+    public event EventHandler<TransferCardStage>? StageLocallyChanged;
+
     public LocalizationService Loc => _store.Localization;
 
     public bool IsIncomingOffer => Transfer?.Stage == TransferCardStage.IncomingOffer;
     public bool IsInProgress => Transfer?.Stage == TransferCardStage.InProgress;
     public bool IsCompleted => Transfer?.Stage == TransferCardStage.Completed;
     public bool IsFailed => Transfer?.Stage == TransferCardStage.Failed;
+    public bool CanRespondToOffer => !IsAccepting;
 
+    public bool IsIncoming => Transfer?.Direction == TransferDirection.Incoming;
     public bool IsUrlTransfer => Transfer?.IsUrlTransfer == true;
-    public bool ShowUrlActions => IsCompleted && IsUrlTransfer;
-    public bool ShowFileActions => IsCompleted && !IsUrlTransfer;
+
+    // Gate receiver-only actions strictly to completed incoming transfers (UP-12)
+    public bool ShowUrlActions => IsCompleted && IsIncoming && IsUrlTransfer;
+    public bool ShowFileActions => IsCompleted && IsIncoming && !IsUrlTransfer;
+    public bool HasCompletedActions => ShowUrlActions || ShowFileActions;
 
     public bool ShowCopyImageButton =>
         ShowFileActions && _store.Settings.AutoCopyImageToClipboard && Transfer?.FirstImagePath is not null;
@@ -52,11 +64,28 @@ public sealed partial class TransferCardViewModel : ObservableObject
         get
         {
             if (Transfer is null) return Loc.Get("TransferCardTitle");
-            if (Transfer.IsUrlTransfer && Transfer.Direction == TransferDirection.Incoming)
+
+            if (Transfer.Direction == TransferDirection.Outgoing)
+            {
+                return Transfer.Stage switch
+                {
+                    TransferCardStage.Completed => Loc.Format("TransferSentToDeviceFmt", Transfer.PeerName),
+                    TransferCardStage.Failed => Loc.Format("TransferSendFailedToDeviceFmt", Transfer.PeerName),
+                    _ => Loc.Format("TransferToDeviceFmt", Transfer.PeerName),
+                };
+            }
+
+            if (Transfer.Stage == TransferCardStage.Failed)
+            {
+                return Loc.Format("TransferReceiveFailedFromDeviceFmt", Transfer.PeerName);
+            }
+
+            if (Transfer.IsUrlTransfer)
+            {
                 return Loc.Format("TransferUrlFromDeviceFmt", Transfer.PeerName);
-            return Transfer.Direction == TransferDirection.Incoming
-                ? Loc.Format("TransferFromDeviceFmt", Transfer.PeerName)
-                : Loc.Format("TransferToDeviceFmt", Transfer.PeerName);
+            }
+
+            return Loc.Format("TransferFromDeviceFmt", Transfer.PeerName);
         }
     }
 
@@ -74,6 +103,9 @@ public sealed partial class TransferCardViewModel : ObservableObject
             }
 
             var first = Transfer.FileNames.FirstOrDefault() ?? "AirDrop";
+            if (Transfer.TotalBytes == 0 && Transfer.FileNames.Count <= 1)
+                return first;
+
             var sizeText = LocalizationService.FormatBytes(Transfer.TotalBytes);
             return Transfer.FileNames.Count <= 1
                 ? Loc.Format("TransferFileSummarySingleFmt", first, sizeText)
@@ -81,9 +113,44 @@ public sealed partial class TransferCardViewModel : ObservableObject
         }
     }
 
+    public bool IsProgressIndeterminate =>
+        IsInProgress
+        && (Transfer is null
+            || Transfer.TotalBytes == 0
+            || (Transfer.BytesTransferred == 0 && Transfer.BytesPerSecond <= 0));
+
+    public bool HasTransferMetrics =>
+        Transfer is { TotalBytes: > 0, BytesPerSecond: > 0 };
+
+    public bool ShowProgressStatusHint => !HasTransferMetrics;
+
+    public string ProgressStatusHintText
+    {
+        get
+        {
+            if (Transfer is null)
+                return Loc.Get("TransferPreparingStatus");
+            if (Transfer.Direction == TransferDirection.Outgoing)
+            {
+                return Transfer.IsUrlTransfer
+                    ? Loc.Get("TransferSendingLinkStatus")
+                    : Loc.Get("TransferWaitingForRecipient");
+            }
+            return Loc.Get("TransferPreparingStatus");
+        }
+    }
+
     public double ProgressPercent => Transfer?.ProgressPercent ?? 0.0;
-    public string RateText => LocalizationService.FormatTransferRate(Transfer?.BytesPerSecond ?? 0.0);
-    public string EtaText => Loc.FormatEta(Transfer?.EstimatedRemaining);
+    public string RateText => HasTransferMetrics
+        ? LocalizationService.FormatTransferRate(Transfer!.BytesPerSecond)
+        : string.Empty;
+
+    public string EtaText =>
+        HasTransferMetrics && Transfer?.EstimatedRemaining is { } eta && eta.TotalSeconds >= 0.5
+            ? Loc.FormatEta(eta)
+            : string.Empty;
+
+    public bool HasEtaText => HasTransferMetrics && !string.IsNullOrWhiteSpace(EtaText);
 
     public string CompletedSavedText
     {
@@ -100,7 +167,9 @@ public sealed partial class TransferCardViewModel : ObservableObject
     }
 
     public string FailureMessageText =>
-        Transfer?.FailureReason ?? Loc.Get("TransferFailedTitle");
+        !string.IsNullOrWhiteSpace(Transfer?.FailureReason)
+            ? Transfer.FailureReason
+            : Loc.Get("TransferFailedTitle");
 
     public string DeviceGlyphKey => (Transfer?.DeviceKind ?? AppleDeviceKind.IPhone) switch
     {
@@ -112,35 +181,82 @@ public sealed partial class TransferCardViewModel : ObservableObject
     public string AcceptLabel => Loc.Get("TransferBtnAccept");
     public string DeclineLabel => Loc.Get("TransferBtnDecline");
     public string CancelLabel => Loc.Get("TransferBtnCancel");
+    public string CloseLabel => Loc.Get("TransferBtnClose");
     public string OpenFolderLabel => Loc.Get("TransferBtnOpenFolder");
     public string CopyImageLabel => CopiedBadgeVisible ? Loc.Get("TransferCopiedToast") : Loc.Get("TransferBtnCopyImage");
     public string OpenBrowserLabel => Loc.Get("TransferBtnOpenBrowser");
     public string CopyLinkLabel => CopiedBadgeVisible ? Loc.Get("TransferCopiedToast") : Loc.Get("TransferBtnCopyLink");
 
+    public string ThumbnailAutomationName => Loc.Get("TransferThumbnailAutomation");
+    public string DeclineAutomationName => Loc.Get("TransferDeclineAutomation");
+    public string AcceptAutomationName => Loc.Get("TransferAcceptAutomation");
+    public string CancelAutomationName => Loc.Get("TransferCancelAutomation");
+    public string ProgressAutomationName => Loc.Get("TransferProgressAutomation");
+    public string CloseAutomationName => Loc.Get("TransferCloseAutomation");
+    public string CopyLinkAutomationName => Loc.Get("TransferCopyLinkAutomation");
+    public string OpenBrowserAutomationName => Loc.Get("TransferOpenBrowserAutomation");
+    public string CopyImageAutomationName => Loc.Get("TransferCopyImageAutomation");
+    public string OpenFolderAutomationName => Loc.Get("TransferOpenFolderAutomation");
+
     public TransferCardViewModel(AppStateStore store, WindowLifecycleService windows)
     {
         _store = store;
         _windows = windows;
+        _store.Localization.LanguageChanged += OnLanguageChanged;
     }
 
     public void Bind(ActiveTransferState state)
     {
         Transfer = state;
         CopiedBadgeVisible = false;
+        IsAccepting = false;
         OnPropertyChanged(string.Empty);
     }
 
     [RelayCommand]
     private async Task AcceptAsync()
     {
-        if (Transfer is null) return;
-        await _store.AcceptTransferAsync(Transfer.TransferId);
+        if (Transfer is null || IsAccepting) return;
+        IsAccepting = true;
+        try
+        {
+            var transfer = Transfer;
+            var ok = await _store.AcceptTransferAsync(transfer.TransferId);
+            if (!ok && ReferenceEquals(Transfer, transfer))
+            {
+                var err = _store.LastError;
+                string reason;
+                if (err?.Code == ServiceErrorCode.TransferNotFound)
+                {
+                    reason = Loc.Get("TransferOfferExpiredError");
+                }
+                else if (err is not null && !string.IsNullOrWhiteSpace(err.WhatHappened))
+                {
+                    reason = string.IsNullOrWhiteSpace(err.Why)
+                        ? err.WhatHappened
+                        : $"{err.WhatHappened} {err.Why}";
+                }
+                else
+                {
+                    reason = Loc.Get("TransferAcceptFailedFallback");
+                }
+
+                transfer.Stage = TransferCardStage.Failed;
+                transfer.FailureReason = reason;
+                OnPropertyChanged(string.Empty);
+                StageLocallyChanged?.Invoke(this, TransferCardStage.Failed);
+            }
+        }
+        finally
+        {
+            IsAccepting = false;
+        }
     }
 
     [RelayCommand]
     private async Task DeclineAsync()
     {
-        if (Transfer is null) return;
+        if (Transfer is null || IsAccepting) return;
         await _store.DeclineTransferAsync(Transfer.TransferId);
         _windows.CloseTransferCard();
     }
@@ -150,6 +266,12 @@ public sealed partial class TransferCardViewModel : ObservableObject
     {
         if (Transfer is null) return;
         await _store.CancelTransferAsync(Transfer.TransferId);
+        _windows.CloseTransferCard();
+    }
+
+    [RelayCommand]
+    private void Dismiss()
+    {
         _windows.CloseTransferCard();
     }
 
@@ -220,5 +342,18 @@ public sealed partial class TransferCardViewModel : ObservableObject
         {
             // Ignore clipboard contention errors
         }
+    }
+
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        if (!_disposed)
+            OnPropertyChanged(string.Empty);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
     }
 }
