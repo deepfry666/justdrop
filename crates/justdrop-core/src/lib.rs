@@ -24,6 +24,7 @@
 pub mod airdrop;
 pub mod awdl;
 pub mod ble;
+pub mod cms;
 pub mod error;
 pub mod motw;
 pub mod netif;
@@ -44,7 +45,13 @@ pub use awdl::{
 pub use ble::WinRtBleAdvertiser;
 pub use ble::{
     APPLE_COMPANY_ID, Advert, BleAction, BleAdvertiser, MockBleAdvertiser, build_anonymous_advert,
-    encode_airdrop_manufacturer_data,
+    build_contact_advert, encode_airdrop_manufacturer_data,
+};
+pub use cms::{
+    APPLE_ROOT_CA_ANCHORS, CmsTrustAnchor, CmsTrustAnchorRef, CmsVerifyError,
+    OID_APPLE_APP_INTEGRATION_CA, OID_APPLE_APP_INTEGRATION_CA_G3,
+    OID_APPLE_ID_VALIDATION_RECORD_SIGNING, VerifiedCmsSignedData, verify_apple_cms_signed_data,
+    verify_cms_signed_data,
 };
 pub use error::{CoreError, ErrorCode, ErrorSummary, Result};
 #[cfg(windows)]

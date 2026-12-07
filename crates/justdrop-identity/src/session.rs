@@ -640,6 +640,53 @@ impl<S: SecretStore> IdentityManager<S> {
         hashes_to_advert_slots(self.generate_ble_short_hashes_at(now_unix))
     }
 
+    /// Returns deduplicated 2-byte Apple Continuity BLE short hashes combining the active
+    /// session's self identifiers followed by trusted contact hashes (empty when signed out
+    /// or expired).
+    pub fn generate_active_ble_short_hashes(&self) -> Vec<BleShortHash> {
+        self.generate_active_ble_short_hashes_at(unix_now())
+    }
+
+    /// Deterministic-clock variant of [`Self::generate_active_ble_short_hashes`].
+    pub fn generate_active_ble_short_hashes_at(&self, now_unix: u64) -> Vec<BleShortHash> {
+        let Some(sess) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        if now_unix >= sess.expires_at_unix {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for hash in &sess.self_identifiers {
+            let short = hash.ble_short_hash();
+            if seen.insert(short) {
+                out.push(short);
+            }
+        }
+        for short in sess.contact_book.contact_ble_short_hashes() {
+            if seen.insert(short) {
+                out.push(short);
+            }
+        }
+        out
+    }
+
+    /// Returns the 4-slot `[[u8; 2]; 4]` BLE advert payload combining active self and contact
+    /// 2-byte short hashes (zero-padded; all-zero when signed out or expired).
+    pub fn generate_active_ble_advert_slots(&self) -> [[u8; 2]; 4] {
+        self.generate_active_ble_advert_slots_at(unix_now())
+    }
+
+    /// Deterministic-clock variant of [`Self::generate_active_ble_advert_slots`].
+    pub fn generate_active_ble_advert_slots_at(&self, now_unix: u64) -> [[u8; 2]; 4] {
+        hashes_to_advert_slots(self.generate_active_ble_short_hashes_at(now_unix))
+    }
+
+    /// Returns the active session's Apple ID DSID, if signed in.
+    pub fn account_dsid(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.account_dsid.as_str())
+    }
+
     /// Returns a reference to the active session's [`ContactBook`], if signed in.
     pub fn contact_book(&self) -> Option<&ContactBook> {
         self.session.as_ref().map(|s| &s.contact_book)
@@ -668,6 +715,16 @@ impl<S: SecretStore> IdentityManager<S> {
     pub fn remove_trusted_contact(&mut self, contact_id: &str) -> Result<bool> {
         let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
         let removed = sess.contact_book.remove_contact(contact_id);
+        if removed {
+            self.persist_current()?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes a trusted contact identifier by its SHA-256 [`ContactHash`] and re-persists.
+    pub fn remove_trusted_contact_by_hash(&mut self, hash: &ContactHash) -> Result<bool> {
+        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
+        let removed = sess.contact_book.remove_contact_by_hash(hash);
         if removed {
             self.persist_current()?;
         }

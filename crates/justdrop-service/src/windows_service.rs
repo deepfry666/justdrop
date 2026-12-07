@@ -4,7 +4,24 @@
 use crate::acl::CONTROL_PIPE_SDDL;
 use crate::error::Result;
 use crate::ipc::CONTROL_PIPE_PATH;
+use crate::runtime::PowerEvent;
 use serde::{Deserialize, Serialize};
+
+/// Win32 `PBT_APMSUSPEND` (`0x0004`): system is suspending operation (sleep/hibernate).
+pub const PBT_APMSUSPEND: u32 = 0x0004;
+/// Win32 `PBT_APMRESUMESUSPEND` (`0x0007`): operation resuming from a low-power state.
+pub const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+/// Win32 `PBT_APMRESUMEAUTOMATIC` (`0x0012`): operation resuming automatically from sleep/hibernate.
+pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+
+/// Maps a Win32 `SERVICE_CONTROL_POWEREVENT` `dwEventType` value into a portable [`PowerEvent`].
+pub const fn map_win32_power_event(event_type: u32) -> Option<PowerEvent> {
+    match event_type {
+        PBT_APMSUSPEND => Some(PowerEvent::Suspend),
+        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(PowerEvent::Resume),
+        _ => None,
+    }
+}
 
 /// Canonical Windows SCM service name.
 pub const WINDOWS_SERVICE_NAME: &str = "JustDropService";
@@ -74,33 +91,40 @@ pub fn run_as_windows_service(_config: crate::runtime::ServiceConfig) -> Result<
 /// `RegisterServiceCtrlHandlerExW`, `SetServiceStatus`, `ChangeServiceConfig2W`).
 #[cfg(windows)]
 pub mod scm {
-    use super::{WINDOWS_SERVICE_NAME, WindowsServiceConfig};
+    use super::{WINDOWS_SERVICE_NAME, WindowsServiceConfig, map_win32_power_event};
     use crate::error::{Result, ServiceError};
     use crate::firewall::WindowsFirewallManager;
     use crate::ipc::windows_pipe::{WindowsNamedPipeServer, WindowsPipeConfig};
-    use crate::runtime::{ServiceConfig, ServiceRuntime};
+    use crate::runtime::{PowerEvent, ServiceConfig, ServiceRuntime};
     use crate::watchdog::{
         OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
         discover_installed_oem_wifi_script,
     };
     use justdrop_diag::NativeProbe;
     use std::ffi::c_void;
-    use std::sync::{Arc, OnceLock};
-    use tokio::sync::Notify;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+    use tokio::sync::{Notify, mpsc};
     use windows::Win32::Foundation::NO_ERROR;
     use windows::Win32::System::Services::{
-        ChangeServiceConfig2W, RegisterServiceCtrlHandlerExW, SC_HANDLE, SERVICE_ACCEPT_SHUTDOWN,
-        SERVICE_ACCEPT_STOP, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONTROL_INTERROGATE,
-        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
-        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+        ChangeServiceConfig2W, RegisterServiceCtrlHandlerExW, SC_HANDLE, SERVICE_ACCEPT_POWEREVENT,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+        SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SetServiceStatus, StartServiceCtrlDispatcherW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
+    type PowerDispatchMsg = (PowerEvent, Option<std::sync::mpsc::SyncSender<()>>);
+
     static SERVICE_CONFIG_SLOT: OnceLock<ServiceConfig> = OnceLock::new();
     static SCM_STOP_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+    static SCM_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static STATUS_HANDLE_SLOT: OnceLock<usize> = OnceLock::new();
+    static SCM_POWER_TX: Mutex<Option<mpsc::UnboundedSender<PowerDispatchMsg>>> = Mutex::new(None);
 
     /// Configures `SERVICE_DELAYED_AUTO_START_INFO` on an open SCM service handle so
     /// `JustDropService` uses Windows Delayed Auto-Start (`docs/ARCHITECTURE.md` §3.1).
@@ -125,6 +149,7 @@ pub mod scm {
     /// Connects the process main thread to Windows SCM via `StartServiceCtrlDispatcherW`.
     pub fn run_as_windows_service(config: ServiceConfig) -> Result<()> {
         let _ = SERVICE_CONFIG_SLOT.set(config);
+        SCM_STOP_REQUESTED.store(false, Ordering::Release);
         let _ = SCM_STOP_NOTIFY.set(Arc::new(Notify::new()));
 
         let mut wide_name: Vec<u16> = WINDOWS_SERVICE_NAME
@@ -163,7 +188,7 @@ pub mod scm {
         wait_hint_ms: u32,
     ) {
         let controls_accepted = if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT
         } else {
             0
         };
@@ -189,12 +214,13 @@ pub mod scm {
 
     unsafe extern "system" fn control_handler(
         control: u32,
-        _event_type: u32,
+        event_type: u32,
         _event_data: *mut c_void,
         _context: *mut c_void,
     ) -> u32 {
         match control {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                SCM_STOP_REQUESTED.store(true, Ordering::Release);
                 if let Some(&raw) = STATUS_HANDLE_SLOT.get() {
                     report_status(
                         SERVICE_STATUS_HANDLE(raw as *mut c_void),
@@ -205,6 +231,27 @@ pub mod scm {
                 }
                 if let Some(notify) = SCM_STOP_NOTIFY.get() {
                     notify.notify_waiters();
+                }
+                NO_ERROR.0
+            }
+            SERVICE_CONTROL_POWEREVENT => {
+                if let Some(power_event) = map_win32_power_event(event_type) {
+                    let tx = SCM_POWER_TX.lock().ok().and_then(|g| g.clone());
+                    if let Some(tx) = tx {
+                        match power_event {
+                            PowerEvent::Suspend => {
+                                let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+                                if tx.send((PowerEvent::Suspend, Some(ack_tx))).is_ok() {
+                                    // Give the runtime a bounded window to halt PCIe radio/DMA and
+                                    // release back to OEM Wi-Fi before Windows suspends processes.
+                                    let _ = ack_rx.recv_timeout(Duration::from_millis(1500));
+                                }
+                            }
+                            PowerEvent::Resume => {
+                                let _ = tx.send((PowerEvent::Resume, None));
+                            }
+                        }
+                    }
                 }
                 NO_ERROR.0
             }
@@ -298,30 +345,60 @@ pub mod scm {
             let watchdog_handle = service.spawn_visibility_watchdog();
             let mut pipe_server = WindowsNamedPipeServer::new(pipe_cfg)?;
 
-            report_status(status_handle, SERVICE_RUNNING, 0, 0);
+            let (power_tx, mut power_rx) = mpsc::unbounded_channel::<PowerDispatchMsg>();
+            if let Ok(mut slot) = SCM_POWER_TX.lock() {
+                *slot = Some(power_tx);
+            }
+            let power_bridge = {
+                let svc = Arc::clone(&service);
+                tokio::spawn(async move {
+                    while let Some((event, ack)) = power_rx.recv().await {
+                        if let Err(err) = svc.handle_power_event(event).await {
+                            tracing::warn!(?event, error = %err, "Windows SCM power event handling failed");
+                        }
+                        if let Some(ack_tx) = ack {
+                            let _ = ack_tx.send(());
+                        }
+                    }
+                })
+            };
 
             let scm_stop = SCM_STOP_NOTIFY
-                .get()
-                .cloned()
-                .unwrap_or_else(|| Arc::new(Notify::new()));
+                .get_or_init(|| Arc::new(Notify::new()))
+                .clone();
             let rpc_shutdown = service.shutdown_notifier();
             let (pipe_shutdown_tx, pipe_shutdown_rx) = tokio::sync::watch::channel(false);
 
-            // Bridge SCM stop OR RPC Shutdown into sticky watch cancellation (Issue #9).
+            // Bridge SCM stop OR RPC Shutdown into sticky watch cancellation BEFORE reporting
+            // SERVICE_RUNNING, pinning/enabling both notifies + checking AtomicBool guards so
+            // an early SERVICE_CONTROL_STOP can never lose its wakeup (Issue #9).
             let stop_bridge = {
                 let scm_stop = Arc::clone(&scm_stop);
                 let rpc_shutdown = Arc::clone(&rpc_shutdown);
                 let svc = Arc::clone(&service);
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = scm_stop.notified() => {
-                            let _ = svc.request_shutdown().await;
+                    let scm_notified = scm_stop.notified();
+                    tokio::pin!(scm_notified);
+                    scm_notified.as_mut().enable();
+                    let rpc_notified = rpc_shutdown.notified();
+                    tokio::pin!(rpc_notified);
+                    rpc_notified.as_mut().enable();
+
+                    if SCM_STOP_REQUESTED.load(Ordering::Acquire) {
+                        let _ = svc.request_shutdown().await;
+                    } else if !svc.is_shutdown_requested() {
+                        tokio::select! {
+                            _ = scm_notified => {
+                                let _ = svc.request_shutdown().await;
+                            }
+                            _ = rpc_notified => {}
                         }
-                        _ = rpc_shutdown.notified() => {}
                     }
                     let _ = pipe_shutdown_tx.send(true);
                 })
             };
+
+            report_status(status_handle, SERVICE_RUNNING, 0, 0);
 
             let handler = {
                 let svc = Arc::clone(&service);
@@ -339,7 +416,11 @@ pub mod scm {
                 tracing::error!("Control Pipe server exited with error: {err}");
             }
 
+            if let Ok(mut slot) = SCM_POWER_TX.lock() {
+                *slot = None;
+            }
             report_status(status_handle, SERVICE_STOP_PENDING, 0, 5000);
+            power_bridge.abort();
             stop_bridge.abort();
             watchdog_handle.abort();
             Ok(())

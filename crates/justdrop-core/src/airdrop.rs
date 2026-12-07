@@ -17,10 +17,11 @@ use owly_airdrop::proto::messages::Offer;
 use owly_airdrop::proto::receiver::Config as ReceiverProtoConfig;
 use owly_airdrop::proto::sender::{Config as SenderProtoConfig, Outcome as SenderOutcome};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddrV6;
+use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -113,6 +114,10 @@ pub struct AirDropConfig {
     pub ask_timeout: Duration,
     /// Idle timeout for open TLS connections without an active prompt.
     pub idle_timeout: Duration,
+    /// When `true`, offers arriving under [`VisibilityMode::ContactsOnly`] are forwarded to
+    /// the caller (`ServiceRuntime`) for cryptographic `justdrop-identity` verification rather
+    /// than being declined automatically inside [`AirDropEngine`].
+    pub delegate_contacts_only: bool,
 }
 
 impl AirDropConfig {
@@ -133,6 +138,7 @@ impl AirDropConfig {
             receive_limits: ReceiveLimits::default(),
             ask_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(60),
+            delegate_contacts_only: false,
         }
     }
 }
@@ -178,6 +184,8 @@ pub struct IncomingOffer {
     pub files: Vec<OfferedFile>,
     /// Offered URLs (empty for file shares).
     pub urls: Vec<String>,
+    /// Optional raw Apple AirDrop `SenderRecordData` CMS/DER blob from `/Ask` or `/Discover`.
+    pub sender_record: Option<Vec<u8>>,
     inner: Request,
 }
 
@@ -275,18 +283,223 @@ pub enum EngineEvent {
     },
 }
 
+struct EngineTasks {
+    receiver_task: Option<JoinHandle<()>>,
+    coordinator_task: Option<JoinHandle<()>>,
+}
+
 /// High-level AirDrop engine combining `owly-airdrop` TLS/HTTPS/mDNS with
 /// JustDrop's Windows-safe receive sandbox and MotW writer.
 pub struct AirDropEngine {
     config: AirDropConfig,
+    computer_name: Arc<RwLock<String>>,
     identity: Identity,
     local_addr: SocketAddrV6,
     visibility: Arc<RwLock<VisibilityMode>>,
     destination_dir: Arc<RwLock<PathBuf>>,
-    sender: Sender,
+    sender: Arc<RwLock<Arc<Sender>>>,
+    motw: Arc<dyn MotwWriter>,
+    event_tx: mpsc::Sender<EngineEvent>,
     _intake_dir: tempfile::TempDir,
-    receiver_task: JoinHandle<()>,
-    coordinator_task: JoinHandle<()>,
+    tasks: Mutex<EngineTasks>,
+    rebind_lock: tokio::sync::Mutex<()>,
+}
+
+fn build_receiver_options(
+    config: &AirDropConfig,
+    computer_name: &str,
+    intake_dir: &Path,
+) -> ReceiverOptions {
+    let mut rx_proto_cfg = ReceiverProtoConfig::new(computer_name.to_string());
+    rx_proto_cfg.model_name = config.model_name.clone();
+    rx_proto_cfg.ask_timeout = config.ask_timeout;
+    rx_proto_cfg.limits.extract.max_entries =
+        config.receive_limits.max_files.min(u32::MAX as usize) as u32;
+    rx_proto_cfg.limits.extract.max_total = config.receive_limits.max_total_bytes;
+
+    let mut rx_opts = ReceiverOptions::new(rx_proto_cfg, intake_dir.to_path_buf());
+    rx_opts.idle_timeout = config.idle_timeout;
+    rx_opts
+}
+
+fn build_sender(config: &AirDropConfig, computer_name: &str) -> Result<Sender> {
+    let mut sender_cfg = SenderProtoConfig::new(computer_name, &config.sender_id);
+    sender_cfg.model_name = config.model_name.clone();
+    Sender::new(sender_cfg).map_err(|e| CoreError::TlsError {
+        reason: format!("failed to initialize AirDrop TLS sender: {e}"),
+    })
+}
+
+struct CoordinatorContext {
+    dest: Arc<RwLock<PathBuf>>,
+    intake: PathBuf,
+    limits: ReceiveLimits,
+    visibility: Arc<RwLock<VisibilityMode>>,
+    delegate_contacts_only: bool,
+    motw: Arc<dyn MotwWriter>,
+}
+
+fn spawn_coordinator(
+    mut raw_events: mpsc::Receiver<ReceiverEvent>,
+    event_tx: mpsc::Sender<EngineEvent>,
+    ctx: CoordinatorContext,
+) -> JoinHandle<()> {
+    let CoordinatorContext {
+        dest: coord_dest,
+        intake: coord_intake,
+        limits: coord_limits,
+        visibility: coord_vis,
+        delegate_contacts_only: coord_delegate_contacts_only,
+        motw,
+    } = ctx;
+    tokio::spawn(async move {
+        let mut discovered_records: HashMap<Ipv6Addr, Vec<u8>> = HashMap::new();
+        while let Some(raw) = raw_events.recv().await {
+            match raw {
+                ReceiverEvent::Discovered { peer, request } => {
+                    if let Some(record) = request.sender_record {
+                        if discovered_records.len() >= 64 {
+                            discovered_records.clear();
+                        }
+                        discovered_records.insert(*peer.ip(), record);
+                    }
+                    let _ = event_tx
+                        .send(EngineEvent::Discovered {
+                            peer,
+                            sender_computer_name: request.sender_computer_name,
+                            sender_model_name: request.sender_model_name,
+                        })
+                        .await;
+                }
+                ReceiverEvent::Request(req) => {
+                    let effective_vis = coord_vis
+                        .read()
+                        .map(|g| g.effective_at(SystemTime::now()))
+                        .unwrap_or(VisibilityMode::Off);
+                    let permit_offer = match effective_vis {
+                        VisibilityMode::Off => false,
+                        VisibilityMode::Everyone { .. } => true,
+                        VisibilityMode::ContactsOnly => coord_delegate_contacts_only,
+                    };
+                    if !permit_offer {
+                        let id = req.id;
+                        req.decline();
+                        let _ = event_tx
+                            .send(EngineEvent::TransferRejected {
+                                id,
+                                reason: "visibility policy blocked incoming offer".to_string(),
+                            })
+                            .await;
+                        continue;
+                    }
+
+                    if let Err(err) = validate_ask_offer(&req.ask.offer, &coord_limits) {
+                        let id = req.id;
+                        req.decline();
+                        let _ = event_tx
+                            .send(EngineEvent::TransferRejected {
+                                id,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                        continue;
+                    }
+
+                    let (files, urls) = match &req.ask.offer {
+                        Offer::Files(list) => (
+                            list.iter()
+                                .map(|f| OfferedFile {
+                                    name: f.name.clone(),
+                                    file_type: f.file_type.clone(),
+                                    size: f.size,
+                                    is_directory: f.is_directory,
+                                })
+                                .collect(),
+                            Vec::new(),
+                        ),
+                        Offer::Urls(list) => (Vec::new(), list.clone()),
+                    };
+
+                    let sender_record = req
+                        .ask
+                        .sender_record
+                        .clone()
+                        .or_else(|| discovered_records.get(req.peer.ip()).cloned());
+
+                    let offer = IncomingOffer {
+                        id: req.id,
+                        peer: req.peer,
+                        sender_computer_name: req.ask.sender_computer_name.clone(),
+                        sender_model_name: req.ask.sender_model_name.clone(),
+                        transfer_id: req.ask.transfer_id.clone(),
+                        files,
+                        urls,
+                        sender_record,
+                        inner: req,
+                    };
+                    if event_tx
+                        .send(EngineEvent::IncomingOffer(Box::new(offer)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                ReceiverEvent::Withdrawn { id } => {
+                    let _ = event_tx.send(EngineEvent::Withdrawn { id }).await;
+                }
+                ReceiverEvent::Urls { id, urls } => {
+                    let _ = event_tx.send(EngineEvent::UrlsReceived { id, urls }).await;
+                }
+                ReceiverEvent::Received { id, paths } => {
+                    let dest = coord_dest
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| coord_intake.clone());
+                    let intake = coord_intake.clone();
+                    let motw_clone = Arc::clone(&motw);
+                    let commit_res = tokio::task::spawn_blocking(move || {
+                        commit_quarantined_transfer(
+                            &intake,
+                            &dest,
+                            &paths,
+                            coord_limits,
+                            motw_clone,
+                        )
+                    })
+                    .await;
+
+                    let event = match commit_res {
+                        Ok(Ok(outcome)) => EngineEvent::TransferReceived(ReceivedTransfer {
+                            id,
+                            committed_paths: outcome.committed_paths,
+                            committed_files: outcome.committed_files,
+                            live_photo_pairs: outcome.live_photo_pairs,
+                            total_bytes: outcome.total_bytes,
+                        }),
+                        Ok(Err(error)) => EngineEvent::TransferFailed { id, error },
+                        Err(join_err) => EngineEvent::TransferFailed {
+                            id,
+                            error: CoreError::AirDropProtocol {
+                                reason: format!("safe commit worker panicked: {join_err}"),
+                            },
+                        },
+                    };
+                    if event_tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+                ReceiverEvent::Failed { id, reason } => {
+                    let _ = event_tx
+                        .send(EngineEvent::TransferFailed {
+                            id,
+                            error: CoreError::AirDropProtocol { reason },
+                        })
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 impl AirDropEngine {
@@ -320,17 +533,9 @@ impl AirDropEngine {
             .tempdir_in(&config.destination_dir)
             .map_err(|e| CoreError::io("create intake quarantine dir", e))?;
 
-        let mut rx_proto_cfg = ReceiverProtoConfig::new(config.computer_name.clone());
-        rx_proto_cfg.model_name = config.model_name.clone();
-        rx_proto_cfg.ask_timeout = config.ask_timeout;
-        rx_proto_cfg.limits.extract.max_entries =
-            config.receive_limits.max_files.min(u32::MAX as usize) as u32;
-        rx_proto_cfg.limits.extract.max_total = config.receive_limits.max_total_bytes;
+        let rx_opts = build_receiver_options(&config, &config.computer_name, intake_dir.path());
 
-        let mut rx_opts = ReceiverOptions::new(rx_proto_cfg, intake_dir.path().to_path_buf());
-        rx_opts.idle_timeout = config.idle_timeout;
-
-        let (receiver, mut raw_events) = Receiver::bind(config.bind_addr, &identity, rx_opts)
+        let (receiver, raw_events) = Receiver::bind(config.bind_addr, &identity, rx_opts)
             .await
             .map_err(|e| CoreError::AirDropProtocol {
                 reason: format!("failed to bind AirDrop HTTPS receiver: {e}"),
@@ -340,11 +545,7 @@ impl AirDropEngine {
             .local_addr()
             .map_err(|e| CoreError::io("query receiver local_addr", e))?;
 
-        let mut sender_cfg = SenderProtoConfig::new(&config.computer_name, &config.sender_id);
-        sender_cfg.model_name = config.model_name.clone();
-        let sender = Sender::new(sender_cfg).map_err(|e| CoreError::TlsError {
-            reason: format!("failed to initialize AirDrop TLS sender: {e}"),
-        })?;
+        let sender = Arc::new(build_sender(&config, &config.computer_name)?);
 
         let visibility = Arc::new(RwLock::new(config.visibility));
         let (event_tx, event_rx) = mpsc::channel(64);
@@ -354,150 +555,38 @@ impl AirDropEngine {
         });
 
         let destination_dir = Arc::new(RwLock::new(config.destination_dir.clone()));
-        let coord_dest = Arc::clone(&destination_dir);
-        let coord_intake = intake_dir.path().to_path_buf();
-        let coord_limits = config.receive_limits;
-        let coord_vis = Arc::clone(&visibility);
+        let coordinator_task = spawn_coordinator(
+            raw_events,
+            event_tx.clone(),
+            CoordinatorContext {
+                dest: Arc::clone(&destination_dir),
+                intake: intake_dir.path().to_path_buf(),
+                limits: config.receive_limits,
+                visibility: Arc::clone(&visibility),
+                delegate_contacts_only: config.delegate_contacts_only,
+                motw: Arc::clone(&motw),
+            },
+        );
 
-        let coordinator_task = tokio::spawn(async move {
-            while let Some(raw) = raw_events.recv().await {
-                match raw {
-                    ReceiverEvent::Discovered { peer, request } => {
-                        let _ = event_tx
-                            .send(EngineEvent::Discovered {
-                                peer,
-                                sender_computer_name: request.sender_computer_name,
-                                sender_model_name: request.sender_model_name,
-                            })
-                            .await;
-                    }
-                    ReceiverEvent::Request(req) => {
-                        let current_vis =
-                            coord_vis.read().map(|g| *g).unwrap_or(VisibilityMode::Off);
-                        if !current_vis.allows_unauthenticated_at(SystemTime::now()) {
-                            let id = req.id;
-                            req.decline();
-                            let _ = event_tx
-                                .send(EngineEvent::TransferRejected {
-                                    id,
-                                    reason: "visibility policy blocked incoming offer".to_string(),
-                                })
-                                .await;
-                            continue;
-                        }
-
-                        if let Err(err) = validate_ask_offer(&req.ask.offer, &coord_limits) {
-                            let id = req.id;
-                            req.decline();
-                            let _ = event_tx
-                                .send(EngineEvent::TransferRejected {
-                                    id,
-                                    reason: err.to_string(),
-                                })
-                                .await;
-                            continue;
-                        }
-
-                        let (files, urls) = match &req.ask.offer {
-                            Offer::Files(list) => (
-                                list.iter()
-                                    .map(|f| OfferedFile {
-                                        name: f.name.clone(),
-                                        file_type: f.file_type.clone(),
-                                        size: f.size,
-                                        is_directory: f.is_directory,
-                                    })
-                                    .collect(),
-                                Vec::new(),
-                            ),
-                            Offer::Urls(list) => (Vec::new(), list.clone()),
-                        };
-
-                        let offer = IncomingOffer {
-                            id: req.id,
-                            peer: req.peer,
-                            sender_computer_name: req.ask.sender_computer_name.clone(),
-                            sender_model_name: req.ask.sender_model_name.clone(),
-                            transfer_id: req.ask.transfer_id.clone(),
-                            files,
-                            urls,
-                            inner: req,
-                        };
-                        if event_tx
-                            .send(EngineEvent::IncomingOffer(Box::new(offer)))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    ReceiverEvent::Withdrawn { id } => {
-                        let _ = event_tx.send(EngineEvent::Withdrawn { id }).await;
-                    }
-                    ReceiverEvent::Urls { id, urls } => {
-                        let _ = event_tx.send(EngineEvent::UrlsReceived { id, urls }).await;
-                    }
-                    ReceiverEvent::Received { id, paths } => {
-                        let dest = coord_dest
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| coord_intake.clone());
-                        let intake = coord_intake.clone();
-                        let motw_clone = Arc::clone(&motw);
-                        let commit_res = tokio::task::spawn_blocking(move || {
-                            commit_quarantined_transfer(
-                                &intake,
-                                &dest,
-                                &paths,
-                                coord_limits,
-                                motw_clone,
-                            )
-                        })
-                        .await;
-
-                        let event = match commit_res {
-                            Ok(Ok(outcome)) => EngineEvent::TransferReceived(ReceivedTransfer {
-                                id,
-                                committed_paths: outcome.committed_paths,
-                                committed_files: outcome.committed_files,
-                                live_photo_pairs: outcome.live_photo_pairs,
-                                total_bytes: outcome.total_bytes,
-                            }),
-                            Ok(Err(error)) => EngineEvent::TransferFailed { id, error },
-                            Err(join_err) => EngineEvent::TransferFailed {
-                                id,
-                                error: CoreError::AirDropProtocol {
-                                    reason: format!("safe commit worker panicked: {join_err}"),
-                                },
-                            },
-                        };
-                        if event_tx.send(event).await.is_err() {
-                            break;
-                        }
-                    }
-                    ReceiverEvent::Failed { id, reason } => {
-                        let _ = event_tx
-                            .send(EngineEvent::TransferFailed {
-                                id,
-                                error: CoreError::AirDropProtocol { reason },
-                            })
-                            .await;
-                    }
-                }
-            }
-        });
+        let computer_name = Arc::new(RwLock::new(config.computer_name.clone()));
 
         Ok((
             Self {
                 config,
+                computer_name,
                 identity,
                 local_addr,
                 visibility,
                 destination_dir,
-                sender,
+                sender: Arc::new(RwLock::new(sender)),
+                motw,
+                event_tx,
                 _intake_dir: intake_dir,
-                receiver_task,
-                coordinator_task,
+                tasks: Mutex::new(EngineTasks {
+                    receiver_task: Some(receiver_task),
+                    coordinator_task: Some(coordinator_task),
+                }),
+                rebind_lock: tokio::sync::Mutex::new(()),
             },
             event_rx,
         ))
@@ -506,6 +595,139 @@ impl AirDropEngine {
     /// Returns the actual bound IPv6 socket address of the AirDrop HTTPS listener.
     pub const fn local_addr(&self) -> SocketAddrV6 {
         self.local_addr
+    }
+
+    /// Returns the engine's current announced AirDrop computer name.
+    pub fn computer_name(&self) -> String {
+        self.computer_name
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.config.computer_name.clone())
+    }
+
+    /// Returns `true` if the AirDrop HTTPS receiver task is currently active.
+    pub fn is_receiver_alive(&self) -> bool {
+        self.tasks
+            .lock()
+            .ok()
+            .is_some_and(|g| g.receiver_task.as_ref().is_some_and(|h| !h.is_finished()))
+    }
+
+    /// Updates the live AirDrop computer name for both `/Discover` + `/Ask` receiver
+    /// responses and outbound `Sender` requests without changing [`Self::local_addr`]
+    /// or breaking the existing [`EngineEvent`] channel.
+    ///
+    /// On bind failure, attempts to roll back the receiver with the previous computer name so
+    /// the engine is never left silently dead while callers believe it is still running.
+    pub async fn set_computer_name(&self, new_name: impl Into<String>) -> Result<()> {
+        let new_name = new_name.into();
+        let _rebind = self.rebind_lock.lock().await;
+
+        let old_name = self.computer_name();
+        if old_name == new_name && self.is_receiver_alive() {
+            return Ok(());
+        }
+
+        let new_sender = Arc::new(build_sender(&self.config, &new_name)?);
+        let rx_opts = build_receiver_options(&self.config, &new_name, self._intake_dir.path());
+
+        let (old_rx, old_coord) = {
+            let mut guard = self.tasks.lock().map_err(|_| CoreError::AirDropProtocol {
+                reason: "AirDrop engine task mutex poisoned".to_string(),
+            })?;
+            (guard.receiver_task.take(), guard.coordinator_task.take())
+        };
+        if let Some(h) = old_rx {
+            h.abort();
+            let _ = h.await;
+        }
+        if let Some(h) = old_coord {
+            h.abort();
+            let _ = h.await;
+        }
+
+        let mut last_err = None;
+        let mut rebound = None;
+        for attempt in 0..10 {
+            match Receiver::bind(self.local_addr, &self.identity, rx_opts.clone()).await {
+                Ok(pair) => {
+                    rebound = Some(pair);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 9 {
+                        let backoff_ms = 15 + (attempt as u64) * 5;
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                }
+            }
+        }
+        let Some((receiver, raw_events)) = rebound else {
+            // Rollback: attempt to rebind the receiver with `old_name` so the engine stays healthy.
+            let rollback_opts =
+                build_receiver_options(&self.config, &old_name, self._intake_dir.path());
+            if let Ok((rb_receiver, rb_events)) =
+                Receiver::bind(self.local_addr, &self.identity, rollback_opts).await
+            {
+                let receiver_task = tokio::spawn(async move {
+                    rb_receiver.run().await;
+                });
+                let coordinator_task = spawn_coordinator(
+                    rb_events,
+                    self.event_tx.clone(),
+                    CoordinatorContext {
+                        dest: Arc::clone(&self.destination_dir),
+                        intake: self._intake_dir.path().to_path_buf(),
+                        limits: self.config.receive_limits,
+                        visibility: Arc::clone(&self.visibility),
+                        delegate_contacts_only: self.config.delegate_contacts_only,
+                        motw: Arc::clone(&self.motw),
+                    },
+                );
+                if let Ok(mut guard) = self.tasks.lock() {
+                    guard.receiver_task = Some(receiver_task);
+                    guard.coordinator_task = Some(coordinator_task);
+                }
+            }
+            return Err(CoreError::AirDropProtocol {
+                reason: format!(
+                    "failed to rebind AirDrop HTTPS receiver on {} with updated device name: {}",
+                    self.local_addr,
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown bind error".to_string())
+                ),
+            });
+        };
+
+        let receiver_task = tokio::spawn(async move {
+            receiver.run().await;
+        });
+        let coordinator_task = spawn_coordinator(
+            raw_events,
+            self.event_tx.clone(),
+            CoordinatorContext {
+                dest: Arc::clone(&self.destination_dir),
+                intake: self._intake_dir.path().to_path_buf(),
+                limits: self.config.receive_limits,
+                visibility: Arc::clone(&self.visibility),
+                delegate_contacts_only: self.config.delegate_contacts_only,
+                motw: Arc::clone(&self.motw),
+            },
+        );
+
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.receiver_task = Some(receiver_task);
+            guard.coordinator_task = Some(coordinator_task);
+        }
+        if let Ok(mut guard) = self.sender.write() {
+            *guard = new_sender;
+        }
+        if let Ok(mut guard) = self.computer_name.write() {
+            *guard = new_name;
+        }
+        Ok(())
     }
 
     /// Returns the engine's TLS [`Identity`].
@@ -550,8 +772,8 @@ impl AirDropEngine {
 
     /// Queries a remote AirDrop receiver's `/Discover` endpoint.
     pub async fn discover(&self, target: SocketAddrV6) -> Result<Option<DiscoveredPeer>> {
-        let found = self
-            .sender
+        let sender = self.current_sender()?;
+        let found = sender
             .discover(target)
             .await
             .map_err(|e| CoreError::AirDropProtocol {
@@ -561,6 +783,15 @@ impl AirDropEngine {
             computer_name: r.computer_name,
             model_name: r.model_name,
         }))
+    }
+
+    fn current_sender(&self) -> Result<Arc<Sender>> {
+        self.sender
+            .read()
+            .map(|g| Arc::clone(&g))
+            .map_err(|_| CoreError::AirDropProtocol {
+                reason: "AirDrop sender lock poisoned".to_string(),
+            })
     }
 
     /// Sends one or more files/directories to `target` via `/Ask` -> `/Upload`.
@@ -613,8 +844,8 @@ impl AirDropEngine {
             None => (None, None),
         };
 
-        let outcome = self
-            .sender
+        let sender = self.current_sender()?;
+        let outcome = sender
             .send(target, payload, receiver_flags, owly_tx)
             .await
             .map_err(|e| CoreError::AirDropProtocol {
@@ -660,17 +891,27 @@ impl AirDropEngine {
             })
     }
 
+    /// Stops the receiver listener and coordinator tasks cleanly via shared reference.
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            if let Some(h) = guard.receiver_task.take() {
+                h.abort();
+            }
+            if let Some(h) = guard.coordinator_task.take() {
+                h.abort();
+            }
+        }
+    }
+
     /// Cleanly shuts down the receiver listener, coordinator task, and intake quarantine.
     pub fn shutdown(self) {
-        self.receiver_task.abort();
-        self.coordinator_task.abort();
+        self.stop();
     }
 }
 
 impl Drop for AirDropEngine {
     fn drop(&mut self) {
-        self.receiver_task.abort();
-        self.coordinator_task.abort();
+        self.stop();
     }
 }
 

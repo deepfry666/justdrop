@@ -55,7 +55,9 @@ impl PeerIdentityClaim {
         }
     }
 
-    /// Creates a cryptographically verified peer claim backed by an Apple-chained TLS cert.
+    /// Creates a cryptographically verified peer claim backed by an Apple-chained TLS client
+    /// certificate (live TLS proof-of-possession; eligible for `AutoAcceptOwnDevice` and
+    /// `ContactsOnly` matching).
     pub fn verified(
         tls_cert_fingerprint: CertFingerprint,
         verified_contact_hashes: Vec<ContactHash>,
@@ -67,6 +69,28 @@ impl PeerIdentityClaim {
             verified_dsid: None,
             verified_contact_hashes,
             verified_record_hash: None,
+        }
+    }
+
+    /// Creates a cryptographically verified peer claim backed solely by a signature- and
+    /// chain-verified `/Discover` or `/Ask` `SenderRecordData` CMS `SignedData` blob (WITHOUT
+    /// live mTLS client-certificate proof-of-possession).
+    ///
+    /// Security invariant:
+    /// - `tls_cert_fingerprint` is intentionally `None`, so a replayable CMS `SenderRecordData`
+    ///   blob can NEVER authorize silent `AutoAcceptOwnDevice` in `Everyone` or `ContactsOnly`
+    ///   modes — it can only prove contact membership (`RequireUserPrompt`) in `ContactsOnly`.
+    pub fn verified_cms(
+        verified_contact_hashes: Vec<ContactHash>,
+        record_hash: ContactHash,
+    ) -> Self {
+        Self {
+            claimed_device_name: None,
+            tls_cert_fingerprint: None,
+            apple_cert_chain_verified: true,
+            verified_dsid: None,
+            verified_contact_hashes,
+            verified_record_hash: Some(record_hash),
         }
     }
 
@@ -88,9 +112,24 @@ impl PeerIdentityClaim {
         self
     }
 
-    /// Returns `true` if the peer presented cryptographically verified identity proof.
-    pub fn has_cryptographic_proof(&self) -> bool {
+    /// Returns `true` if the peer presented live mTLS client-certificate proof chained to Apple CA.
+    ///
+    /// Required for `AutoAcceptOwnDevice` (a replayable CMS `SenderRecordData` blob alone is
+    /// never sufficient for silent auto-accept).
+    pub fn has_tls_proof(&self) -> bool {
         self.apple_cert_chain_verified && self.tls_cert_fingerprint.is_some()
+    }
+
+    /// Returns `true` if the peer presented a cryptographically verified CMS `SenderRecordData`
+    /// blob chained to a trusted Apple Root CA.
+    pub fn has_cms_contact_proof(&self) -> bool {
+        self.apple_cert_chain_verified && self.verified_record_hash.is_some()
+    }
+
+    /// Returns `true` if the peer presented cryptographically verified identity proof (either
+    /// live mTLS client-certificate proof or a verified Apple-chained CMS `SenderRecordData`).
+    pub fn has_cryptographic_proof(&self) -> bool {
+        self.has_tls_proof() || self.has_cms_contact_proof()
     }
 }
 
@@ -191,7 +230,8 @@ pub(crate) fn evaluate_incoming_peer(
                 };
             }
 
-            if let Some(fp) = claim.tls_cert_fingerprint.as_ref()
+            if claim.has_tls_proof()
+                && let Some(fp) = claim.tls_cert_fingerprint.as_ref()
                 && let Some(own) = ctx.contact_book.find_verified_own_device(
                     ctx.account_dsid,
                     fp,
@@ -231,7 +271,8 @@ pub(crate) fn evaluate_incoming_peer(
                 return AccessDecision::Reject(RejectReason::UnverifiedPeerIdentity);
             }
 
-            if let Some(fp) = claim.tls_cert_fingerprint.as_ref()
+            if claim.has_tls_proof()
+                && let Some(fp) = claim.tls_cert_fingerprint.as_ref()
                 && let Some(own) = ctx.contact_book.find_verified_own_device(
                     ctx.account_dsid,
                     fp,

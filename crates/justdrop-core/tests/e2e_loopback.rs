@@ -508,3 +508,71 @@ async fn airdrop_e2e_rejects_windows_reserved_name_offer_cross_platform() {
         let _ = (rx_dest, tx_dest, src_dir);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn airdrop_e2e_live_device_rename_and_url_share_loopback() {
+    let rx_dest = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+
+    let rx_cfg = loopback_cfg(
+        "Initial PC Name",
+        rx_dest.path(),
+        VisibilityMode::everyone_default(),
+    );
+    let tx_cfg = loopback_cfg("Sender iPhone", tx_dest.path(), VisibilityMode::Off);
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    // 1. Initial /Discover reports original computer name.
+    let d1 = sender.discover(target).await.unwrap().unwrap();
+    assert_eq!(d1.computer_name, "Initial PC Name");
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::Discovered { .. }
+    ));
+
+    // 2. Live set_computer_name rebinds same local_addr and preserves rx_events channel.
+    receiver
+        .set_computer_name("Custom Studio PC")
+        .await
+        .unwrap();
+    assert_eq!(receiver.computer_name(), "Custom Studio PC");
+    assert_eq!(receiver.local_addr(), target);
+
+    let d2 = sender.discover(target).await.unwrap().unwrap();
+    assert_eq!(d2.computer_name, "Custom Studio PC");
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::Discovered { .. }
+    ));
+
+    // 3. URL share over loopback delivers EngineEvent::UrlsReceived.
+    let urls = vec!["https://github.com/justdrop".to_string()];
+    let (send_res, received_urls) = tokio::join!(
+        sender.send_urls(target, urls.clone(), RECEIVER_FLAGS),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer for URL share");
+            };
+            assert_eq!(offer.sender_computer_name, "Sender iPhone");
+            assert_eq!(offer.urls, urls);
+            offer.accept();
+            let EngineEvent::UrlsReceived { urls: got, .. } = next_event(&mut rx_events, 10).await
+            else {
+                panic!("expected UrlsReceived");
+            };
+            got
+        }
+    );
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+    assert_eq!(received_urls, urls);
+
+    receiver.shutdown();
+    sender.shutdown();
+}

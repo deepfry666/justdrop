@@ -51,18 +51,26 @@ pub use ipc::windows_pipe::{
     OwnedPipeHandle, WindowsNamedPipeClient, WindowsNamedPipeServer, WindowsPipeConfig,
 };
 pub use ipc::{
-    ALLOWED_RPC_METHODS, CONTROL_PIPE_PATH, CONTROL_RPC_VERSION, CallerIdentity, ControlRpcClient,
-    ControlRpcRequest, ControlRpcResponse, DuplexRpcTransport, EnableAirDropParams,
-    ExportRedactedDiagnosticsParams, MAX_RPC_FRAME_BYTES, PeerInfo, PendingOfferSummary, RpcMethod,
-    RunDiagnosticsParams, SendFilesParams, SequencedServiceEvent, ServiceEvent,
-    SetReceiveDirectoryParams, SetVisibilityParams, TransferIdParams, WaitEventsParams,
-    WaitEventsResult, read_rpc_frame, serve_rpc_stream, write_rpc_frame,
+    ALLOWED_RPC_METHODS, AddContactParams, AutoReleasePolicyResult, CONTROL_PIPE_PATH,
+    CONTROL_RPC_VERSION, CallerIdentity, ContactIdentifierKind, ContactSummary, ControlRpcClient,
+    ControlRpcRequest, ControlRpcResponse, DEFAULT_AUTO_RELEASE_IDLE_SECS, DuplexRpcTransport,
+    EnableAirDropParams, ExportRedactedDiagnosticsParams, ListContactsResult,
+    MAX_AUTO_RELEASE_IDLE_SECS, MAX_RPC_FRAME_BYTES, MIN_AUTO_RELEASE_IDLE_SECS, OwnDeviceSummary,
+    PeerInfo, PendingOfferSummary, RegisterOwnDeviceParams, RemoveContactParams,
+    RemoveContactResult, RemoveOwnDeviceParams, RemoveOwnDeviceResult, RpcMethod,
+    RunDiagnosticsParams, SendFilesParams, SendUrlsParams, SequencedServiceEvent, ServiceEvent,
+    SetAutoReleasePolicyParams, SetDeviceNameParams, SetDeviceNameResult,
+    SetReceiveDirectoryParams, SetVisibilityParams, SignInIdentityParams, TransferIdParams,
+    WaitEventsParams, WaitEventsResult, read_rpc_frame, serve_rpc_stream,
+    serve_rpc_stream_until_shutdown, write_rpc_frame,
 };
 pub use runtime::{
-    ActiveOutboundTransferGuard, DiagnosticsRpcResult, ExportedDiagnosticsResult, SendFilesResult,
-    ServiceConfig, ServiceRuntime, ServiceStatus, SetReceiveDirectoryResult, SharedSecretStore,
-    SignOutIdentityResult, TransferActionResult, VisibilityStatusResult,
-    resolve_confined_export_dir,
+    ActiveOutboundTransferGuard, DiagnosticsRpcResult, ExportedDiagnosticsResult, PowerEvent,
+    PowerEventOutcome, SendFilesResult, ServiceConfig, ServiceRuntime, ServiceStatus,
+    SetReceiveDirectoryResult, SharedSecretStore, SignOutIdentityResult, TransferActionResult,
+    VisibilityStatusResult, build_peer_identity_claim, build_peer_identity_claim_with_anchors,
+    resolve_confined_export_dir, rewrite_link_local_scope_id, validate_airdrop_url,
+    validate_device_name, validate_user_owned_path,
 };
 pub use state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -94,6 +102,7 @@ pub use watchdog::{
     verify_pcie_firmware_present,
 };
 pub use windows_service::{
-    ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,
-    run_as_windows_service,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, ServiceStartType,
+    WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,
+    map_win32_power_event, run_as_windows_service,
 };

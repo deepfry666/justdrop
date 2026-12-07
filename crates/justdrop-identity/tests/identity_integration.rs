@@ -314,3 +314,68 @@ fn canonicalization_redaction_and_hash_serialization_vectors() {
     assert_eq!(redact_account_hint("+14155552671"), "+1***2671");
     assert_eq!(redact_account_hint("   "), "***");
 }
+
+#[test]
+fn active_ble_slots_combine_self_and_contact_hashes_and_remove_by_hash() {
+    let store = InMemorySecretStore::new();
+    let mut mgr = IdentityManager::new(store);
+    let (cert_pem, key_pem, _) = make_pem_cert_and_key(0x61);
+
+    let self_hash = ContactHash::from_email("owner@icloud.com").unwrap();
+    let friend_a = ContactHash::from_email("friend.a@icloud.com").unwrap();
+    let friend_b = ContactHash::from_phone("+14155550199", None).unwrap();
+
+    mgr.sign_in_with_session_at(
+        VerifiedSessionInput {
+            account_dsid: "777888999".to_string(),
+            account_hint: "owner@icloud.com".to_string(),
+            session_token: Zeroizing::new(b"short-lived-token".to_vec()),
+            identity_cert: cert_pem,
+            identity_key: key_pem,
+            self_identifiers: vec![self_hash],
+            issued_at_unix: T0,
+            expires_at_unix: T0 + 14 * DAY,
+            contact_book: ContactBook::new(),
+            auto_accept_own_devices: false,
+        },
+        T0,
+    )
+    .unwrap();
+    assert_eq!(mgr.account_dsid(), Some("777888999"));
+
+    mgr.upsert_trusted_contact(
+        TrustedContact::new(friend_a.to_hex(), vec![friend_a])
+            .with_redacted_label("Friend A")
+            .with_identifier_kind("email"),
+    )
+    .unwrap();
+    mgr.upsert_trusted_contact(
+        TrustedContact::new(friend_b.to_hex(), vec![friend_b])
+            .with_redacted_label("Friend B")
+            .with_identifier_kind("phone"),
+    )
+    .unwrap();
+
+    // Active BLE slots contain self_hash first, followed by deduplicated contact short hashes.
+    let slots = mgr.generate_active_ble_advert_slots_at(T0);
+    assert_eq!(slots[0], self_hash.ble_short_hash().into_bytes());
+    let contact_slot_set = [slots[1], slots[2]];
+    assert!(contact_slot_set.contains(&friend_a.ble_short_hash().into_bytes()));
+    assert!(contact_slot_set.contains(&friend_b.ble_short_hash().into_bytes()));
+    assert_eq!(slots[3], [0, 0]);
+
+    // Expired session zeroes out all BLE advert slots.
+    assert_eq!(
+        mgr.generate_active_ble_advert_slots_at(T0 + 14 * DAY),
+        [[0u8; 2]; 4]
+    );
+
+    // Removing by SHA-256 hash removes the contact and updates active BLE slots.
+    assert!(mgr.remove_trusted_contact_by_hash(&friend_a).unwrap());
+    assert!(!mgr.remove_trusted_contact_by_hash(&friend_a).unwrap());
+    assert_eq!(mgr.contact_book().unwrap().contact_count(), 1);
+    let slots_after = mgr.generate_active_ble_advert_slots_at(T0);
+    assert_eq!(slots_after[0], self_hash.ble_short_hash().into_bytes());
+    assert_eq!(slots_after[1], friend_b.ble_short_hash().into_bytes());
+    assert_eq!(slots_after[2], [0, 0]);
+}

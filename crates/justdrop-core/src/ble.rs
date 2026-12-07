@@ -19,6 +19,19 @@ pub fn build_anonymous_advert(tag: [u8; 3]) -> Advert {
     Advert::anonymous(tag)
 }
 
+/// Builds an AirDrop BLE wake [`Advert`] populated with up to 4 Apple Continuity 2-byte
+/// contact short hashes (zero-padded when fewer than 4 hashes are supplied).
+///
+/// When `short_hashes` is empty, this produces an anonymous advert identical to
+/// [`build_anonymous_advert`].
+pub fn build_contact_advert(tag: [u8; 3], short_hashes: &[[u8; 2]]) -> Advert {
+    let mut hashes = [[0u8; 2]; 4];
+    for (slot, hash) in hashes.iter_mut().zip(short_hashes.iter().copied()) {
+        *slot = hash;
+    }
+    Advert { tag, hashes }
+}
+
 /// Encodes an AirDrop [`Advert`] into `(company_id, manufacturer_data_bytes)` ready
 /// for WinRT `BluetoothLEManufacturerData::Create`.
 pub fn encode_airdrop_manufacturer_data(advert: &Advert) -> (u16, Vec<u8>) {

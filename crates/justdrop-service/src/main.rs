@@ -239,12 +239,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let svc = Arc::clone(&service);
                 let rpc_shutdown = Arc::clone(&rpc_shutdown);
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {
-                            tracing::info!("Ctrl+C received; shutting down and restoring Wi-Fi");
-                            let _ = svc.request_shutdown().await;
+                    let notified = rpc_shutdown.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !svc.is_shutdown_requested() {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {
+                                tracing::info!("Ctrl+C received; shutting down and restoring Wi-Fi");
+                                let _ = svc.request_shutdown().await;
+                            }
+                            _ = notified => {}
                         }
-                        _ = rpc_shutdown.notified() => {}
                     }
                     let _ = pipe_shutdown_tx.send(true);
                 })

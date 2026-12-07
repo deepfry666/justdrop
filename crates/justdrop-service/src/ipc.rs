@@ -98,6 +98,24 @@ define_rpc_methods! {
     GetIdentityStatus,
     /// Sign out of Apple ID, securely wiping DPAPI blobs and zeroizing in-memory keys.
     SignOutIdentity,
+    /// Configure and persist the advertised AirDrop device name (1..=63 trimmed chars).
+    SetDeviceName,
+    /// Send one or more validated `http://`/`https://` URLs to a discovered peer.
+    SendUrls,
+    /// Configure single-card PCIe on-demand auto-release policy (`enabled`, `idle_secs` 60..=3600).
+    SetAutoReleasePolicy,
+    /// Sign in with already-exchanged short-lived Apple ID session material (zero plaintext passwords).
+    SignInIdentity,
+    /// List trusted contacts (hashed, non-PII) and cryptographically verified own devices.
+    ListContacts,
+    /// Add a trusted contact email or E.164 phone number (stored only as SHA-256 hash).
+    AddContact,
+    /// Remove a trusted contact by its 64-char SHA-256 hex digest.
+    RemoveContact,
+    /// Register a cryptographically verified own device by X.509 PEM certificate.
+    RegisterOwnDevice,
+    /// Remove a verified own device by its 64-char SHA-256 certificate fingerprint.
+    RemoveOwnDevice,
 }
 
 /// Versioned JSON-RPC v1 request sent over `\\.\pipe\JustDrop.Control.v1`.
@@ -267,6 +285,15 @@ pub enum ServiceEvent {
         /// Total bytes transferred.
         total_bytes: u64,
     },
+    /// Accepted URL share delivered from a nearby AirDrop sender (never auto-opened by service).
+    UrlsReceived {
+        /// Transfer identifier.
+        transfer_id: u64,
+        /// Sender computer name.
+        sender_name: String,
+        /// Received URL strings.
+        urls: Vec<String>,
+    },
     /// Transfer failed or was rejected by security policy.
     TransferFailed {
         /// Transfer identifier.
@@ -399,6 +426,193 @@ pub struct SetReceiveDirectoryParams {
     pub path: PathBuf,
 }
 
+/// Default PCIe on-demand auto-release idle timeout in seconds (5 minutes).
+pub const DEFAULT_AUTO_RELEASE_IDLE_SECS: u64 = 300;
+/// Minimum allowed PCIe on-demand auto-release idle timeout in seconds.
+pub const MIN_AUTO_RELEASE_IDLE_SECS: u64 = 60;
+/// Maximum allowed PCIe on-demand auto-release idle timeout in seconds.
+pub const MAX_AUTO_RELEASE_IDLE_SECS: u64 = 3600;
+
+pub(crate) const fn default_auto_release_idle_secs() -> u64 {
+    DEFAULT_AUTO_RELEASE_IDLE_SECS
+}
+
+/// Parameters for `SetDeviceName`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDeviceNameParams {
+    /// Desired AirDrop device name (1..=63 trimmed non-control characters).
+    pub device_name: String,
+}
+
+/// Response payload for `SetDeviceName`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDeviceNameResult {
+    /// Validated, trimmed device name now active and persisted.
+    pub device_name: String,
+}
+
+/// Parameters for `SendUrls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendUrlsParams {
+    /// Target peer ID or IPv6 socket address (`[fe80::...%scope]:8771`).
+    pub target: String,
+    /// Strictly validated `http://` or `https://` URLs to share via AirDrop.
+    pub urls: Vec<String>,
+}
+
+/// Parameters for `SetAutoReleasePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAutoReleasePolicyParams {
+    /// Whether idle single-card PCIe adapters automatically release back to OEM Wi-Fi.
+    pub enabled: bool,
+    /// Idle timeout in seconds before auto-release triggers (clamped to `60..=3600`, default `300`).
+    #[serde(default = "default_auto_release_idle_secs")]
+    pub idle_secs: u64,
+}
+
+/// Response payload for `SetAutoReleasePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoReleasePolicyResult {
+    /// Whether idle single-card PCIe auto-release is enabled.
+    pub enabled: bool,
+    /// Effective clamped idle timeout in seconds (`60..=3600`).
+    pub idle_secs: u64,
+}
+
+/// Parameters for `SignInIdentity` (zero plaintext passwords; DPAPI-protected at rest).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInIdentityParams {
+    /// Account hint (email/phone/alias), immediately redacted before storage.
+    pub account_hint: String,
+    /// Already-exchanged short-lived opaque session token (NEVER a plaintext password).
+    pub session_token: String,
+    /// X.509 identity certificate in PEM (or raw DER) format.
+    pub cert_pem: String,
+    /// Matching private key in PEM (or raw DER) format.
+    pub private_key_pem: String,
+    /// Unix timestamp (seconds) when this short-lived session/certificate expires.
+    pub expires_at_unix: u64,
+    /// Optional Apple ID DSID (derived deterministically from certificate fingerprint if omitted).
+    #[serde(default)]
+    pub account_dsid: Option<String>,
+    /// Optional canonical email/phone identifiers of the signed-in account for BLE wake adverts.
+    #[serde(default)]
+    pub self_identifiers: Vec<String>,
+    /// Whether cryptographically verified own devices may auto-accept incoming transfers.
+    #[serde(default)]
+    pub auto_accept_own_devices: bool,
+}
+
+/// Kind of trusted contact identifier accepted by `AddContact` / returned by `ListContacts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactIdentifierKind {
+    /// Email address canonicalized to lowercase before SHA-256 hashing.
+    Email,
+    /// Phone number canonicalized to ITU-T E.164 (`+<digits>`) before SHA-256 hashing.
+    Phone,
+}
+
+/// Public non-PII summary of a trusted contact entry returned by `ListContacts` and `AddContact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactSummary {
+    /// User-supplied or redacted display label.
+    pub label: String,
+    /// Identifier kind (`"email"` or `"phone"`).
+    pub kind: ContactIdentifierKind,
+    /// 64-character lowercase SHA-256 hex digest of the canonical identifier.
+    pub hash_hex: String,
+    /// 4-character lowercase hex Apple Continuity BLE 2-byte short hash.
+    pub ble_short_hash_hex: String,
+}
+
+/// Public summary of a cryptographically verified own device returned by `ListContacts` and `RegisterOwnDevice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnDeviceSummary {
+    /// Informational device name hint (UI only; never used for authentication).
+    pub device_name: String,
+    /// 64-character lowercase SHA-256 hex fingerprint of the device's X.509 certificate.
+    pub cert_fingerprint_sha256: String,
+}
+
+/// Response payload for `ListContacts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListContactsResult {
+    /// Trusted contacts registered for Contacts Only verification.
+    pub contacts: Vec<ContactSummary>,
+    /// Cryptographically verified own devices bound to the active Apple ID.
+    pub own_devices: Vec<OwnDeviceSummary>,
+}
+
+/// Parameters for `AddContact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddContactParams {
+    /// Display label for this contact (1..=64 trimmed non-control characters).
+    pub label: String,
+    /// Email address or E.164 phone number (canonicalized and hashed; raw PII is not persisted).
+    pub identifier: String,
+    /// Identifier kind (`"email"` or `"phone"`).
+    pub kind: ContactIdentifierKind,
+}
+
+/// Parameters for `RemoveContact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveContactParams {
+    /// 64-character SHA-256 hex digest of the contact to remove.
+    pub hash_hex: String,
+}
+
+/// Response payload for `RemoveContact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveContactResult {
+    /// `true` if a matching contact existed and was removed.
+    pub removed: bool,
+    /// Normalized lowercase 64-character SHA-256 hex digest.
+    pub hash_hex: String,
+}
+
+/// Parameters for `RegisterOwnDevice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterOwnDeviceParams {
+    /// Informational device name hint (1..=63 trimmed non-control chars; UI only).
+    pub device_name: String,
+    /// Device X.509 certificate in PEM (or DER) format.
+    pub cert_pem: String,
+}
+
+/// Parameters for `RemoveOwnDevice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveOwnDeviceParams {
+    /// 64-character SHA-256 hex fingerprint of the own device certificate to remove.
+    pub cert_fingerprint_sha256: String,
+}
+
+/// Response payload for `RemoveOwnDevice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveOwnDeviceResult {
+    /// `true` if a matching own device existed and was removed.
+    pub removed: bool,
+    /// Normalized lowercase 64-character SHA-256 certificate fingerprint.
+    pub cert_fingerprint_sha256: String,
+}
+
+/// Kind of validated filesystem target inspected under the caller's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerPathKind {
+    File,
+    Dir,
+    SymlinkOrSurrogate,
+    Other,
+}
+
+/// One direct child entry enumerated under the caller's security context.
+#[derive(Debug, Clone)]
+pub(crate) struct CallerDirEntry {
+    pub path: PathBuf,
+    pub file_name: std::ffi::OsString,
+    pub kind: CallerPathKind,
+}
+
 /// Verified caller identity attached to a Control Plane RPC session (Issues #1, #15, #19).
 #[derive(Debug, Clone, Default)]
 pub struct CallerIdentity {
@@ -457,8 +671,138 @@ impl CallerIdentity {
                 };
                 return token.open_file_for_read(path);
             }
+            windows_pipe::open_file_for_read_current_thread(path)
         }
-        std::fs::File::open(path).map_err(|e| ServiceError::io("open file for send", e))
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|e| ServiceError::io("stat file for send", e))?;
+            if meta.file_type().is_symlink() {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!("path '{}' is a symlink and is rejected", path.display()),
+                });
+            }
+            if let Ok(canon) = std::fs::canonicalize(path)
+                && crate::runtime::is_restricted_system_path(&canon)
+            {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "canonical path '{}' resolves inside a restricted system directory",
+                        canon.display()
+                    ),
+                });
+            }
+            std::fs::File::open(path).map_err(|e| ServiceError::io("open file for send", e))
+        }
+    }
+
+    /// Inspects a `SendFiles` target under the caller's security context, rejecting
+    /// name-surrogate reparse points (symlinks/junctions) and ancestor junctions resolving
+    /// into restricted OS directories while preserving OneDrive cloud placeholder support.
+    pub(crate) fn stat_send_target(&self, path: &std::path::Path) -> Result<CallerPathKind> {
+        #[cfg(windows)]
+        {
+            if !self.is_privileged {
+                let Some(token) = self.impersonation_token.as_ref() else {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason:
+                            "caller impersonation token unavailable; refusing LocalSystem path stat"
+                                .into(),
+                    });
+                };
+                return token.stat_send_target(path);
+            }
+            windows_pipe::stat_send_target_current_thread(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta =
+                std::fs::symlink_metadata(path).map_err(|_| ServiceError::InvalidParams {
+                    reason: format!("file or directory does not exist: {}", path.display()),
+                })?;
+            if meta.file_type().is_symlink() {
+                return Ok(CallerPathKind::SymlinkOrSurrogate);
+            }
+            if let Ok(canon) = std::fs::canonicalize(path)
+                && crate::runtime::is_restricted_system_path(&canon)
+            {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "canonical path '{}' resolves inside a restricted system directory",
+                        canon.display()
+                    ),
+                });
+            }
+            if meta.is_dir() {
+                Ok(CallerPathKind::Dir)
+            } else if meta.is_file() {
+                Ok(CallerPathKind::File)
+            } else {
+                Ok(CallerPathKind::Other)
+            }
+        }
+    }
+
+    /// Enumerates direct child entries of `dir_path` strictly under the caller's security
+    /// context, validating that the opened directory handle is neither a symlink/junction
+    /// nor resolved via an ancestor junction into a restricted system directory.
+    pub(crate) fn read_dir_entries(
+        &self,
+        dir_path: &std::path::Path,
+    ) -> Result<Vec<CallerDirEntry>> {
+        #[cfg(windows)]
+        {
+            if !self.is_privileged {
+                let Some(token) = self.impersonation_token.as_ref() else {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason:
+                            "caller impersonation token unavailable; refusing LocalSystem dir read"
+                                .into(),
+                    });
+                };
+                return token.read_dir_entries(dir_path);
+            }
+            windows_pipe::read_dir_entries_current_thread(dir_path)
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(canon) = std::fs::canonicalize(dir_path)
+                && crate::runtime::is_restricted_system_path(&canon)
+            {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "canonical directory '{}' resolves inside a restricted system directory",
+                        canon.display()
+                    ),
+                });
+            }
+            let mut raw_entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir_path)
+                .map_err(|e| ServiceError::io("read directory for SendFiles", e))?
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| ServiceError::io("iterate directory for SendFiles", e))?;
+            raw_entries.sort_by_key(|e| e.file_name());
+            let mut out = Vec::with_capacity(raw_entries.len());
+            for entry in raw_entries {
+                let child_path = entry.path();
+                let meta = std::fs::symlink_metadata(&child_path)
+                    .map_err(|e| ServiceError::io("stat directory entry for SendFiles", e))?;
+                let kind = if meta.file_type().is_symlink() {
+                    CallerPathKind::SymlinkOrSurrogate
+                } else if meta.is_dir() {
+                    CallerPathKind::Dir
+                } else if meta.is_file() {
+                    CallerPathKind::File
+                } else {
+                    CallerPathKind::Other
+                };
+                out.push(CallerDirEntry {
+                    path: child_path,
+                    file_name: entry.file_name(),
+                    kind,
+                });
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -480,15 +824,13 @@ where
             ),
         });
     }
-    let len_bytes = (payload.len() as u32).to_le_bytes();
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
     writer
-        .write_all(&len_bytes)
+        .write_all(&frame)
         .await
-        .map_err(|e| ServiceError::io("write RPC frame length", e))?;
-    writer
-        .write_all(&payload)
-        .await
-        .map_err(|e| ServiceError::io("write RPC frame payload", e))?;
+        .map_err(|e| ServiceError::io("write RPC frame", e))?;
     writer
         .flush()
         .await
@@ -537,6 +879,48 @@ where
     while let Some(request) = read_rpc_frame::<S, ControlRpcRequest>(&mut stream).await? {
         let response = handler(request).await;
         write_rpc_frame(&mut stream, &response).await?;
+    }
+    Ok(())
+}
+
+/// Serves Control Plane v1 JSON-RPC requests over any portable async stream until EOF or
+/// `shutdown` signals `true`, guaranteeing any in-flight RPC response (including `Shutdown`)
+/// is completely written and flushed before returning.
+pub async fn serve_rpc_stream_until_shutdown<S, F, Fut>(
+    mut stream: S,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    handler: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(ControlRpcRequest) -> Fut,
+    Fut: Future<Output = ControlRpcResponse>,
+{
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            read_res = read_rpc_frame::<S, ControlRpcRequest>(&mut stream) => {
+                match read_res? {
+                    Some(request) => {
+                        let is_shutdown_req = request.method == RpcMethod::Shutdown.as_str();
+                        let response = handler(request).await;
+                        write_rpc_frame(&mut stream, &response).await?;
+                        if is_shutdown_req || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -599,8 +983,8 @@ impl DuplexRpcTransport {
 #[cfg(windows)]
 pub mod windows_pipe {
     use super::{
-        CONTROL_PIPE_PATH, CallerIdentity, ControlRpcRequest, ControlRpcResponse,
-        MAX_RPC_FRAME_BYTES, RpcMethod, read_rpc_frame, write_rpc_frame,
+        CONTROL_PIPE_PATH, CallerDirEntry, CallerIdentity, CallerPathKind, ControlRpcRequest,
+        ControlRpcResponse, MAX_RPC_FRAME_BYTES, RpcMethod, read_rpc_frame, write_rpc_frame,
     };
     use crate::acl::{CONTROL_PIPE_SDDL, WindowsSecurityAttributes};
     use crate::error::{Result, ServiceError};
@@ -608,10 +992,14 @@ pub mod windows_pipe {
     use std::future::Future;
     use std::os::windows::io::AsRawHandle;
     use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use tokio::sync::watch;
+    use tokio::task::JoinSet;
     use windows::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
@@ -622,10 +1010,11 @@ pub mod windows_pipe {
         TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileAttributeTagInfo, FlushFileBuffers, GetFileInformationByHandleEx,
+        CreateFileW, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAttributeTagInfo, FlushFileBuffers, GetFileInformationByHandleEx,
         GetFinalPathNameByHandleW, OPEN_EXISTING, ReOpenFile, ReadFile, SECURITY_IMPERSONATION,
         SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
     };
@@ -686,9 +1075,10 @@ pub mod windows_pipe {
                     ),
                 });
             }
-            let len_bytes = (payload.len() as u32).to_le_bytes();
-            write_all_handle(self.0, &len_bytes)?;
-            write_all_handle(self.0, &payload)?;
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&payload);
+            write_all_handle(self.0, &frame)?;
             // SAFETY: `self.0` is an open pipe handle owned by this wrapper.
             unsafe {
                 let _ = FlushFileBuffers(self.0);
@@ -763,16 +1153,280 @@ pub mod windows_pipe {
         }
     }
 
+    const IO_REPARSE_TAG_IS_NAME_SURROGATE: u32 = 0x2000_0000;
+
+    struct OwnedWinHandle(HANDLE);
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    fn resolve_final_path_for_handle(
+        handle: HANDLE,
+        display_path: &std::path::Path,
+    ) -> Result<String> {
+        let mut buf = vec![0u16; 1024];
+        let mut len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, VOLUME_NAME_DOS) };
+        if len as usize >= buf.len() && len <= 32_768 {
+            buf.resize(len as usize + 1, 0);
+            len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, VOLUME_NAME_DOS) };
+        }
+        if len == 0 || (len as usize) >= buf.len() {
+            return Err(ServiceError::SddlPolicyViolation {
+                reason: format!(
+                    "unable to resolve canonical path for opened handle '{}'",
+                    display_path.display()
+                ),
+            });
+        }
+        let final_str = String::from_utf16_lossy(&buf[..len as usize]);
+        let stripped = final_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(final_str.as_str());
+        if crate::runtime::is_restricted_system_path(std::path::Path::new(stripped)) {
+            return Err(ServiceError::SddlPolicyViolation {
+                reason: format!(
+                    "canonical path '{}' resolves inside a restricted system directory",
+                    stripped
+                ),
+            });
+        }
+        Ok(final_str)
+    }
+
+    fn inspect_handle_tag_info(handle: HANDLE) -> Result<FILE_ATTRIBUTE_TAG_INFO> {
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        }
+        .map_err(|e| ServiceError::io("query FileAttributeTagInfo", e.into()))?;
+        Ok(tag_info)
+    }
+
+    fn is_name_surrogate_tag(tag_info: &FILE_ATTRIBUTE_TAG_INFO) -> bool {
+        (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            && (tag_info.ReparseTag & IO_REPARSE_TAG_IS_NAME_SURROGATE) != 0
+    }
+
+    pub(super) fn stat_send_target_current_thread(
+        path: &std::path::Path,
+    ) -> Result<CallerPathKind> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                share_mode,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .map_err(|e| ServiceError::SddlPolicyViolation {
+            reason: format!(
+                "caller cannot inspect '{}' without reparse traversal: {e}",
+                path.display()
+            ),
+        })?;
+        let guard = OwnedWinHandle(handle);
+        let tag_info = inspect_handle_tag_info(guard.0)?;
+        if is_name_surrogate_tag(&tag_info) {
+            return Ok(CallerPathKind::SymlinkOrSurrogate);
+        }
+        let _ = resolve_final_path_for_handle(guard.0, path)?;
+        if (tag_info.FileAttributes & FILE_ATTRIBUTE_DEVICE.0) != 0 {
+            Ok(CallerPathKind::Other)
+        } else if (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            Ok(CallerPathKind::Dir)
+        } else {
+            Ok(CallerPathKind::File)
+        }
+    }
+
+    pub(super) fn read_dir_entries_current_thread(
+        dir_path: &std::path::Path,
+    ) -> Result<Vec<CallerDirEntry>> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = dir_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_GENERIC_READ.0,
+                share_mode,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .map_err(|e| ServiceError::SddlPolicyViolation {
+            reason: format!(
+                "caller cannot open directory '{}' without reparse traversal: {e}",
+                dir_path.display()
+            ),
+        })?;
+        // Hold the verified directory handle open while enumerating its entries.
+        let dir_guard = OwnedWinHandle(handle);
+        let tag_info = inspect_handle_tag_info(dir_guard.0)?;
+        if is_name_surrogate_tag(&tag_info) {
+            return Err(ServiceError::SddlPolicyViolation {
+                reason: format!(
+                    "directory '{}' is a symlink/junction reparse point and is rejected",
+                    dir_path.display()
+                ),
+            });
+        }
+        if (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+            return Err(ServiceError::InvalidParams {
+                reason: format!("path '{}' is not a directory", dir_path.display()),
+            });
+        }
+        let final_dir = resolve_final_path_for_handle(dir_guard.0, dir_path)?;
+        let mut raw_entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&final_dir)
+            .map_err(|e| ServiceError::io("read directory for SendFiles", e))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| ServiceError::io("iterate directory for SendFiles", e))?;
+        raw_entries.sort_by_key(|e| e.file_name());
+
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            let file_name = entry.file_name();
+            let child_path = dir_path.join(&file_name);
+            let kind = stat_send_target_current_thread(&child_path)?;
+            out.push(CallerDirEntry {
+                path: child_path,
+                file_name,
+                kind,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) fn open_file_for_read_current_thread(
+        path: &std::path::Path,
+    ) -> Result<std::fs::File> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_GENERIC_READ.0,
+                share_mode,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| ServiceError::SddlPolicyViolation {
+            reason: format!(
+                "caller cannot read '{}' without reparse traversal: {e}",
+                path.display()
+            ),
+        })?;
+
+        // Wrap in `std::fs::File` immediately so handle is always closed on error paths.
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as RawHandle) };
+        let mut active_handle = handle;
+
+        // Inspect reparse tag: reject name-surrogate reparse points (symlinks/junctions,
+        // bit 0x2000_0000), while allowing non-surrogate cloud placeholders (e.g. OneDrive
+        // Files On-Demand) by re-opening the SAME verified handle without OPEN_REPARSE_POINT.
+        if let Ok(tag_info) = inspect_handle_tag_info(active_handle)
+            && (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        {
+            if is_name_surrogate_tag(&tag_info) {
+                return Err(ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "path '{}' is a symlink/junction reparse point and is rejected",
+                        path.display()
+                    ),
+                });
+            }
+            // Non-surrogate reparse point (e.g. OneDrive cloud placeholder / Dedup): re-open
+            // the SAME verified handle without FILE_FLAG_OPEN_REPARSE_POINT to allow hydration.
+            let reopened = unsafe {
+                ReOpenFile(
+                    active_handle,
+                    FILE_GENERIC_READ.0,
+                    share_mode,
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                )
+            }
+            .map_err(|e| {
+                ServiceError::io("re-open cloud placeholder file for hydration", e.into())
+            })?;
+            file = unsafe { std::fs::File::from_raw_handle(reopened.0 as RawHandle) };
+            active_handle = reopened;
+        }
+
+        let meta = file
+            .metadata()
+            .map_err(|e| ServiceError::io("stat opened send file", e))?;
+        if !meta.is_file() {
+            return Err(ServiceError::InvalidParams {
+                reason: format!(
+                    "path '{}' is not a regular file (reparse points and directories are rejected)",
+                    path.display()
+                ),
+            });
+        }
+
+        let _ = resolve_final_path_for_handle(active_handle, path)?;
+        Ok(file)
+    }
+
     impl OwnedImpersonationToken {
         /// Briefly impersonates the Named Pipe caller on the current thread to verify that the
         /// caller's own Windows token (not `LocalSystem`) is permitted to open `path` (or its
-        /// nearest existing ancestor when creating a new directory) without following reparse points.
+        /// nearest existing ancestor when creating a new directory) without following name-surrogate
+        /// reparse points or ancestor junctions into restricted OS directories.
         pub fn verify_path_access(
             &self,
             path: &std::path::Path,
             require_write: bool,
         ) -> Result<()> {
             use std::os::windows::ffi::OsStrExt;
+
+            // SAFETY: Impersonates the caller's duplicated token for path resolution + `CreateFileW`,
+            // and `RevertGuard` guarantees `RevertToSelf` executes on every return path.
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!("failed to impersonate caller token for access check: {e}"),
+                })?;
+            }
+            let _revert = RevertGuard;
+
             let probe_path = if path.exists() {
                 path.to_path_buf()
             } else if require_write {
@@ -797,31 +1451,17 @@ pub mod windows_pipe {
                 });
             };
 
-            let is_dir = probe_path.is_dir();
             let wide: Vec<u16> = probe_path
                 .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
 
-            // SAFETY: Impersonates the caller's duplicated token for the duration of `CreateFileW`,
-            // and `RevertGuard` guarantees `RevertToSelf` executes on every return path.
-            unsafe {
-                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
-                    reason: format!("failed to impersonate caller token for access check: {e}"),
-                })?;
-            }
-            let _revert = RevertGuard;
-
             let desired_access = if require_write {
                 FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0
             } else {
                 FILE_GENERIC_READ.0
             };
-            let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-            if is_dir {
-                flags |= FILE_FLAG_BACKUP_SEMANTICS;
-            }
             let handle = unsafe {
                 CreateFileW(
                     PCWSTR(wide.as_ptr()),
@@ -829,24 +1469,29 @@ pub mod windows_pipe {
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     None,
                     OPEN_EXISTING,
-                    flags,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                     None,
                 )
-            };
-            match handle {
-                Ok(h) => {
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(ServiceError::SddlPolicyViolation {
+            }
+            .map_err(|e| ServiceError::SddlPolicyViolation {
+                reason: format!(
+                    "caller does not have permission to access '{}': {e}",
+                    probe_path.display()
+                ),
+            })?;
+            let guard = OwnedWinHandle(handle);
+
+            let tag_info = inspect_handle_tag_info(guard.0)?;
+            if is_name_surrogate_tag(&tag_info) {
+                return Err(ServiceError::SddlPolicyViolation {
                     reason: format!(
-                        "caller does not have permission to access '{}': {e}",
+                        "path '{}' is a symlink/junction reparse point and is rejected",
                         probe_path.display()
                     ),
-                }),
+                });
             }
+            let _ = resolve_final_path_for_handle(guard.0, &probe_path)?;
+            Ok(())
         }
 
         /// Opens a regular file strictly while impersonating the Named Pipe caller with
@@ -854,130 +1499,38 @@ pub mod windows_pipe {
         /// open handle to block junction/symlink swaps, and returns the live `std::fs::File`
         /// handle (eliminating the `SendFiles` TOCTOU window, Issue #1).
         pub fn open_file_for_read(&self, path: &std::path::Path) -> Result<std::fs::File> {
-            use std::os::windows::ffi::OsStrExt;
-            use std::os::windows::io::{FromRawHandle, RawHandle};
-
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-
             unsafe {
                 ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
                     reason: format!("failed to impersonate caller token for file open: {e}"),
                 })?;
             }
             let _revert = RevertGuard;
+            open_file_for_read_current_thread(path)
+        }
 
-            let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR(wide.as_ptr()),
-                    FILE_GENERIC_READ.0,
-                    share_mode,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT,
-                    None,
-                )
-            }
-            .map_err(|e| ServiceError::SddlPolicyViolation {
-                reason: format!(
-                    "caller cannot read '{}' without reparse traversal: {e}",
-                    path.display()
-                ),
-            })?;
-
-            // Wrap in `std::fs::File` immediately so handle is always closed on error paths.
-            let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as RawHandle) };
-            let mut active_handle = handle;
-
-            // Inspect reparse tag: reject name-surrogate reparse points (symlinks/junctions,
-            // bit 0x2000_0000), while allowing non-surrogate cloud placeholders (e.g. OneDrive
-            // Files On-Demand) by re-opening the SAME verified handle without OPEN_REPARSE_POINT.
-            let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
-            if unsafe {
-                GetFileInformationByHandleEx(
-                    active_handle,
-                    FileAttributeTagInfo,
-                    (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-                    std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-                )
-            }
-            .is_ok()
-                && (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
-            {
-                const IO_REPARSE_TAG_IS_NAME_SURROGATE: u32 = 0x2000_0000;
-                if (tag_info.ReparseTag & IO_REPARSE_TAG_IS_NAME_SURROGATE) != 0 {
-                    return Err(ServiceError::SddlPolicyViolation {
-                        reason: format!(
-                            "path '{}' is a symlink/junction reparse point and is rejected",
-                            path.display()
-                        ),
-                    });
-                }
-                // Non-surrogate reparse point (e.g. OneDrive cloud placeholder / Dedup): re-open
-                // the SAME verified handle without FILE_FLAG_OPEN_REPARSE_POINT to allow hydration.
-                let reopened = unsafe {
-                    ReOpenFile(
-                        active_handle,
-                        FILE_GENERIC_READ.0,
-                        share_mode,
-                        FILE_FLAGS_AND_ATTRIBUTES(0),
-                    )
-                }
-                .map_err(|e| {
-                    ServiceError::io("re-open cloud placeholder file for hydration", e.into())
+        /// Inspects a `SendFiles` target strictly under caller impersonation.
+        pub(super) fn stat_send_target(&self, path: &std::path::Path) -> Result<CallerPathKind> {
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!("failed to impersonate caller token for path stat: {e}"),
                 })?;
-                file = unsafe { std::fs::File::from_raw_handle(reopened.0 as RawHandle) };
-                active_handle = reopened;
             }
+            let _revert = RevertGuard;
+            stat_send_target_current_thread(path)
+        }
 
-            let meta = file
-                .metadata()
-                .map_err(|e| ServiceError::io("stat opened send file", e))?;
-            if !meta.is_file() {
-                return Err(ServiceError::InvalidParams {
-                    reason: format!(
-                        "path '{}' is not a regular file (reparse points and directories are rejected)",
-                        path.display()
-                    ),
-                });
+        /// Enumerates direct child entries of `dir_path` strictly under caller impersonation.
+        pub(super) fn read_dir_entries(
+            &self,
+            dir_path: &std::path::Path,
+        ) -> Result<Vec<CallerDirEntry>> {
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!("failed to impersonate caller token for dir read: {e}"),
+                })?;
             }
-
-            // Resolve the real kernel canonical path of THIS open handle (dynamically resizing for
-            // long Windows paths > 1024 chars) and verify it does not resolve into a restricted OS dir.
-            let mut buf = vec![0u16; 1024];
-            let mut len =
-                unsafe { GetFinalPathNameByHandleW(active_handle, &mut buf, VOLUME_NAME_DOS) };
-            if len as usize >= buf.len() && len <= 32_768 {
-                buf.resize(len as usize + 1, 0);
-                len =
-                    unsafe { GetFinalPathNameByHandleW(active_handle, &mut buf, VOLUME_NAME_DOS) };
-            }
-            if len == 0 || (len as usize) >= buf.len() {
-                return Err(ServiceError::SddlPolicyViolation {
-                    reason: format!(
-                        "unable to resolve canonical path for opened handle '{}'",
-                        path.display()
-                    ),
-                });
-            }
-            let final_str = String::from_utf16_lossy(&buf[..len as usize]);
-            let stripped = final_str
-                .strip_prefix(r"\\?\")
-                .unwrap_or(final_str.as_str());
-            if crate::runtime::is_restricted_system_path(std::path::Path::new(stripped)) {
-                return Err(ServiceError::SddlPolicyViolation {
-                    reason: format!(
-                        "canonical path '{}' resolves inside a restricted system directory",
-                        stripped
-                    ),
-                });
-            }
-
-            Ok(file)
+            let _revert = RevertGuard;
+            read_dir_entries_current_thread(dir_path)
         }
     }
 
@@ -1084,8 +1637,10 @@ pub mod windows_pipe {
             })
         }
 
-        /// Creates one overlapped ACL-protected [`NamedPipeServer`] instance.
-        fn create_overlapped_instance(&mut self) -> Result<NamedPipeServer> {
+        /// Creates one overlapped ACL-protected [`NamedPipeServer`] instance, returning
+        /// `Ok(None)` when already bound and all `max_instances` slots are currently busy
+        /// (`ERROR_PIPE_BUSY`) so the accept loop can back off instead of terminating.
+        fn try_create_overlapped_instance(&mut self) -> Result<Option<NamedPipeServer>> {
             let mut sa: SECURITY_ATTRIBUTES = self.security.as_security_attributes();
             let first = !self.first_bound;
             let mut opts = ServerOptions::new();
@@ -1097,25 +1652,30 @@ pub mod windows_pipe {
 
             // SAFETY: `sa` points to a valid security descriptor owned by `self.security` for the
             // duration of `create_with_security_attributes_raw`.
-            let server = unsafe {
+            match unsafe {
                 opts.create_with_security_attributes_raw(
                     &self.config.pipe_path,
                     (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
                 )
+            } {
+                Ok(server) => {
+                    self.first_bound = true;
+                    Ok(Some(server))
+                }
+                Err(e) if !first && e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => Ok(None),
+                Err(e) => Err(ServiceError::io(
+                    format!("CreateNamedPipeW({})", self.config.pipe_path),
+                    e,
+                )),
             }
-            .map_err(|e| {
-                ServiceError::io(format!("CreateNamedPipeW({})", self.config.pipe_path), e)
-            })?;
-
-            self.first_bound = true;
-            Ok(server)
         }
 
         /// Accepts concurrent local clients using overlapped async I/O until `shutdown` signals `true`.
         ///
         /// Uses a sticky `watch::Receiver<bool>` instead of `Notify::notify_waiters` so a stop
-        /// signal arriving between loop iterations is never lost (Issue #9), and cleanly terminates
-        /// client tasks on channel close without spinning.
+        /// signal arriving between loop iterations is never lost (Issue #9), handles
+        /// `max_instances` saturation (`ERROR_PIPE_BUSY`) by waiting for an active client task
+        /// to complete instead of terminating, and drains in-flight client RPC responses cleanly.
         pub async fn serve_until_shutdown<F, Fut>(
             &mut self,
             mut shutdown: watch::Receiver<bool>,
@@ -1129,13 +1689,40 @@ pub mod windows_pipe {
                 return Ok(());
             }
             let (cancel_tx, cancel_rx) = watch::channel(false);
-            let mut next_server = self.create_overlapped_instance()?;
+            let mut client_tasks: JoinSet<()> = JoinSet::new();
+            let mut next_server = self.try_create_overlapped_instance()?;
 
             loop {
+                while client_tasks.try_join_next().is_some() {}
+
                 if *shutdown.borrow() {
                     let _ = cancel_tx.send(true);
                     break;
                 }
+
+                if next_server.is_none() {
+                    match self.try_create_overlapped_instance()? {
+                        Some(srv) => next_server = Some(srv),
+                        None => {
+                            // All `max_instances` slots are currently occupied; wait for a client
+                            // to disconnect, a short retry interval, or service shutdown.
+                            tokio::select! {
+                                biased;
+                                changed = shutdown.changed() => {
+                                    if changed.is_err() || *shutdown.borrow() {
+                                        let _ = cancel_tx.send(true);
+                                        break;
+                                    }
+                                }
+                                _ = client_tasks.join_next(), if !client_tasks.is_empty() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let server_ref = next_server.as_mut().expect("next_server initialized");
                 tokio::select! {
                     biased;
                     changed = shutdown.changed() => {
@@ -1144,24 +1731,28 @@ pub mod windows_pipe {
                             break;
                         }
                     }
-                    connect_res = next_server.connect() => {
+                    connect_res = server_ref.connect() => {
+                        let connected = next_server.take().expect("next_server present");
                         if let Err(err) = connect_res {
                             tracing::warn!("Control Pipe connect() failed: {err}");
-                            next_server = self.create_overlapped_instance()?;
+                            drop(connected);
+                            next_server = self.try_create_overlapped_instance()?;
                             continue;
                         }
-                        let connected = next_server;
-                        // Create the replacement listening instance IMMEDIATELY so there is never
-                        // a squatting gap or ERROR_PIPE_BUSY window (Issue #8).
-                        next_server = self.create_overlapped_instance()?;
+                        // Create the replacement listening instance IMMEDIATELY when a slot is
+                        // available so there is never a squatting gap (Issue #8). If all
+                        // `max_instances` slots are busy (`Ok(None)`), the next iteration waits
+                        // cleanly for a client slot to free up instead of aborting the server.
+                        next_server = self.try_create_overlapped_instance()?;
 
                         let raw_handle = HANDLE(connected.as_raw_handle());
                         let caller = extract_pipe_caller_identity(raw_handle);
                         let client_handler = Arc::clone(&handler);
                         let mut client_cancel = cancel_rx.clone();
 
-                        tokio::spawn(async move {
+                        client_tasks.spawn(async move {
                             let mut stream = connected;
+                            let mut wrote_final_shutdown_response = false;
                             loop {
                                 if *client_cancel.borrow() {
                                     break;
@@ -1176,9 +1767,15 @@ pub mod windows_pipe {
                                     read_res = read_rpc_frame::<_, ControlRpcRequest>(&mut stream) => {
                                         match read_res {
                                             Ok(Some(req)) => {
+                                                let is_shutdown_req =
+                                                    req.method == RpcMethod::Shutdown.as_str();
                                                 let resp = client_handler(req, caller.clone()).await;
                                                 if let Err(err) = write_rpc_frame(&mut stream, &resp).await {
                                                     tracing::debug!("Control Pipe write failed: {err}");
+                                                    break;
+                                                }
+                                                if is_shutdown_req || *client_cancel.borrow() {
+                                                    wrote_final_shutdown_response = true;
                                                     break;
                                                 }
                                             }
@@ -1191,8 +1788,40 @@ pub mod windows_pipe {
                                     }
                                 }
                             }
-                            let _ = stream.disconnect();
+                            if wrote_final_shutdown_response {
+                                // Wait briefly for the client to read the final response and close
+                                // its end (EOF / BrokenPipe). Do NOT call `stream.disconnect()`
+                                // here because `DisconnectNamedPipe` discards unread bytes in the
+                                // kernel pipe buffer before the client reads them!
+                                let mut drain = [0u8; 1];
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    stream.read(&mut drain),
+                                )
+                                .await;
+                                drop(stream);
+                            } else {
+                                let _ = stream.disconnect();
+                            }
                         });
+                    }
+                }
+            }
+
+            // Close the idle listening pipe instance before draining active client tasks.
+            drop(next_server.take());
+            let _ = cancel_tx.send(true);
+
+            // Await in-flight RPC responses (especially the `Shutdown` RPC response!) with a
+            // bounded grace period so the process never tears down before delivering the reply.
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !client_tasks.is_empty() {
+                match tokio::time::timeout_at(drain_deadline, client_tasks.join_next()).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        client_tasks.abort_all();
+                        break;
                     }
                 }
             }

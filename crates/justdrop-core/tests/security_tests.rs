@@ -9,8 +9,8 @@ use justdrop_core::{
     CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR, CPIO_MODE_SOCKET, CPIO_MODE_SYMLINK,
     ErrorCode, IsolatedStaging, MOTW_ZONE_CONTENT, MockBleAdvertiser, ReceiveLimits,
     RecordingMotwWriter, SafeEntryKind, VisibilityMode, build_anonymous_advert,
-    encode_airdrop_manufacturer_data, sanitize_relative_path, validate_cpio_entry_mode,
-    validate_link_local_scope, verify_dll_sha256, zone_identifier_path,
+    build_contact_advert, encode_airdrop_manufacturer_data, sanitize_relative_path,
+    validate_cpio_entry_mode, validate_link_local_scope, verify_dll_sha256, zone_identifier_path,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -467,6 +467,20 @@ fn mock_ble_advertiser_encodes_apple_airdrop_continuity_tlv() {
         }
     ));
     assert_eq!(history[2], BleAction::Stop);
+
+    // Non-empty 2-byte contact short hashes populate Apple Continuity TLV slots in order.
+    let contact_advert = build_contact_advert([0x4A, 0x44, 0x01], &[[0xFF, 0x8D], [0x12, 0x34]]);
+    assert!(!contact_advert.is_anonymous());
+    let (cid, mfg) = encode_airdrop_manufacturer_data(&contact_advert);
+    assert_eq!(cid, APPLE_COMPANY_ID);
+    let parsed_contact = Advert::parse_manufacturer_data(&mfg)
+        .unwrap()
+        .expect("valid contact AirDrop TLV");
+    assert_eq!(
+        parsed_contact.advert.hashes,
+        [[0xFF, 0x8D], [0x12, 0x34], [0, 0], [0, 0]]
+    );
+    assert!(build_contact_advert([0x4A, 0x44, 0x01], &[]).is_anonymous());
 }
 
 #[test]

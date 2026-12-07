@@ -464,6 +464,9 @@ pub struct TrustedContact {
     pub contact_id: String,
     /// Optional non-sensitive display hint (redacted label for UI display only).
     pub label_redacted: Option<String>,
+    /// Optional identifier kind hint (`"email"` or `"phone"`) for UI presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_kind: Option<String>,
     /// Canonicalized SHA-256 contact hashes (emails and/or E.164 phone numbers).
     pub identifier_hashes: Vec<ContactHash>,
 }
@@ -474,6 +477,7 @@ impl TrustedContact {
         Self {
             contact_id: contact_id.into(),
             label_redacted: None,
+            identifier_kind: None,
             identifier_hashes,
         }
     }
@@ -481,6 +485,12 @@ impl TrustedContact {
     /// Attaches a redacted UI label to this contact.
     pub fn with_redacted_label(mut self, label: impl Into<String>) -> Self {
         self.label_redacted = Some(label.into());
+        self
+    }
+
+    /// Attaches an identifier kind hint (`"email"` or `"phone"`) for UI display.
+    pub fn with_identifier_kind(mut self, kind: impl Into<String>) -> Self {
+        self.identifier_kind = Some(kind.into());
         self
     }
 
@@ -586,6 +596,21 @@ impl ContactBook {
         let before = self.contacts.len();
         self.contacts.retain(|c| c.contact_id != contact_id);
         self.contacts.len() != before
+    }
+
+    /// Removes any trusted contact identifier matching `hash`, dropping contact entries
+    /// that no longer have any remaining hashes. Returns `true` if anything was removed.
+    pub fn remove_contact_by_hash(&mut self, hash: &ContactHash) -> bool {
+        let mut removed = false;
+        for contact in &mut self.contacts {
+            let before = contact.identifier_hashes.len();
+            contact.identifier_hashes.retain(|h| h != hash);
+            if contact.identifier_hashes.len() != before {
+                removed = true;
+            }
+        }
+        self.contacts.retain(|c| !c.identifier_hashes.is_empty());
+        removed
     }
 
     /// Inserts or updates a cryptographically verified own device keyed by `cert_fingerprint`.

@@ -190,6 +190,19 @@ jobs:
 
             # Issue #9 & #20: Send a real Control Plane v1 `Shutdown` RPC over the Named Pipe
             # and verify graceful exit (code 0) within 5 seconds (do NOT use Stop-Process kill).
+            function Read-ExactPipeBytes([System.IO.Stream]$Stream, [int]$Count) {
+              $buf = New-Object byte[] $Count
+              $off = 0
+              while ($off -lt $Count) {
+                $r = $Stream.Read($buf, $off, $Count - $off)
+                if ($r -le 0) {
+                  throw "Named pipe reached EOF after reading $off of $Count bytes"
+                }
+                $off += $r
+              }
+              return ,$buf
+            }
+
             $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
               ".", "JustDrop.Control.v1",
               [System.IO.Pipes.PipeDirection]::InOut,
@@ -199,20 +212,18 @@ jobs:
               $pipe.Connect(3000)
               $payload = [System.Text.Encoding]::UTF8.GetBytes('{"version":1,"id":1,"method":"Shutdown","params":null}')
               $len = [System.BitConverter]::GetBytes([uint32]$payload.Length)
-              $pipe.Write($len, 0, 4)
-              $pipe.Write($payload, 0, $payload.Length)
+              $frame = New-Object byte[] (4 + $payload.Length)
+              [System.Buffer]::BlockCopy($len, 0, $frame, 0, 4)
+              [System.Buffer]::BlockCopy($payload, 0, $frame, 4, $payload.Length)
+              $pipe.Write($frame, 0, $frame.Length)
               $pipe.Flush()
-              $respLen = New-Object byte[] 4
-              $null = $pipe.Read($respLen, 0, 4)
-              $n = [System.BitConverter]::ToUInt32($respLen, 0)
-              $respBuf = New-Object byte[] $n
-              $off = 0
-              while ($off -lt $n) {
-                $r = $pipe.Read($respBuf, $off, $n - $off)
-                if ($r -le 0) { break }
-                $off += $r
+              $respLen = Read-ExactPipeBytes $pipe 4
+              $n = [int][System.BitConverter]::ToUInt32($respLen, 0)
+              if ($n -le 0 -or $n -gt 4194304) {
+                throw "Invalid Shutdown RPC response frame length: $n"
               }
-              $respText = [System.Text.Encoding]::UTF8.GetString($respBuf, 0, $off)
+              $respBuf = Read-ExactPipeBytes $pipe $n
+              $respText = [System.Text.Encoding]::UTF8.GetString($respBuf, 0, $respBuf.Length)
               if ($respText -notmatch '"shutting_down"\s*:\s*true') {
                 throw "Unexpected Shutdown RPC response: $respText"
               }
