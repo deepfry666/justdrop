@@ -208,11 +208,14 @@ fn radio_probe_mock_json_lists_tier1_chipsets_and_modeswitch() {
         .expect("pcie_adapters array");
     assert_eq!(pcie.len(), 3);
     assert_eq!(json["pcie_catalog_size"], 3);
+    assert_eq!(json["experimental_pcie_catalog_size"], 1);
     let rtl8852ce = pcie
         .iter()
         .find(|a| a["chipset_name"] == "RTL8852CE")
         .expect("RTL8852CE missing from radio-probe");
     assert_eq!(rtl8852ce["pci_id"], "10EC:C852");
+    assert_eq!(rtl8852ce["support_tier"], "hardware_verified");
+    assert_eq!(rtl8852ce["experimental"], false);
     assert_eq!(rtl8852ce["capabilities"]["supports_he"], true);
 
     let rtl8852be = pcie
@@ -221,6 +224,8 @@ fn radio_probe_mock_json_lists_tier1_chipsets_and_modeswitch() {
         .expect("RTL8852BE missing from radio-probe");
     assert_eq!(rtl8852be["pci_id"], "10EC:B852");
     assert_eq!(rtl8852be["wifi_generation"], "Wi-Fi 6");
+    assert_eq!(rtl8852be["support_tier"], "bringup_ready");
+    assert_eq!(rtl8852be["experimental"], false);
     assert_eq!(rtl8852be["capabilities"]["supports_he"], true);
     assert_eq!(
         rtl8852be["capabilities"]["firmware_rel_path"],
@@ -233,6 +238,122 @@ fn radio_probe_mock_json_lists_tier1_chipsets_and_modeswitch() {
         .expect("RTL8922AE missing from radio-probe");
     assert_eq!(rtl8922ae["pci_id"], "10EC:8922");
     assert_eq!(rtl8922ae["wifi_generation"], "Wi-Fi 7");
+    assert_eq!(rtl8922ae["support_tier"], "bringup_ready");
+    assert_eq!(rtl8922ae["experimental"], false);
+}
+
+#[test]
+fn radio_probe_mock_include_experimental_probes_rtl8821ae_capabilities() {
+    let exp_flag = "--include-experimental";
+    let out = run_justdrop(&["radio-probe", "--mock", exp_flag, "--json"]);
+    let stdout = assert_success_stdout(&out, "radio-probe --mock --include-experimental --json");
+
+    let json: Value = serde_json::from_str(&stdout).expect("valid radio-probe JSON");
+    assert_eq!(json["mock_mode"], true);
+    assert_eq!(json["pcie_catalog_size"], 3);
+    assert_eq!(json["experimental_pcie_catalog_size"], 1);
+
+    let pcie = json["pcie_adapters"]
+        .as_array()
+        .expect("pcie_adapters array");
+    assert_eq!(pcie.len(), 4);
+
+    let rtl8821ae = pcie
+        .iter()
+        .find(|a| a["chipset_name"] == "RTL8821AE")
+        .expect("RTL8821AE missing from experimental radio-probe");
+    assert_eq!(rtl8821ae["pci_id"], "10EC:8821");
+    assert_eq!(rtl8821ae["wifi_generation"], "Wi-Fi 5");
+    assert_eq!(rtl8821ae["support_tier"], "bringup_ready");
+    assert_eq!(rtl8821ae["experimental"], true);
+
+    let caps = &rtl8821ae["capabilities"];
+    assert_eq!(caps["family"], "rtwn");
+    assert_eq!(caps["tx_desc_size"], 64);
+    assert_eq!(caps["rx_desc_size"], 32);
+    assert_eq!(caps["supports_ht"], true);
+    assert_eq!(caps["supports_vht"], true);
+    assert_eq!(caps["supports_he"], false);
+    assert_eq!(caps["max_bandwidth"], "80mhz");
+    assert_eq!(caps["awdl_channels"], serde_json::json!([6, 44, 149]));
+    assert_eq!(caps["firmware_rel_path"], "rtlwifi/rtl8821aefw_29.bin");
+
+    let fw = &rtl8821ae["firmware_status"];
+    assert_eq!(fw["chipset"], "RTL8821AE");
+    assert_eq!(fw["relative_path"], "rtlwifi/rtl8821aefw_29.bin");
+
+    let out_human = run_justdrop(&["radio-probe", "--mock", exp_flag]);
+    let human = assert_success_stdout(&out_human, "radio-probe --mock --include-experimental");
+    assert!(human.contains("RTL8821AE"), "missing RTL8821AE:\n{human}");
+    assert!(human.contains("10EC:8821"), "missing 10EC:8821:\n{human}");
+    assert!(
+        human.contains("Tier3-exp/bringup_ready"),
+        "missing experimental tier badge:\n{human}"
+    );
+    assert!(
+        human.contains("family=rtwn desc=(64B TX/32B RX)"),
+        "missing rtwn descriptor metadata:\n{human}"
+    );
+    assert!(
+        human.contains("rtlwifi/rtl8821aefw_29.bin"),
+        "missing RTL8821AE firmware path:\n{human}"
+    );
+}
+
+#[test]
+fn diag_allow_experimental_tier3_flag_parses_and_enables_tier3_readiness() {
+    use clap::Parser;
+    use justdrop_cli::{Cli, Command};
+
+    let cli_default = Cli::try_parse_from(["justdrop", "diag"]).expect("parse default diag");
+    match cli_default.command {
+        Command::Diag(args) => assert!(!args.allow_experimental_tier3),
+        other => panic!("expected Command::Diag, got {other:?}"),
+    }
+
+    let cli_exp = Cli::try_parse_from(["justdrop", "diag", "--allow-experimental-tier3"])
+        .expect("parse tier3 flag");
+    match cli_exp.command {
+        Command::Diag(args) => assert!(args.allow_experimental_tier3),
+        other => panic!("expected Command::Diag, got {other:?}"),
+    }
+
+    // Without --allow-experimental-tier3, Tier 3 reports needs_compatible_adapter.
+    let out3 = run_justdrop(&["diag", "--mock-tier", "3", "--lang", "en-US", "--json"]);
+    let j3: Value = serde_json::from_str(&assert_success_stdout(&out3, "diag --mock-tier 3"))
+        .expect("valid JSON");
+    assert_eq!(j3["best_tier"], "tier3");
+    assert_eq!(j3["verdict"], "needs_compatible_adapter");
+
+    // With --allow-experimental-tier3, Tier 3 opts into ready verdict.
+    let out3_exp = run_justdrop(&[
+        "diag",
+        "--mock-tier",
+        "3",
+        "--allow-experimental-tier3",
+        "--lang",
+        "en-US",
+        "--json",
+    ]);
+    let stdout3_exp = assert_success_stdout(&out3_exp, "diag --mock-tier 3 experimental");
+    let j3_exp: Value = serde_json::from_str(&stdout3_exp).expect("valid JSON");
+    assert_eq!(j3_exp["best_tier"], "tier3");
+    assert_eq!(j3_exp["verdict"], "ready");
+
+    // Tier 4 unsupported hardware remains needs_compatible_adapter even with the flag.
+    let out4_exp = run_justdrop(&[
+        "diag",
+        "--mock-tier",
+        "4",
+        "--allow-experimental-tier3",
+        "--lang",
+        "en-US",
+        "--json",
+    ]);
+    let stdout4_exp = assert_success_stdout(&out4_exp, "diag --mock-tier 4 experimental");
+    let j4_exp: Value = serde_json::from_str(&stdout4_exp).expect("valid JSON");
+    assert_eq!(j4_exp["best_tier"], "tier4");
+    assert_eq!(j4_exp["verdict"], "needs_compatible_adapter");
 }
 
 #[test]

@@ -1,11 +1,13 @@
-//! `justdrop radio-probe` — Tier 1 USB & Tier 2 PCIe Wi-Fi adapter detection and chipset capability inspection.
+//! `justdrop radio-probe` — Tier 1 USB, Tier 2 PCIe, and experimental Tier 3 PCIe Wi-Fi adapter
+//! detection and chipset capability inspection.
 
 use crate::error::Result;
 use clap::Args;
 use justdrop_radio_pcie::{
-    FirmwareProbeStatus as PcieFirmwareProbeStatus, MockRegProxyTransport, PcieChipset,
-    PcieDeviceInfo, PcieFirmwareStore, PcieRadioDriver, RegProxyEnumerator, Rtw89PcieDriver,
-    TIER2_PCIE_CATALOG, WinRegProxyEnumerator, lookup_pcie_device,
+    ChipSupportTier, EXPERIMENTAL_PCIE_CATALOG, FirmwareProbeStatus as PcieFirmwareProbeStatus,
+    MockRegProxyTransport, PcieChipset, PcieDeviceInfo, PcieFirmwareStore, PcieRadioDriver,
+    RegProxyEnumerator, Rtl8821aePcieDriver, Rtw89PcieDriver, TIER2_PCIE_CATALOG,
+    WinRegProxyEnumerator, lookup_pcie_device,
 };
 use justdrop_radio_proto::{ChannelBandwidth, RadioCapabilities};
 use justdrop_radio_usb::{
@@ -25,19 +27,24 @@ pub struct RadioProbeArgs {
     #[arg(long)]
     pub mock: bool,
 
+    /// Include experimental Tier 3 PCIe adapters (`RTL8821AE` `10EC:8821`) in `--mock` output.
+    /// Live hardware probing always reports any bound `regproxy` adapter, including experimental chipsets.
+    #[arg(long)]
+    pub include_experimental: bool,
+
     /// Emit structured JSON instead of formatted text.
     #[arg(long)]
     pub json: bool,
 }
 
-/// Capabilities summary for a probed Tier 1 USB adapter.
+/// Capabilities summary for a probed USB or PCIe Wi-Fi adapter.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbedChipCapabilities {
-    /// Driver lineage (`"rtw88"`, `"rtw89"`, or `"modeswitch"`).
+    /// Driver lineage (`"rtw88"`, `"rtw89"`, `"rtwn"`, or `"modeswitch"`).
     pub family: String,
-    /// Fixed USB TX descriptor size in bytes (`0` for pre-modeswitch CD-ROM).
+    /// Fixed TX descriptor size in bytes (`0` for pre-modeswitch CD-ROM).
     pub tx_desc_size: usize,
-    /// Fixed USB RX descriptor size in bytes (`0` for pre-modeswitch CD-ROM).
+    /// Fixed RX descriptor size in bytes (`0` for pre-modeswitch CD-ROM).
     pub rx_desc_size: usize,
     /// Whether IEEE 802.11n HT is supported.
     pub supports_ht: bool,
@@ -89,10 +96,11 @@ pub struct ProbedUsbAdapter {
     pub firmware_status: Option<FirmwareProbeStatus>,
 }
 
-/// One detected Tier 2 PCIe Wi-Fi adapter entry (`RTL8852CE` / `RTL8852BE` / `RTL8922AE` via UMDF `regproxy`).
+/// One detected PCIe Wi-Fi adapter entry (Tier 2 `RTL8852CE` / `RTL8852BE` / `RTL8922AE` or
+/// experimental Tier 3 `RTL8821AE` via UMDF `regproxy`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbedPcieAdapter {
-    /// Formatted `VEN:DEV` uppercase hex string (e.g. `10EC:C852`).
+    /// Formatted `VEN:DEV` uppercase hex string (e.g. `10EC:C852` or `10EC:8821`).
     pub pci_id: String,
     /// PCI Vendor ID.
     pub vendor_id: u16,
@@ -100,14 +108,18 @@ pub struct ProbedPcieAdapter {
     pub device_id: u16,
     /// Classified PCIe chipset enum.
     pub chipset: PcieChipset,
-    /// Human-readable chipset name (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`).
+    /// Human-readable chipset name (`RTL8852CE` / `RTL8852BE` / `RTL8922AE` / `RTL8821AE`).
     pub chipset_name: String,
-    /// Vendor name from the verified Tier 2 PCIe catalog.
+    /// Vendor name from the verified Tier 2 or experimental Tier 3 PCIe catalog.
     pub vendor_name: String,
     /// Representative product description.
     pub product_name: String,
-    /// Wi-Fi generation label (`"Wi-Fi 6"`, `"Wi-Fi 6E"`, or `"Wi-Fi 7"`).
+    /// Wi-Fi generation label (`"Wi-Fi 5"`, `"Wi-Fi 6"`, `"Wi-Fi 6E"`, or `"Wi-Fi 7"`).
     pub wifi_generation: String,
+    /// Hardware validation maturity tier (`hardware_verified` or `bringup_ready`).
+    pub support_tier: ChipSupportTier,
+    /// `true` when this chipset belongs to the experimental Tier 3 bring-up catalog (`RTL8821AE`).
+    pub experimental: bool,
     /// OS or synthetic mock UMDF `regproxy` device interface path.
     pub device_path: String,
     /// Chipset and RAL capability summary.
@@ -127,10 +139,13 @@ pub struct RadioProbeReport {
     pub adapters: Vec<ProbedUsbAdapter>,
     /// Number of verified VID/PID entries in the built-in Tier 1 USB catalog.
     pub catalog_size: usize,
-    /// Detected Tier 2 PCIe Wi-Fi adapters (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`).
+    /// Detected PCIe Wi-Fi adapters (Tier 2 `RTL8852CE` / `RTL8852BE` / `RTL8922AE` and
+    /// experimental Tier 3 `RTL8821AE`).
     pub pcie_adapters: Vec<ProbedPcieAdapter>,
     /// Number of verified PCIe VEN/DEV entries in the built-in Tier 2 Realtek catalog.
     pub pcie_catalog_size: usize,
+    /// Number of experimental Tier 3 PCIe VEN/DEV entries in the built-in Realtek catalog.
+    pub experimental_pcie_catalog_size: usize,
 }
 
 /// Executes `justdrop radio-probe`.
@@ -152,14 +167,18 @@ pub fn run(args: &RadioProbeArgs) -> Result<String> {
     };
 
     let pcie_devices: Vec<PcieDeviceInfo> = if args.mock {
-        [
+        let mut chips = vec![
             PcieChipset::Rtl8852ce,
             PcieChipset::Rtl8852be,
             PcieChipset::Rtl8922ae,
-        ]
-        .into_iter()
-        .filter_map(|chip| MockRegProxyTransport::new_for_chipset(chip).pcie_device_info())
-        .collect()
+        ];
+        if args.include_experimental {
+            chips.extend(EXPERIMENTAL_PCIE_CATALOG.iter().map(|entry| entry.chipset));
+        }
+        chips
+            .into_iter()
+            .filter_map(|chip| MockRegProxyTransport::new_for_chipset(chip).pcie_device_info())
+            .collect()
     } else {
         WinRegProxyEnumerator::new().enumerate()?
     };
@@ -183,6 +202,7 @@ pub fn run(args: &RadioProbeArgs) -> Result<String> {
         catalog_size: TIER1_USB_CATALOG.len(),
         pcie_adapters,
         pcie_catalog_size: TIER2_PCIE_CATALOG.len(),
+        experimental_pcie_catalog_size: EXPERIMENTAL_PCIE_CATALOG.len(),
     };
 
     if args.json {
@@ -303,30 +323,27 @@ fn enrich_pcie_device(
         .map(|c| c.wifi_generation.to_string())
         .unwrap_or_else(|| "Wi-Fi 6E".to_string());
 
-    let capabilities = if dev.chipset == PcieChipset::Rtl8821ae {
-        ProbedChipCapabilities {
-            family: dev.chipset.family().to_string(),
-            tx_desc_size: 40,
-            rx_desc_size: 24,
-            supports_ht: true,
-            supports_vht: true,
-            supports_he: false,
-            max_bandwidth: ChannelBandwidth::Mhz80,
-            supported_channel_count: 35,
-            awdl_channels: vec![6, 44, 149],
-            firmware_rel_path: Some(dev.chipset.firmware_rel_path().to_string()),
-        }
-    } else {
-        let driver = Rtw89PcieDriver::open(MockRegProxyTransport::new_for_chipset(dev.chipset))?;
-        let info = driver.chip_info();
-        build_caps(
-            info.family,
-            info.tx_desc_size,
-            info.rx_desc_size,
-            &driver.capabilities(),
-            ChannelBandwidth::Mhz80,
-            Some(dev.chipset.firmware_rel_path()),
+    let pcie_caps = |d: &dyn PcieRadioDriver| {
+        let info = d.chip_info();
+        (
+            info.support_tier,
+            build_caps(
+                info.family,
+                info.tx_desc_size,
+                info.rx_desc_size,
+                &d.capabilities(),
+                ChannelBandwidth::Mhz80,
+                Some(dev.chipset.firmware_rel_path()),
+            ),
         )
+    };
+    let transport = MockRegProxyTransport::new_for_chipset(dev.chipset);
+    let (support_tier, capabilities) = if dev.chipset == PcieChipset::Rtl8821ae {
+        let driver = Rtl8821aePcieDriver::open(transport)?;
+        pcie_caps(&driver)
+    } else {
+        let driver = Rtw89PcieDriver::open(transport)?;
+        pcie_caps(&driver)
     };
 
     Ok(ProbedPcieAdapter {
@@ -338,6 +355,8 @@ fn enrich_pcie_device(
         vendor_name,
         product_name,
         wifi_generation,
+        support_tier,
+        experimental: dev.chipset.is_experimental(),
         device_path: dev.device_path,
         capabilities,
         firmware_status: fw_store.probe(dev.chipset),
@@ -374,13 +393,13 @@ fn render_human_report(report: &RadioProbeReport) -> String {
     let mode_tag = if report.mock_mode { "MOCK" } else { "LIVE" };
     let _ = writeln!(
         out,
-        "=== JustDrop Radio Probe: Tier 1 USB & Tier 2 PCIe ({mode_tag}, host={}) ===",
+        "=== JustDrop Radio Probe: Tier 1 USB & Tier 2/3 PCIe ({mode_tag}, host={}) ===",
         report.host_os
     );
     let _ = writeln!(
         out,
-        "Catalog coverage: {} Tier 1 USB entries (RTL8812BU / RTL8912AU / 0BDA:1A2B), {} Tier 2 PCIe entries (RTL8852CE / RTL8852BE / RTL8922AE)",
-        report.catalog_size, report.pcie_catalog_size
+        "Catalog coverage: {} Tier 1 USB entries (RTL8812BU / RTL8912AU / 0BDA:1A2B), {} Tier 2 PCIe entries (RTL8852CE / RTL8852BE / RTL8922AE), {} experimental Tier 3 PCIe entries (RTL8821AE)",
+        report.catalog_size, report.pcie_catalog_size, report.experimental_pcie_catalog_size
     );
     let _ = writeln!(out);
 
@@ -423,23 +442,31 @@ fn render_human_report(report: &RadioProbeReport) -> String {
     }
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "[Tier 2 — Built-in PCIe Adapters (UMDF regproxy)]");
+    let _ = writeln!(
+        out,
+        "[Tier 2 / Experimental Tier 3 — Built-in PCIe Adapters (UMDF regproxy)]"
+    );
     if report.pcie_adapters.is_empty() {
         let _ = writeln!(
             out,
-            "  No Tier 2 PCIe Wi-Fi adapters (RTL8852CE / RTL8852BE / RTL8922AE) bound to regproxy detected."
+            "  No Tier 2/3 PCIe Wi-Fi adapters (RTL8852CE / RTL8852BE / RTL8922AE / RTL8821AE) bound to regproxy detected."
         );
     } else {
         let _ = writeln!(
             out,
-            "  {:<10} {:<16} {:<11} {:<16} {:<10} Product",
-            "VEN:DEV", "Chipset", "Gen", "Standards", "Max BW"
+            "  {:<10} {:<16} {:<11} {:<16} {:<10} {:<24} Product",
+            "VEN:DEV", "Chipset", "Gen", "Standards", "Max BW", "Tier"
         );
-        let _ = writeln!(out, "  {}", "-".repeat(104));
+        let _ = writeln!(out, "  {}", "-".repeat(126));
         for p in &report.pcie_adapters {
+            let tier_label = if p.experimental {
+                format!("Tier3-exp/{}", p.support_tier)
+            } else {
+                format!("Tier2/{}", p.support_tier)
+            };
             let _ = writeln!(
                 out,
-                "  {:<10} {:<16} {:<11} {:<16} {:<10} {}",
+                "  {:<10} {:<16} {:<11} {:<16} {:<10} {tier_label:<24} {}",
                 p.pci_id,
                 p.chipset_name,
                 p.wifi_generation,
@@ -448,6 +475,18 @@ fn render_human_report(report: &RadioProbeReport) -> String {
                 p.product_name
             );
             write_caps_detail(&mut out, &p.capabilities);
+            let fw_state = if p.firmware_status.verified {
+                "verified"
+            } else if p.firmware_status.found_path.is_some() {
+                "hash_mismatch"
+            } else {
+                "missing"
+            };
+            let _ = writeln!(
+                out,
+                "             firmware_status={fw_state} ({})",
+                p.firmware_status.relative_path
+            );
         }
     }
 
