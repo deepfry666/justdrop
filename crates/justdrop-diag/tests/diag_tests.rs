@@ -1020,3 +1020,63 @@ fn regproxy_bound_rtl8852ce_is_classified_tier2_ready_and_deduplicated() {
         "Realtek 8852CE WiFi 6E PCI-E NIC"
     );
 }
+
+#[test]
+fn wifi_direct_virtual_adapters_are_filtered_from_diagnostic_report() {
+    let wfd1 = sample_adapter(
+        "Microsoft Wi-Fi Direct Virtual Adapter",
+        &["{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\\vwifimp_wfd"],
+        BusType::Unknown,
+        Some("Microsoft"),
+        Some("10.0.19041.1"),
+    );
+    let wfd2 = sample_adapter(
+        "Microsoft Wi-Fi Direct Virtual Adapter #2",
+        &["{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\\vwifimp_wfd"],
+        BusType::Unknown,
+        Some("Microsoft"),
+        Some("10.0.19041.1"),
+    );
+    let rtl8821ae = sample_adapter(
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        &["PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00"],
+        BusType::Pci,
+        Some("Realtek Semiconductor Corp."),
+        Some("2024.0.10.221"),
+    );
+
+    assert!(justdrop_diag::is_virtual_wireless_miniport(
+        &wfd1.friendly_name,
+        wfd1.description.as_deref(),
+        &wfd1.hardware_ids,
+    ));
+    assert!(!justdrop_diag::is_virtual_wireless_miniport(
+        &rtl8821ae.friendly_name,
+        rtl8821ae.description.as_deref(),
+        &rtl8821ae.hardware_ids,
+    ));
+
+    let snap = sample_snapshot(
+        "2026-12-07T01:21:00Z",
+        19045,
+        "22H2",
+        vec![wfd1, wfd2, rtl8821ae],
+        "Generic Bluetooth Adapter",
+    );
+    let report = DiagnosticReport::evaluate(&snap);
+    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report.adapters.len(), 1);
+    assert_eq!(
+        report.adapters[0].friendly_name,
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC"
+    );
+    assert_eq!(report.adapters[0].tier, SupportTier::Tier4);
+
+    let zh_guidance = report.guidance(Locale::ZhCn);
+    assert!(
+        zh_guidance
+            .iter()
+            .all(|g| !g.what_happened.contains("Wi-Fi Direct")),
+        "virtual adapters must not appear in guidance"
+    );
+}

@@ -5,8 +5,8 @@ use crate::database::{
 };
 use crate::i18n::{self, Locale};
 use crate::probe::{
-    BleCapabilities, HostMetadata, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment,
-    TelemetrySnapshot, VirtualAdapterConflict,
+    is_virtual_wireless_miniport, BleCapabilities, HostMetadata, OsInfo, RawAdapter,
+    RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +196,15 @@ impl DiagnosticReport {
         let mut adapters: Vec<EvaluatedAdapter> = snapshot
             .adapters
             .iter()
-            .filter(|a| a.is_wireless || has_known_catalog_hwid(a))
+            .filter(|a| {
+                has_known_catalog_hwid(a)
+                    || (a.is_wireless
+                        && !is_virtual_wireless_miniport(
+                            &a.friendly_name,
+                            a.description.as_deref(),
+                            &a.hardware_ids,
+                        ))
+            })
             .map(evaluate_adapter)
             .collect();
 
