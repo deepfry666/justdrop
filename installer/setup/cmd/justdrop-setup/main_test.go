@@ -26,13 +26,16 @@ type stubPlatform struct {
 	regWritten     bool
 	regDeleted     bool
 	userWiped      bool
-	serviceStopped bool
-	serviceStarted bool
-	wifiRestored   bool
-	serviceDeleted bool
-	cmRegistered   bool
-	cmUnregistered bool
-	autoStartSet   *bool
+	serviceStopped   bool
+	serviceStarted   bool
+	serviceRestarted bool
+	wifiRestored     bool
+	serviceDeleted   bool
+	cmRegistered     bool
+	cmUnregistered   bool
+	autoStartKnown   bool
+	autoStartInit    bool
+	autoStartSet     *bool
 	shortcuts      map[string]string
 	opLog          []string
 }
@@ -44,6 +47,7 @@ func (p *stubPlatform) FreeDiskSpace(string) (uint64, error)       { return p.fr
 func (p *stubPlatform) HasRunningApp(string) (bool, error)         { return p.running, nil }
 func (p *stubPlatform) CloseRunningApp(string) error               { p.running = false; return nil }
 func (p *stubPlatform) StopService(context.Context) error          { p.serviceStopped = true; return nil }
+func (p *stubPlatform) StartService() error                        { p.serviceRestarted = true; return nil }
 func (p *stubPlatform) VerifyProgramDataSafe(string) error         { return p.verifyPDErr }
 func (p *stubPlatform) HardenProgramDataACL(string) error          { return nil }
 func (p *stubPlatform) RegisterAndStartService(string) error       { p.serviceStarted = true; return nil }
@@ -78,6 +82,9 @@ func (p *stubPlatform) DesktopShortcutPaths() (string, []string) {
 	return "/desktop/JustDrop.lnk", []string{"/desktop/JustDrop.lnk"}
 }
 func (p *stubPlatform) StartMenuDir() string { return "/startmenu/JustDrop" }
+func (p *stubPlatform) IsAutoStartEnabled() (bool, bool) {
+	return p.autoStartInit, p.autoStartKnown
+}
 func (p *stubPlatform) SetAutoStart(_ string, enabled bool) error {
 	v := enabled
 	p.autoStartSet = &v
@@ -234,6 +241,9 @@ func TestRunSilentInnoUpgradeAndUninstall(t *testing.T) {
 	}
 	if err := runSilent(cli, bundle, platFail); err == nil {
 		t.Fatal("expected silent install failure when ProgramData check fails")
+	}
+	if !platFail.serviceRestarted {
+		t.Fatalf("expected existing JustDropService to be restarted on silent upgrade failure")
 	}
 	if platFail.launched != wantExe {
 		t.Fatalf("expected relaunch of preserved existing app on failure, got %q", platFail.launched)
@@ -457,5 +467,33 @@ func TestThemeToggleAndErrorRetryScreen(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("立即安装") {
 		t.Fatalf("expected retry to return to install ready screen, texts=%q", tt.Texts())
+	}
+}
+
+func TestGUIUpgradePreservesDisabledAutoStart(t *testing.T) {
+	bundle := makeTestBundle(t)
+	dest := filepath.Join(t.TempDir(), "JustDrop")
+	pdDir := filepath.Join(t.TempDir(), "pd")
+	plat := &stubPlatform{
+		defaultDir:     dest,
+		programDataDir: pdDir,
+		existing:       installer.ExistingInstall{Found: true, InstallDir: dest, Version: "0.1.0-alpha.1"},
+		autoStartKnown: true,
+		autoStartInit:  false, // user previously disabled auto-start
+		freeSpace:      64 << 30,
+	}
+	s := newSetupApp(cliArgs{}, bundle, plat)
+	if s.autoStart {
+		t.Fatalf("expected GUI upgrade to preserve disabled auto-start preference")
+	}
+	s.dark = true
+	s.themePicked = true
+	tt := ui.NewTester(s.view, winWidth, winHeight)
+	if err := tt.Click("立即升级"); err != nil {
+		t.Fatal(err)
+	}
+	waitScreen(t, s, tt, screenInstallDone)
+	if plat.autoStartSet != nil && *plat.autoStartSet {
+		t.Fatalf("upgrade unexpectedly re-enabled auto-start")
 	}
 }

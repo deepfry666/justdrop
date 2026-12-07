@@ -80,6 +80,7 @@ type Platform interface {
 	HasRunningApp(dir string) (bool, error)
 	CloseRunningApp(dir string) error
 	StopService(ctx context.Context) error
+	StartService() error
 	VerifyProgramDataSafe(dataDir string) error
 	HardenProgramDataACL(dataDir string) error
 	RegisterAndStartService(installDir string) error
@@ -91,6 +92,7 @@ type Platform interface {
 	RemoveShortcut(lnkPath string) error
 	DesktopShortcutPaths() (primary string, all []string)
 	StartMenuDir() string
+	IsAutoStartEnabled() (enabled bool, known bool)
 	SetAutoStart(exePath string, enabled bool) error
 	DeleteAutoStart() error
 	WriteUninstallRegistry(meta Metadata, installDir, iconLocation string) error
@@ -191,13 +193,17 @@ func Install(ctx context.Context, bundle *Bundle, plat Platform, opts InstallOpt
 	}
 
 	// Security baseline (Issue #10): verify pre-existing ProgramData\JustDrop is
-	// owned by SYSTEM/Administrators and contains no reparse points/symlinks
-	// BEFORE creating or extracting any files into it.
+	// owned by SYSTEM/Administrators and contains no reparse points/symlinks,
+	// then immediately create & harden its ACL BEFORE extracting firmware files
+	// to eliminate any fresh-install TOCTOU window.
 	dataDir := strings.TrimSpace(plat.ProgramDataDir())
 	if dataDir != "" {
-		emit(0.11, "正在校验系统数据目录安全性…", dataDir)
+		emit(0.11, "正在校验并加固系统数据目录…", dataDir)
 		if err := plat.VerifyProgramDataSafe(dataDir); err != nil {
 			return res, err
+		}
+		if err := plat.HardenProgramDataACL(dataDir); err != nil {
+			return res, fmt.Errorf("初始化系统数据目录权限失败：%w", err)
 		}
 	}
 
@@ -241,14 +247,17 @@ func Install(ctx context.Context, bundle *Bundle, plat Platform, opts InstallOpt
 		}
 		return nil
 	}
-	if err := saveFiles(); err != nil {
-		return res, err
-	}
-	recordFile := func(relPath string) error {
-		if slices.Contains(installed, relPath) {
-			return nil
+	recordBatch := func(relPaths []string) error {
+		seen := make(map[string]struct{}, len(installed)+len(relPaths))
+		for _, p := range installed {
+			seen[p] = struct{}{}
 		}
-		installed = append(installed, relPath)
+		for _, p := range relPaths {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				installed = append(installed, p)
+			}
+		}
 		return saveFiles()
 	}
 
@@ -263,7 +272,7 @@ func Install(ctx context.Context, bundle *Bundle, plat Platform, opts InstallOpt
 			frac = 0.14 + ratio*0.44
 		}
 		emit(frac, "正在解压程序文件…", relPath)
-	}, recordFile)
+	}, recordBatch)
 	if err != nil {
 		return res, err
 	}
@@ -296,8 +305,8 @@ func Install(ctx context.Context, bundle *Bundle, plat Platform, opts InstallOpt
 	}
 	iconLocation := targetExe + ",0"
 	if iconName != "" {
-		if err := recordFile(iconName); err != nil {
-			return res, err
+		if !slices.Contains(installed, iconName) {
+			installed = append(installed, iconName)
 		}
 		installed = slices.DeleteFunc(installed, func(name string) bool {
 			if name == iconName || !strings.HasPrefix(name, versionedIconPrefix) || !strings.HasSuffix(name, ".ico") {

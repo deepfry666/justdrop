@@ -246,6 +246,9 @@ func runSilent(cli cliArgs, bundle *installer.Bundle, plat installer.Platform) e
 		if targetDir == "" {
 			targetDir = dir
 		}
+		// Restore the previously stopped JustDropService before relaunching the
+		// preserved old app so it does not come back in a disconnected state.
+		_ = plat.StartService()
 		relaunched := false
 		if cli.launch && targetDir != "" {
 			existingExe := filepath.Join(targetDir, exeName)
@@ -309,6 +312,8 @@ type setupApp struct {
 	freeBytes         uint64
 	freeBytesOK       bool
 	autoStart         bool
+	autoStartKnown    bool
+	autoStartTouched  bool
 	desktopShortcut   bool
 	contextMenu       bool
 	removeUserData    bool
@@ -343,6 +348,15 @@ func newSetupApp(cli cliArgs, bundle *installer.Bundle, plat installer.Platform)
 		}
 	}
 
+	autoStartDefault := true
+	autoStartKnown := false
+	if ex.Found {
+		if enabled, known := plat.IsAutoStartEnabled(); known {
+			autoStartDefault = enabled
+			autoStartKnown = true
+		}
+	}
+
 	s := &setupApp{
 		plat:            plat,
 		bundle:          bundle,
@@ -350,7 +364,8 @@ func newSetupApp(cli cliArgs, bundle *installer.Bundle, plat installer.Platform)
 		version:         ver,
 		existing:        ex,
 		installDir:      dir,
-		autoStart:       true,
+		autoStart:       autoStartDefault,
+		autoStartKnown:  autoStartKnown,
 		desktopShortcut: true,
 		contextMenu:     true,
 		removeUserData:  cli.removeUserData,
@@ -448,12 +463,13 @@ func (s *setupApp) startInstall(forceClose bool) {
 	s.errMsg = ""
 	s.contextMenuResult = installer.ContextMenuResult{}
 	s.progress = installer.Progress{Fraction: 0.02, Stage: "正在准备安装…"}
+	configureAutoStart := !s.existing.Found || s.autoStartKnown || s.autoStartTouched
 	opts := installer.InstallOptions{
 		InstallDir:         strings.TrimSpace(s.installDir),
 		DesktopShortcut:    s.desktopShortcut,
 		StartMenuShortcut:  true,
 		AutoStart:          s.autoStart,
-		ConfigureAutoStart: true,
+		ConfigureAutoStart: configureAutoStart,
 		ContextMenu:        s.contextMenu,
 		ForceCloseRunning:  forceClose,
 		IconPNG:            logoPNG,

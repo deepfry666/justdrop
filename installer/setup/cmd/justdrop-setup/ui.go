@@ -647,7 +647,9 @@ func (s *setupApp) installReadyView(c *ui.Context, pal setupPalette) {
 				// User-friendly Chinese install option checkboxes.
 				ui.Column(c.Key("options-col")).Gap(4).Children(func() {
 					ui.Row(c.Key("options-row-1")).Gap(18).AlignItems(ui.Center).Children(func() {
-						optionCheck(c, "opt-autostart", "开机自动静默运行", &s.autoStart, pal)
+						if optionCheck(c, "opt-autostart", "开机自动静默运行", &s.autoStart, pal) {
+							s.autoStartTouched = true
+						}
 						optionCheck(c, "opt-desktop", "创建桌面快捷方式", &s.desktopShortcut, pal)
 					})
 					ui.Row(c.Key("options-row-2")).Gap(18).AlignItems(ui.Center).Children(func() {
@@ -925,11 +927,11 @@ func (s *setupApp) progressView(c *ui.Context, pal setupPalette, heading string,
 			}
 		})
 
-		// 3-step live milestone pills.
-		steps := [3]string{"解压程序文件", "配置后台服务与安全规则", "创建快捷方式与右键菜单"}
+		// 3-step live milestone pills (concise 6-7 char labels for crisp fit at 560px).
+		steps := [3]string{"解压程序文件", "配置服务与安全", "快捷方式与菜单"}
 		activeIdx := 0
 		if uninstall {
-			steps = [3]string{"恢复 Wi-Fi 与停止服务", "清理菜单与系统注册", "删除程序文件"}
+			steps = [3]string{"恢复网络与服务", "清理菜单与注册", "删除程序文件"}
 			if frac >= 0.72 {
 				activeIdx = 2
 			} else if frac >= 0.45 {
@@ -1320,7 +1322,7 @@ func secondaryButton(c *ui.Context, key, label string, pal setupPalette) ui.Elem
 	})
 }
 
-func optionCheck(c *ui.Context, key, label string, val *bool, pal setupPalette) {
+func optionCheck(c *ui.Context, key, label string, val *bool, pal setupPalette) bool {
 	b := ui.ButtonBase(c.Key(key)).Role(ui.RoleCheckBox).Checked(*val).Label(label).
 		Gap(8).AlignItems(ui.Center).Padding(3, 2).Radius(6).FocusRing(false)
 	b.Children(func() {
@@ -1343,7 +1345,9 @@ func optionCheck(c *ui.Context, key, label string, val *bool, pal setupPalette) 
 	})
 	if b.Clicked() {
 		*val = !*val
+		return true
 	}
+	return false
 }
 
 func easeOutCubic(t float32) float32 {

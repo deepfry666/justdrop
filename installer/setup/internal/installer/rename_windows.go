@@ -5,6 +5,8 @@ package installer
 import (
 	"errors"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -19,4 +21,15 @@ func isTransientRenameErr(err error) bool {
 		return errno == winErrAccessDenied || errno == winErrSharingViolation || errno == winErrLockViolation
 	}
 	return false
+}
+
+// scheduleDeleteOnReboot registers path with Windows PendingFileRenameOperations
+// (MOVEFILE_DELAY_UNTIL_REBOOT) so an in-use module (such as JustDrop.ShellExt.dll
+// mapped by explorer.exe) is guaranteed to be removed on the next reboot.
+func scheduleDeleteOnReboot(path string) error {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(ptr, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
 }

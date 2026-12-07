@@ -373,6 +373,28 @@ func (windowsPlatform) StopService(ctx context.Context) error {
 	return fmt.Errorf("等待服务 %s 停止超时（15 秒）", ServiceName)
 }
 
+func (windowsPlatform) StartService() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return nil
+		}
+		return err
+	}
+	defer s.Close()
+
+	if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		return err
+	}
+	return nil
+}
+
 func (windowsPlatform) VerifyProgramDataSafe(dataDir string) error {
 	if _, err := os.Lstat(dataDir); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -415,16 +437,20 @@ func (windowsPlatform) VerifyProgramDataSafe(dataDir string) error {
 	var badPath string
 	walkErr := filepath.WalkDir(dataDir, func(p string, _ fs.DirEntry, werr error) error {
 		if werr != nil {
-			return nil
+			return werr
 		}
-		if rp, err := isReparsePoint(p); err == nil && rp {
+		rp, err := isReparsePoint(p)
+		if err != nil {
+			return err
+		}
+		if rp {
 			badPath = p
 			return fs.SkipAll
 		}
 		return nil
 	})
 	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
-		return fmt.Errorf("扫描系统数据目录失败：%w", walkErr)
+		return fmt.Errorf("出于安全保护，无法完整校验系统数据目录 %s（%v），拒绝继续安装。请以管理员身份检查目录权限后重试。", dataDir, walkErr)
 	}
 	if badPath != "" {
 		return fmt.Errorf("出于安全保护，系统数据目录包含符号链接或挂载点（%s），拒绝继续安装。请以管理员身份清理后重试。", badPath)
@@ -610,6 +636,15 @@ func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResul
 			cmdLine := fmt.Sprintf(`"%s" %s`, psExe, psArgs)
 			code, err := launchWithExplorerToken(psExe, cmdLine, installDir, true, true)
 			if err == nil && code == 0 {
+				// register-sparse-package.ps1 removes the HKCU classic fallback key when
+				// Sparse MSIX succeeds and writes it when falling back on Windows 10 or
+				// unsigned Windows 11 builds without Developer Mode.
+				if hasClassicContextMenuKey() {
+					return ContextMenuResult{
+						Mode: "classic",
+						Note: "已自动启用经典右键菜单（Windows 11 可在「显示更多选项」中使用）",
+					}
+				}
 				return ContextMenuResult{
 					Mode: "modern",
 					Note: "已启用文件右键「使用 JustDrop 发送」菜单",
@@ -631,6 +666,15 @@ func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResul
 		Mode: "classic",
 		Note: "已自动启用经典右键菜单（Windows 11 可在「显示更多选项」中使用）",
 	}
+}
+
+func hasClassicContextMenuKey() bool {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Classes\*\shell\JustDropSend`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	_ = k.Close()
+	return true
 }
 
 func registerClassicContextMenu(dllPath string) error {
@@ -662,6 +706,9 @@ func registerClassicContextMenu(dllPath string) error {
 		}
 		_ = k.SetStringValue("ExplorerCommandHandler", shellExtCLSID)
 		_ = k.SetStringValue("MultiSelectModel", "Player")
+		// Prevent Windows from selecting JustDropSend as the default double-click
+		// action for unknown/extensionless files.
+		_ = k.SetStringValue("NeverDefault", "")
 		_ = k.Close()
 	}
 	return nil
@@ -826,7 +873,7 @@ func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLoc
 		defer procCoUninitialize.Call()
 	case rpcEChangedMode:
 	default:
-		return fmt.Errorf("CoInitializeEx failed: 0x%08x", uint32(hr))
+		return fmt.Errorf("初始化 Windows 快捷方式环境失败（错误码 0x%08x）", uint32(hr))
 	}
 
 	var shellLink *comObject
@@ -838,41 +885,41 @@ func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLoc
 		uintptr(unsafe.Pointer(&shellLink)),
 	)
 	if int32(hr) < 0 || shellLink == nil {
-		return fmt.Errorf("CoCreateInstance(IShellLinkW) failed: 0x%08x", uint32(hr))
+		return fmt.Errorf("创建快捷方式组件失败（错误码 0x%08x）", uint32(hr))
 	}
 	defer shellLink.call(2)
 
 	// IShellLinkW vtable: 7=SetDescription, 9=SetWorkingDirectory, 11=SetArguments, 17=SetIconLocation, 20=SetPath
 	if hr = shellLink.call(20, uintptr(unsafe.Pointer(targetPtr))); int32(hr) < 0 {
-		return fmt.Errorf("IShellLinkW::SetPath failed: 0x%08x", uint32(hr))
+		return fmt.Errorf("设置快捷方式目标路径失败（错误码 0x%08x）", uint32(hr))
 	}
 	if argsPtr != nil {
 		if hr = shellLink.call(11, uintptr(unsafe.Pointer(argsPtr))); int32(hr) < 0 {
-			return fmt.Errorf("IShellLinkW::SetArguments failed: 0x%08x", uint32(hr))
+			return fmt.Errorf("设置快捷方式启动参数失败（错误码 0x%08x）", uint32(hr))
 		}
 	}
 	if workDirPtr != nil {
 		if hr = shellLink.call(9, uintptr(unsafe.Pointer(workDirPtr))); int32(hr) < 0 {
-			return fmt.Errorf("IShellLinkW::SetWorkingDirectory failed: 0x%08x", uint32(hr))
+			return fmt.Errorf("设置快捷方式工作目录失败（错误码 0x%08x）", uint32(hr))
 		}
 	}
 	if hr = shellLink.call(17, uintptr(unsafe.Pointer(iconPtr)), uintptr(iconIdx)); int32(hr) < 0 {
-		return fmt.Errorf("IShellLinkW::SetIconLocation failed: 0x%08x", uint32(hr))
+		return fmt.Errorf("设置快捷方式图标失败（错误码 0x%08x）", uint32(hr))
 	}
 	if descPtr != nil {
 		if hr = shellLink.call(7, uintptr(unsafe.Pointer(descPtr))); int32(hr) < 0 {
-			return fmt.Errorf("IShellLinkW::SetDescription failed: 0x%08x", uint32(hr))
+			return fmt.Errorf("设置快捷方式说明失败（错误码 0x%08x）", uint32(hr))
 		}
 	}
 
 	var persistFile *comObject
 	if hr = shellLink.call(0, uintptr(unsafe.Pointer(&iidIPersistFile)), uintptr(unsafe.Pointer(&persistFile))); int32(hr) < 0 || persistFile == nil {
-		return fmt.Errorf("QueryInterface(IPersistFile) failed: 0x%08x", uint32(hr))
+		return fmt.Errorf("获取快捷方式保存接口失败（错误码 0x%08x）", uint32(hr))
 	}
 	defer persistFile.call(2)
 
 	if hr = persistFile.call(6, uintptr(unsafe.Pointer(lnkPtr)), 1); int32(hr) < 0 {
-		return fmt.Errorf("IPersistFile::Save failed: 0x%08x", uint32(hr))
+		return fmt.Errorf("保存快捷方式文件失败（错误码 0x%08x）", uint32(hr))
 	}
 	return nil
 }
@@ -890,6 +937,22 @@ func (windowsPlatform) RemoveShortcut(lnkPath string) error {
 		return nil
 	}
 	return err
+}
+
+func (windowsPlatform) IsAutoStartEnabled() (bool, bool) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false, false
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue(AppName)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return false, true
+		}
+		return false, false
+	}
+	return strings.TrimSpace(val) != "", true
 }
 
 func (windowsPlatform) SetAutoStart(exePath string, enabled bool) error {

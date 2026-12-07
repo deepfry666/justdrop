@@ -66,6 +66,7 @@ func BuildWinResSyso(opts WinResOptions) ([]byte, error) {
 		rtGroupIcon = 14
 		rtVersion   = 16
 		rtManifest  = 24
+		langNeutral = 0x0000
 		langZhCN    = 0x0804
 	)
 
@@ -127,7 +128,11 @@ func BuildWinResSyso(opts WinResOptions) ([]byte, error) {
 			le.PutUint32(raw[idDir+16+8*j:], uint32(id))
 			le.PutUint32(raw[idDir+16+8*j+4:], uint32(next)|0x80000000)
 			dir(next, 1)
-			le.PutUint32(raw[next+16:], langZhCN)
+			resLang := uint32(langNeutral)
+			if t == rtVersion {
+				resLang = langZhCN
+			}
+			le.PutUint32(raw[next+16:], resLang)
 			le.PutUint32(raw[next+20:], uint32(entry))
 			next += dirSize(1)
 

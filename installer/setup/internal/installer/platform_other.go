@@ -51,6 +51,7 @@ func (otherPlatform) FreeDiskSpace(dir string) (uint64, error) {
 func (otherPlatform) HasRunningApp(string) (bool, error)                       { return false, nil }
 func (otherPlatform) CloseRunningApp(string) error                             { return nil }
 func (otherPlatform) StopService(context.Context) error                        { return nil }
+func (otherPlatform) StartService() error                                      { return nil }
 func (otherPlatform) VerifyProgramDataSafe(string) error                       { return nil }
 func (otherPlatform) HardenProgramDataACL(string) error                        { return nil }
 func (otherPlatform) RegisterAndStartService(string) error                     { return nil }
@@ -66,6 +67,7 @@ func (otherPlatform) CreateShortcut(string, string, string, string, string, stri
 func (otherPlatform) RemoveShortcut(string) error                              { return nil }
 func (otherPlatform) DesktopShortcutPaths() (string, []string)                 { return "", nil }
 func (otherPlatform) StartMenuDir() string                                     { return "" }
+func (otherPlatform) IsAutoStartEnabled() (bool, bool)                         { return false, false }
 func (otherPlatform) SetAutoStart(string, bool) error                          { return nil }
 func (otherPlatform) DeleteAutoStart() error                                   { return nil }
 func (otherPlatform) WriteUninstallRegistry(Metadata, string, string) error    { return nil }

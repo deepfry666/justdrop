@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,7 +13,20 @@ import (
 	"github.com/deepfry666/justdrop/installer/setup/internal/installer"
 )
 
+var errUsage = errors.New("usage: pack-installer -stage <dir> -out <JustDrop-Setup.exe> [-repo <root>] [-version <ver>] [-arch amd64] [-icon <png>]")
+
 func main() {
+	if err := run(); err != nil {
+		if errors.Is(err, errUsage) {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "pack-installer: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	var (
 		stageDir = flag.String("stage", "", "directory containing staged Windows release files (e.g. dist/stage)")
 		repoRoot = flag.String("repo", "", "optional repository root to supplement ShellExt/regproxy/license files")
@@ -24,23 +38,22 @@ func main() {
 	flag.Parse()
 
 	if *stageDir == "" || *outPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: pack-installer -stage <dir> -out <JustDrop-Setup.exe> [-repo <root>] [-version <ver>] [-arch amd64] [-icon <png>]")
-		os.Exit(2)
+		return errUsage
 	}
 
 	absOut, err := filepath.Abs(*outPath)
 	if err != nil {
-		die("resolve output path: %v", err)
+		return fmt.Errorf("resolve output path: %w", err)
 	}
 	absStage, err := filepath.Abs(*stageDir)
 	if err != nil {
-		die("resolve stage path: %v", err)
+		return fmt.Errorf("resolve stage path: %w", err)
 	}
 	absRepo := ""
 	if strings.TrimSpace(*repoRoot) != "" {
 		absRepo, err = filepath.Abs(*repoRoot)
 		if err != nil {
-			die("resolve repo path: %v", err)
+			return fmt.Errorf("resolve repo path: %w", err)
 		}
 	}
 
@@ -76,18 +89,18 @@ func main() {
 		RequireAdmin:     true,
 	})
 	if err != nil {
-		die("build Windows resource: %v", err)
+		return fmt.Errorf("build Windows resource: %w", err)
 	}
 
 	sysoPath := filepath.Join("cmd", "justdrop-setup", fmt.Sprintf("zz_winres_windows_%s.syso", *arch))
 	if err := os.WriteFile(sysoPath, sysoBytes, 0o644); err != nil {
-		die("write %s: %v", sysoPath, err)
+		return fmt.Errorf("write %s: %w", sysoPath, err)
 	}
 	defer os.Remove(sysoPath)
 
 	tmpDir, err := os.MkdirTemp("", "justdrop-pack-installer-*")
 	if err != nil {
-		die("create temp dir: %v", err)
+		return fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -98,7 +111,7 @@ func main() {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		die("compile cmd/justdrop-setup: %v", err)
+		return fmt.Errorf("compile cmd/justdrop-setup: %w", err)
 	}
 
 	payload, meta, err := installer.PackStagePayload(absStage, absRepo, installer.Metadata{
@@ -110,16 +123,17 @@ func main() {
 		Publisher:  installer.Publisher,
 	})
 	if err != nil {
-		die("pack payload: %v", err)
+		return fmt.Errorf("pack payload: %w", err)
 	}
 
 	if err := installer.AppendBundle(stubPath, absOut, payload, meta); err != nil {
-		die("write installer bundle: %v", err)
+		return fmt.Errorf("write installer bundle: %w", err)
 	}
 
 	st, _ := os.Stat(absOut)
 	fmt.Printf("已生成 JustDrop 现代中文安装包: %s (%.1f MB, 包含 %d 个文件, 原始 %.1f MB)\n",
 		absOut, float64(st.Size())/(1024*1024), meta.FileCount, float64(meta.InstalledSize)/(1024*1024))
+	return nil
 }
 
 var cargoVerRe = regexp.MustCompile(`(?m)^\s*version\s*=\s*"([^"]+)"`)
@@ -134,9 +148,4 @@ func readCargoVersion(path string) string {
 		return ""
 	}
 	return string(m[1])
-}
-
-func die(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "pack-installer: "+format+"\n", args...)
-	os.Exit(1)
 }

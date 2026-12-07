@@ -652,13 +652,23 @@ func (b *Bundle) CopyStubTo(destPath string) error {
 // extractTo unpacks app files into a same-volume staging directory first and
 // commits them atomically into appRoot with backup & rollback. Entries prefixed
 // with `__programdata__/` are safely extracted into programDataRoot (when
-// non-nil).
+// non-nil). recordBatch is called once before swapping files so ownership is
+// persisted atomically without per-file fsync overhead.
 func (b *Bundle) extractTo(
 	appRoot *os.Root,
 	programDataRoot *os.Root,
 	onProgress func(doneBytes, totalBytes int64, relPath string),
-	recordFile func(string) error,
+	recordBatch func([]string) error,
 ) error {
+	// Best-effort sweep of any leftover backup dirs from a previous reboot-deferred upgrade.
+	if entries, err := os.ReadDir(appRoot.Name()); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), ".justdrop-backup-") {
+				_ = os.RemoveAll(filepath.Join(appRoot.Name(), e.Name()))
+			}
+		}
+	}
+
 	f, err := os.Open(b.Path)
 	if err != nil {
 		return err
@@ -788,9 +798,23 @@ func (b *Bundle) extractTo(
 	keepBackup := false
 	defer func() {
 		if !keepBackup {
-			_ = os.RemoveAll(backupDir)
+			cleanupTempDirWithRebootFallback(backupDir, appRoot.Name())
 		}
 	}()
+
+	// Persist the complete staged app file list once before swapping files so
+	// crash recovery tracks every replaced file without per-file fsync storms.
+	if recordBatch != nil {
+		appRelPaths := make([]string, 0, len(staged))
+		for _, ent := range staged {
+			if !ent.isProgramData {
+				appRelPaths = append(appRelPaths, ent.cleanRel)
+			}
+		}
+		if err := recordBatch(appRelPaths); err != nil {
+			return err
+		}
+	}
 
 	type swappedEntry struct {
 		target     string
@@ -816,10 +840,6 @@ func (b *Bundle) extractTo(
 			continue
 		}
 		if err := appRoot.MkdirAll(filepath.Dir(ent.target), 0o755); err != nil {
-			rollback()
-			return err
-		}
-		if err := recordFile(ent.cleanRel); err != nil {
 			rollback()
 			return err
 		}

@@ -26,6 +26,7 @@ type fakePlatform struct {
 	hardenACLErr    error
 	registerSvcErr  error
 	stopSvcCalls    int
+	startSvcCalls   int
 	hardenACLCalls  int
 	registerSvcDir  string
 	deleteSvcCalls  int
@@ -38,6 +39,8 @@ type fakePlatform struct {
 	desktopAll      []string
 	shortcuts       map[string]string
 	shortcutArgs    map[string]string
+	autoStartKnown  bool
+	autoStartInit   bool
 	autoStartSet    *bool
 	autoStartExe    string
 	autoStartDel    bool
@@ -68,6 +71,11 @@ func (f *fakePlatform) CloseRunningApp(string) error {
 func (f *fakePlatform) StopService(context.Context) error {
 	f.opLog = append(f.opLog, "stop-service")
 	f.stopSvcCalls++
+	return nil
+}
+func (f *fakePlatform) StartService() error {
+	f.opLog = append(f.opLog, "start-service")
+	f.startSvcCalls++
 	return nil
 }
 func (f *fakePlatform) VerifyProgramDataSafe(string) error {
@@ -138,6 +146,9 @@ func (f *fakePlatform) StartMenuDir() string {
 		return f.startMenuDir
 	}
 	return "/fake/StartMenu/JustDrop"
+}
+func (f *fakePlatform) IsAutoStartEnabled() (bool, bool) {
+	return f.autoStartInit, f.autoStartKnown
 }
 func (f *fakePlatform) SetAutoStart(exePath string, enabled bool) error {
 	f.opLog = append(f.opLog, "set-autostart")
@@ -348,9 +359,15 @@ func TestStructuredStagePackInstallUninstallRoundTrip(t *testing.T) {
 		t.Fatalf("expected ErrNoPayload on Uninstall.exe, got %v", err)
 	}
 
-	// Verify service, ACL, shortcuts (3 Start Menu + 1 Desktop = 4), auto-start, registry, context menu.
-	if plat.stopSvcCalls == 0 || plat.hardenACLCalls != 1 || plat.registerSvcDir != finalDir {
+	// Verify service, ACL (hardened both before and after firmware extraction),
+	// shortcuts (3 Start Menu + 1 Desktop = 4), auto-start, registry, context menu.
+	if plat.stopSvcCalls == 0 || plat.hardenACLCalls != 2 || plat.registerSvcDir != finalDir {
 		t.Fatalf("service/ACL not configured: stop=%d acl=%d svcDir=%q", plat.stopSvcCalls, plat.hardenACLCalls, plat.registerSvcDir)
+	}
+	idxVerify := slices.Index(plat.opLog, "verify-programdata")
+	idxHarden := slices.Index(plat.opLog, "harden-acl")
+	if idxVerify < 0 || idxHarden < 0 || idxVerify >= idxHarden {
+		t.Fatalf("expected verify-programdata before harden-acl, got %v", plat.opLog)
 	}
 	if len(plat.shortcuts) != 4 {
 		t.Fatalf("expected 4 shortcuts (3 Start Menu + 1 Desktop), got %d: %+v", len(plat.shortcuts), plat.shortcuts)
@@ -701,6 +718,140 @@ func TestOpenBundleAndCopyStubWithAuthenticodeSignature(t *testing.T) {
 	}
 }
 
+func TestUninstallInUseShellExtDllMovesOutAndSchedulesRebootDelete(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), AppName)
+	writeFile(t, filepath.Join(dir, ExeName), []byte("app"))
+	writeFile(t, filepath.Join(dir, ServiceExeName), []byte("svc"))
+	writeFile(t, filepath.Join(dir, ShellExtDllName), []byte("mapped-by-explorer"))
+	writeFile(t, filepath.Join(dir, UninstallExeName), []byte("uninst"))
+
+	errLocked := errors.New("simulated ERROR_ACCESS_DENIED")
+	origIsLocked := isLockedFileErrFn
+	origRemove := rootRemoveFileFn
+	origSchedule := scheduleDeleteOnRebootFn
+	origAttempts := removeRetryAttempts
+	origDelay := removeRetryBaseDelay
+	defer func() {
+		isLockedFileErrFn = origIsLocked
+		rootRemoveFileFn = origRemove
+		scheduleDeleteOnRebootFn = origSchedule
+		removeRetryAttempts = origAttempts
+		removeRetryBaseDelay = origDelay
+	}()
+
+	svcAttempts := 0
+	var rebootScheduled []string
+	removeRetryAttempts = 4
+	removeRetryBaseDelay = 0
+	isLockedFileErrFn = func(err error) bool { return errors.Is(err, errLocked) }
+	rootRemoveFileFn = func(root *os.Root, name string) error {
+		if strings.EqualFold(filepath.Base(name), ServiceExeName) {
+			svcAttempts++
+			if svcAttempts < 3 {
+				return errLocked
+			}
+		}
+		if strings.EqualFold(filepath.Base(name), ShellExtDllName) {
+			return errLocked
+		}
+		return root.Remove(name)
+	}
+	scheduleDeleteOnRebootFn = func(p string) error {
+		rebootScheduled = append(rebootScheduled, p)
+		return nil
+	}
+
+	plat := &fakePlatform{
+		defaultDir:     dir,
+		programDataDir: filepath.Join(t.TempDir(), "pd"),
+		existing:       ExistingInstall{Found: true, InstallDir: dir},
+	}
+	if err := Uninstall(context.Background(), plat, UninstallOptions{InstallDir: dir}, nil); err != nil {
+		t.Fatalf("Uninstall should succeed even when ShellExt DLL is mapped by explorer.exe: %v", err)
+	}
+	if svcAttempts != 3 {
+		t.Fatalf("expected transient lock retry for %s (3 attempts), got %d", ServiceExeName, svcAttempts)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ShellExtDllName)); !os.IsNotExist(err) {
+		t.Fatalf("locked %s should have been moved out of installDir, stat err=%v", ShellExtDllName, err)
+	}
+	if plat.selfDeleteDir != dir {
+		t.Fatalf("expected ScheduleSelfDeleteDir(%q) to run, got %q", dir, plat.selfDeleteDir)
+	}
+	if len(rebootScheduled) < 2 {
+		t.Fatalf("expected moved DLL file and temp cleanup dir scheduled for reboot delete, got %v", rebootScheduled)
+	}
+	if !strings.HasSuffix(rebootScheduled[0], ShellExtDllName+".old") {
+		t.Fatalf("expected moved DLL file scheduled first (FIFO), got %v", rebootScheduled)
+	}
+	if filepath.Dir(rebootScheduled[0]) != rebootScheduled[1] {
+		t.Fatalf("expected cleanup dir scheduled right after file, got %v", rebootScheduled)
+	}
+	// Clean up temp moved file created during test.
+	_ = os.RemoveAll(rebootScheduled[1])
+}
+
+func TestCleanupBackupDirWithLockedOldDll(t *testing.T) {
+	installDir := filepath.Join(t.TempDir(), AppName)
+	backupDir := filepath.Join(installDir, ".justdrop-backup-test")
+	lockedBak := filepath.Join(backupDir, "0.bak")
+	writeFile(t, lockedBak, []byte("old-shellext-dll"))
+
+	// Simulate locked file by calling moveLockedFileToRebootCleanup via cleanup helper
+	// on a read-only/moved path, verifying FIFO reboot registration and empty backup dir.
+	origSchedule := scheduleDeleteOnRebootFn
+	var rebootScheduled []string
+	scheduleDeleteOnRebootFn = func(p string) error {
+		rebootScheduled = append(rebootScheduled, p)
+		return nil
+	}
+	defer func() { scheduleDeleteOnRebootFn = origSchedule }()
+
+	if err := moveLockedFileToRebootCleanup(lockedBak, installDir); err != nil {
+		t.Fatalf("moveLockedFileToRebootCleanup: %v", err)
+	}
+	cleanupTempDirWithRebootFallback(backupDir, installDir)
+	if _, err := os.Stat(backupDir); !os.IsNotExist(err) {
+		t.Fatalf("expected backupDir removed after evicting locked file, err=%v", err)
+	}
+	if len(rebootScheduled) != 2 || !strings.HasSuffix(rebootScheduled[0], "0.bak.old") {
+		t.Fatalf("unexpected reboot schedule: %v", rebootScheduled)
+	}
+	_ = os.RemoveAll(rebootScheduled[1])
+}
+
+func TestWinResResourceLanguages(t *testing.T) {
+	syso, err := BuildWinResSyso(WinResOptions{
+		Arch:         "amd64",
+		Version:      "0.2.0",
+		IconPNG:      makeSamplePNG(t, 64),
+		RequireAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Parse COFF header (20B) + Section header (40B) -> .rsrc raw data at offset 60.
+	rsrc := syso[60:]
+	le := binary.LittleEndian
+	numTypes := int(le.Uint16(rsrc[14:16]))
+	seenLangs := map[uint32]uint32{}
+	for i := range numTypes {
+		resType := le.Uint32(rsrc[16+8*i:])
+		idDirOff := le.Uint32(rsrc[16+8*i+4:]) & 0x7FFFFFFF
+		langDirOff := le.Uint32(rsrc[idDirOff+20:]) & 0x7FFFFFFF
+		langID := le.Uint32(rsrc[langDirOff+16:])
+		seenLangs[resType] = langID
+	}
+	for _, neutralType := range []uint32{3, 14, 24} {
+		if got, ok := seenLangs[neutralType]; !ok || got != 0x0000 {
+			t.Fatalf("resource type %d language = 0x%04x (ok=%v), want LANG_NEUTRAL (0x0000)", neutralType, got, ok)
+		}
+	}
+	if got := seenLangs[16]; got != 0x0804 {
+		t.Fatalf("RT_VERSION language = 0x%04x, want 0x0804", got)
+	}
+}
+
 func TestPlatformWindowsSecurityInvariants(t *testing.T) {
 	src, err := os.ReadFile("platform_windows.go")
 	if err != nil {
@@ -716,6 +867,8 @@ func TestPlatformWindowsSecurityInvariants(t *testing.T) {
 		"S-1-5-32-544",
 		"DelayedAutoStart: true",
 		"SetRecoveryActions",
+		`"NeverDefault"`,
+		"hasClassicContextMenuKey",
 	} {
 		if !strings.Contains(text, mustContain) {
 			t.Errorf("platform_windows.go missing required security/platform primitive: %s", mustContain)
@@ -724,9 +877,17 @@ func TestPlatformWindowsSecurityInvariants(t *testing.T) {
 	for _, mustForbid := range []string{
 		"/setowner",
 		"WScript.Shell",
+		"if werr != nil {\n\t\t\treturn nil\n\t\t}",
 	} {
 		if strings.Contains(text, mustForbid) {
 			t.Errorf("platform_windows.go contains forbidden pattern: %s", mustForbid)
 		}
+	}
+	renSrc, err := os.ReadFile("rename_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(renSrc), "MOVEFILE_DELAY_UNTIL_REBOOT") {
+		t.Errorf("rename_windows.go missing MOVEFILE_DELAY_UNTIL_REBOOT support")
 	}
 }

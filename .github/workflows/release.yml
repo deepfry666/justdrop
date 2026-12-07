@@ -430,7 +430,7 @@ jobs:
             "bin\justdrop-restore-wifi.exe",
             "bin\justdrop-radio-usb.exe",
             "bin\justdrop-radio-pcie.exe",
-            "bin\justdrop_shell_ext.dll",
+            "bin\JustDrop.ShellExt.dll",
             "app\JustDrop.App.exe"
           )
           $stagedRelPaths = @()
