@@ -8,8 +8,8 @@
 use crate::JUSTDROP_SHELL_EXT_GUID_PARTS;
 use crate::dispatch::windows_dispatch::dispatch_shell_send;
 use crate::dispatch::{
-    DispatchError, MAX_SELECTED_PATHS, SelectionClassification, ShellSendRequest,
-    classify_selection_with, collect_unique_valid_paths_with,
+    DispatchError, MAX_SELECTED_PATHS, SelectionCache, SelectionClassification, ShellSendRequest,
+    classify_selection_with, collect_unique_valid_paths_with, quick_exceeds_limit_probe_with,
 };
 use crate::i18n::{
     AppLanguagePreference, fallback_locale_for_windows_langid, format_invoke_error_dialog,
@@ -19,10 +19,12 @@ use crate::i18n::{
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
-    E_POINTER, ERROR_CANCELLED, HMODULE, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
+    ERROR_CANCELLED, HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::Globalization::{
     GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
@@ -68,6 +70,14 @@ const LOCALE_NAME_BUF_LEN: usize = 85;
 /// Standard Win32/COM `E_PENDING` (`0x8000000A`) returned by `IExplorerCommand::GetState`
 /// when `fOkToBeSlow == FALSE` and enumerating the selection should move to a worker thread.
 const E_PENDING: HRESULT = HRESULT(0x8000_000A_u32 as i32);
+
+/// Short TTL for sharing a definitive `GetState` classification with `GetTitle`/`GetToolTip`
+/// within the same File Explorer context-menu query.
+const SELECTION_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Short TTL for avoiding duplicate `settings.json` reads between back-to-back `GetTitle` and
+/// `GetToolTip` calls while still picking up in-app language changes on the next right-click.
+const LOCALE_CACHE_TTL: Duration = Duration::from_millis(500);
 
 struct CoTaskMemGuard(PWSTR);
 
@@ -128,25 +138,27 @@ fn alloc_co_task_mem_utf16(text: &str) -> Result<PWSTR> {
     Ok(PWSTR(raw))
 }
 
+/// Resolves the current user's `%LOCALAPPDATA%` folder, preferring the trusted Win32 Shell API
+/// `SHGetKnownFolderPath(FOLDERID_LocalAppData)` over process environment variables to guard
+/// against `LOCALAPPDATA` spoofing or UNC path injection.
 fn current_local_app_data() -> Option<String> {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local_app_data.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    // SAFETY: `FOLDERID_LocalAppData` is a static Win32 known-folder GUID; the returned `PWSTR`
+    // is allocated with `CoTaskMemAlloc` and freed unconditionally by `CoTaskMemGuard`.
+    if let Ok(raw_pwstr) =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }
+    {
+        let guard = CoTaskMemGuard(raw_pwstr);
+        if !guard.0.is_null()
+            && let Ok(known) = unsafe { guard.0.to_string() }
+        {
+            let trimmed = known.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
 
-    // SAFETY: `FOLDERID_LocalAppData` is a static Win32 known-folder GUID; the returned `PWSTR`
-    // is allocated with `CoTaskMemAlloc` and freed unconditionally by `CoTaskMemGuard`.
-    let raw_pwstr =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }.ok()?;
-    let guard = CoTaskMemGuard(raw_pwstr);
-    if guard.0.is_null() {
-        return None;
-    }
-
-    // SAFETY: `guard.0` is a valid NUL-terminated UTF-16 string owned until `guard` drops.
-    unsafe { guard.0.to_string() }
+    std::env::var("LOCALAPPDATA")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -243,35 +255,6 @@ fn shell_item_filesystem_path(items: &IShellItemArray, idx: usize) -> Option<Str
     unsafe { guard.0.to_string() }.ok()
 }
 
-fn classify_shell_items(
-    items: &IShellItemArray,
-    ok_to_be_slow: bool,
-) -> Result<SelectionClassification> {
-    // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
-    let count = unsafe { items.GetCount() }? as usize;
-    Ok(classify_selection_with(count, ok_to_be_slow, |idx| {
-        shell_item_filesystem_path(items, idx)
-    }))
-}
-
-fn selection_exceeds_limit(items: Option<&IShellItemArray>) -> bool {
-    let Some(items) = items else {
-        return false;
-    };
-    // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
-    let Ok(count) = (unsafe { items.GetCount() }) else {
-        return false;
-    };
-    let count = count as usize;
-    if count <= MAX_SELECTED_PATHS {
-        return false;
-    }
-    matches!(
-        classify_selection_with(count, true, |idx| shell_item_filesystem_path(items, idx)),
-        SelectionClassification::TooMany { .. }
-    )
-}
-
 fn show_invoke_error_dialog(app_exe: &Path, error: &DispatchError) {
     let locale = current_effective_locale();
     let content = format_invoke_error_dialog(&locale, error, app_exe);
@@ -296,13 +279,88 @@ fn show_invoke_error_dialog(app_exe: &Path, error: &DispatchError) {
 
 /// Windows File Explorer top-level context menu command (`IExplorerCommand`).
 #[implement(IExplorerCommand)]
-pub struct JustDropExplorerCommand;
+pub struct JustDropExplorerCommand {
+    /// Short-lived cache sharing definitive `GetState` classifications with `GetTitle`/`GetToolTip`.
+    selection_cache: Mutex<SelectionCache>,
+    /// Short-lived locale cache avoiding duplicate `settings.json` reads between `GetTitle` & `GetToolTip`.
+    locale_cache: Mutex<Option<(String, Instant)>>,
+}
 
 impl JustDropExplorerCommand {
     /// Creates a new `JustDropExplorerCommand` and increments [`DLL_REF_COUNT`].
     pub fn new() -> Self {
         increment_dll_ref_count();
-        Self
+        Self {
+            selection_cache: Mutex::new(SelectionCache::new()),
+            locale_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_effective_locale(&self) -> String {
+        let now = Instant::now();
+        if let Ok(guard) = self.locale_cache.lock()
+            && let Some((ref locale, recorded_at)) = *guard
+            && now.saturating_duration_since(recorded_at) <= LOCALE_CACHE_TTL
+        {
+            return locale.clone();
+        }
+
+        let resolved = current_effective_locale();
+        if let Ok(mut guard) = self.locale_cache.lock() {
+            *guard = Some((resolved.clone(), now));
+        }
+        resolved
+    }
+
+    fn lookup_cached_selection(
+        &self,
+        items_token: usize,
+        count: usize,
+    ) -> Option<SelectionClassification> {
+        let now = Instant::now();
+        self.selection_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(items_token, count, now, SELECTION_CACHE_TTL))
+    }
+
+    fn store_cached_selection(
+        &self,
+        items_token: usize,
+        count: usize,
+        classification: SelectionClassification,
+    ) {
+        let now = Instant::now();
+        if let Ok(mut cache) = self.selection_cache.lock() {
+            cache.store(items_token, count, classification, now);
+        }
+    }
+
+    /// UI-thread-safe check for `GetTitle`/`GetToolTip`:
+    /// 1. `count <= 256` -> `false` in O(1) (0 COM queries).
+    /// 2. Cache hit from `GetState(..., TRUE)` -> exact cached answer (0 COM queries).
+    /// 3. Cache miss when `count > 256` -> fast probe capped at [`crate::dispatch::FAST_TITLE_PROBE_LIMIT`]
+    ///    (1 COM query for normal filesystem selections), never blocking the Explorer UI thread
+    ///    with 257..1024-item enumeration.
+    fn selection_exceeds_limit_fast(&self, items: Option<&IShellItemArray>) -> bool {
+        let Some(items) = items else {
+            return false;
+        };
+        // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
+        let Ok(count) = (unsafe { items.GetCount() }) else {
+            return false;
+        };
+        let count = count as usize;
+        if count <= MAX_SELECTED_PATHS {
+            return false;
+        }
+
+        let token = items.as_raw() as usize;
+        if let Some(cached) = self.lookup_cached_selection(token, count) {
+            return matches!(cached, SelectionClassification::TooMany { .. });
+        }
+
+        quick_exceeds_limit_probe_with(count, |idx| shell_item_filesystem_path(items, idx))
     }
 }
 
@@ -320,8 +378,8 @@ impl Drop for JustDropExplorerCommand {
 
 impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
     fn GetTitle(&self, psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let locale = current_effective_locale();
-        let exceeds_limit = selection_exceeds_limit(psiitemarray.as_ref());
+        let locale = self.cached_effective_locale();
+        let exceeds_limit = self.selection_exceeds_limit_fast(psiitemarray.as_ref());
         alloc_co_task_mem_utf16(menu_title_for_selection(&locale, exceeds_limit))
     }
 
@@ -332,8 +390,8 @@ impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
     }
 
     fn GetToolTip(&self, psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let locale = current_effective_locale();
-        let exceeds_limit = selection_exceeds_limit(psiitemarray.as_ref());
+        let locale = self.cached_effective_locale();
+        let exceeds_limit = self.selection_exceeds_limit_fast(psiitemarray.as_ref());
         alloc_co_task_mem_utf16(menu_tooltip_for_selection(&locale, exceeds_limit))
     }
 
@@ -346,7 +404,20 @@ impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
             return Ok(ECS_HIDDEN.0 as u32);
         };
 
-        match classify_shell_items(items, foktobeslow.as_bool())? {
+        // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
+        let count = unsafe { items.GetCount() }? as usize;
+        let token = items.as_raw() as usize;
+        let classification = if let Some(cached) = self.lookup_cached_selection(token, count) {
+            cached
+        } else {
+            let computed = classify_selection_with(count, foktobeslow.as_bool(), |idx| {
+                shell_item_filesystem_path(items, idx)
+            });
+            self.store_cached_selection(token, count, computed);
+            computed
+        };
+
+        match classification {
             SelectionClassification::Empty => Ok(ECS_HIDDEN.0 as u32),
             SelectionClassification::Valid => Ok(ECS_ENABLED.0 as u32),
             SelectionClassification::TooMany { .. } => Ok(ECS_DISABLED.0 as u32),
@@ -358,7 +429,9 @@ impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
         let app_exe = resolve_app_exe_path(current_module_dir().as_deref());
         let Some(items) = psiitemarray.as_ref() else {
             show_invoke_error_dialog(&app_exe, &DispatchError::EmptySelection);
-            return Err(Error::from(E_INVALIDARG));
+            // Returning ERROR_CANCELLED after presenting our own localized dialog tells
+            // Windows Explorer not to pop up a second generic COM error dialog.
+            return Err(Error::from(ERROR_CANCELLED.to_hresult()));
         };
 
         // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
@@ -366,8 +439,6 @@ impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
             Ok(c) => c as usize,
             Err(err) => {
                 show_invoke_error_dialog(&app_exe, &DispatchError::Io(err.to_string()));
-                // Returning ERROR_CANCELLED after presenting our own localized dialog tells
-                // Windows Explorer not to pop up a second generic COM error dialog.
                 return Err(Error::from(ERROR_CANCELLED.to_hresult()));
             }
         };

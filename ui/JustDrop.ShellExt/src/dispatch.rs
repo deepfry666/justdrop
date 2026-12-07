@@ -20,7 +20,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Canonical Windows Named Pipe path for single-instance `JustDrop.App` activation.
 pub const ACTIVATION_PIPE_PATH: &str = r"\\.\pipe\JustDrop.App.Activation.v1";
@@ -49,6 +49,10 @@ pub const ACTIVATION_PIPE_WAIT_TIMEOUT_MS: u32 = 200;
 /// Maximum number of non-filesystem items probed synchronously when `fOkToBeSlow == FALSE`
 /// before returning `E_PENDING` so Explorer retries on a background thread.
 pub const FAST_STATE_PROBE_LIMIT: usize = 16;
+
+/// Maximum number of items probed synchronously in `GetTitle`/`GetToolTip` when `count > 256`
+/// and no background `GetState` classification has been cached yet.
+pub const FAST_TITLE_PROBE_LIMIT: usize = 4;
 
 /// Upper bound on consecutive/total non-filesystem virtual Shell items skipped during inspection
 /// so giant virtual folders cannot stall File Explorer.
@@ -264,6 +268,96 @@ where
         SelectionClassification::Empty
     } else {
         SelectionClassification::Valid
+    }
+}
+
+/// Lightweight, UI-thread-safe probe used by `GetTitle`/`GetToolTip` when `count > 256` and no
+/// background `GetState` result has been cached yet.
+///
+/// - `total_count <= MAX_SELECTED_PATHS`: returns `false` in O(1) with 0 item queries.
+/// - `total_count > MAX_SELECTED_PATHS`: probes at most [`FAST_TITLE_PROBE_LIMIT`] items and
+///   short-circuits on the first valid local filesystem path (1 probe in the common case),
+///   ensuring `GetTitle`/`GetToolTip` never stall the Explorer UI thread enumerating 257..1024
+///   items on OneDrive, UNC shares, or huge virtual folders.
+pub fn quick_exceeds_limit_probe_with<F>(total_count: usize, mut get_path: F) -> bool
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    if total_count <= MAX_SELECTED_PATHS {
+        return false;
+    }
+
+    let limit = total_count.min(FAST_TITLE_PROBE_LIMIT);
+    for idx in 0..limit {
+        if let Some(raw) = get_path(idx)
+            && is_valid_explorer_path(&raw)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-entry TTL cache sharing a definitive `GetState` selection classification with
+/// subsequent `GetTitle`/`GetToolTip` calls on the same `IShellItemArray` without retaining any
+/// COM interface references.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SelectionCache {
+    entry: Option<SelectionCacheEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionCacheEntry {
+    items_token: usize,
+    total_count: usize,
+    classification: SelectionClassification,
+    recorded_at: Instant,
+}
+
+impl SelectionCache {
+    /// Creates an empty [`SelectionCache`].
+    pub const fn new() -> Self {
+        Self { entry: None }
+    }
+
+    /// Stores a definitive [`SelectionClassification`] (`Empty`, `Valid`, or `TooMany`).
+    /// [`SelectionClassification::Pending`] is ignored so it never overwrites a resolved result.
+    pub fn store(
+        &mut self,
+        items_token: usize,
+        total_count: usize,
+        classification: SelectionClassification,
+        now: Instant,
+    ) {
+        if matches!(classification, SelectionClassification::Pending) {
+            return;
+        }
+        self.entry = Some(SelectionCacheEntry {
+            items_token,
+            total_count,
+            classification,
+            recorded_at: now,
+        });
+    }
+
+    /// Returns the cached classification if `items_token` and `total_count` match and the entry
+    /// has not expired past `ttl`.
+    pub fn get(
+        &self,
+        items_token: usize,
+        total_count: usize,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<SelectionClassification> {
+        let entry = self.entry?;
+        if entry.items_token == items_token
+            && entry.total_count == total_count
+            && now.saturating_duration_since(entry.recorded_at) <= ttl
+        {
+            Some(entry.classification)
+        } else {
+            None
+        }
     }
 }
 

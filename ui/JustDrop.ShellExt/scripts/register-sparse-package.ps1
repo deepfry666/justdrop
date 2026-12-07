@@ -136,6 +136,7 @@ function Register-ClassicContextMenuFallback {
         Set-HkcuRegistryValues -SubKey $verbSubKey -Values @{
             "ExplorerCommandHandler" = $ShellExtClsid
             "MultiSelectModel"       = "Player"
+            "NeverDefault"           = ""
         }
     }
 

@@ -115,10 +115,12 @@ mod tests {
     use crate::dispatch::{
         ACTIVATION_PIPE_BUSY_MAX_RETRIES, ACTIVATION_PIPE_PATH, ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
         ACTIVATION_PROTOCOL_VERSION, ACTIVATION_SOURCE_EXPLORER, DispatchError,
-        FAST_STATE_PROBE_LIMIT, MAX_SELECTED_PATHS, MAX_VIRTUAL_ITEMS_TO_SKIP, PipeOpenAttempt,
-        SelectionClassification, ShellSendRequest, WIN32_ERROR_PIPE_BUSY, classify_selection_with,
+        FAST_STATE_PROBE_LIMIT, FAST_TITLE_PROBE_LIMIT, MAX_SELECTED_PATHS,
+        MAX_VIRTUAL_ITEMS_TO_SKIP, PipeOpenAttempt, SelectionCache, SelectionClassification,
+        ShellSendRequest, WIN32_ERROR_PIPE_BUSY, classify_selection_with,
         collect_unique_valid_paths_with, format_cold_start_command_line,
-        open_activation_pipe_with_retry, validate_selected_paths, write_temp_manifest,
+        open_activation_pipe_with_retry, quick_exceeds_limit_probe_with, validate_selected_paths,
+        write_temp_manifest,
     };
     use crate::i18n::{
         AppLanguagePreference, DEFAULT_ICON_RESOURCE, MAX_SETTINGS_JSON_BYTES, MENU_TITLE_EN,
@@ -452,6 +454,11 @@ mod tests {
         assert!(reg.contains("ExplorerCommandHandler"));
         assert!(reg.contains(r"HKEY_CURRENT_USER\Software\Classes\*\shell\JustDropSend"));
         assert!(reg.contains(r"HKEY_CURRENT_USER\Software\Classes\Directory\shell\JustDropSend"));
+        assert_eq!(
+            reg.matches(r#""NeverDefault"="""#).count(),
+            2,
+            "both * and Directory classic verbs must declare NeverDefault"
+        );
         assert!(reg.contains("register-sparse-package.ps1"));
         assert!(reg.contains("unregister-sparse-package.ps1"));
     }
@@ -571,9 +578,12 @@ mod tests {
         assert!(!is_chinese_windows_langid(0));
         assert_eq!(fallback_locale_for_windows_langid(0), None);
 
-        // Path construction & file reading.
+        // Path construction & file reading (rejecting UNC paths, NUL bytes, directories, oversized files).
         assert_eq!(settings_json_path(None), None);
         assert_eq!(settings_json_path(Some("   ")), None);
+        assert_eq!(settings_json_path(Some(r"\\attacker\share")), None);
+        assert_eq!(settings_json_path(Some("//attacker/share")), None);
+        assert_eq!(settings_json_path(Some("C:\\Users\\Alice\0bad")), None);
         let expected_path = Path::new("/tmp/localappdata")
             .join("JustDrop")
             .join("settings.json");
@@ -587,6 +597,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
+        assert_eq!(
+            read_language_preference_from_file(&dir),
+            AppLanguagePreference::System
+        );
         let settings_file = dir.join("settings.json");
         std::fs::write(&settings_file, br#"{"language":"ZhCn"}"#).unwrap();
         assert_eq!(
@@ -986,15 +1000,89 @@ mod tests {
             );
         }
 
-        // register script must write dynamic $DllPath under InprocServer32 and clean up stale fallback on MSIX success.
+        // register script must write dynamic $DllPath under InprocServer32, set NeverDefault,
+        // and clean up stale fallback on MSIX success.
         assert!(register.contains("InprocServer32"));
         assert!(register.contains("ExplorerCommandHandler"));
         assert!(register.contains("MultiSelectModel"));
+        assert!(register.contains("NeverDefault"));
         assert!(register.contains("Register-ClassicContextMenuFallback"));
         assert!(register.contains("Remove-ClassicContextMenuFallback"));
 
         // unregister script must remove both Sparse MSIX and HKCU fallback keys.
         assert!(unregister.contains("Remove-AppxPackage"));
         assert!(unregister.contains("DeleteSubKeyTree"));
+    }
+
+    #[test]
+    fn quick_title_probe_and_selection_cache_prevent_ui_thread_stalls() {
+        use std::time::{Duration, Instant};
+
+        // <= 256 items: O(1) false with 0 probes.
+        let mut probes = 0usize;
+        assert!(!quick_exceeds_limit_probe_with(256, |_| {
+            probes += 1;
+            Some(r"C:\Photos\a.jpg".to_string())
+        }));
+        assert_eq!(probes, 0);
+
+        // > 256 real files: short-circuits on the very first valid file (1 probe).
+        let mut probes = 0usize;
+        assert!(quick_exceeds_limit_probe_with(10_000, |idx| {
+            probes += 1;
+            Some(format!(r"C:\Photos\img_{idx}.jpg"))
+        }));
+        assert_eq!(probes, 1);
+
+        // > 256 virtual-only items: bounded by FAST_TITLE_PROBE_LIMIT (never 257..1024).
+        let mut probes = 0usize;
+        assert!(!quick_exceeds_limit_probe_with(10_000, |_| {
+            probes += 1;
+            None
+        }));
+        assert_eq!(probes, FAST_TITLE_PROBE_LIMIT);
+
+        // SelectionCache ignores Pending, returns hits within TTL, and invalidates on mismatch/expiry.
+        let mut cache = SelectionCache::new();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(2);
+
+        cache.store(0x1234, 500, SelectionClassification::Pending, t0);
+        assert_eq!(cache.get(0x1234, 500, t0, ttl), None);
+
+        cache.store(
+            0x1234,
+            500,
+            SelectionClassification::TooMany {
+                max: MAX_SELECTED_PATHS,
+            },
+            t0,
+        );
+        assert_eq!(
+            cache.get(0x1234, 500, t0 + Duration::from_millis(500), ttl),
+            Some(SelectionClassification::TooMany {
+                max: MAX_SELECTED_PATHS
+            })
+        );
+        // Pending must not clobber a previously stored definitive entry.
+        cache.store(
+            0x1234,
+            500,
+            SelectionClassification::Pending,
+            t0 + Duration::from_millis(600),
+        );
+        assert_eq!(
+            cache.get(0x1234, 500, t0 + Duration::from_millis(700), ttl),
+            Some(SelectionClassification::TooMany {
+                max: MAX_SELECTED_PATHS
+            })
+        );
+        // Token mismatch, count mismatch, or expired TTL misses cleanly.
+        assert_eq!(cache.get(0x9999, 500, t0, ttl), None);
+        assert_eq!(cache.get(0x1234, 501, t0, ttl), None);
+        assert_eq!(
+            cache.get(0x1234, 500, t0 + Duration::from_secs(3), ttl),
+            None
+        );
     }
 }

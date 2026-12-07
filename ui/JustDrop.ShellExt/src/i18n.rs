@@ -3,7 +3,8 @@
 
 use crate::dispatch::DispatchError;
 use serde::Deserialize;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Chinese context menu title shown in Windows File Explorer.
@@ -138,25 +139,38 @@ pub fn parse_language_preference_from_json(bytes: &[u8]) -> AppLanguagePreferenc
     }
 }
 
-/// Reads and parses `JustDrop.App`'s `settings.json` file, returning [`AppLanguagePreference::System`]
-/// if the file does not exist, exceeds [`MAX_SETTINGS_JSON_BYTES`], or cannot be parsed.
+/// Reads and parses `JustDrop.App`'s `settings.json` file in a single bounded open/read pass
+/// (`Read::take(MAX_SETTINGS_JSON_BYTES + 1)` to eliminate metadata-vs-read TOCTOU), returning
+/// [`AppLanguagePreference::System`] if the file does not exist, is not a regular file, exceeds
+/// [`MAX_SETTINGS_JSON_BYTES`], or cannot be parsed.
 pub fn read_language_preference_from_file(path: &Path) -> AppLanguagePreference {
-    let Ok(metadata) = fs::metadata(path) else {
+    let Ok(file) = File::open(path) else {
         return AppLanguagePreference::System;
     };
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_SETTINGS_JSON_BYTES {
+    if let Ok(meta) = file.metadata()
+        && !meta.is_file()
+    {
         return AppLanguagePreference::System;
     }
-    let Ok(bytes) = fs::read(path) else {
+
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_SETTINGS_JSON_BYTES.saturating_add(1));
+    if limited.read_to_end(&mut bytes).is_err() {
         return AppLanguagePreference::System;
-    };
+    }
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_SETTINGS_JSON_BYTES {
+        return AppLanguagePreference::System;
+    }
     parse_language_preference_from_json(&bytes)
 }
 
-/// Builds `%LOCALAPPDATA%\JustDrop\settings.json` from a `LOCALAPPDATA` directory path.
+/// Builds `%LOCALAPPDATA%\JustDrop\settings.json` from a local `LOCALAPPDATA` directory path.
+///
+/// Rejects empty strings, embedded NUL bytes, and UNC network paths (`\\server\...` / `//server/...`)
+/// so a tampered environment variable can never force `explorer.exe` to perform blocking SMB I/O.
 pub fn settings_json_path(local_app_data: Option<&str>) -> Option<PathBuf> {
     let base = local_app_data?.trim();
-    if base.is_empty() {
+    if base.is_empty() || base.contains('\0') || base.starts_with(r"\\") || base.starts_with("//") {
         return None;
     }
     Some(
