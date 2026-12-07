@@ -1173,6 +1173,7 @@ async fn control_plane_rpc_subcommands_roundtrip_over_duplex_transport() {
                 label: "Alice".to_string(),
                 identifier: "alice@icloud.com".to_string(),
                 kind: None,
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1192,6 +1193,7 @@ async fn control_plane_rpc_subcommands_roundtrip_over_duplex_transport() {
                 label: "Bob".to_string(),
                 identifier: "+14155550199".to_string(),
                 kind: Some(ContactKindArg::Phone),
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1534,6 +1536,7 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
                 label: "Alice".to_string(),
                 identifier: "Alice@iCloud.com".to_string(),
                 kind: None,
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1554,6 +1557,7 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
                 label: "Bob".to_string(),
                 identifier: "+14155550199".to_string(),
                 kind: Some(ContactKindArg::Phone),
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1909,6 +1913,7 @@ async fn sc12_sc13_sc15_cli_rpc_subcommands_identity_peers_enable_disable_auto_r
                 label: "Charlie".to_string(),
                 identifier: "charlie@icloud.com".to_string(),
                 kind: None,
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -2065,4 +2070,139 @@ fn sc14_sc15_check_update_strict_verification_and_radio_probe_firmware_paths() {
         expected_fw.display(),
         dirs
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review43_send_verbatim_drive_prefix_and_contacts_country_code_roundtrip() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::control::{
+        ContactKindArg, ContactsAction, ContactsArgs, run_contacts_with_session,
+    };
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_cli::commands::send::strip_windows_verbatim_drive_prefix;
+    use justdrop_identity::{ContactHash, InMemorySecretStore};
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, CallerIdentity, ControlRpcRequest, MockFirewallManager,
+        MockRadioProcessController, RpcMethod, ServiceConfig, ServiceRuntime, serve_rpc_stream,
+        validate_user_owned_path,
+    };
+    use std::path::{Path, PathBuf};
+
+    // 1. #43 #2: Stripping `\\?\` before a Windows drive prefix produces a normal local path,
+    //    while `\\?\UNC\...` and device namespace paths stay rejected by `validate_user_owned_path`.
+    assert_eq!(
+        strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\alice\photo.jpg"),
+        r"C:\Users\alice\photo.jpg"
+    );
+    assert_eq!(
+        strip_windows_verbatim_drive_prefix(r"\\?\UNC\server\share\secret.txt"),
+        r"\\?\UNC\server\share\secret.txt"
+    );
+    assert!(
+        validate_user_owned_path(
+            Path::new(&strip_windows_verbatim_drive_prefix(
+                r"\\?\UNC\server\share\secret.txt"
+            )),
+            &CallerIdentity::default(),
+            false
+        )
+        .is_err(),
+        "verbatim UNC path must remain rejected by validate_user_owned_path"
+    );
+
+    // Real canonicalized temp file passes `validate_user_owned_path` after stripping verbatim prefix
+    // (on Windows `fs::canonicalize` always adds `\\?\C:\...`).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sample = tmp.path().join("photo.jpg");
+    std::fs::write(&sample, b"jpeg-bytes").unwrap();
+    let canon = std::fs::canonicalize(&sample).unwrap();
+    let normalized = PathBuf::from(strip_windows_verbatim_drive_prefix(
+        &canon.to_string_lossy(),
+    ));
+    validate_user_owned_path(&normalized, &CallerIdentity::default(), false)
+        .expect("canonicalized local file after strip_windows_verbatim_drive_prefix must pass validate_user_owned_path");
+
+    // 2. #43 #9a: `justdrop contacts add --country-code +82` forwards `default_country_code`
+    //    over Control Plane RPC and hashes Korean `010-1234-5678` to `+821012345678`.
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+    let rt = Arc::new(
+        ServiceRuntime::with_motw_and_identity(
+            cfg,
+            Arc::new(justdrop_cli::commands::diag::build_mock_probe(1).unwrap()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Arc::new(justdrop_core::RecordingMotwWriter::new()),
+            Arc::new(InMemorySecretStore::new()),
+        )
+        .unwrap(),
+    );
+
+    // Sign in so AddContact can store the contact hash.
+    let cert_dir = tempfile::tempdir().unwrap();
+    let _id = justdrop_core::upstream::owly_airdrop::driver::tls::Identity::load_or_generate(
+        cert_dir.path(),
+    )
+    .unwrap();
+    let cert_pem = justdrop_identity::encode_pem_block(
+        "CERTIFICATE",
+        &std::fs::read(cert_dir.path().join("tls-cert.der")).unwrap(),
+    );
+    let key_pem = justdrop_identity::encode_pem_block(
+        "PRIVATE KEY",
+        &std::fs::read(cert_dir.path().join("tls-key.der")).unwrap(),
+    );
+    let sign_in = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::SignInIdentity,
+            serde_json::json!({
+                "account_hint": "alice@icloud.com",
+                "session_token": "tok-cli-contacts",
+                "cert_pem": cert_pem,
+                "private_key_pem": key_pem,
+                "expires_at_unix": 4_102_444_800u64,
+            }),
+        ))
+        .await;
+    assert!(sign_in.ok, "sign-in failed: {:?}", sign_in.error);
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_srv = Arc::clone(&rt);
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let rt_srv = Arc::clone(&rt_srv);
+            async move { rt_srv.handle_rpc(req).await }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+    let out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Minji".into(),
+                identifier: "010-1234-5678".into(),
+                kind: Some(ContactKindArg::Phone),
+                country_code: Some("+82".into()),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("contacts add with --country-code must succeed");
+
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["hash_hex"].as_str().unwrap(),
+        ContactHash::from_phone("+821012345678", None)
+            .unwrap()
+            .to_hex()
+    );
+
+    drop(session);
+    let _ = server_task.await;
 }

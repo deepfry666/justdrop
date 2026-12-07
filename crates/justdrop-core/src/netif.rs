@@ -485,6 +485,10 @@ impl Drop for WintunNetif {
         use std::sync::atomic::Ordering;
         self.stop.store(true, Ordering::Release);
         let _ = self.session.shutdown();
+        // Close and drain the bounded RX channel before joining so a worker blocked in
+        // `tx.blocking_send(...)` on a full channel wakes immediately instead of deadlocking.
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }

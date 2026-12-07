@@ -8,7 +8,7 @@
 use crate::error::{Result, UsbRadioError};
 use crate::usb::UsbDeviceInfo;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -91,6 +91,7 @@ struct RxPumpShared {
     streaming: AtomicBool,
     shutdown: AtomicBool,
     aborting: AtomicBool,
+    generation: AtomicU64,
     queue: Mutex<RxPumpQueue>,
     wake: Condvar,
 }
@@ -118,6 +119,7 @@ impl AsyncRxPump {
             streaming: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             aborting: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             queue: Mutex::new(RxPumpQueue::default()),
             wake: Condvar::new(),
         });
@@ -149,12 +151,18 @@ impl AsyncRxPump {
                         break;
                     }
 
+                    let read_gen = worker_shared.generation.load(Ordering::Acquire);
+                    if !worker_shared.streaming.load(Ordering::Acquire) {
+                        continue;
+                    }
+
                     match read_fn(&mut buf) {
                         Ok(0) => {}
                         Ok(n) => {
                             let len = n.min(buf.len());
                             if worker_shared.shutdown.load(Ordering::Acquire)
                                 || !worker_shared.streaming.load(Ordering::Acquire)
+                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
                             {
                                 continue;
                             }
@@ -170,6 +178,7 @@ impl AsyncRxPump {
                             if worker_shared.shutdown.load(Ordering::Acquire)
                                 || worker_shared.aborting.load(Ordering::Acquire)
                                 || !worker_shared.streaming.load(Ordering::Acquire)
+                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
                             {
                                 // Intentional abort from `set_streaming(false)` or `Drop`.
                                 continue;
@@ -185,6 +194,7 @@ impl AsyncRxPump {
                             if worker_shared.shutdown.load(Ordering::Acquire)
                                 || worker_shared.aborting.load(Ordering::Acquire)
                                 || !worker_shared.streaming.load(Ordering::Acquire)
+                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
                             {
                                 continue;
                             }
@@ -218,6 +228,7 @@ impl AsyncRxPump {
             }
             self.shared.wake.notify_all();
         } else {
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.shared.aborting.store(true, Ordering::Release);
             self.shared.streaming.store(false, Ordering::Release);
             (self.abort_fn)();
@@ -272,9 +283,13 @@ impl AsyncRxPump {
 
 impl Drop for AsyncRxPump {
     fn drop(&mut self) {
-        self.shared.aborting.store(true, Ordering::Release);
-        self.shared.streaming.store(false, Ordering::Release);
-        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let _guard = self.shared.queue.lock();
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.aborting.store(true, Ordering::Release);
+            self.shared.streaming.store(false, Ordering::Release);
+            self.shared.shutdown.store(true, Ordering::Release);
+        }
         (self.abort_fn)();
         self.shared.wake.notify_all();
         if let Some(handle) = self.thread.take() {
@@ -1175,3 +1190,76 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::WinUsbEnumerator;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn async_rx_pump_stop_restart_race_does_not_misclassify_intentional_abort() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first_read = AtomicBool::new(true);
+
+        let pump = AsyncRxPump::spawn(
+            512,
+            move |buf| {
+                if first_read.swap(false, Ordering::AcqRel) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                    return Err(UsbRadioError::Disconnected(
+                        "ERROR_OPERATION_ABORTED".to_string(),
+                    ));
+                }
+                buf[..4].copy_from_slice(&[1, 2, 3, 4]);
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(4)
+            },
+            || {},
+        );
+
+        pump.set_streaming(true);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered first read");
+        // Stop streaming and immediately restart BEFORE the aborted read unwinds!
+        pump.set_streaming(false);
+        pump.set_streaming(true);
+        // Now unwind the stale aborted read with Disconnected.
+        release_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut received = None;
+        while std::time::Instant::now() < deadline {
+            match pump.try_pop(512) {
+                Ok(Some(pkt)) => {
+                    received = Some(pkt);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("stale aborted read misclassified as fatal disconnect: {e}"),
+            }
+        }
+        assert_eq!(received.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert!(!pump.has_fatal_disconnect());
+    }
+
+    #[test]
+    fn async_rx_pump_drop_after_stop_never_deadlocks() {
+        for _ in 0..32 {
+            let pump = AsyncRxPump::spawn(
+                512,
+                |_buf| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    Ok(0)
+                },
+                || {},
+            );
+            pump.set_streaming(true);
+            pump.set_streaming(false);
+            drop(pump);
+        }
+    }
+}

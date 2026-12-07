@@ -485,9 +485,10 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
     assert_eq!(report_m1.verdict, OverallVerdict::NeedsCompatibleAdapter);
     assert!(!report_m1.recommended_usb_specs.is_empty());
 
-    // Tier 3 BE200: NeedsCompatibleAdapter by default, Ready when experimental opt-in enabled
-    let mut probe_t3 = MockProbe::tier1_ready();
-    probe_t3.snapshot_mut().adapters = vec![RawAdapter {
+    // Cataloged Tier 3 BE200 (no userspace radio driver yet): stays NeedsCompatibleAdapter
+    // and RadioMode::Unsupported even when experimental Tier 3 opt-in is enabled (ID-03).
+    let mut probe_t3_cataloged = MockProbe::tier1_ready();
+    probe_t3_cataloged.snapshot_mut().adapters = vec![RawAdapter {
         description: None,
         ..sample_adapter(
             "Intel(R) Wi-Fi 7 BE200 320MHz",
@@ -497,14 +498,92 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
             Some("23.80.0.1"),
         )
     }];
-    let report_t3_default = run_diagnostics(&probe_t3).unwrap();
+    let report_t3_cat_default = run_diagnostics(&probe_t3_cataloged).unwrap();
+    assert_eq!(
+        report_t3_cat_default.verdict,
+        OverallVerdict::NeedsCompatibleAdapter
+    );
+    assert_eq!(
+        report_t3_cat_default.recommended_mode,
+        RadioMode::Unsupported
+    );
+    assert!(has_guidance(
+        &report_t3_cat_default,
+        Locale::EnUs,
+        GuidanceCode::Tier2BuiltInOnDemand
+    ));
+    let report_t3_cat_optin =
+        run_diagnostics_with_options(&probe_t3_cataloged, EvalOptions::with_experimental())
+            .unwrap();
+    assert_eq!(
+        report_t3_cat_optin.verdict,
+        OverallVerdict::NeedsCompatibleAdapter
+    );
+    assert_eq!(report_t3_cat_optin.recommended_mode, RadioMode::Unsupported);
+
+    // Implemented BringupReady Tier 3 RTL8821AE: NeedsCompatibleAdapter by default,
+    // Ready + ExperimentalBuiltIn when experimental opt-in is enabled.
+    let mut probe_t3_rtl8821ae = MockProbe::tier1_ready();
+    probe_t3_rtl8821ae.snapshot_mut().adapters = vec![RawAdapter {
+        description: None,
+        ..sample_adapter(
+            "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+            &["PCI\\VEN_10EC&DEV_8821"],
+            BusType::Pci,
+            Some("Realtek"),
+            Some("2024.10.228.0"),
+        )
+    }];
+    let report_t3_default = run_diagnostics(&probe_t3_rtl8821ae).unwrap();
     assert_eq!(
         report_t3_default.verdict,
         OverallVerdict::NeedsCompatibleAdapter
     );
+    assert_eq!(
+        report_t3_default.recommended_mode,
+        RadioMode::ExperimentalBuiltIn
+    );
     let report_t3_optin =
-        run_diagnostics_with_options(&probe_t3, EvalOptions::with_experimental()).unwrap();
+        run_diagnostics_with_options(&probe_t3_rtl8821ae, EvalOptions::with_experimental())
+            .unwrap();
     assert_eq!(report_t3_optin.verdict, OverallVerdict::Ready);
+
+    // Multi-adapter host with Cataloged Tier 1 RTL8912AU + HardwareVerified Tier 2 RTL8852CE:
+    // best_tier and guidance MUST select the actionable RTL8852CE so guidance agrees with Ready!
+    let mut probe_multi = MockProbe::tier1_ready();
+    probe_multi.snapshot_mut().adapters = vec![
+        sample_adapter(
+            "Realtek 8912AU Wi-Fi 7 USB",
+            &["USB\\VID_0BDA&PID_8912"],
+            BusType::Usb,
+            Some("Realtek"),
+            Some("1.0.0.0"),
+        ),
+        sample_adapter(
+            "Realtek 8852CE WiFi 6E PCI-E NIC",
+            &["PCI\\VEN_10EC&DEV_C852"],
+            BusType::Pci,
+            Some("Realtek"),
+            Some("6001.16.126.0"),
+        ),
+    ];
+    let report_multi = run_diagnostics(&probe_multi).unwrap();
+    assert_eq!(report_multi.verdict, OverallVerdict::Ready);
+    assert_eq!(report_multi.recommended_mode, RadioMode::BuiltInOnDemand);
+    assert_eq!(report_multi.best_tier, Some(SupportTier::Tier2));
+    assert!(has_guidance(
+        &report_multi,
+        Locale::EnUs,
+        GuidanceCode::Tier2BuiltInOnDemand
+    ));
+    assert!(
+        !has_guidance(
+            &report_multi,
+            Locale::EnUs,
+            GuidanceCode::Tier1DedicatedUsbReady
+        ),
+        "Cataloged RTL8912AU must not overshadow HardwareVerified RTL8852CE"
+    );
 }
 
 #[test]

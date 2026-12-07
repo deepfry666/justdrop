@@ -5416,3 +5416,206 @@ async fn id03_id08_id13_id14_sc02_preflight_cataloged_disabled_and_ral_device_di
         "disconnect recovery must emit WifiRestored"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review43_contacts_only_discover_dpapi_scope_locale_phone_and_usb_disable_recovery() {
+    use justdrop_core::upstream::owly_airdrop::driver::tls::Identity as OwlyIdentity;
+    use justdrop_core::{AirDropConfig, AirDropEngine, OutboundIdentity};
+    use justdrop_diag::Locale;
+    use justdrop_identity::{ContactHash, DpapiScope};
+    use justdrop_service::{
+        FirewallManager, FirewallRuleSpec, ServiceError, should_use_machine_dpapi_scope,
+    };
+    use std::net::SocketAddrV6;
+
+    // 1. #43 #4b: `--console` against `%ProgramData%\JustDrop` uses LocalMachine DPAPI scope
+    //    even when `enable_real_radio_dataplane == false` and default scope is `CurrentUser`.
+    let mut pd_cfg = ServiceConfig::with_data_dir(r"C:\ProgramData\JustDrop");
+    pd_cfg.enable_real_radio_dataplane = false;
+    assert!(
+        should_use_machine_dpapi_scope(&pd_cfg, DpapiScope::CurrentUser),
+        "ProgramData service dir must select LocalMachine DPAPI scope even in --console mode"
+    );
+    let tmp = TempDir::new().unwrap();
+    let mut local_cfg = ServiceConfig::with_data_dir(tmp.path());
+    local_cfg.enable_real_radio_dataplane = false;
+    assert!(
+        !should_use_machine_dpapi_scope(&local_cfg, DpapiScope::CurrentUser),
+        "unprivileged temp dir in --console mode stays CurrentUser DPAPI scope"
+    );
+    assert!(should_use_machine_dpapi_scope(
+        &local_cfg,
+        DpapiScope::LocalMachine
+    ));
+
+    // 2. #43 #5 + #9a: Live ServiceRuntime in ContactsOnly hides ReceiverComputerName from
+    //    strangers on /Discover, reveals it to registered own device over mTLS, and resolves
+    //    local phone numbers using explicit `default_country_code` or locale fallback!
+    let cert_dir = TempDir::new().unwrap();
+    let _own_id = OwlyIdentity::load_or_generate(cert_dir.path()).unwrap();
+    let own_cert_der = std::fs::read(cert_dir.path().join("tls-cert.der")).unwrap();
+    let own_key_der = std::fs::read(cert_dir.path().join("tls-key.der")).unwrap();
+    let own_cert_pem = encode_pem_block("CERTIFICATE", &own_cert_der);
+    let own_key_pem = encode_pem_block("PRIVATE KEY", &own_key_der);
+
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.device_name = "Alice Private PC".into();
+        cfg.locale = Locale::ZhCn;
+        cfg.bind_airdrop_engine = true;
+    });
+
+    // Sign in with Apple ID and register own device certificate.
+    let _: Value = rpc_ok(
+        &rt,
+        RpcMethod::SignInIdentity,
+        json!({
+            "account_hint": "alice@icloud.com",
+            "session_token": "tok-review43-contacts-discover",
+            "cert_pem": own_cert_pem,
+            "private_key_pem": own_key_pem,
+            "expires_at_unix": 4_102_444_800u64,
+            "self_identifiers": ["alice@icloud.com", "138 0013 8000"]
+        }),
+    )
+    .await;
+
+    let _: OwnDeviceSummary = rpc_ok(
+        &rt,
+        RpcMethod::RegisterOwnDevice,
+        json!({
+            "device_name": "Alice MacBook",
+            "cert_pem": own_cert_pem,
+        }),
+    )
+    .await;
+
+    // #43 #9a: Explicit `default_country_code = "+82"` normalizes Korean 010 without Japan IDD corruption.
+    let minji: ContactSummary = rpc_ok(
+        &rt,
+        RpcMethod::AddContact,
+        json!({
+            "label": "Minji",
+            "identifier": "010-1234-5678",
+            "kind": "phone",
+            "default_country_code": "+82"
+        }),
+    )
+    .await;
+    assert_eq!(
+        minji.hash_hex,
+        ContactHash::from_phone("+821012345678", None)
+            .unwrap()
+            .to_hex()
+    );
+
+    // #43 #9a: Omitted `default_country_code` falls back to Locale::ZhCn (+86).
+    let zhang: ContactSummary = rpc_ok(
+        &rt,
+        RpcMethod::AddContact,
+        json!({
+            "label": "Zhang",
+            "identifier": "139 0000 1234",
+            "kind": "phone"
+        }),
+    )
+    .await;
+    assert_eq!(
+        zhang.hash_hex,
+        ContactHash::from_phone("+8613900001234", None)
+            .unwrap()
+            .to_hex()
+    );
+
+    // Enable AirDrop and switch to ContactsOnly.
+    let status: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "contacts_only" }),
+    )
+    .await;
+    let target: SocketAddrV6 = status
+        .airdrop_local_addr
+        .expect("live AirDropEngine bound on loopback")
+        .parse()
+        .unwrap();
+
+    let tx_dir = TempDir::new().unwrap();
+    let tx_cfg = AirDropConfig::new(
+        "Probe Client",
+        tx_dir.path(),
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+    );
+    let (probe_client, _probe_events) =
+        AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+
+    // Anonymous stranger probing /Discover in ContactsOnly MUST NOT learn ReceiverComputerName!
+    assert!(
+        probe_client.discover(target).await.unwrap().is_none(),
+        "ContactsOnly must hide ReceiverComputerName from unauthenticated strangers"
+    );
+
+    // Authenticated own device presenting its registered mTLS cert discovers the PC name!
+    probe_client
+        .set_outbound_identity(Some(OutboundIdentity::new(own_cert_der, own_key_der)))
+        .unwrap();
+    let found = probe_client
+        .discover(target)
+        .await
+        .unwrap()
+        .expect("verified own device must discover PC in ContactsOnly mode");
+    assert_eq!(found.computer_name, "Alice Private PC");
+
+    probe_client.shutdown();
+    let _: ServiceStatus = rpc_ok(&rt, RpcMethod::DisableAirDrop, Value::Null).await;
+
+    // 3. #43 #12a: `DisableAirDrop` in `RunningUsb` transitions to `Idle` even if firewall
+    //    cleanup fails inside `restore_wifi(RestoreTrigger::Shutdown)`.
+    struct FailingRemoveFirewall;
+    impl FirewallManager for FailingRemoveFirewall {
+        fn ensure_rules(
+            &self,
+            rules: &[FirewallRuleSpec],
+        ) -> justdrop_service::Result<Vec<String>> {
+            Ok(rules.iter().map(|r| r.name.clone()).collect())
+        }
+        fn remove_justdrop_rules(&self) -> justdrop_service::Result<Vec<String>> {
+            Err(ServiceError::Watchdog {
+                reason: "simulated transient firewall removal error".into(),
+            })
+        }
+        fn list_active_rules(&self) -> justdrop_service::Result<Vec<FirewallRuleSpec>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp_usb = TempDir::new().unwrap();
+    let mut usb_cfg = ServiceConfig::with_data_dir(tmp_usb.path());
+    usb_cfg.bind_airdrop_engine = false;
+    let usb_rt = ServiceRuntime::with_motw(
+        usb_cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(FailingRemoveFirewall),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+    )
+    .unwrap();
+    let _: ServiceStatus = rpc_ok(&usb_rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    assert_eq!(
+        usb_rt.status().unwrap().state,
+        RadioLifecycleState::RunningUsb
+    );
+
+    let disable_resp = rpc_call(&usb_rt, RpcMethod::DisableAirDrop, Value::Null).await;
+    assert!(
+        !disable_resp.ok,
+        "cleanup failure must still be surfaced by DisableAirDrop"
+    );
+    assert_eq!(
+        usb_rt.status().unwrap().state,
+        RadioLifecycleState::Idle,
+        "RunningUsb must transition to Idle even if restore_wifi cleanup returns an error"
+    );
+}

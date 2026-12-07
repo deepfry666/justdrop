@@ -70,8 +70,8 @@ pub use runtime::{
     SetReceiveDirectoryResult, SharedSecretStore, SignOutIdentityResult, TransferActionResult,
     VisibilityStatusResult, build_peer_identity_claim, build_peer_identity_claim_with_anchors,
     build_peer_identity_claim_with_tls_and_anchors, resolve_confined_export_dir,
-    resolve_service_identity_dir, rewrite_link_local_scope_id, validate_airdrop_url,
-    validate_device_name, validate_user_owned_path,
+    resolve_service_identity_dir, rewrite_link_local_scope_id, should_use_machine_dpapi_scope,
+    validate_airdrop_url, validate_device_name, validate_user_owned_path,
 };
 pub use state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -98,9 +98,9 @@ pub use watchdog::{
     RestoreTrigger, WifiRestorer, default_pcie_firmware_search_dirs, default_service_data_dir,
     discover_installed_oem_wifi_script, discover_installed_regproxy_driver_dir,
     discover_installed_regproxy_script, discover_regproxy_driver_dir_in_dir,
-    discover_regproxy_script_in_dir, expected_pcie_firmware_rel_path,
-    normalize_pci_bind_hardware_id, render_restore_report, stop_justdrop_service_if_running,
-    validate_pci_hardware_id, verify_pcie_firmware_present,
+    discover_regproxy_script_in_dir, evaluate_missing_oem_script_policy,
+    expected_pcie_firmware_rel_path, normalize_pci_bind_hardware_id, render_restore_report,
+    stop_justdrop_service_if_running, validate_pci_hardware_id, verify_pcie_firmware_present,
 };
 pub use windows_service::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, ServiceStartType,

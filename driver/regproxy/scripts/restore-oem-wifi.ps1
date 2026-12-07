@@ -111,6 +111,18 @@ function Test-MatchesTargetFilter {
     return $false
 }
 
+function Get-PnpPropertyDataSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstanceId,
+        [Parameter(Mandatory = $true)][string]$KeyName
+    )
+    $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName $KeyName -ErrorAction SilentlyContinue
+    if ($null -ne $prop -and $null -ne $prop.PSObject.Properties['Data']) {
+        return $prop.Data
+    }
+    return $null
+}
+
 function Get-LiveRegProxyBoundDevices {
     param([string]$FilterBase)
 
@@ -123,8 +135,8 @@ function Get-LiveRegProxyBoundDevices {
 
     foreach ($dev in $pciDevices) {
         $instId = [string]$dev.InstanceId
-        $provider = [string](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue).Data
-        $driverDesc = [string](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverDesc' -ErrorAction SilentlyContinue).Data
+        $provider = [string](Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverProvider')
+        $driverDesc = [string](Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverDesc')
         $friendly = [string]$dev.FriendlyName
 
         $isRegProxy = ($provider -eq 'JustDrop Project') -or
@@ -134,14 +146,14 @@ function Get-LiveRegProxyBoundDevices {
             continue
         }
 
-        $hwIdsProp = (Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
+        $hwIdsProp = Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_HardwareIds'
         $hwIds = if ($null -ne $hwIdsProp) { @($hwIdsProp | ForEach-Object { [string]$_ }) } else { @() }
 
         if (-not (Test-MatchesTargetFilter -DeviceId $instId -HardwareIds $hwIds -FilterBase $FilterBase)) {
             continue
         }
 
-        $infName = [string](Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+        $infName = [string](Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverInfPath')
         $matchesList.Add([PSCustomObject]@{
             InstanceId   = $instId
             InfName      = $infName

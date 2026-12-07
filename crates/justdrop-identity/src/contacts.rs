@@ -222,18 +222,14 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
     } else if let Some(stripped) = digits.strip_prefix("00") {
         stripped.to_string()
     } else if let Some(stripped) = digits.strip_prefix("011").filter(|rest| {
-        rest.len() >= 7
-            && !rest.starts_with('0')
-            && matches!(cc_digits_opt.as_deref(), None | Some("1"))
+        rest.len() >= 7 && !rest.starts_with('0') && cc_digits_opt.as_deref() == Some("1")
     }) {
-        // NANP (US/Canada) IDD `011`.
+        // NANP (US/Canada) IDD `011` (only when default country code is +1, avoiding UK 011x corruption).
         stripped.to_string()
     } else if let Some(stripped) = digits.strip_prefix("010").filter(|rest| {
-        rest.len() >= 7
-            && !rest.starts_with('0')
-            && matches!(cc_digits_opt.as_deref(), None | Some("81"))
+        rest.len() >= 7 && !rest.starts_with('0') && cc_digits_opt.as_deref() == Some("81")
     }) {
-        // Japan IDD `010`.
+        // Japan IDD `010` (only when default country code is +81, avoiding Korean mobile / Beijing 010 corruption).
         stripped.to_string()
     } else if let Some(cc_digits) = cc_digits_opt {
         let already_has_cc = if let Some(rest) = digits.strip_prefix(cc_digits.as_str()) {

@@ -47,7 +47,7 @@ pub fn format_windows_extended_path(raw: &str) -> String {
 /// Converts a filesystem `Path` on Windows into an extended-length (`\\?\...`) `OsString`,
 /// resolving relative paths against the current working directory first.
 #[cfg(windows)]
-pub(crate) fn to_windows_extended_path(path: &Path) -> OsString {
+pub fn to_windows_extended_path(path: &Path) -> OsString {
     use std::path::Component;
 
     let abs = if path.is_absolute() {
@@ -91,7 +91,7 @@ pub fn volume_supports_ads(path: &Path) -> std::io::Result<bool> {
         use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
         use windows::core::PCWSTR;
 
-        let probe_path = if path.exists() {
+        let probe_path = if Path::new(&to_windows_extended_path(path)).exists() {
             path.to_path_buf()
         } else {
             path.parent()

@@ -67,6 +67,19 @@ pub(crate) fn unregister_active_temp_dir(path: &Path) {
     }
 }
 
+/// Converts a filesystem path into a Windows `\\?\` extended-length path so `std::fs`
+/// operations succeed beyond the legacy 260-character `MAX_PATH` ceiling even when
+/// `LongPathsEnabled` is disabled in the registry.
+#[cfg(windows)]
+fn fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Owned(PathBuf::from(crate::motw::to_windows_extended_path(path)))
+}
+
+#[cfg(not(windows))]
+fn fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// Security classification for a Windows NTFS reparse point tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReparseTagDisposition {
@@ -222,7 +235,7 @@ pub(crate) fn set_hidden_attribute(path: &Path) {
 /// inside `dir` after an unclean shutdown or crash, skipping any active in-process directories
 /// and never following symlinks.
 pub fn prune_stale_staging_dirs(dir: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(fs_path(dir)) else {
         return 0;
     };
     let active_snapshot: HashSet<PathBuf> = ACTIVE_TEMP_DIRS
@@ -239,17 +252,17 @@ pub fn prune_stale_staging_dirs(dir: &Path) -> usize {
         if !name.starts_with(STAGING_DIR_PREFIX) && !name.starts_with(INTAKE_DIR_PREFIX) {
             continue;
         }
-        let path = entry.path();
+        let path = dir.join(&name_os);
         if active_snapshot.contains(&path) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(meta) = fs::symlink_metadata(fs_path(&path)) else {
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        if fs::remove_dir_all(&path).is_ok() {
+        if fs::remove_dir_all(fs_path(&path)).is_ok() {
             removed += 1;
             tracing::info!(
                 path = %path.display(),
@@ -267,13 +280,14 @@ pub fn prune_stale_staging_dirs(dir: &Path) -> usize {
 /// directory junctions/mount points on `root` are allowed, while symbolic links and child
 /// reparse-point escapes are always rejected.
 pub fn verify_no_reparse_or_symlink(root: &Path, target: &Path) -> Result<()> {
-    let root_meta = fs::symlink_metadata(root).map_err(|e| CoreError::io("stat dest_root", e))?;
+    let root_meta =
+        fs::symlink_metadata(fs_path(root)).map_err(|e| CoreError::io("stat dest_root", e))?;
     if is_disallowed_reparse_or_symlink(root, &root_meta, true)? {
         return Err(CoreError::SymlinkEscape);
     }
     // Follow allowed root mount/junction when confirming `root` resolves to a directory.
     let resolved_root_meta =
-        fs::metadata(root).map_err(|e| CoreError::io("stat resolved dest_root", e))?;
+        fs::metadata(fs_path(root)).map_err(|e| CoreError::io("stat resolved dest_root", e))?;
     if !resolved_root_meta.is_dir() {
         return Err(CoreError::SymlinkEscape);
     }
@@ -289,7 +303,7 @@ pub fn verify_no_reparse_or_symlink(root: &Path, target: &Path) -> Result<()> {
         match comp {
             std::path::Component::Normal(part) => {
                 cursor.push(part);
-                match fs::symlink_metadata(&cursor) {
+                match fs::symlink_metadata(fs_path(&cursor)) {
                     Ok(meta) => {
                         if is_disallowed_reparse_or_symlink(&cursor, &meta, false)? {
                             return Err(CoreError::SymlinkEscape);
@@ -353,8 +367,9 @@ impl IsolatedStaging {
         motw: Arc<dyn MotwWriter>,
     ) -> Result<Self> {
         let dest_root = dest_root.as_ref().to_path_buf();
-        if !dest_root.exists() {
-            fs::create_dir_all(&dest_root).map_err(|e| CoreError::io("create dest_root", e))?;
+        if !fs_path(&dest_root).exists() {
+            fs::create_dir_all(fs_path(&dest_root))
+                .map_err(|e| CoreError::io("create dest_root", e))?;
         }
         verify_no_reparse_or_symlink(&dest_root, &dest_root)?;
 
@@ -426,7 +441,7 @@ impl IsolatedStaging {
         let safe = sanitize_relative_path(raw_rel, &self.limits)?;
         self.record_entry(&safe)?;
         let full = safe.join_onto(self.staging_dir.path());
-        fs::create_dir_all(&full).map_err(|e| CoreError::io("create staged dir", e))?;
+        fs::create_dir_all(fs_path(&full)).map_err(|e| CoreError::io("create staged dir", e))?;
         Ok(safe)
     }
 
@@ -452,7 +467,8 @@ impl IsolatedStaging {
     fn open_staged_file(&mut self, safe: SafeRelPath) -> Result<StagedFileWriter<'_>> {
         let full = safe.join_onto(self.staging_dir.path());
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
+            fs::create_dir_all(fs_path(parent))
+                .map_err(|e| CoreError::io("create staged parent", e))?;
         }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -462,7 +478,7 @@ impl IsolatedStaging {
             opts.mode(0o644);
         }
         let file = opts
-            .open(&full)
+            .open(fs_path(&full))
             .map_err(|e| CoreError::io("create staged file", e))?;
 
         self.staged_files.push(safe.clone());
@@ -496,7 +512,8 @@ impl IsolatedStaging {
         self.record_entry(&safe)?;
         let full = safe.join_onto(self.staging_dir.path());
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
+            fs::create_dir_all(fs_path(parent))
+                .map_err(|e| CoreError::io("create staged parent", e))?;
         }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -506,7 +523,7 @@ impl IsolatedStaging {
             opts.mode(0o644);
         }
         let file = opts
-            .open(&full)
+            .open(fs_path(&full))
             .map_err(|e| CoreError::io("create staged file", e))?;
         self.staged_files.push(safe.clone());
         self.active_file = Some((file, safe.clone(), 0));
@@ -563,7 +580,7 @@ impl IsolatedStaging {
 
     fn ingest_path_recursive(&mut self, root: &Path, current: &Path) -> Result<()> {
         verify_no_reparse_or_symlink(root, current)?;
-        let meta = fs::symlink_metadata(current)
+        let meta = fs::symlink_metadata(fs_path(current))
             .map_err(|e| CoreError::io("stat quarantined entry", e))?;
         if is_disallowed_reparse_or_symlink(current, &meta, false)? {
             return Err(CoreError::UnsupportedEntryType {
@@ -580,9 +597,9 @@ impl IsolatedStaging {
 
         if meta.is_dir() {
             self.create_dir(&rel_str)?;
-            let mut children: Vec<PathBuf> = fs::read_dir(current)
+            let mut children: Vec<PathBuf> = fs::read_dir(fs_path(current))
                 .map_err(|e| CoreError::io("read quarantined dir", e))?
-                .map(|r| r.map(|e| e.path()))
+                .map(|r| r.map(|e| current.join(e.file_name())))
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(|e| CoreError::io("iterate quarantined dir", e))?;
             children.sort();
@@ -607,13 +624,14 @@ impl IsolatedStaging {
             // 64 KiB copy on cross-volume moves or multi-link NTFS files.
             let full = safe.join_onto(self.staging_dir.path());
             if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent).map_err(|e| CoreError::io("create staged parent", e))?;
+                fs::create_dir_all(fs_path(parent))
+                    .map_err(|e| CoreError::io("create staged parent", e))?;
             }
             if pre_nlink == 1 {
                 match move_no_clobber(current, &full) {
                     Ok(()) => {
                         let res = (|| -> Result<u64> {
-                            let moved = fs::symlink_metadata(&full)
+                            let moved = fs::symlink_metadata(fs_path(&full))
                                 .map_err(|e| CoreError::io("stat moved staged file", e))?;
                             let n = file_link_count(&full, &moved).unwrap_or(u64::MAX);
                             if is_disallowed_reparse_or_symlink(&full, &moved, false)?
@@ -630,7 +648,7 @@ impl IsolatedStaging {
                             self.check_file_quotas(moved.len(), moved.len())
                         })();
                         self.total_bytes = res.inspect_err(|_| {
-                            let _ = fs::remove_file(&full);
+                            let _ = fs::remove_file(fs_path(&full));
                         })?;
                         self.staged_files.push(safe);
                         return Ok(());
@@ -644,8 +662,8 @@ impl IsolatedStaging {
                 }
             }
 
-            let mut src =
-                File::open(current).map_err(|e| CoreError::io("open quarantined file", e))?;
+            let mut src = File::open(fs_path(current))
+                .map_err(|e| CoreError::io("open quarantined file", e))?;
             let mut writer = self.open_staged_file(safe)?;
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -811,7 +829,18 @@ impl IsolatedStaging {
 
 impl Drop for IsolatedStaging {
     fn drop(&mut self) {
-        unregister_active_temp_dir(self.staging_dir.path());
+        let _ = self.active_file.take();
+        let path = self.staging_dir.path();
+        unregister_active_temp_dir(path);
+        // On Windows, `tempfile::TempDir::drop` uses unprefixed paths which fail to clean up
+        // >260-char staged trees when `LongPathsEnabled` is 0; remove via `\\?\` first.
+        #[cfg(windows)]
+        {
+            let ext = fs_path(path);
+            if ext.exists() {
+                let _ = fs::remove_dir_all(&*ext);
+            }
+        }
     }
 }
 
@@ -823,11 +852,11 @@ pub fn preserve_staging_dir_to_recovery(
     dest_root: &Path,
     transfer_id: u64,
 ) -> Option<PathBuf> {
-    let entries: Vec<fs::DirEntry> = fs::read_dir(staging_dir)
+    let entry_names: Vec<std::ffi::OsString> = fs::read_dir(fs_path(staging_dir))
         .ok()?
-        .filter_map(|r| r.ok())
+        .filter_map(|r| r.ok().map(|e| e.file_name()))
         .collect();
-    if entries.is_empty() {
+    if entry_names.is_empty() {
         return None;
     }
 
@@ -836,18 +865,17 @@ pub fn preserve_staging_dir_to_recovery(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let quarantine_parent = dest_root.join(RECOVERY_QUARANTINE_DIR_NAME);
-    if fs::create_dir_all(&quarantine_parent).is_err() {
+    if fs::create_dir_all(fs_path(&quarantine_parent)).is_err() {
         return None;
     }
     let recovery_dir = quarantine_parent.join(format!("transfer-{transfer_id}-{ts_ms}"));
-    if fs::create_dir_all(&recovery_dir).is_err() {
+    if fs::create_dir_all(fs_path(&recovery_dir)).is_err() {
         return None;
     }
 
     let mut moved_any = false;
-    for entry in entries {
-        let src = entry.path();
-        let name = entry.file_name();
+    for name in entry_names {
+        let src = staging_dir.join(&name);
         let dst = recovery_dir.join(&name);
         if move_no_clobber(&src, &dst).is_ok() || copy_recursive_fallback(&src, &dst).is_ok() {
             moved_any = true;
@@ -858,21 +886,22 @@ pub fn preserve_staging_dir_to_recovery(
     if moved_any {
         Some(recovery_dir)
     } else {
-        let _ = fs::remove_dir_all(&recovery_dir);
+        let _ = fs::remove_dir_all(fs_path(&recovery_dir));
         None
     }
 }
 
 fn copy_recursive_fallback(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
+    let meta = fs::symlink_metadata(fs_path(src))?;
     if meta.is_file() {
-        fs::copy(src, dst)?;
+        fs::copy(fs_path(src), fs_path(dst))?;
         Ok(())
     } else if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
+        fs::create_dir_all(fs_path(dst))?;
+        for entry in fs::read_dir(fs_path(src))? {
             let entry = entry?;
-            copy_recursive_fallback(&entry.path(), &dst.join(entry.file_name()))?;
+            let name = entry.file_name();
+            copy_recursive_fallback(&src.join(&name), &dst.join(&name))?;
         }
         Ok(())
     } else {
@@ -881,11 +910,12 @@ fn copy_recursive_fallback(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn remove_path_best_effort(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
+    let ext = fs_path(path);
+    if let Ok(meta) = fs::symlink_metadata(&*ext) {
         if meta.is_dir() {
-            let _ = fs::remove_dir_all(path);
+            let _ = fs::remove_dir_all(&*ext);
         } else {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&*ext);
         }
     }
 }
@@ -900,7 +930,7 @@ enum TopCommitUnit {
 
 fn live_photo_role(staging_dir: &Path, top_name: &str) -> Option<(String, bool)> {
     let full = staging_dir.join(top_name);
-    let meta = fs::symlink_metadata(&full).ok()?;
+    let meta = fs::symlink_metadata(fs_path(&full)).ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -1014,17 +1044,17 @@ fn rel_path_to_unix_string(rel: &Path) -> Result<String> {
 
 fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     verify_no_reparse_or_symlink(dest_root, current)?;
-    let meta =
-        fs::symlink_metadata(current).map_err(|e| CoreError::io("stat committed entry", e))?;
+    let meta = fs::symlink_metadata(fs_path(current))
+        .map_err(|e| CoreError::io("stat committed entry", e))?;
     if is_disallowed_reparse_or_symlink(current, &meta, false)? {
         return Err(CoreError::SymlinkEscape);
     }
     if meta.is_file() {
         out.push(current.to_path_buf());
     } else if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(current)
+        let mut children: Vec<PathBuf> = fs::read_dir(fs_path(current))
             .map_err(|e| CoreError::io("read committed dir", e))?
-            .map(|r| r.map(|e| e.path()))
+            .map(|r| r.map(|e| current.join(e.file_name())))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|e| CoreError::io("iterate committed dir", e))?;
         children.sort();
@@ -1043,7 +1073,7 @@ fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf
 /// for files; `name (1)`, `name (2)` for directories) using atomic no-clobber semantics so an
 /// existing file or symlink is never overwritten.
 fn move_unique_no_clobber(staged_src: &Path, dest_root: &Path, base_name: &str) -> Result<PathBuf> {
-    let is_dir = fs::symlink_metadata(staged_src)
+    let is_dir = fs::symlink_metadata(fs_path(staged_src))
         .map_err(|e| CoreError::io("stat staged entry before commit", e))?
         .is_dir();
 

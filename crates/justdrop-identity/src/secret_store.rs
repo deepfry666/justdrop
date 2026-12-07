@@ -671,14 +671,10 @@ impl DpapiSecretStore {
 impl SecretStore for DpapiSecretStore {
     fn store(&self, key: &str, plaintext: &[u8]) -> Result<()> {
         let path = self.blob_path(key)?;
-        if self.scope == DpapiScope::LocalMachine
-            && let Err(err) = ensure_service_identity_dir_acl(&self.root_dir)
-        {
-            tracing::warn!(
-                dir = %self.root_dir.display(),
-                error = %err,
-                "failed to apply restrictive ACL to service DPAPI directory"
-            );
+        if self.scope == DpapiScope::LocalMachine {
+            // Fail closed: never persist `CRYPTPROTECT_LOCAL_MACHINE` secrets unless the
+            // directory ACL is restricted to SYSTEM + Administrators (`CI-01`).
+            ensure_service_identity_dir_acl(&self.root_dir)?;
         }
         let ciphertext = self.protect(plaintext)?;
         atomic_write_file(&path, &ciphertext)

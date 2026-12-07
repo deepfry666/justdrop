@@ -1556,7 +1556,7 @@ impl RadioProcessController for OsRadioProcessController {
                  if ($adapters.Count -eq 0) {{ Write-Output 'ABSENT'; exit 0 }}; \
                  foreach ($a in $adapters) {{ \
                    if (-not [string]::IsNullOrWhiteSpace($a.PnPDeviceID)) {{ \
-                     $out = & pnputil.exe /remove-device $a.PnPDeviceID 2>&1; \
+                     & {{ $ErrorActionPreference = 'Continue'; & pnputil.exe /remove-device $a.PnPDeviceID 2>&1 | Out-Null }}; \
                      if ($LASTEXITCODE -ne 0) {{ \
                        Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop \
                      }} \
@@ -1857,17 +1857,30 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
             use std::os::windows::process::CommandExt;
             use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-            let Some(script) = &self.script_path else {
-                return Err(watchdog_err(
-                    "OEM Wi-Fi rollback script 'restore-oem-wifi.ps1' was not found; cannot unbind regproxy or confirm OEM Wi-Fi restoration",
-                ));
-            };
-            if !script.is_file() {
-                return Err(watchdog_err(format!(
+            let missing_msg = match &self.script_path {
+                None => Some(
+                    "OEM Wi-Fi rollback script 'restore-oem-wifi.ps1' was not found; cannot unbind regproxy or confirm OEM Wi-Fi restoration"
+                        .to_string(),
+                ),
+                Some(script) if !script.is_file() => Some(format!(
                     "OEM Wi-Fi rollback script '{}' does not exist; cannot unbind regproxy or confirm OEM Wi-Fi restoration",
                     script.display()
-                )));
+                )),
+                Some(_) => None,
+            };
+            if let Some(err_detail) = missing_msg {
+                let rollback_json_exists = default_service_data_dir()
+                    .join("regproxy-rollback.json")
+                    .is_file();
+                let live_regproxy_bound = probe_windows_live_regproxy_bound();
+                return evaluate_missing_oem_script_policy(
+                    hardware_id,
+                    rollback_json_exists,
+                    live_regproxy_bound,
+                    &err_detail,
+                );
             }
+            let script = self.script_path.as_ref().expect("checked present above");
 
             let args = Self::build_powershell_args_with_hwid(script, hardware_id);
             let output = Command::new("powershell.exe")
@@ -1912,6 +1925,79 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
                         .to_string(),
             })
         }
+    }
+}
+
+/// Evaluates whether missing `restore-oem-wifi.ps1` should fail closed (`Err`) or report
+/// `not_needed_no_regproxy` (`Ok`, e.g. USB-only / Compact / portable installations with zero
+/// PCIe `regproxy` involvement).
+///
+/// Fails closed if ANY of the following hold:
+/// - `hardware_id.is_some()` (a PCIe crash marker recorded an active takeover),
+/// - `rollback_json_exists` (`%ProgramData%\JustDrop\regproxy-rollback.json` is present), or
+/// - `live_regproxy_bound` is `Some(true)` (a live PCIe adapter is currently bound to `regproxy`)
+///   or `None` (live PnP check could not confirm absence — fail closed).
+pub fn evaluate_missing_oem_script_policy(
+    hardware_id: Option<&str>,
+    rollback_json_exists: bool,
+    live_regproxy_bound: Option<bool>,
+    missing_script_reason: &str,
+) -> Result<OemDriverRestoreResult> {
+    let needs_rollback =
+        hardware_id.is_some() || rollback_json_exists || live_regproxy_bound != Some(false);
+    if needs_rollback {
+        return Err(watchdog_err(missing_script_reason));
+    }
+    Ok(OemDriverRestoreResult {
+        attempted: false,
+        restored: true,
+        method: "not_needed_no_regproxy".to_string(),
+        detail: "restore-oem-wifi.ps1 is not installed and no PCIe regproxy takeover, rollback file, or bound regproxy device was detected"
+            .to_string(),
+    })
+}
+
+/// Queries Windows PnP for any currently present PCI device bound to `JustDrop Project` /
+/// `JustDrop PCIe RegProxy`. Returns `Some(true)` if bound, `Some(false)` if confirmed absent,
+/// or `None` if the PnP probe failed (fail-closed).
+#[cfg(windows)]
+fn probe_windows_live_regproxy_bound() -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let script = "\
+        $ErrorActionPreference = 'Stop'; \
+        $found = $false; \
+        $devs = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like 'PCI\\*' }); \
+        foreach ($d in $devs) { \
+          $prop = Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue; \
+          $prov = if ($null -ne $prop -and $null -ne $prop.PSObject.Properties['Data']) { [string]$prop.Data } else { '' }; \
+          if ($prov -eq 'JustDrop Project' -or ([string]$d.FriendlyName -like 'JustDrop PCIe RegProxy*')) { $found = $true; break } \
+        }; \
+        if ($found) { Write-Output 'BOUND' } else { Write-Output 'NONE' }";
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.lines().any(|l| l.trim() == "BOUND") {
+        Some(true)
+    } else if stdout.lines().any(|l| l.trim() == "NONE") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -2283,3 +2369,30 @@ impl Drop for WindowsJobObject {
 unsafe impl Send for WindowsJobObject {}
 #[cfg(windows)]
 unsafe impl Sync for WindowsJobObject {}
+
+#[cfg(test)]
+mod missing_oem_script_tests {
+    use super::*;
+
+    #[test]
+    fn missing_oem_script_succeeds_only_when_zero_regproxy_indicators_exist() {
+        let ok = evaluate_missing_oem_script_policy(None, false, Some(false), "missing").unwrap();
+        assert!(!ok.attempted);
+        assert!(ok.restored);
+        assert_eq!(ok.method, "not_needed_no_regproxy");
+
+        // Any active PCIe hardware_id, rollback file, live bound device, or uncertain PnP probe fails closed.
+        assert!(
+            evaluate_missing_oem_script_policy(
+                Some(r"PCI\VEN_10EC&DEV_C852"),
+                false,
+                Some(false),
+                "missing"
+            )
+            .is_err()
+        );
+        assert!(evaluate_missing_oem_script_policy(None, true, Some(false), "missing").is_err());
+        assert!(evaluate_missing_oem_script_policy(None, false, Some(true), "missing").is_err());
+        assert!(evaluate_missing_oem_script_policy(None, false, None, "missing").is_err());
+    }
+}

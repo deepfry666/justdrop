@@ -80,7 +80,8 @@ impl VerifyingMotwWriter {
         }
         #[cfg(windows)]
         {
-            let ads = justdrop_core::zone_identifier_path(path);
+            let extended = justdrop_core::to_windows_extended_path(path);
+            let ads = justdrop_core::zone_identifier_path(Path::new(&extended));
             std::fs::read_to_string(&ads)
                 .map(|c| c == MOTW_ZONE_CONTENT)
                 .unwrap_or(false)
@@ -384,6 +385,8 @@ fn handle_event(
                 let motw_ok = motw.was_stamped_zone3(path);
                 let motw_label = if motw_ok {
                     "MotW ZoneId=3 OK"
+                } else if matches!(justdrop_core::volume_supports_ads(path), Ok(false)) {
+                    "MotW skipped (non-NTFS volume)"
                 } else {
                     "MotW MISSING"
                 };

@@ -620,6 +620,11 @@ pub enum ContactsAction {
         /// Contact kind (`email` or `phone`; auto-detected from `@` when omitted).
         #[arg(long, value_enum)]
         kind: Option<ContactKindArg>,
+
+        /// Optional default country calling code (e.g. `+86`, `+1`, `+82`) when adding a local
+        /// phone number without an explicit `+` international prefix.
+        #[arg(long, value_name = "CODE")]
+        country_code: Option<String>,
     },
 
     /// Remove a trusted contact by its SHA-256 hash hex (`RemoveContact`).
@@ -697,6 +702,7 @@ where
             label,
             identifier,
             kind,
+            country_code,
         } => {
             let clean_label = label.trim();
             let clean_id = identifier.trim();
@@ -707,16 +713,23 @@ where
                     ContactKindArg::Phone
                 }
             });
-            let val = session
-                .call_result(
-                    "AddContact",
-                    json!({
-                        "label": clean_label,
-                        "identifier": clean_id,
-                        "kind": resolved_kind.as_wire_str(),
-                    }),
-                )
-                .await?;
+            let mut payload = json!({
+                "label": clean_label,
+                "identifier": clean_id,
+                "kind": resolved_kind.as_wire_str(),
+            });
+            if let Some(cc) = country_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert(
+                    "default_country_code".to_string(),
+                    serde_json::Value::String(cc.to_string()),
+                );
+            }
+            let val = session.call_result("AddContact", payload).await?;
             if args.json {
                 return Ok(serde_json::to_string_pretty(&val)?);
             }

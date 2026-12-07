@@ -147,15 +147,15 @@ pub fn build_mock_probe(tier: u8) -> Result<MockProbe> {
             let mut p = MockProbe::tier1_ready();
             let snap = p.snapshot_mut();
             snap.adapters = vec![RawAdapter {
-                friendly_name: "Intel(R) Wi-Fi 7 BE200 320MHz".to_string(),
-                description: Some("Intel(R) Wi-Fi 7 BE200 320MHz".to_string()),
-                manufacturer: Some("Intel Corporation".to_string()),
+                friendly_name: "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC".to_string(),
+                description: Some("Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC".to_string()),
+                manufacturer: Some("Realtek Semiconductor Corp.".to_string()),
                 hardware_ids: vec![
-                    "PCI\\VEN_8086&DEV_272B&SUBSYS_00F48086&REV_1A".to_string(),
-                    "PCI\\VEN_8086&DEV_272B".to_string(),
+                    "PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00".to_string(),
+                    "PCI\\VEN_10EC&DEV_8821".to_string(),
                 ],
-                driver_version: Some("23.80.0.7".to_string()),
-                driver_provider: Some("Intel".to_string()),
+                driver_version: Some("2024.10.228.0".to_string()),
+                driver_provider: Some("Realtek".to_string()),
                 bus_hint: BusType::Pci,
                 is_present: true,
                 is_enabled: true,
@@ -163,10 +163,10 @@ pub fn build_mock_probe(tier: u8) -> Result<MockProbe> {
                 mac_address: Some("22:33:44:55:66:77".to_string()),
                 ipv4_addresses: vec!["10.0.0.25".to_string()],
                 ipv6_addresses: vec!["fe80::2233:44ff:fe55:6677".to_string()],
-                connected_ssid: Some("LabWiFi-7".to_string()),
+                connected_ssid: Some("LabWiFi-5G".to_string()),
             }];
             snap.telemetry.recent_error_lines = vec![
-                "2026-01-01T12:00:00Z WARN experimental Wi-Fi 7 adapter mac=22:33:44:55:66:77 ipv4=10.0.0.25".to_string(),
+                "2026-01-01T12:00:00Z WARN experimental RTL8821AE adapter mac=22:33:44:55:66:77 ipv4=10.0.0.25".to_string(),
             ];
             p
         }

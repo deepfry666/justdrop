@@ -33,9 +33,9 @@ pub mod staging;
 
 pub use airdrop::{
     AirDropConfig, AirDropEngine, DEFAULT_AIRDROP_PORT, DEFAULT_ASK_TIMEOUT,
-    DEFAULT_EVERYONE_DURATION, DiscoveredPeer, EngineEvent, IncomingOffer, OfferedFile,
-    OutboundIdentity, ReceivedTransfer, SendOutcome, TransferProgress, VisibilityMode,
-    ensure_crypto_provider, generate_random_sender_id, validate_ask_offer,
+    DEFAULT_EVERYONE_DURATION, DiscoverAuthorizer, DiscoverPeerInfo, DiscoveredPeer, EngineEvent,
+    IncomingOffer, OfferedFile, OutboundIdentity, ReceivedTransfer, SendOutcome, TransferProgress,
+    VisibilityMode, ensure_crypto_provider, generate_random_sender_id, validate_ask_offer,
 };
 pub use awdl::{
     AwdlNodeConfig, AwdlNodeHandle, DEFAULT_AWDL_MAX_FRAME, DEFAULT_AWDL_TX_RATE, ENV_AWDL_AMSDU,
@@ -58,13 +58,13 @@ pub use cms::{
     verify_tls_client_cert_chain,
 };
 pub use error::{CoreError, ErrorCode, ErrorSummary, Result};
-#[cfg(windows)]
-pub use motw::WindowsMotwWriter;
 pub use motw::{
     FILE_NAMED_STREAMS_FLAG, MOTW_ZONE_CONTENT, MotwStampRecord, MotwWriter, RecordingMotwWriter,
     default_motw_writer, format_windows_extended_path, fs_flags_support_named_streams,
     volume_supports_ads, zone_identifier_path,
 };
+#[cfg(windows)]
+pub use motw::{WindowsMotwWriter, to_windows_extended_path};
 #[cfg(windows)]
 pub use netif::WintunNetif;
 pub use netif::{

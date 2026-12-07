@@ -208,11 +208,13 @@ impl DiagnosticReport {
             .map(evaluate_adapter)
             .collect();
 
-        // Sort adapters: best tier first, enabled before disabled, ready before modeswitch,
-        // implemented/verified before cataloged, then by friendly name.
+        // Sort adapters: actionable enabled adapters first (ready/modeswitch Tier 1,
+        // implemented Tier 2/3), then best tier, enabled before disabled, ready before
+        // modeswitch, implemented/verified before cataloged, then by friendly name.
         adapters.sort_by(|a, b| {
-            a.tier
-                .cmp(&b.tier)
+            is_actionable_adapter(b)
+                .cmp(&is_actionable_adapter(a))
+                .then_with(|| a.tier.cmp(&b.tier))
                 .then_with(|| b.is_enabled.cmp(&a.is_enabled))
                 .then_with(|| a.needs_modeswitch.cmp(&b.needs_modeswitch))
                 .then_with(|| validation_rank(a.validation).cmp(&validation_rank(b.validation)))
@@ -231,9 +233,9 @@ impl DiagnosticReport {
         let has_usable_tier2 = adapters.iter().any(|a| {
             a.is_enabled && a.tier == SupportTier::Tier2 && is_implemented_validation(a.validation)
         });
-        let has_enabled_tier3 = adapters
-            .iter()
-            .any(|a| a.is_enabled && a.tier == SupportTier::Tier3);
+        let has_enabled_tier3 = adapters.iter().any(|a| {
+            a.is_enabled && a.tier == SupportTier::Tier3 && is_implemented_validation(a.validation)
+        });
 
         let modeswitch_required = !has_ready_tier1 && has_modeswitch_tier1;
 
@@ -430,8 +432,15 @@ impl DiagnosticReport {
                             locale,
                         ));
                     }
-                    SupportTier::Tier3 => {
+                    SupportTier::Tier3 if is_implemented_validation(best.validation) => {
                         items.push(i18n::guidance_tier3_experimental(
+                            &best.chipset,
+                            &best.hardware_id_display,
+                            locale,
+                        ));
+                    }
+                    SupportTier::Tier3 => {
+                        items.push(i18n::guidance_tier2_cataloged_unimplemented(
                             &best.chipset,
                             &best.hardware_id_display,
                             locale,
@@ -495,6 +504,19 @@ const fn is_implemented_validation(status: ValidationStatus) -> bool {
         status,
         ValidationStatus::HardwareVerified | ValidationStatus::BringupReady
     )
+}
+
+const fn is_actionable_adapter(adapter: &EvaluatedAdapter) -> bool {
+    adapter.is_enabled
+        && match adapter.tier {
+            SupportTier::Tier1 => {
+                adapter.needs_modeswitch || is_implemented_validation(adapter.validation)
+            }
+            SupportTier::Tier2 | SupportTier::Tier3 => {
+                is_implemented_validation(adapter.validation)
+            }
+            SupportTier::Tier4 => false,
+        }
 }
 
 const fn validation_rank(status: ValidationStatus) -> u8 {

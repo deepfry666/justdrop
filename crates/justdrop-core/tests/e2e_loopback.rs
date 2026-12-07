@@ -12,9 +12,9 @@ use justdrop_core::upstream::owly_airdrop::driver::tls::Identity as OwlyIdentity
 use justdrop_core::upstream::owly_airdrop::proto::mdns::{RECEIVER_FLAGS, SUPPORTS_DVZIP};
 use justdrop_core::upstream::owly_awdl::{Ipv6Packet, MacAddr};
 use justdrop_core::{
-    AirDropConfig, AirDropEngine, AwdlNodeConfig, AwdlNodeHandle, ChannelNetif, EngineEvent,
-    MOTW_ZONE_CONTENT, OutboundIdentity, RECOVERY_QUARANTINE_DIR_NAME, RecordingMotwWriter,
-    SendOutcome, VisibilityMode,
+    AirDropConfig, AirDropEngine, AwdlNodeConfig, AwdlNodeHandle, ChannelNetif, DiscoverAuthorizer,
+    EngineEvent, MOTW_ZONE_CONTENT, OutboundIdentity, RECOVERY_QUARANTINE_DIR_NAME,
+    RecordingMotwWriter, SendOutcome, TransferProgress, VisibilityMode,
 };
 use justdrop_radio_proto::{ChannelBandwidth, MockAirConfig, MockAirMedium, RadioBackend};
 use sha2::{Digest, Sha256};
@@ -851,5 +851,149 @@ async fn large_incompressible_payload_streams_cleanly_across_multiple_tls_record
     assert_eq!(received_bytes, payload);
 
     receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci07_contacts_only_discover_hides_name_from_strangers_and_reveals_to_authorized_peer() {
+    let rx_dest = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+    let id_dir = tempfile::tempdir().unwrap();
+
+    let _generated = OwlyIdentity::load_or_generate(id_dir.path()).unwrap();
+    let cert_der = fs::read(id_dir.path().join("tls-cert.der")).unwrap();
+    let key_der = fs::read(id_dir.path().join("tls-key.der")).unwrap();
+    let expected_fp: [u8; 32] = Sha256::digest(&cert_der).into();
+    let outbound_id = OutboundIdentity::new(cert_der, key_der);
+
+    let rx_cfg = loopback_cfg("Contacts PC", rx_dest.path(), VisibilityMode::ContactsOnly);
+    let tx_cfg = loopback_cfg("Probing Peer", tx_dest.path(), VisibilityMode::Off);
+
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    // 1. Without a DiscoverAuthorizer configured, ContactsOnly MUST fail closed (hide PC name).
+    assert!(
+        sender.discover(target).await.unwrap().is_none(),
+        "ContactsOnly without authorizer must hide ReceiverComputerName"
+    );
+    let _ = next_event(&mut rx_events, 5).await;
+
+    // 2. Attach an authorizer requiring the trusted mTLS certificate fingerprint.
+    receiver.set_discover_authorizer(Some(DiscoverAuthorizer::new(move |info| {
+        info.peer_tls_cert_sha256 == Some(expected_fp)
+    })));
+
+    // Anonymous stranger is still hidden in ContactsOnly mode.
+    assert!(
+        sender.discover(target).await.unwrap().is_none(),
+        "unauthenticated stranger must remain hidden in ContactsOnly mode"
+    );
+    let _ = next_event(&mut rx_events, 5).await;
+
+    // Authenticated peer presenting the trusted mTLS cert discovers the receiver computer name.
+    sender.set_outbound_identity(Some(outbound_id)).unwrap();
+    let found = sender
+        .discover(target)
+        .await
+        .unwrap()
+        .expect("authorized contact/own-device must discover receiver in ContactsOnly mode");
+    assert_eq!(found.computer_name, "Contacts PC");
+    let _ = next_event(&mut rx_events, 5).await;
+
+    receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sc05_cancel_incoming_transfer_aborts_live_upload_without_committing() {
+    let rx_dir = tempfile::tempdir().unwrap();
+    let tx_dir = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_file = src_dir.path().join("huge-cancelled.bin");
+
+    // 16 MiB incompressible payload so the upload spans many TLS writes and stays in flight
+    // long enough for `cancel_incoming_transfer` to interrupt it mid-stream.
+    let mut payload = vec![0u8; 16 * 1024 * 1024];
+    let mut state: u64 = 0xa076_1d64_78bd_642f;
+    for chunk in payload.as_chunks_mut::<8>().0 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(14_426_950_408_889_634_071);
+        *chunk = state.to_le_bytes();
+    }
+    fs::write(&src_file, &payload).unwrap();
+
+    let rx_cfg = loopback_cfg(
+        "Cancel RX",
+        rx_dir.path(),
+        VisibilityMode::everyone_default(),
+    );
+    let tx_cfg = loopback_cfg("Cancel TX", tx_dir.path(), VisibilityMode::Off);
+
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let receiver = Arc::new(receiver);
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferProgress>();
+    let rx_for_cancel = Arc::clone(&receiver);
+
+    let (send_res, (cancelled_ok, fail_err)) = tokio::join!(
+        sender.send_files(target, vec![src_file], RECEIVER_FLAGS, Some(progress_tx)),
+        async move {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            let offer_id = offer.id;
+            offer.accept();
+
+            // Wait for the first upload progress tick so cancellation hits an active upload
+            // (fallback timeout ensures we still cancel even if buffered rapidly).
+            let _ = tokio::time::timeout(Duration::from_secs(5), progress_rx.recv()).await;
+            let dispatched = rx_for_cancel.cancel_incoming_transfer(offer_id);
+
+            let err = loop {
+                match next_event(&mut rx_events, 10).await {
+                    EngineEvent::TransferFailed { id, error } if id == offer_id => break error,
+                    EngineEvent::TransferReceived(tr) => {
+                        panic!("cancelled transfer must NOT commit files: {tr:?}");
+                    }
+                    _ => continue,
+                }
+            };
+            (dispatched, err)
+        }
+    );
+
+    assert!(
+        cancelled_ok,
+        "cancel_incoming_transfer must find active transfer"
+    );
+    assert!(
+        fail_err.to_string().to_lowercase().contains("cancel"),
+        "expected cancellation error, got: {fail_err}"
+    );
+    assert!(
+        !matches!(send_res, Ok(SendOutcome::Delivered)),
+        "sender must NOT see Delivered after receiver cancelled transfer, got: {send_res:?}"
+    );
+    assert!(
+        !rx_dir.path().join("huge-cancelled.bin").exists(),
+        "cancelled transfer must not leave committed file in destination_dir"
+    );
+
+    receiver.stop();
     sender.shutdown();
 }

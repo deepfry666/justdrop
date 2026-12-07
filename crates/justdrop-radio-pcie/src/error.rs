@@ -69,7 +69,7 @@ pub enum PcieRadioError {
 
     /// Required firmware file could not be located in any configured search directory.
     #[error(
-        "firmware '{relative_path}' not found in searched directories [{}]. Run 'installer\\verify-firmware.ps1 -FetchUpstream' or place the upstream linux-firmware file under '%ProgramData%\\JustDrop\\firmware\\{relative_path}' (or '.\\firmware\\{relative_path}')",
+        "firmware '{relative_path}' not found in searched directories [{}]. Run 'installer\\verify-firmware.ps1 -OutputDir \"%ProgramData%\\JustDrop\\firmware\"' or place the upstream linux-firmware file under '%ProgramData%\\JustDrop\\firmware\\{relative_path}' (or '.\\firmware\\{relative_path}')",
         format_search_dirs(.searched_dirs)
     )]
     FirmwareNotFound {

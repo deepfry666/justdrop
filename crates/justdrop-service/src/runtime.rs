@@ -1164,83 +1164,86 @@ impl ServiceRuntime {
     ///
     /// Returns `Ok(true)` if a radio fault was detected and recovered.
     pub fn poll_radio_liveness(&self) -> Result<bool> {
-        let fault = {
-            let mut guard = self.lock_inner()?;
+        // Snapshot liveness inputs under `self.inner`, then DROP the lock BEFORE polling
+        // RAL events or checking subprocess liveness so a stalled radio daemon can never
+        // deadlock control-plane RPCs (`RestoreWifi`, `DisableAirDrop`, `Shutdown`, `GetStatus`).
+        let (state, poller, awdl_err) = {
+            let guard = self.lock_inner()?;
             let state = guard.state_machine.state();
             if !state.is_running() {
-                None
-            } else {
-                let mut ral_fault: Option<String> = None;
-                if let Some(poller) = guard.ral_event_poller.as_ref() {
-                    for _ in 0..16 {
-                        match poller.poll_ral_event() {
-                            Ok(Some(ral::ControlEvent::DeviceDisconnected { reason })) => {
-                                ral_fault = Some(format!(
-                                    "radio hardware disconnected while in {state}: {reason}"
-                                ));
-                                break;
-                            }
-                            Ok(Some(ral::ControlEvent::StateChanged {
-                                state: ral::RadioState::Faulted,
-                                reason,
-                            })) => {
-                                let detail =
-                                    reason.unwrap_or_else(|| "radio backend faulted".to_string());
-                                ral_fault = Some(format!(
-                                    "radio hardware disconnected while in {state}: {detail}"
-                                ));
-                                break;
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => break,
-                            Err(ral::RadioError::Disconnected) => {
-                                ral_fault = Some(format!(
-                                    "radio hardware disconnected while in {state}: RAL control channel closed"
-                                ));
-                                break;
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "transient RAL event poll error while checking radio liveness"
-                                );
-                                break;
-                            }
-                        }
+                return Ok(false);
+            }
+            let poller = guard.ral_event_poller.clone();
+            let awdl_err = guard
+                .awdl_node
+                .as_ref()
+                .and_then(|node| node.failed().borrow().clone());
+            (state, poller, awdl_err)
+        };
+
+        let mut ral_fault: Option<String> = None;
+        if let Some(poller) = poller.as_ref() {
+            for _ in 0..16 {
+                match poller.poll_ral_event() {
+                    Ok(Some(ral::ControlEvent::DeviceDisconnected { reason })) => {
+                        ral_fault = Some(format!(
+                            "radio hardware disconnected while in {state}: {reason}"
+                        ));
+                        break;
+                    }
+                    Ok(Some(ral::ControlEvent::StateChanged {
+                        state: ral::RadioState::Faulted,
+                        reason,
+                    })) => {
+                        let detail = reason.unwrap_or_else(|| "radio backend faulted".to_string());
+                        ral_fault = Some(format!(
+                            "radio hardware disconnected while in {state}: {detail}"
+                        ));
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(ral::RadioError::Disconnected) => {
+                        ral_fault = Some(format!(
+                            "radio hardware disconnected while in {state}: RAL control channel closed"
+                        ));
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "transient RAL event poll error while checking radio liveness"
+                        );
+                        break;
                     }
                 }
-                let awdl_err = guard
-                    .awdl_node
-                    .as_ref()
-                    .and_then(|node| node.failed().borrow().clone());
-                let radio_dead = !self.restorer.process_controller().is_radio_alive();
-                if ral_fault.is_some() || awdl_err.is_some() || radio_dead {
-                    let detail = if let Some(err) = ral_fault {
-                        err
-                    } else if let Some(err) = awdl_err {
-                        format!("AWDL driver fault while in {state}: {err}")
-                    } else if let Some(stderr) =
-                        self.restorer.process_controller().last_exit_diagnostic()
-                    {
-                        format!("radio backend exited unexpectedly while in {state}: {stderr}")
-                    } else {
-                        format!(
-                            "radio backend process exited or disconnected unexpectedly while in {state}"
-                        )
-                    };
-                    guard.auto_released_pcie = false;
-                    guard.resume_after_wake = false;
-                    guard.resume_usb_after_wake = false;
-                    self.stop_dataplane_locked(&mut guard);
-                    self.transition_locked(
-                        &mut guard,
-                        RadioLifecycleState::Restoring,
-                        detail.clone(),
-                    )?;
-                    Some(detail)
-                } else {
-                    None
-                }
+            }
+        }
+        let radio_dead = !self.restorer.process_controller().is_radio_alive();
+        if ral_fault.is_none() && awdl_err.is_none() && !radio_dead {
+            return Ok(false);
+        }
+        let detail = if let Some(err) = ral_fault {
+            err
+        } else if let Some(err) = awdl_err {
+            format!("AWDL driver fault while in {state}: {err}")
+        } else if let Some(stderr) = self.restorer.process_controller().last_exit_diagnostic() {
+            format!("radio backend exited unexpectedly while in {state}: {stderr}")
+        } else {
+            format!("radio backend process exited or disconnected unexpectedly while in {state}")
+        };
+
+        let fault = {
+            let mut guard = self.lock_inner()?;
+            if !guard.state_machine.state().is_running() {
+                None
+            } else {
+                guard.auto_released_pcie = false;
+                guard.resume_after_wake = false;
+                guard.resume_usb_after_wake = false;
+                self.stop_dataplane_locked(&mut guard);
+                self.transition_locked(&mut guard, RadioLifecycleState::Restoring, detail.clone())?;
+                Some(detail)
             }
         };
 
@@ -2207,11 +2210,15 @@ impl ServiceRuntime {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("cert-{}", &cert_fp.to_hex()[..16]));
 
+        let default_cc = resolve_default_country_code(
+            parsed.default_country_code.as_deref(),
+            self.config.locale,
+        );
         let mut self_identifiers = Vec::new();
         for ident in &parsed.self_identifiers {
             if let Ok(h) = ContactHash::from_email(ident) {
                 self_identifiers.push(h);
-            } else if let Ok(h) = ContactHash::from_phone(ident, None) {
+            } else if let Ok(h) = ContactHash::from_phone(ident, Some(default_cc)) {
                 self_identifiers.push(h);
             } else {
                 return Err(invalid_params(format!(
@@ -2222,7 +2229,7 @@ impl ServiceRuntime {
         if self_identifiers.is_empty() {
             if let Ok(h) = ContactHash::from_email(&parsed.account_hint) {
                 self_identifiers.push(h);
-            } else if let Ok(h) = ContactHash::from_phone(&parsed.account_hint, None) {
+            } else if let Ok(h) = ContactHash::from_phone(&parsed.account_hint, Some(default_cc)) {
                 self_identifiers.push(h);
             }
         }
@@ -2314,11 +2321,16 @@ impl ServiceRuntime {
     ) -> Result<ContactSummary> {
         let parsed: AddContactParams = parse_params(params, "AddContact")?;
         let label = validate_contact_label(&parsed.label)?;
+        let default_cc = resolve_default_country_code(
+            parsed.default_country_code.as_deref(),
+            self.config.locale,
+        );
         let (hash, kind_str) = match parsed.kind {
             ContactIdentifierKind::Email => (ContactHash::from_email(&parsed.identifier)?, "email"),
-            ContactIdentifierKind::Phone => {
-                (ContactHash::from_phone(&parsed.identifier, None)?, "phone")
-            }
+            ContactIdentifierKind::Phone => (
+                ContactHash::from_phone(&parsed.identifier, Some(default_cc))?,
+                "phone",
+            ),
         };
         let hash_hex = hash.to_hex();
         let ble_short_hash_hex = hash.ble_short_hash().to_hex();
@@ -2985,9 +2997,17 @@ impl ServiceRuntime {
             if is_default_dir && is_shared_windows_fallback_dir(&active_receive_dir) {
                 let _ = ensure_user_writable_receive_dir(&active_receive_dir);
             }
+            let weak_rt = Arc::downgrade(self);
             let mut engine_cfg =
                 AirDropConfig::new(active_device_name, active_receive_dir, effective_bind_addr)
-                    .with_hide_discover_when_off(self.config.hide_discover_when_off);
+                    .with_hide_discover_when_off(self.config.hide_discover_when_off)
+                    .with_discover_authorizer(justdrop_core::DiscoverAuthorizer::new(
+                        move |info| {
+                            weak_rt
+                                .upgrade()
+                                .is_some_and(|rt| rt.authorize_contacts_only_discover(info))
+                        },
+                    ));
             engine_cfg.sender_id = active_sender_id;
             engine_cfg.visibility = core_vis;
             engine_cfg.delegate_contacts_only = true;
@@ -3196,14 +3216,20 @@ impl ServiceRuntime {
                     let mut guard = self.lock_inner()?;
                     self.stop_dataplane_locked(&mut guard);
                 }
-                let _ = self.restorer.restore_wifi(RestoreTrigger::Shutdown)?;
-                let mut guard = self.lock_inner()?;
-                self.transition_locked(
-                    &mut guard,
-                    RadioLifecycleState::Idle,
-                    "AirDrop USB backend stopped cleanly",
-                )?;
-                drop(guard);
+                let restore_res = self.restorer.restore_wifi(RestoreTrigger::Shutdown);
+                let reason = match &restore_res {
+                    Ok(_) => "AirDrop USB backend stopped cleanly".to_string(),
+                    Err(err) => {
+                        format!("AirDrop USB backend stopped (cleanup reported error: {err})")
+                    }
+                };
+                {
+                    let mut guard = self.lock_inner()?;
+                    if guard.state_machine.state() == RadioLifecycleState::RunningUsb {
+                        self.transition_locked(&mut guard, RadioLifecycleState::Idle, reason)?;
+                    }
+                }
+                restore_res?;
                 self.status()
             }
             other => Err(ServiceError::InvalidStateTransition {
@@ -3237,12 +3263,25 @@ impl ServiceRuntime {
                     action: "cancelled".to_string(),
                 });
             }
-            if let Some(cancel_flag) = guard.active_incoming_transfers.remove(&parsed.transfer_id) {
+            if let Some(cancel_flag) = guard.active_incoming_transfers.get(&parsed.transfer_id)
+                && !guard
+                    .cancelled_incoming_transfers
+                    .contains(&parsed.transfer_id)
+            {
                 cancel_flag.store(true, Ordering::Release);
                 guard
                     .cancelled_incoming_transfers
                     .insert(parsed.transfer_id);
-                guard.transfer_senders.remove(&parsed.transfer_id);
+                let dispatched = guard
+                    .airdrop_engine
+                    .as_ref()
+                    .is_some_and(|eng| eng.cancel_incoming_transfer(parsed.transfer_id));
+                if !dispatched {
+                    // No active engine slot (e.g. engine stopped or unit-test mock); clear
+                    // immediately so active transfer tracking cannot leak.
+                    guard.active_incoming_transfers.remove(&parsed.transfer_id);
+                    guard.transfer_senders.remove(&parsed.transfer_id);
+                }
                 guard.last_activity_at = Instant::now();
                 self.record_event_locked(
                     &mut guard,
@@ -4008,10 +4047,15 @@ impl ServiceRuntime {
                 self.visibility_wake.notify_one();
             }
             EngineEvent::TransferReceived(done) => {
-                let was_cancelled =
-                    self.inner.lock().ok().is_some_and(|mut guard| {
-                        guard.cancelled_incoming_transfers.remove(&done.id)
-                    });
+                let was_cancelled = self.inner.lock().ok().is_some_and(|mut guard| {
+                    let cancelled = guard.cancelled_incoming_transfers.remove(&done.id);
+                    if cancelled {
+                        guard.active_incoming_transfers.remove(&done.id);
+                        guard.transfer_senders.remove(&done.id);
+                        guard.last_activity_at = Instant::now();
+                    }
+                    cancelled
+                });
                 if was_cancelled {
                     tracing::info!(
                         transfer_id = done.id,
@@ -4149,6 +4193,24 @@ impl ServiceRuntime {
     fn evaluate_diagnostics(&self, options: EvalOptions) -> Result<DiagnosticReport> {
         let snapshot = self.probe.probe()?;
         Ok(DiagnosticReport::evaluate_with_options(&snapshot, options))
+    }
+
+    fn authorize_contacts_only_discover(&self, info: &justdrop_core::DiscoverPeerInfo<'_>) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let claim = build_peer_identity_claim_from_parts(
+            &guard,
+            info.sender_computer_name.unwrap_or(""),
+            info.sender_record,
+            info.peer_tls_cert_chain,
+            info.peer_tls_cert_sha256,
+            unix_now() as i64,
+        );
+        !matches!(
+            self.evaluate_incoming_peer_locked(&mut guard, &claim),
+            AccessDecision::Reject(_)
+        )
     }
 
     fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, RuntimeInner>> {
@@ -4376,14 +4438,50 @@ pub fn resolve_service_identity_dir(config: &ServiceConfig) -> PathBuf {
         .unwrap_or_else(justdrop_identity::default_service_dpapi_identity_dir)
 }
 
+fn is_programdata_identity_path(dir: &Path) -> bool {
+    let raw = dir.to_string_lossy().replace('/', "\\");
+    let lower = raw.to_ascii_lowercase();
+    let default_dir = justdrop_identity::default_service_dpapi_identity_dir()
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if lower == default_dir || lower.starts_with(&format!("{default_dir}\\")) {
+        return true;
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        let pd_norm = pd
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if !pd_norm.is_empty() && (lower == pd_norm || lower.starts_with(&format!("{pd_norm}\\"))) {
+            return true;
+        }
+    }
+    lower.contains(":\\programdata\\") || lower.ends_with(":\\programdata")
+}
+
+/// Returns `true` when the service identity store should use Windows `LocalMachine` DPAPI
+/// scope + SYSTEM/Administrators ACL hardening instead of `CurrentUser` scope (`CI-01`).
+///
+/// Ensures `--console` runs targeting `%ProgramData%\JustDrop` use the same `LocalMachine`
+/// DPAPI scope as the `LocalSystem` SCM service so persisted blobs remain decryptable across
+/// console and service launches.
+pub fn should_use_machine_dpapi_scope(
+    config: &ServiceConfig,
+    default_scope: justdrop_identity::DpapiScope,
+) -> bool {
+    let dir = resolve_service_identity_dir(config);
+    config.enable_real_radio_dataplane
+        || default_scope == justdrop_identity::DpapiScope::LocalMachine
+        || is_programdata_identity_path(&dir)
+}
+
 fn default_identity_store_for_config(config: &ServiceConfig) -> Arc<dyn SecretStore> {
     #[cfg(windows)]
     {
         let dir = resolve_service_identity_dir(config);
         let (_, default_scope) = justdrop_identity::resolve_default_dpapi_location();
-        if config.enable_real_radio_dataplane
-            || default_scope == justdrop_identity::DpapiScope::LocalMachine
-        {
+        if should_use_machine_dpapi_scope(config, default_scope) {
             return Arc::new(justdrop_identity::DpapiSecretStore::for_service_dir(dir));
         }
         Arc::new(justdrop_identity::DpapiSecretStore::with_dir(dir))
@@ -4393,6 +4491,20 @@ fn default_identity_store_for_config(config: &ServiceConfig) -> Arc<dyn SecretSt
         let _ = config;
         Arc::new(InMemorySecretStore::new())
     }
+}
+
+fn default_country_code_for_locale(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "86",
+        Locale::EnUs => "1",
+    }
+}
+
+fn resolve_default_country_code(explicit: Option<&str>, locale: Locale) -> &str {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_country_code_for_locale(locale))
 }
 
 fn build_outbound_identity(
@@ -5054,9 +5166,12 @@ pub fn build_peer_identity_claim_with_tls_and_anchors(
     }
 }
 
-fn build_peer_identity_claim_from_offer(
+fn build_peer_identity_claim_from_parts(
     guard: &RuntimeInner,
-    offer: &IncomingOffer,
+    sender_computer_name: &str,
+    sender_record: Option<&[u8]>,
+    peer_tls_cert_chain: &[Vec<u8>],
+    peer_tls_cert_sha256: Option<[u8; 32]>,
     now_unix: i64,
 ) -> PeerIdentityClaim {
     let mut claim = if let Some(override_anchors) = guard.cms_trust_anchors_override.as_ref() {
@@ -5065,17 +5180,17 @@ fn build_peer_identity_claim_from_offer(
             .map(CmsTrustAnchor::as_ref)
             .collect();
         build_peer_identity_claim_with_tls_and_anchors(
-            &offer.sender_computer_name,
-            offer.sender_record.as_deref(),
-            offer.peer_tls_cert_chain(),
+            sender_computer_name,
+            sender_record,
+            peer_tls_cert_chain,
             &refs,
             now_unix,
         )
     } else {
         build_peer_identity_claim_with_tls_and_anchors(
-            &offer.sender_computer_name,
-            offer.sender_record.as_deref(),
-            offer.peer_tls_cert_chain(),
+            sender_computer_name,
+            sender_record,
+            peer_tls_cert_chain,
             APPLE_ROOT_CA_ANCHORS,
             now_unix,
         )
@@ -5086,7 +5201,7 @@ fn build_peer_identity_claim_from_offer(
     // private-key possession (`peer_tls_cert_sha256`) during the TLS handshake AND the local
     // identity session is active (non-expired). Unregistered/unpinned certs always fail closed.
     if !claim.has_tls_proof()
-        && let Some(raw_fp) = offer.peer_tls_cert_sha256
+        && let Some(raw_fp) = peer_tls_cert_sha256
         && identity_is_active(&guard.identity)
         && let (Some(dsid), Some(book)) =
             (guard.identity.account_dsid(), guard.identity.contact_book())
@@ -5107,6 +5222,21 @@ fn build_peer_identity_claim_from_offer(
     }
 
     claim
+}
+
+fn build_peer_identity_claim_from_offer(
+    guard: &RuntimeInner,
+    offer: &IncomingOffer,
+    now_unix: i64,
+) -> PeerIdentityClaim {
+    build_peer_identity_claim_from_parts(
+        guard,
+        &offer.sender_computer_name,
+        offer.sender_record.as_deref(),
+        offer.peer_tls_cert_chain(),
+        offer.peer_tls_cert_sha256,
+        now_unix,
+    )
 }
 
 struct ParsedCmsSenderRecord {
@@ -5576,10 +5706,11 @@ impl ral::ControlClient for NamedPipeRalClient {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::Pipes::PeekNamedPipe;
 
-        let mut stream = self
-            .stream
-            .lock()
-            .map_err(|_| ral::RadioError::Disconnected)?;
+        let mut stream = match self.stream.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(ral::RadioError::Disconnected),
+        };
         let raw_handle = HANDLE(stream.get_ref().as_raw_handle());
         let mut avail: u32 = 0;
         if let Err(err) =

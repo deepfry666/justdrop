@@ -215,6 +215,25 @@ pub async fn run(args: &SendArgs) -> Result<String> {
     }
 }
 
+/// Strips a Windows `\\?\` verbatim prefix from a local drive path (`\\?\C:\...` -> `C:\...`)
+/// returned by [`fs::canonicalize`] so local paths pass `justdrop-service`'s
+/// `validate_user_owned_path` anti-UNC/device-path check.
+///
+/// Leaves `\\?\UNC\...` and device namespace paths intact so they remain strictly rejected.
+pub fn strip_windows_verbatim_drive_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
 /// Sends files through an established `justdrop-service` [`RpcSession`] (`SendFiles` + `WaitEvents`).
 pub async fn run_via_service_session<S>(
     args: &SendArgs,
@@ -228,7 +247,8 @@ where
     for p in &args.files {
         let abs = fs::canonicalize(p)
             .map_err(|e| CliError::io(format!("canonicalize {}", p.display()), e))?;
-        abs_paths.push(abs);
+        let normalized = PathBuf::from(strip_windows_verbatim_drive_prefix(&abs.to_string_lossy()));
+        abs_paths.push(normalized);
     }
 
     let snapshot = session

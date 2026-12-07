@@ -516,6 +516,10 @@ pub struct SignInIdentityParams {
     /// AirDrop `/Discover` and `/Ask` requests so "Contacts Only" Apple devices recognize this PC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_record_b64: Option<String>,
+    /// Optional default country calling code (e.g. `"+86"`, `"1"`, `"+82"`) used when
+    /// normalizing local phone numbers in `self_identifiers` or `account_hint` (`CI-14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_country_code: Option<String>,
 }
 
 /// Kind of trusted contact identifier accepted by `AddContact` / returned by `ListContacts`.
@@ -568,6 +572,10 @@ pub struct AddContactParams {
     pub identifier: String,
     /// Identifier kind (`"email"` or `"phone"`).
     pub kind: ContactIdentifierKind,
+    /// Optional default country calling code (e.g. `"+86"`, `"1"`, `"+82"`) used when
+    /// normalizing a local phone number that omits an explicit `+` prefix (`CI-14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_country_code: Option<String>,
 }
 
 /// Parameters for `RemoveContact`.

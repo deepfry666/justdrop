@@ -234,7 +234,7 @@ impl FirewallRuleSpec {
             "$ErrorActionPreference = 'Stop'; \
              $rules = @(); \
              try {{ $rules = @(Get-NetFirewallRule -DisplayName '{name}' -ErrorAction Stop) }} \
-             catch [Microsoft.Management.Infrastructure.CimException] {{ if ($_.CategoryInfo.Category -ne 'ObjectNotFound') {{ throw }} }}; \
+             catch {{ if ($_.CategoryInfo.Category -ne 'ObjectNotFound') {{ throw }} }}; \
              if ($rules.Count -gt 0) {{ $rules | Remove-NetFirewallRule -ErrorAction Stop; Write-Output 'REMOVED' }} \
              else {{ Write-Output 'NOT_FOUND' }}",
             name = rule_name.trim()

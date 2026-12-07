@@ -226,6 +226,49 @@ impl OutboundIdentity {
     }
 }
 
+/// Peer identity and request context supplied to a [`DiscoverAuthorizer`] when an inbound
+/// AirDrop `/Discover` probe arrives while visibility is [`VisibilityMode::ContactsOnly`].
+#[derive(Debug, Clone)]
+pub struct DiscoverPeerInfo<'a> {
+    /// Remote peer IPv6 socket address.
+    pub peer: SocketAddrV6,
+    /// Optional sender computer name from `/Discover` plist.
+    pub sender_computer_name: Option<&'a str>,
+    /// Optional raw Apple AirDrop `SenderRecordData` CMS/DER blob from `/Discover`.
+    pub sender_record: Option<&'a [u8]>,
+    /// SHA-256 fingerprint of the peer's live mTLS leaf client certificate, if presented.
+    pub peer_tls_cert_sha256: Option<[u8; 32]>,
+    /// Full peer mTLS client certificate chain (leaf first) in DER format.
+    pub peer_tls_cert_chain: &'a [Vec<u8>],
+}
+
+/// Authorizer callback invoked for inbound `/Discover` requests in
+/// [`VisibilityMode::ContactsOnly`] mode to decide whether this PC may disclose its
+/// `ReceiverComputerName` (`STATUS_EVERYONE`) or must hide (`STATUS_NOT_A_CONTACT`).
+#[derive(Clone)]
+pub struct DiscoverAuthorizer(Arc<dyn Fn(&DiscoverPeerInfo<'_>) -> bool + Send + Sync>);
+
+impl DiscoverAuthorizer {
+    /// Wraps a thread-safe `/Discover` authorization predicate.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&DiscoverPeerInfo<'_>) -> bool + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Evaluates whether the probing peer is authorized to discover this PC in `ContactsOnly` mode.
+    pub fn authorize(&self, info: &DiscoverPeerInfo<'_>) -> bool {
+        (self.0)(info)
+    }
+}
+
+impl fmt::Debug for DiscoverAuthorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DiscoverAuthorizer(..)")
+    }
+}
+
 /// Configuration for [`AirDropEngine`].
 #[derive(Debug, Clone)]
 pub struct AirDropConfig {
@@ -261,6 +304,9 @@ pub struct AirDropConfig {
     /// When `true`, inbound `/Discover` requests while visibility is [`VisibilityMode::Off`]
     /// omit `ReceiverComputerName` (`STATUS_NOT_A_CONTACT`) so direct probes also hide this PC.
     pub hide_discover_when_off: bool,
+    /// Optional `/Discover` authorizer invoked when visibility is [`VisibilityMode::ContactsOnly`].
+    /// When `None`, `ContactsOnly` fails closed and hides `ReceiverComputerName`.
+    pub discover_authorizer: Option<DiscoverAuthorizer>,
 }
 
 impl AirDropConfig {
@@ -284,6 +330,7 @@ impl AirDropConfig {
             delegate_contacts_only: false,
             outbound_identity: None,
             hide_discover_when_off: false,
+            discover_authorizer: None,
         }
     }
 
@@ -296,6 +343,13 @@ impl AirDropConfig {
     /// Configures whether `/Discover` hides this PC's computer name when visibility is `Off`.
     pub fn with_hide_discover_when_off(mut self, hide: bool) -> Self {
         self.hide_discover_when_off = hide;
+        self
+    }
+
+    /// Configures a [`DiscoverAuthorizer`] for gating inbound `/Discover` probes in
+    /// [`VisibilityMode::ContactsOnly`] mode.
+    pub fn with_discover_authorizer(mut self, authorizer: DiscoverAuthorizer) -> Self {
+        self.discover_authorizer = Some(authorizer);
         self
     }
 }
@@ -1073,6 +1127,36 @@ impl Drop for HeldSlot {
     }
 }
 
+struct ActiveCancelGuard {
+    map: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    id: u64,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+fn poll_cancel_signal(cancel_rx: &mut Option<oneshot::Receiver<()>>) -> bool {
+    let Some(rx) = cancel_rx.as_mut() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(()) => {
+            *cancel_rx = None;
+            true
+        }
+        Err(oneshot::error::TryRecvError::Empty) => false,
+        Err(oneshot::error::TryRecvError::Closed) => {
+            *cancel_rx = None;
+            false
+        }
+    }
+}
+
 struct ReceiverShared {
     server_tls: Arc<ServerConfig>,
     proto_cfg: Arc<ReceiverProtoConfig>,
@@ -1082,10 +1166,12 @@ struct ReceiverShared {
     visibility: Arc<RwLock<VisibilityMode>>,
     delegate_contacts_only: bool,
     hide_discover_when_off: bool,
+    discover_authorizer: Arc<RwLock<Option<DiscoverAuthorizer>>>,
     motw: Arc<dyn MotwWriter>,
     event_tx: mpsc::Sender<EngineEvent>,
     transfer_ids: Arc<AtomicU64>,
     discovered_records: Arc<Mutex<HashMap<Ipv6Addr, Vec<u8>>>>,
+    active_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     slots: Arc<Mutex<ConnectionSlots>>,
 }
 
@@ -1168,6 +1254,8 @@ async fn handle_receiver_connection(
     let idle_timeout = shared.idle_timeout;
     let mut idle = Instant::now() + idle_timeout;
     let mut answer: Option<oneshot::Receiver<Answer>> = None;
+    let mut cancel_rx: Option<oneshot::Receiver<()>> = None;
+    let mut cancel_guard: Option<ActiveCancelGuard> = None;
     let mut staging: Option<IsolatedStaging> = None;
     let mut id: u64 = 0;
     let mut eof = false;
@@ -1186,18 +1274,47 @@ async fn handle_receiver_connection(
                 .read()
                 .map(|g| g.effective_at(SystemTime::now()))
                 .unwrap_or(VisibilityMode::Off);
-            let hide_discover =
-                shared.hide_discover_when_off && effective_vis_now == VisibilityMode::Off;
-            let is_discover_tx = hide_discover
-                && matches!(event, ProtoReceiverEvent::Transmit(_))
+            let is_discover_tx = matches!(event, ProtoReceiverEvent::Transmit(_))
                 && matches!(pending.front(), Some(ProtoReceiverEvent::Discovered(_)));
+            let hide_discover = if is_discover_tx {
+                match effective_vis_now {
+                    VisibilityMode::Off => shared.hide_discover_when_off,
+                    VisibilityMode::Everyone { .. } => false,
+                    VisibilityMode::ContactsOnly => {
+                        let req = match pending.front() {
+                            Some(ProtoReceiverEvent::Discovered(r)) => Some(r),
+                            _ => None,
+                        };
+                        let authorizer = shared
+                            .discover_authorizer
+                            .read()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        match (authorizer, req) {
+                            (Some(auth), Some(r)) => {
+                                let info = DiscoverPeerInfo {
+                                    peer,
+                                    sender_computer_name: r.sender_computer_name.as_deref(),
+                                    sender_record: r.sender_record.as_deref(),
+                                    peer_tls_cert_sha256,
+                                    peer_tls_cert_chain: &peer_tls_cert_chain,
+                                };
+                                !auth.authorize(&info)
+                            }
+                            _ => true,
+                        }
+                    }
+                }
+            } else {
+                false
+            };
 
             match event {
                 ProtoReceiverEvent::Transmit(bytes) => {
                     if bytes.starts_with(b"HTTP/") {
                         held.update(|s| s.progress = Instant::now());
                     }
-                    let out_bytes = if is_discover_tx {
+                    let out_bytes = if hide_discover {
                         let hidden = DiscoverResponse {
                             status_code: Some(STATUS_NOT_A_CONTACT),
                             receiver_computer_name: None,
@@ -1310,6 +1427,16 @@ async fn handle_receiver_connection(
                     let (reply_tx, reply_rx) = oneshot::channel();
                     answer = Some(reply_rx);
 
+                    let (cancel_tx, c_rx) = oneshot::channel();
+                    if let Ok(mut map) = shared.active_cancels.lock() {
+                        map.insert(id, cancel_tx);
+                    }
+                    cancel_rx = Some(c_rx);
+                    cancel_guard = Some(ActiveCancelGuard {
+                        map: Arc::clone(&shared.active_cancels),
+                        id,
+                    });
+
                     let offer = IncomingOffer {
                         id,
                         peer,
@@ -1334,16 +1461,29 @@ async fn handle_receiver_connection(
                 }
                 ProtoReceiverEvent::AskWithdrawn => {
                     answer = None;
+                    cancel_rx = None;
+                    cancel_guard = None;
                     held.update(|s| s.busy = false);
                     let _ = shared.event_tx.send(EngineEvent::Withdrawn { id }).await;
                 }
                 ProtoReceiverEvent::Urls(urls) => {
+                    cancel_rx = None;
+                    cancel_guard = None;
+                    held.update(|s| s.busy = false);
                     let _ = shared
                         .event_tx
                         .send(EngineEvent::UrlsReceived { id, urls })
                         .await;
                 }
                 ProtoReceiverEvent::UploadStarted => {
+                    if poll_cancel_signal(&mut cancel_rx) {
+                        drop(cancel_guard.take());
+                        held.update(|s| s.busy = false);
+                        let err = CoreError::AirDropProtocol {
+                            reason: "incoming transfer cancelled by user".to_string(),
+                        };
+                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                    }
                     // CI-12: Always read the LIVE current `destination_dir` so `set_receive_dir`
                     // immediately stages uploads onto the target volume (zero cross-volume copy).
                     let dest = shared
@@ -1364,12 +1504,23 @@ async fn handle_receiver_connection(
                             window = (0, Instant::now() + RATE_WINDOW);
                         }
                         Err(err) => {
+                            drop(cancel_guard.take());
+                            held.update(|s| s.busy = false);
                             return fail_upload_connection(&mut tls, &shared.event_tx, id, err)
                                 .await;
                         }
                     }
                 }
                 ProtoReceiverEvent::CreateDir(rel_path) => {
+                    if poll_cancel_signal(&mut cancel_rx) {
+                        drop(cancel_guard.take());
+                        held.update(|s| s.busy = false);
+                        drop(staging.take());
+                        let err = CoreError::AirDropProtocol {
+                            reason: "incoming transfer cancelled by user".to_string(),
+                        };
+                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                    }
                     let Some(s) = staging.as_mut() else {
                         let err = CoreError::AirDropProtocol {
                             reason: "CreateDir arrived without active staging".to_string(),
@@ -1383,6 +1534,15 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::CreateFile(rel_path) => {
+                    if poll_cancel_signal(&mut cancel_rx) {
+                        drop(cancel_guard.take());
+                        held.update(|s| s.busy = false);
+                        drop(staging.take());
+                        let err = CoreError::AirDropProtocol {
+                            reason: "incoming transfer cancelled by user".to_string(),
+                        };
+                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                    }
                     let Some(s) = staging.as_mut() else {
                         let err = CoreError::AirDropProtocol {
                             reason: "CreateFile arrived without active staging".to_string(),
@@ -1396,6 +1556,15 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::Data(data) => {
+                    if poll_cancel_signal(&mut cancel_rx) {
+                        drop(cancel_guard.take());
+                        held.update(|s| s.busy = false);
+                        drop(staging.take());
+                        let err = CoreError::AirDropProtocol {
+                            reason: "incoming transfer cancelled by user".to_string(),
+                        };
+                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                    }
                     let Some(s) = staging.as_mut() else {
                         let err = CoreError::AirDropProtocol {
                             reason: "upload data arrived without active staging".to_string(),
@@ -1408,6 +1577,15 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::EndFile => {
+                    if poll_cancel_signal(&mut cancel_rx) {
+                        drop(cancel_guard.take());
+                        held.update(|s| s.busy = false);
+                        drop(staging.take());
+                        let err = CoreError::AirDropProtocol {
+                            reason: "incoming transfer cancelled by user".to_string(),
+                        };
+                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                    }
                     if let Some(s) = staging.as_mut()
                         && let Err(err) = s.finish_active_file()
                     {
@@ -1416,6 +1594,17 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::UploadComplete => {
+                    if poll_cancel_signal(&mut cancel_rx) {
+                        drop(cancel_guard.take());
+                        held.update(|s| s.busy = false);
+                        drop(staging.take());
+                        let err = CoreError::AirDropProtocol {
+                            reason: "incoming transfer cancelled by user".to_string(),
+                        };
+                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                    }
+                    cancel_rx = None;
+                    cancel_guard = None;
                     held.update(|s| s.busy = false);
                     let Some(staged) = staging.take() else {
                         let err = CoreError::AirDropProtocol {
@@ -1477,6 +1666,8 @@ async fn handle_receiver_connection(
                 }
                 ProtoReceiverEvent::UploadFailed(reason) => {
                     staging = None;
+                    cancel_rx = None;
+                    cancel_guard = None;
                     held.update(|s| s.busy = false);
                     let _ = shared
                         .event_tx
@@ -1500,7 +1691,39 @@ async fn handle_receiver_connection(
         tls.flush_tls_out().await?;
 
         let prompting = answer.is_some();
+        let can_cancel = cancel_rx.is_some();
         tokio::select! {
+            cancel_res = async { cancel_rx.as_mut().expect("can_cancel").await }, if can_cancel => {
+                cancel_rx = None;
+                cancel_guard = None;
+                if cancel_res.is_ok() {
+                    held.update(|s| s.busy = false);
+                    if answer.take().is_some() {
+                        conn.answer(Answer::Decline);
+                        while let Some(ev) = conn.poll() {
+                            if let ProtoReceiverEvent::Transmit(bytes) = ev {
+                                let _ = tls.write_plaintext_and_flush(&bytes).await;
+                            }
+                        }
+                        let _ = tls.shutdown().await;
+                        let _ = shared
+                            .event_tx
+                            .send(EngineEvent::TransferFailed {
+                                id,
+                                error: CoreError::AirDropProtocol {
+                                    reason: "incoming transfer cancelled by user".to_string(),
+                                },
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                    drop(staging.take());
+                    let err = CoreError::AirDropProtocol {
+                        reason: "incoming transfer cancelled by user".to_string(),
+                    };
+                    return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+                }
+            }
             read = tls.read_plaintext(&mut buf), if !eof => {
                 match read {
                     Ok(0) => {
@@ -1547,6 +1770,8 @@ async fn handle_receiver_connection(
             () = sleep_until(timer.unwrap_or(idle)), if timer.is_some() => {
                 timer = None;
                 if answer.take().is_some() {
+                    cancel_rx = None;
+                    cancel_guard = None;
                     held.update(|s| s.busy = false);
                     let _ = shared.event_tx.try_send(EngineEvent::Withdrawn { id });
                 }
@@ -1559,12 +1784,35 @@ async fn handle_receiver_connection(
                 answer = None;
                 let reply = reply.unwrap_or(Answer::Decline);
                 if reply == Answer::Decline {
+                    cancel_rx = None;
+                    cancel_guard = None;
                     held.update(|s| s.busy = false);
+                } else if poll_cancel_signal(&mut cancel_rx) {
+                    drop(cancel_guard.take());
+                    held.update(|s| s.busy = false);
+                    conn.answer(Answer::Decline);
+                    while let Some(ev) = conn.poll() {
+                        if let ProtoReceiverEvent::Transmit(bytes) = ev {
+                            let _ = tls.write_plaintext_and_flush(&bytes).await;
+                        }
+                    }
+                    let _ = tls.shutdown().await;
+                    let _ = shared
+                        .event_tx
+                        .send(EngineEvent::TransferFailed {
+                            id,
+                            error: CoreError::AirDropProtocol {
+                                reason: "incoming transfer cancelled by user".to_string(),
+                            },
+                        })
+                        .await;
+                    return Ok(());
                 }
                 conn.answer(reply);
                 idle = Instant::now() + idle_timeout;
             }
         }
+        let _ = &cancel_guard;
     }
 }
 
@@ -1686,11 +1934,13 @@ pub struct AirDropEngine {
     visibility: Arc<RwLock<VisibilityMode>>,
     destination_dir: Arc<RwLock<PathBuf>>,
     outbound_identity: Arc<RwLock<Option<OutboundIdentity>>>,
+    discover_authorizer: Arc<RwLock<Option<DiscoverAuthorizer>>>,
     sender: Arc<RwLock<Arc<AirDropSender>>>,
     motw: Arc<dyn MotwWriter>,
     event_tx: mpsc::Sender<EngineEvent>,
     transfer_ids: Arc<AtomicU64>,
     discovered_records: Arc<Mutex<HashMap<Ipv6Addr, Vec<u8>>>>,
+    active_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     tasks: Mutex<EngineTasks>,
     rebind_lock: tokio::sync::Mutex<()>,
     mdns_state: Arc<Mutex<MdnsAdvertState>>,
@@ -1771,9 +2021,11 @@ impl AirDropEngine {
         let visibility = Arc::new(RwLock::new(config.visibility));
         let destination_dir = Arc::new(RwLock::new(config.destination_dir.clone()));
         let outbound_identity = Arc::new(RwLock::new(config.outbound_identity.clone()));
+        let discover_authorizer = Arc::new(RwLock::new(config.discover_authorizer.clone()));
         let (event_tx, event_rx) = mpsc::channel(64);
         let transfer_ids = Arc::new(AtomicU64::new(1));
         let discovered_records = Arc::new(Mutex::new(HashMap::new()));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
 
         let rx_proto_cfg = Arc::new(build_receiver_proto_config(&config, &config.computer_name));
         let receiver_shared = Arc::new(ReceiverShared {
@@ -1785,10 +2037,12 @@ impl AirDropEngine {
             visibility: Arc::clone(&visibility),
             delegate_contacts_only: config.delegate_contacts_only,
             hide_discover_when_off: config.hide_discover_when_off,
+            discover_authorizer: Arc::clone(&discover_authorizer),
             motw: Arc::clone(&motw),
             event_tx: event_tx.clone(),
             transfer_ids: Arc::clone(&transfer_ids),
             discovered_records: Arc::clone(&discovered_records),
+            active_cancels: Arc::clone(&active_cancels),
             slots: Arc::default(),
         });
         let receiver_task = spawn_receiver_listener(listener, receiver_shared);
@@ -1806,11 +2060,13 @@ impl AirDropEngine {
                 visibility,
                 destination_dir,
                 outbound_identity,
+                discover_authorizer,
                 sender: Arc::new(RwLock::new(sender)),
                 motw,
                 event_tx,
                 transfer_ids,
                 discovered_records,
+                active_cancels,
                 tasks: Mutex::new(EngineTasks {
                     receiver_task: Some(receiver_task),
                 }),
@@ -1911,10 +2167,12 @@ impl AirDropEngine {
                     visibility: Arc::clone(&self.visibility),
                     delegate_contacts_only: self.config.delegate_contacts_only,
                     hide_discover_when_off: self.config.hide_discover_when_off,
+                    discover_authorizer: Arc::clone(&self.discover_authorizer),
                     motw: Arc::clone(&self.motw),
                     event_tx: self.event_tx.clone(),
                     transfer_ids: Arc::clone(&self.transfer_ids),
                     discovered_records: Arc::clone(&self.discovered_records),
+                    active_cancels: Arc::clone(&self.active_cancels),
                     slots: Arc::default(),
                 });
                 let receiver_task = spawn_receiver_listener(rb_listener, rb_shared);
@@ -1942,10 +2200,12 @@ impl AirDropEngine {
             visibility: Arc::clone(&self.visibility),
             delegate_contacts_only: self.config.delegate_contacts_only,
             hide_discover_when_off: self.config.hide_discover_when_off,
+            discover_authorizer: Arc::clone(&self.discover_authorizer),
             motw: Arc::clone(&self.motw),
             event_tx: self.event_tx.clone(),
             transfer_ids: Arc::clone(&self.transfer_ids),
             discovered_records: Arc::clone(&self.discovered_records),
+            active_cancels: Arc::clone(&self.active_cancels),
             slots: Arc::default(),
         });
         let receiver_task = spawn_receiver_listener(listener, shared);
@@ -2292,9 +2552,51 @@ impl AirDropEngine {
             })
     }
 
-    /// Stops the receiver listener and managed mDNS advertising cleanly via shared reference.
+    /// Configures or clears the `/Discover` authorizer used in [`VisibilityMode::ContactsOnly`].
+    pub fn set_discover_authorizer(&self, authorizer: Option<DiscoverAuthorizer>) {
+        if let Ok(mut guard) = self.discover_authorizer.write() {
+            *guard = authorizer;
+        }
+    }
+
+    /// Cancels an active or pending incoming transfer by ID, aborting any in-flight upload
+    /// immediately without committing staged files to the destination directory.
+    ///
+    /// Returns `true` if a live cancel signal was dispatched for `id`.
+    pub fn cancel_incoming_transfer(&self, id: u64) -> bool {
+        let tx = self
+            .active_cancels
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&id));
+        match tx {
+            Some(tx) => tx.send(()).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Cancels all active incoming transfers currently registered with this engine.
+    pub fn cancel_all_incoming_transfers(&self) -> usize {
+        let drained: Vec<oneshot::Sender<()>> = self
+            .active_cancels
+            .lock()
+            .ok()
+            .map(|mut guard| guard.drain().map(|(_, tx)| tx).collect())
+            .unwrap_or_default();
+        let mut cancelled = 0usize;
+        for tx in drained {
+            if tx.send(()).is_ok() {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Stops the receiver listener, cancels active incoming transfers, and stops managed mDNS
+    /// advertising cleanly via shared reference.
     pub fn stop(&self) {
         self.stop_mdns_advertising();
+        let _ = self.cancel_all_incoming_transfers();
         if let Ok(mut guard) = self.tasks.lock()
             && let Some(h) = guard.receiver_task.take()
         {

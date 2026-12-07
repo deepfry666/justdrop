@@ -122,6 +122,18 @@ function Normalize-And-ValidateHardwareId {
     }
 }
 
+function Get-PnpPropertyDataSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstanceId,
+        [Parameter(Mandatory = $true)][string]$KeyName
+    )
+    $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName $KeyName -ErrorAction SilentlyContinue
+    if ($null -ne $prop -and $null -ne $prop.PSObject.Properties['Data']) {
+        return $prop.Data
+    }
+    return $null
+}
+
 function Resolve-TargetAdapter {
     param([string]$RequestedHwid)
 
@@ -136,8 +148,8 @@ function Resolve-TargetAdapter {
 
     foreach ($pair in $searchPairs) {
         foreach ($dev in $allDevices) {
-            $hwIdsProp = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
-            $compatProp = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_CompatibleIds' -ErrorAction SilentlyContinue).Data
+            $hwIdsProp = Get-PnpPropertyDataSafe -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds'
+            $compatProp = Get-PnpPropertyDataSafe -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_CompatibleIds'
             $allIds = @()
             if ($null -ne $hwIdsProp) { $allIds += @($hwIdsProp) }
             if ($null -ne $compatProp) { $allIds += @($compatProp) }
@@ -312,10 +324,10 @@ try {
 
     # Query live PnP device properties FIRST; WMI Win32_PnPSignedDriver can lag for ~30s after
     # restore-oem-wifi.ps1 and report stale 'JustDrop Project', falsely triggering the fast-path.
-    $liveInfName = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
-    $liveProvider = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue).Data
-    $liveVersion = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
-    $liveMatchingId = [string](Get-PnpDeviceProperty -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_MatchingDeviceId' -ErrorAction SilentlyContinue).Data
+    $liveInfName = [string](Get-PnpPropertyDataSafe -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath')
+    $liveProvider = [string](Get-PnpPropertyDataSafe -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider')
+    $liveVersion = [string](Get-PnpPropertyDataSafe -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion')
+    $liveMatchingId = [string](Get-PnpPropertyDataSafe -InstanceId $target.InstanceId -KeyName 'DEVPKEY_Device_MatchingDeviceId')
 
     $signedDriver = Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
         Where-Object { $_.DeviceID -eq $target.InstanceId } |
@@ -579,7 +591,7 @@ catch {
         if ($wroteRollbackFile -and -not $hadPreexistingRollback -and (Test-Path -LiteralPath $RollbackStatePath)) {
             $stillJustDrop = $false
             if (-not [string]::IsNullOrWhiteSpace($targetInstanceId)) {
-                $curProv = [string](Get-PnpDeviceProperty -InstanceId $targetInstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue).Data
+                $curProv = [string](Get-PnpPropertyDataSafe -InstanceId $targetInstanceId -KeyName 'DEVPKEY_Device_DriverProvider')
                 if ($curProv -eq 'JustDrop Project') {
                     $stillJustDrop = $true
                 }

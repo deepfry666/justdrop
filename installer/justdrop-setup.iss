@@ -182,7 +182,7 @@ Source: "{#StageDir}\msix\JustDrop.ShellExt.msix"; DestDir: "{app}"; Components:
 Source: "{#RepoRoot}\driver\regproxy\README.md"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
 Source: "{#RepoRoot}\driver\regproxy\regproxy.inf"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
 Source: "{#RepoRoot}\driver\regproxy\scripts\install-regproxy.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
-Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: regproxy; Flags: ignoreversion
+Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{app}\driver\regproxy\scripts"; Components: core; Flags: ignoreversion
 #ifdef RequireRegProxy
 ; Core USB + shared Realtek firmware (installed for BOTH Full and Compact installations)
 Source: "{#StageDir}\firmware\rtw88\rtw8822b_fw.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw88"; Components: core; Flags: ignoreversion
@@ -537,6 +537,7 @@ begin
     if ExecAsOriginalUser('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
     begin
       Log('Sparse MSIX File Explorer context menu registered successfully.');
+      UnregisterClassicShellMenuFallback();
       Exit;
     end;
 
@@ -565,6 +566,9 @@ begin
     '  $root = (Get-ItemProperty -LiteralPath $p.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath; ' +
     '  if ([string]::IsNullOrWhiteSpace($root)) { continue }; ' +
     '  $jd = Join-Path $root ''AppData\Local\JustDrop''; ' +
+    '  if (-not (Test-Path -LiteralPath $jd)) { continue }; ' +
+    '  $itJd = Get-Item -LiteralPath $jd -Force -ErrorAction SilentlyContinue; ' +
+    '  if (-not $itJd -or (($itJd.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { continue }; ' +
     '  $act = Join-Path $jd ''Activation''; ' +
     '  if (Test-Path -LiteralPath $act) { ' +
     '    $it = Get-Item -LiteralPath $act -Force -ErrorAction SilentlyContinue; ' +
@@ -572,13 +576,8 @@ begin
     '      Remove-Item -LiteralPath $act -Recurse -Force -ErrorAction SilentlyContinue; ' +
     '    } ' +
     '  } ' +
-    '  if (Test-Path -LiteralPath $jd) { ' +
-    '    $it2 = Get-Item -LiteralPath $jd -Force -ErrorAction SilentlyContinue; ' +
-    '    if ($it2 -and (($it2.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) { ' +
-    '      $rem = @(Get-ChildItem -LiteralPath $jd -Force -ErrorAction SilentlyContinue); ' +
-    '      if ($rem.Count -eq 0) { Remove-Item -LiteralPath $jd -Force -ErrorAction SilentlyContinue } ' +
-    '    } ' +
-    '  } ' +
+    '  $rem = @(Get-ChildItem -LiteralPath $jd -Force -ErrorAction SilentlyContinue); ' +
+    '  if ($rem.Count -eq 0) { Remove-Item -LiteralPath $jd -Force -ErrorAction SilentlyContinue } ' +
     '}"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
@@ -617,6 +616,8 @@ begin
     begin
       if RegProxyRollbackScriptExists() then
         Params := '--quiet --oem-script "' + OemScript + '"'
+      else if not FileExists(RollbackJson) then
+        Params := '--quiet --skip-oem-rollback'
       else
         Params := '--quiet';
 
@@ -646,14 +647,14 @@ begin
       begin
         Log('ERROR: Wi-Fi restoration failed during uninstall (exit=' + IntToStr(ResultCode) + '). Aborting uninstall to preserve recovery tools and ' + RollbackJson);
         SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), [IntToStr(ResultCode), RollbackJson]), mbError, MB_OK, IDOK);
-        Abort();
+        Abort;
       end;
     end
     else if FileExists(RollbackJson) then
     begin
       Log('ERROR: justdrop-restore-wifi.exe missing while ' + RollbackJson + ' still exists. Aborting uninstall.');
       SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), ['-1', RollbackJson]), mbError, MB_OK, IDOK);
-      Abort();
+      Abort;
     end;
 
     RestoreWifiSucceeded := True;

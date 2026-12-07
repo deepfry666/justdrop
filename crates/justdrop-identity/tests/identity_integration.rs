@@ -581,14 +581,15 @@ fn ci14_ios_bidi_marks_fullwidth_idd_prefixes_and_country_code_edge_cases() {
         "+14155552671"
     );
 
-    // 3. International dialing prefixes: 011 (NANP), 010 (Japan), 0011 (Australia)
+    // 3. International dialing prefixes: 0011 (Australia), 011 (NANP with +1), 010 (Japan with +81).
+    // Without a matching default country code, 010/011 MUST NOT be blindly stripped (prevents
+    // corrupting Korean mobile 010-xxxx-xxxx, Beijing 010-xxxxxxxx, or UK 011x numbers).
+    assert!(normalize_phone_e164("010-1234-5678").is_err());
+    assert!(normalize_phone_e164("010-82801234").is_err());
+    assert!(normalize_phone_e164("0114 496 0123").is_err());
     assert_eq!(
-        normalize_phone_e164("011 86 138 0013 8000").unwrap(),
-        "+8613800138000"
-    );
-    assert_eq!(
-        normalize_phone_e164("010 1 415 555 2671").unwrap(),
-        "+14155552671"
+        normalize_phone("010-1234-5678", Some("+82")).unwrap(),
+        "+821012345678"
     );
     assert_eq!(
         normalize_phone_e164("0011 86 138 0013 8000").unwrap(),
