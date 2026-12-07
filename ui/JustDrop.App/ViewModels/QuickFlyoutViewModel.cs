@@ -20,6 +20,13 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     private readonly WindowLifecycleService _windows;
     private bool _disposed;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PinGlyph))]
+    [NotifyPropertyChangedFor(nameof(PinTooltip))]
+    [NotifyPropertyChangedFor(nameof(PinAutomationName))]
+    [NotifyPropertyChangedFor(nameof(DropZoneSubtitle))]
+    private bool _isPinned;
+
     public AppStateStore Store => _store;
     public LocalizationService Loc => _store.Localization;
 
@@ -41,12 +48,76 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     public string RadioModeLabel => _store.BuildRadioModeLabel();
     public bool IsReceiveOnly => _store.ActiveRadio?.ReceiveOnly == true;
 
+    public bool HasError => _store.LastError is not null;
+    public bool IsPcieAuthorizationRequired => _store.IsPcieAuthorizationRequired;
+    public bool IsExperimentalTier3AuthorizationRequired => _store.IsExperimentalTier3AuthorizationRequired;
+    public bool ShowErrorBanner => HasError || IsPcieAuthorizationRequired || IsExperimentalTier3AuthorizationRequired;
+
+    public string ErrorTitle
+    {
+        get
+        {
+            if (_store.LastError is { WhatHappened: var what } && !string.IsNullOrWhiteSpace(what))
+                return what;
+            if (IsPcieAuthorizationRequired)
+                return Loc.Get("RadioStatePcieAuthRequired");
+            if (IsExperimentalTier3AuthorizationRequired)
+                return Loc.Get("RadioStateExperimentalTier3AuthRequired");
+            return string.Empty;
+        }
+    }
+
+    public string ErrorDetail
+    {
+        get
+        {
+            if (_store.LastError is { } err)
+                return !string.IsNullOrWhiteSpace(err.HowToFix) ? err.HowToFix : err.Why;
+            if (IsPcieAuthorizationRequired)
+                return Loc.Get("FlyoutPcieAuthHint");
+            if (IsExperimentalTier3AuthorizationRequired)
+                return Loc.Get("FlyoutTier3AuthHint");
+            return string.Empty;
+        }
+    }
+
+    public bool ShowPcieAuthAction => IsPcieAuthorizationRequired;
+    public bool ShowTier3AuthAction => !IsPcieAuthorizationRequired && IsExperimentalTier3AuthorizationRequired;
+    public bool ShowIdentitySettingsAction =>
+        !ShowPcieAuthAction
+        && !ShowTier3AuthAction
+        && _store.LastError?.Code == ServiceErrorCode.IdentityError;
+    public bool ShowCompatAction =>
+        !ShowPcieAuthAction
+        && !ShowTier3AuthAction
+        && !ShowIdentitySettingsAction
+        && (_store.LastError?.Code == ServiceErrorCode.PreflightRejected
+            || _store.RadioState == RadioLifecycleState.Unsupported);
+    public bool HasErrorAction =>
+        ShowPcieAuthAction || ShowTier3AuthAction || ShowIdentitySettingsAction || ShowCompatAction;
+
+    public string PinGlyph => IsPinned ? "\uE840" : "\uE718";
+    public string PinTooltip => IsPinned ? Loc.Get("FlyoutUnpinTooltip") : Loc.Get("FlyoutPinTooltip");
+    public string PinAutomationName => IsPinned ? Loc.Get("FlyoutUnpinAutomation") : Loc.Get("FlyoutPinAutomation");
+
+    public string ToggleAutomationName => Loc.Get("FlyoutToggleAutomation");
+    public string DropZoneAutomationName => Loc.Get("FlyoutDropZoneAutomation");
+    public string SendFolderAutomationName => Loc.Get("FlyoutSendFolderAutomation");
+    public string SendLinkAutomationName => Loc.Get("FlyoutSendLinkAutomation");
+
+    public string AuthorizePcieLabel => Loc.Get("OverviewAuthorizePcieBtn");
+    public string AuthorizeTier3Label => Loc.Get("OverviewAuthorizeExperimentalTier3Btn");
+    public string OpenCompatActionLabel => Loc.Get("OverviewOpenCompatBtn");
+    public string OpenSettingsActionLabel => Loc.Get("FlyoutOpenSettingsAction");
+
     public string VisibilityOffLabel => Loc.Get("VisibilityOff");
     public string VisibilityContactsLabel => Loc.Get("VisibilityContactsOnly");
     public string VisibilityEveryoneLabel => Loc.Get("VisibilityEveryone10Min");
     public string RadioReceiveOnlyLabel => Loc.Get("RadioReceiveOnlyBadge");
     public string DropZoneTitle => Loc.Get("FlyoutDropZoneTitle");
-    public string DropZoneSubtitle => Loc.Get("FlyoutDropZoneSubtitle");
+    public string DropZoneSubtitle => IsPinned
+        ? Loc.Get("FlyoutDropZonePinnedSubtitle")
+        : Loc.Get("FlyoutDropZoneSubtitle");
     public string SendFolderLabel => Loc.Get("FlyoutBtnSendFolder");
     public string SendLinkLabel => Loc.Get("FlyoutBtnSendLink");
     public string LinkCompatibilityLabel => Loc.Get("FlyoutLinkCompatibility");
@@ -65,6 +136,7 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     private async Task ToggleAirDropAsync(bool isOn)
     {
         await _store.SetAirDropEnabledAsync(isOn);
+        RaiseAllProperties();
     }
 
     [RelayCommand]
@@ -77,6 +149,21 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
             _ => ServiceVisibilityMode.Off,
         };
         await _store.SetVisibilityAsync(mode);
+        RaiseAllProperties();
+    }
+
+    [RelayCommand]
+    private async Task AuthorizePcieAsync()
+    {
+        await _store.AuthorizeAndEnablePcieAsync();
+        RaiseAllProperties();
+    }
+
+    [RelayCommand]
+    private async Task AuthorizeExperimentalTier3Async()
+    {
+        await _store.AuthorizeAndEnableExperimentalTier3Async();
+        RaiseAllProperties();
     }
 
     [RelayCommand]

@@ -7,6 +7,7 @@ using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
@@ -19,6 +20,7 @@ public sealed partial class OverviewPage : Page, IReleasablePage
     private AppStateStore? _store;
     private bool _suppressToggle;
     private bool _isReleased;
+    private bool _isDialogOpen;
 
     public OverviewPage()
     {
@@ -118,6 +120,17 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         ClearHistoryButton.Content = loc.Get("OverviewClearHistoryBtn.Content");
         OpenFolderButton.Content = loc.Get("OverviewOpenFolderBtn.Content");
         RecentEmptyText.Text = loc.Get("OverviewRecentTransfersEmpty.Text");
+
+        AutomationProperties.SetName(AuthorizePcieBtn, loc.Get("OverviewAuthorizePcieBtn"));
+        AutomationProperties.SetName(AuthorizeExperimentalTier3Btn, loc.Get("OverviewAuthorizeExperimentalTier3Btn"));
+        AutomationProperties.SetName(OpenCompatFromErrorBtn, loc.Get("OverviewOpenCompatBtn"));
+        AutomationProperties.SetName(MainRadioSwitch, loc.Get("FlyoutToggleAutomation"));
+        AutomationProperties.SetName(BrowseFilesButton, loc.Get("OverviewDropZoneBrowseBtn.Content"));
+        AutomationProperties.SetName(BrowseFolderButton, loc.Get("OverviewDropZoneFolderBtn.Content"));
+        AutomationProperties.SetName(SendLinkButton, loc.Get("OverviewDropZoneLinkBtn.Content"));
+        AutomationProperties.SetName(ClearHistoryButton, loc.Get("OverviewClearHistoryBtn.Content"));
+        AutomationProperties.SetName(OpenFolderButton, loc.Get("OverviewOpenFolderBtn.Content"));
+        AutomationProperties.SetName(RecentTransfersListView, loc.Get("OverviewRecentListAutomation"));
     }
 
     private async void OnRadioSwitchToggled(object sender, RoutedEventArgs e)
@@ -182,9 +195,45 @@ public sealed partial class OverviewPage : Page, IReleasablePage
 
     private void OnRecentTransferClicked(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is TransferHistoryItem item)
+        if (e.ClickedItem is TransferHistoryDisplayItem item)
         {
-            ViewModel.RevealTransferItem(item);
+            ViewModel.RevealTransferItem(item.Source);
+        }
+    }
+
+    private async void OnClearHistoryClicked(object sender, RoutedEventArgs e)
+    {
+        if (_isDialogOpen || XamlRoot is null || ViewModel.RecentTransfers.Count == 0)
+            return;
+
+        _isDialogOpen = true;
+        try
+        {
+            var loc = ViewModel.Loc;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
+                Title = loc.Get("OverviewClearHistoryDialogTitle"),
+                Content = new TextBlock
+                {
+                    Text = loc.Format("OverviewClearHistoryDialogBodyFmt", ViewModel.RecentTransfers.Count),
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                PrimaryButtonText = loc.Get("OverviewClearHistoryConfirmBtn"),
+                CloseButtonText = loc.Get("TransferBtnCancel"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary)
+            {
+                ViewModel.ClearHistoryCommand.Execute(null);
+            }
+        }
+        finally
+        {
+            _isDialogOpen = false;
         }
     }
 

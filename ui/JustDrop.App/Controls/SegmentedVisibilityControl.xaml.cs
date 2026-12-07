@@ -4,6 +4,7 @@ using System;
 using JustDrop.App.Services;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace JustDrop.App.Controls;
@@ -106,9 +107,17 @@ public sealed partial class SegmentedVisibilityControl : UserControl
 
     private void ApplyLabels()
     {
-        BtnOff.Content = OffLabel;
-        BtnContacts.Content = ContactsLabel;
-        BtnEveryone.Content = EveryoneLabel;
+        var offText = OffLabel ?? string.Empty;
+        var contactsText = ContactsLabel ?? string.Empty;
+        var everyoneText = EveryoneLabel ?? string.Empty;
+
+        BtnOff.Content = offText;
+        BtnContacts.Content = contactsText;
+        BtnEveryone.Content = everyoneText;
+
+        AutomationProperties.SetName(BtnOff, offText);
+        AutomationProperties.SetName(BtnContacts, contactsText);
+        AutomationProperties.SetName(BtnEveryone, everyoneText);
     }
 
     private void OnTrackSizeChanged(object sender, SizeChangedEventArgs e)
@@ -146,27 +155,28 @@ public sealed partial class SegmentedVisibilityControl : UserControl
         _hasInitializedPill = true;
     }
 
-    private static void UpdateButtonEmphasis(Button button, bool isSelected)
+    private static void UpdateButtonEmphasis(SegmentedOptionButton button, bool isSelected)
     {
+        button.IsSelected = isSelected;
         button.FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal;
         button.Opacity = isSelected ? 1.0 : 0.72;
     }
 
-    private void OnOffClicked(object sender, RoutedEventArgs e)
-    {
-        SelectedIndex = 0;
-        SelectionRequested?.Invoke(this, "Off");
-    }
+    private void OnOffClicked(object sender, RoutedEventArgs e) => SelectSegment(0, "Off");
 
-    private void OnContactsClicked(object sender, RoutedEventArgs e)
-    {
-        SelectedIndex = 1;
-        SelectionRequested?.Invoke(this, "ContactsOnly");
-    }
+    private void OnContactsClicked(object sender, RoutedEventArgs e) => SelectSegment(1, "ContactsOnly");
 
-    private void OnEveryoneClicked(object sender, RoutedEventArgs e)
+    private void OnEveryoneClicked(object sender, RoutedEventArgs e) => SelectSegment(2, "Everyone");
+
+    private void OnOffSelectionInvoked(object? sender, EventArgs e) => SelectSegment(0, "Off");
+
+    private void OnContactsSelectionInvoked(object? sender, EventArgs e) => SelectSegment(1, "ContactsOnly");
+
+    private void OnEveryoneSelectionInvoked(object? sender, EventArgs e) => SelectSegment(2, "Everyone");
+
+    private void SelectSegment(int index, string mode)
     {
-        SelectedIndex = 2;
-        SelectionRequested?.Invoke(this, "Everyone");
+        SelectedIndex = index;
+        SelectionRequested?.Invoke(this, mode);
     }
 }
