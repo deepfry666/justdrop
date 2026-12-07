@@ -9,18 +9,20 @@ namespace JustDrop.App.Services;
 
 /// <summary>
 /// Ultra-lightweight native Win32 <c>Shell_NotifyIconW</c> system tray host with a hidden
-/// message-only window. Maintains 3 visual icon states (Stopped / Ready / Active Transfer),
-/// live transfer progress tooltips (<c>docs/UI_DESIGN.md</c> §2.1), left-click quick flyout
-/// trigger, and native Win32 right-click context menu — with zero WinForms or heavy dependencies.
+/// message window. Maintains 3 visual icon states (Stopped / Ready / Active Transfer),
+/// live transfer progress tooltips, <c>TaskbarCreated</c> auto-recovery after Explorer restarts,
+/// <c>NOTIFYICON_VERSION_4</c> single-trigger <c>WM_CONTEXTMENU</c> for the modern WinUI 3
+/// Acrylic context menu, left-click / keyboard <c>NIN_SELECT</c> / <c>NIN_KEYSELECT</c> quick
+/// flyout, and double-click main-window activation.
 /// </summary>
 public sealed class TrayIconService : IDisposable
 {
     private const uint WmAppTrayCallback = 0x8000 + 42;
     private const uint WmDestroy = 0x0002;
-    private const uint WmCommand = 0x0111;
-    private const uint WmLButtonUp = 0x0202;
-    private const uint WmRButtonUp = 0x0205;
+    private const uint WmLButtonDblClk = 0x0203;
     private const uint WmContextMenu = 0x007B;
+    private const uint NinSelect = 0x0400;
+    private const uint NinKeySelect = 0x0401;
 
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
@@ -31,25 +33,10 @@ public sealed class TrayIconService : IDisposable
     private const uint NifMessage = 0x00000001;
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
+    private const uint NifInfo = 0x00000010;
 
-    private const uint MfString = 0x00000000;
-    private const uint MfChecked = 0x00000008;
-    private const uint MfPopup = 0x00000010;
-    private const uint MfSeparator = 0x00000800;
-    private const uint TpmRightButton = 0x0002;
-    private const uint TpmBottomAlign = 0x0020;
-    private const uint TpmReturnCmd = 0x0100;
-
-    // Context menu command IDs
-    private const uint CmdVisOff = 1001;
-    private const uint CmdVisContacts = 1002;
-    private const uint CmdVisEveryone = 1003;
-    private const uint CmdOpenDownloads = 1004;
-    private const uint CmdCompatibility = 1005;
-    private const uint CmdRestoreWifi = 1006;
-    private const uint CmdSettings = 1007;
-    private const uint CmdOpenMain = 1008;
-    private const uint CmdExit = 1009;
+    private const uint NiifInfo = 0x00000001;
+    private const uint NiifError = 0x00000003;
 
     // Stock Win32 icon fallbacks (used only if custom Assets\tray-*.ico files are absent)
     private static readonly IntPtr IdiApplication = new(32512);
@@ -64,6 +51,7 @@ public sealed class TrayIconService : IDisposable
     private readonly AppStateStore _store;
     private readonly WndProcDelegate _wndProcDelegate;
     private IntPtr _hwnd;
+    private uint _wmTaskbarCreated;
     private IntPtr _iconStopped;
     private IntPtr _iconReady;
     private IntPtr _iconActive;
@@ -74,13 +62,8 @@ public sealed class TrayIconService : IDisposable
     private bool _disposed;
 
     public event EventHandler<(int X, int Y)>? LeftClicked;
-    public event EventHandler<ServiceVisibilityMode>? VisibilitySelected;
-    public event EventHandler? OpenDownloadsRequested;
-    public event EventHandler? OpenCompatibilityRequested;
-    public event EventHandler? RestoreWifiRequested;
-    public event EventHandler? OpenSettingsRequested;
-    public event EventHandler? OpenMainWindowRequested;
-    public event EventHandler? ExitRequested;
+    public event EventHandler? DoubleClicked;
+    public event EventHandler<(int X, int Y)>? ContextMenuRequested;
 
     public TrayIconService(AppStateStore store)
     {
@@ -92,6 +75,8 @@ public sealed class TrayIconService : IDisposable
     public void Initialize()
     {
         if (_hwnd != IntPtr.Zero) return;
+
+        _wmTaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
 
         var className = "JustDropTrayMessageHost_" + Guid.NewGuid().ToString("N");
         var hInstance = GetModuleHandleW(null);
@@ -106,6 +91,7 @@ public sealed class TrayIconService : IDisposable
 
         RegisterClassExW(ref wc);
 
+        // Top-level invisible window (not HWND_MESSAGE) so Explorer's broadcast TaskbarCreated arrives
         _hwnd = CreateWindowExW(
             dwExStyle: 0,
             lpClassName: className,
@@ -124,18 +110,42 @@ public sealed class TrayIconService : IDisposable
         (_iconReady, _ownsReadyIcon) = LoadCustomOrFallbackIcon("tray-ready.ico", IdiInformation);
         (_iconActive, _ownsActiveIcon) = LoadCustomOrFallbackIcon("tray-active.ico", IdiShield);
 
-        AddOrUpdateNotifyIcon(NimAdd);
-        _iconAdded = true;
-
-        var versionData = CreateBaseIconData();
-        versionData.uTimeoutOrVersion = NotifyIconVersion4;
-        Shell_NotifyIconW(NimSetVersion, ref versionData);
+        RegisterTrayIcon();
     }
 
     public void UpdateTrayVisual()
     {
         if (!_iconAdded || _disposed) return;
         AddOrUpdateNotifyIcon(NimModify);
+    }
+
+    /// <summary>
+    /// Displays a native Windows tray notification banner (used for tray-triggered actions
+    /// such as "Restore Windows Wi-Fi").
+    /// </summary>
+    public void ShowBalloonNotification(string title, string message, bool isError = false)
+    {
+        if (!_iconAdded || _disposed || _hwnd == IntPtr.Zero)
+            return;
+
+        var data = CreateBaseIconData();
+        data.uFlags = NifInfo;
+        data.szInfoTitle = TruncateString(title, 63);
+        data.szInfo = TruncateString(message, 255);
+        data.dwInfoFlags = isError ? NiifError : NiifInfo;
+        Shell_NotifyIconW(NimModify, ref data);
+    }
+
+    private void RegisterTrayIcon()
+    {
+        if (_hwnd == IntPtr.Zero || _disposed) return;
+
+        AddOrUpdateNotifyIcon(NimAdd);
+        _iconAdded = true;
+
+        var versionData = CreateBaseIconData();
+        versionData.uTimeoutOrVersion = NotifyIconVersion4;
+        Shell_NotifyIconW(NimSetVersion, ref versionData);
     }
 
     private void AddOrUpdateNotifyIcon(uint message)
@@ -149,7 +159,7 @@ public sealed class TrayIconService : IDisposable
             TrayVisualState.Ready => _iconReady,
             _ => _iconStopped,
         };
-        data.szTip = TruncateTooltip(_store.BuildTrayTooltip());
+        data.szTip = TruncateString(_store.BuildTrayTooltip(), 127);
 
         Shell_NotifyIconW(message, ref data);
     }
@@ -163,18 +173,37 @@ public sealed class TrayIconService : IDisposable
 
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (_wmTaskbarCreated != 0 && msg == _wmTaskbarCreated)
+        {
+            // Explorer restarted: recreate tray icon automatically
+            _iconAdded = false;
+            RegisterTrayIcon();
+            return IntPtr.Zero;
+        }
+
         if (msg == WmAppTrayCallback)
         {
-            var mouseEvent = (uint)(lParam.ToInt64() & 0xFFFF);
-            if (mouseEvent == WmLButtonUp)
+            var notifyEvent = (uint)(lParam.ToInt64() & 0xFFFF);
+
+            if (notifyEvent == WmLButtonDblClk)
             {
-                GetCursorPos(out var pt);
-                LeftClicked?.Invoke(this, (pt.X, pt.Y));
+                DoubleClicked?.Invoke(this, EventArgs.Empty);
                 return IntPtr.Zero;
             }
-            if (mouseEvent is WmRButtonUp or WmContextMenu)
+
+            if (notifyEvent is NinSelect or NinKeySelect)
             {
-                ShowNativeContextMenu();
+                var anchor = ResolveAnchorPoint(wParam);
+                LeftClicked?.Invoke(this, anchor);
+                return IntPtr.Zero;
+            }
+
+            // Under NOTIFYICON_VERSION_4, respond ONLY to WM_CONTEXTMENU (never WM_RBUTTONUP)
+            // to avoid popping up the context menu twice on a single right-click.
+            if (notifyEvent == WmContextMenu)
+            {
+                var anchor = ResolveAnchorPoint(wParam);
+                ContextMenuRequested?.Invoke(this, anchor);
                 return IntPtr.Zero;
             }
         }
@@ -186,72 +215,16 @@ public sealed class TrayIconService : IDisposable
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
-    private void ShowNativeContextMenu()
+    private static (int X, int Y) ResolveAnchorPoint(IntPtr wParam)
     {
-        var loc = _store.Localization;
-        var rootMenu = CreatePopupMenu();
-        var visMenu = CreatePopupMenu();
-        if (rootMenu == IntPtr.Zero || visMenu == IntPtr.Zero)
-            return;
-
-        try
+        var raw = wParam.ToInt64();
+        var x = (short)(raw & 0xFFFF);
+        var y = (short)((raw >> 16) & 0xFFFF);
+        if (x == 0 && y == 0 && GetCursorPos(out var pt))
         {
-            var mode = _store.VisibilityMode;
-            AppendMenuW(visMenu, MfString | (mode == ServiceVisibilityMode.Off ? MfChecked : 0), new UIntPtr(CmdVisOff), loc.Get("TrayMenuVisibilityOff"));
-            AppendMenuW(visMenu, MfString | (mode == ServiceVisibilityMode.ContactsOnly ? MfChecked : 0), new UIntPtr(CmdVisContacts), loc.Get("TrayMenuVisibilityContacts"));
-            AppendMenuW(visMenu, MfString | (mode == ServiceVisibilityMode.Everyone ? MfChecked : 0), new UIntPtr(CmdVisEveryone), loc.Get("TrayMenuVisibilityEveryone"));
-
-            AppendMenuW(rootMenu, MfPopup, new UIntPtr((ulong)visMenu.ToInt64()), loc.Get("TrayMenuVisibility"));
-            AppendMenuW(rootMenu, MfSeparator, UIntPtr.Zero, null);
-            AppendMenuW(rootMenu, MfString, new UIntPtr(CmdOpenMain), loc.Get("TrayMenuOpenMainWindow"));
-            AppendMenuW(rootMenu, MfString, new UIntPtr(CmdOpenDownloads), loc.Get("TrayMenuOpenDownloads"));
-            AppendMenuW(rootMenu, MfString, new UIntPtr(CmdCompatibility), loc.Get("TrayMenuCompatibility"));
-            AppendMenuW(rootMenu, MfString, new UIntPtr(CmdRestoreWifi), loc.Get("TrayMenuRestoreWifi"));
-            AppendMenuW(rootMenu, MfString, new UIntPtr(CmdSettings), loc.Get("TrayMenuSettings"));
-            AppendMenuW(rootMenu, MfSeparator, UIntPtr.Zero, null);
-            AppendMenuW(rootMenu, MfString, new UIntPtr(CmdExit), loc.Get("TrayMenuExit"));
-
-            SetForegroundWindow(_hwnd);
-            GetCursorPos(out var pt);
-            var cmd = TrackPopupMenuEx(rootMenu, TpmRightButton | TpmBottomAlign | TpmReturnCmd, pt.X, pt.Y, _hwnd, IntPtr.Zero);
-            PostMessageW(_hwnd, 0, IntPtr.Zero, IntPtr.Zero);
-
-            switch (cmd)
-            {
-                case CmdVisOff:
-                    VisibilitySelected?.Invoke(this, ServiceVisibilityMode.Off);
-                    break;
-                case CmdVisContacts:
-                    VisibilitySelected?.Invoke(this, ServiceVisibilityMode.ContactsOnly);
-                    break;
-                case CmdVisEveryone:
-                    VisibilitySelected?.Invoke(this, ServiceVisibilityMode.Everyone);
-                    break;
-                case CmdOpenDownloads:
-                    OpenDownloadsRequested?.Invoke(this, EventArgs.Empty);
-                    break;
-                case CmdCompatibility:
-                    OpenCompatibilityRequested?.Invoke(this, EventArgs.Empty);
-                    break;
-                case CmdRestoreWifi:
-                    RestoreWifiRequested?.Invoke(this, EventArgs.Empty);
-                    break;
-                case CmdSettings:
-                    OpenSettingsRequested?.Invoke(this, EventArgs.Empty);
-                    break;
-                case CmdOpenMain:
-                    OpenMainWindowRequested?.Invoke(this, EventArgs.Empty);
-                    break;
-                case CmdExit:
-                    ExitRequested?.Invoke(this, EventArgs.Empty);
-                    break;
-            }
+            return (pt.X, pt.Y);
         }
-        finally
-        {
-            DestroyMenu(visMenu);
-            DestroyMenu(rootMenu);
-        }
+        return (x, y);
     }
 
     private void RemoveTrayIcon()
@@ -262,8 +235,10 @@ public sealed class TrayIconService : IDisposable
         _iconAdded = false;
     }
 
-    private static string TruncateTooltip(string text) =>
-        text.Length <= 127 ? text : text[..127];
+    private static string TruncateString(string text, int maxLen) =>
+        string.IsNullOrEmpty(text)
+            ? string.Empty
+            : text.Length <= maxLen ? text : text[..maxLen];
 
     public void Dispose()
     {
@@ -377,6 +352,9 @@ public sealed class TrayIconService : IDisposable
     private static extern bool Shell_NotifyIconW(uint dwMessage, ref NotifyIconDataW lpData);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessageW(string lpString);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern ushort RegisterClassExW(ref WndClassExW lpwcx);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -392,25 +370,7 @@ public sealed class TrayIconService : IDisposable
     private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
-    private static extern IntPtr CreatePopupMenu();
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
-
-    [DllImport("user32.dll")]
-    private static extern uint TrackPopupMenuEx(IntPtr hMenu, uint uFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyMenu(IntPtr hMenu);
-
-    [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out PointStruct lpPoint);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);

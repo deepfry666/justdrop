@@ -71,6 +71,15 @@ public sealed partial class AboutPage : Page, IReleasablePage
             ApplyLocalizedText();
     }
 
+    private void OnUpdateErrorInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args) =>
+        ViewModel.ClearUpdateError();
+
+    private void OnActionWarningInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args) =>
+        ViewModel.ClearActionWarning();
+
+    private void OnActionFeedbackInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args) =>
+        ViewModel.ClearActionFeedback();
+
     private void ApplyLocalizedText()
     {
         var loc = ViewModel.Loc;

@@ -42,94 +42,117 @@
 
   <!-- App & Tray -->
   <data name="AppDisplayName" xml:space="preserve"><value>JustDrop</value></data>
-  <data name="TrayTooltipStopped" xml:space="preserve"><value>JustDrop · Stopped</value></data>
+  <data name="DeviceDefaultLabel" xml:space="preserve"><value>Apple Device</value></data>
+  <data name="SwitchStateOn" xml:space="preserve"><value>On</value></data>
+  <data name="SwitchStateOff" xml:space="preserve"><value>Off</value></data>
+  <data name="TrayTooltipStopped" xml:space="preserve"><value>JustDrop · Paused</value></data>
   <data name="TrayTooltipReady" xml:space="preserve"><value>JustDrop · Ready</value></data>
+  <data name="TrayTooltipWaitingAccept" xml:space="preserve"><value>JustDrop · Waiting for recipient…</value></data>
+  <data name="TrayTooltipConnecting" xml:space="preserve"><value>JustDrop · Connecting…</value></data>
   <data name="TrayTooltipReceivingFmt" xml:space="preserve"><value>JustDrop · Receiving {0}% ({1})</value></data>
   <data name="TrayTooltipSendingFmt" xml:space="preserve"><value>JustDrop · Sending {0}% ({1})</value></data>
-  <data name="TrayMenuVisibility" xml:space="preserve"><value>Visibility</value></data>
+  <data name="TrayMenuVisibility" xml:space="preserve"><value>Receiving</value></data>
   <data name="TrayMenuVisibilityOff" xml:space="preserve"><value>Receiving Off</value></data>
   <data name="TrayMenuVisibilityContacts" xml:space="preserve"><value>Contacts Only</value></data>
   <data name="TrayMenuVisibilityEveryone" xml:space="preserve"><value>Everyone (10 Min)</value></data>
-  <data name="TrayMenuOpenDownloads" xml:space="preserve"><value>Open Downloads Folder</value></data>
-  <data name="TrayMenuCompatibility" xml:space="preserve"><value>Hardware Compatibility</value></data>
+  <data name="TrayMenuOpenDownloads" xml:space="preserve"><value>Open Save Folder</value></data>
+  <data name="TrayMenuCompatibility" xml:space="preserve"><value>Device Compatibility</value></data>
   <data name="TrayMenuRestoreWifi" xml:space="preserve"><value>Restore Windows Wi-Fi</value></data>
   <data name="TrayMenuSettings" xml:space="preserve"><value>Settings</value></data>
   <data name="TrayMenuOpenMainWindow" xml:space="preserve"><value>Open JustDrop</value></data>
   <data name="TrayMenuExit" xml:space="preserve"><value>Exit JustDrop</value></data>
+  <data name="TrayRestoreWifiNotifyTitleOk" xml:space="preserve"><value>Windows Wi-Fi Restored</value></data>
+  <data name="TrayRestoreWifiNotifyTitleFail" xml:space="preserve"><value>Wi-Fi Recovery Incomplete</value></data>
 
-  <!-- Visibility & Radio States -->
+  <!-- Visibility & Natural Device States -->
   <data name="VisibilityOff" xml:space="preserve"><value>Off</value></data>
   <data name="VisibilityContactsOnly" xml:space="preserve"><value>Contacts Only</value></data>
   <data name="VisibilityEveryone10Min" xml:space="preserve"><value>Everyone (10m)</value></data>
   <data name="VisibilityCountdownFmt" xml:space="preserve"><value>{0} left</value></data>
-  <data name="RadioStateIdle" xml:space="preserve"><value>Radio Idle · No Adapter Taken Over</value></data>
-  <data name="RadioStateProbing" xml:space="preserve"><value>Running Hardware Preflight…</value></data>
-  <data name="RadioStateRunningUsb" xml:space="preserve"><value>Dedicated USB Radio · Ready</value></data>
-  <data name="RadioStateRunningPcie" xml:space="preserve"><value>Built-in PCIe Radio · On-Demand Active</value></data>
-  <data name="RadioStateRestoring" xml:space="preserve"><value>Restoring Windows Wi-Fi Safely…</value></data>
-  <data name="RadioStateUnsupported" xml:space="preserve"><value>Unsupported Hardware · Open Diagnostics</value></data>
-  <data name="RadioStatePcieAuthRequired" xml:space="preserve"><value>Built-in PCIe Ready · Authorization Required</value></data>
-  <data name="RadioStateExperimentalTier3AuthRequired" xml:space="preserve"><value>Experimental Tier 3 Adapter · Opt-In Required</value></data>
-  <data name="RadioStateOffline" xml:space="preserve"><value>Service Offline · Reconnecting…</value></data>
-  <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>Receive Only (BLE advertising unavailable)</value></data>
+  <data name="RadioStateIdle" xml:space="preserve"><value>Paused</value></data>
+  <data name="RadioStateProbing" xml:space="preserve"><value>Starting…</value></data>
+  <data name="RadioStateReady" xml:space="preserve"><value>Ready</value></data>
+  <data name="RadioStateRestoring" xml:space="preserve"><value>Restoring Wi-Fi…</value></data>
+  <data name="RadioStateUnsupported" xml:space="preserve"><value>Wi-Fi Adapter Not Supported</value></data>
+  <data name="RadioStatePcieAuthRequired" xml:space="preserve"><value>Wi-Fi Permission Needed</value></data>
+  <data name="RadioStateExperimentalTier3AuthRequired" xml:space="preserve"><value>Compatibility Mode Needed</value></data>
+  <data name="RadioStateOffline" xml:space="preserve"><value>Connecting to Service…</value></data>
+  <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>Receive Only (Bluetooth unavailable)</value></data>
+
+  <!-- Contacts Setup Guidance -->
+  <data name="ContactsSetupGuideTitle" xml:space="preserve"><value>No Trusted Contacts Yet</value></data>
+  <data name="ContactsSetupGuideBody" xml:space="preserve"><value>Add at least one trusted email address or phone number in Settings → Trusted Contacts to use Contacts Only mode.</value></data>
+  <data name="ContactsSetupGuideActionBtn" xml:space="preserve"><value>Add Contacts</value></data>
 
   <!-- Quick Flyout -->
   <data name="FlyoutTitle" xml:space="preserve"><value>JustDrop Quick Controls</value></data>
-  <data name="FlyoutToggleAutomation" xml:space="preserve"><value>Toggle JustDrop AirDrop radio</value></data>
-  <data name="FlyoutDeviceNameLabel" xml:space="preserve"><value>Visible Device Name</value></data>
-  <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>Receiving Visibility</value></data>
-  <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>Radio Mode</value></data>
-  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>Drop files to send to nearby Apple devices</value></data>
-  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>Or click to pick files / folders</value></data>
+  <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>Receiving</value></data>
+  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>Click to pick files for nearby Apple devices</value></data>
+  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>Pin this panel at the top right to drag &amp; drop files</value></data>
+  <data name="FlyoutDropZoneSubtitlePinned" xml:space="preserve"><value>Panel pinned — drop files, folders, or links here</value></data>
+  <data name="FlyoutPinTooltip" xml:space="preserve"><value>Pin flyout open for drag &amp; drop</value></data>
+  <data name="FlyoutUnpinTooltip" xml:space="preserve"><value>Unpin flyout</value></data>
+  <data name="FlyoutErrorOpenMainBtn" xml:space="preserve"><value>Details</value></data>
   <data name="FlyoutBtnSendFolder" xml:space="preserve"><value>Send Folder</value></data>
   <data name="FlyoutBtnSendLink" xml:space="preserve"><value>Send Link</value></data>
-  <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>Hardware Check</value></data>
+  <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>Check</value></data>
   <data name="FlyoutLinkHistory" xml:space="preserve"><value>History</value></data>
   <data name="FlyoutLinkSettings" xml:space="preserve"><value>Settings</value></data>
 
   <!-- Ephemeral Transfer Card -->
   <data name="TransferCardTitle" xml:space="preserve"><value>JustDrop AirDrop</value></data>
+  <data name="TransferGenericItemName" xml:space="preserve"><value>AirDrop Item</value></data>
   <data name="TransferFromDeviceFmt" xml:space="preserve"><value>From "{0}"</value></data>
   <data name="TransferUrlFromDeviceFmt" xml:space="preserve"><value>Link from "{0}"</value></data>
   <data name="TransferToDeviceFmt" xml:space="preserve"><value>Sending to "{0}"</value></data>
+  <data name="TransferSentToDeviceFmt" xml:space="preserve"><value>Sent to "{0}"</value></data>
   <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} and {1} items · {2}</value></data>
-  <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0} (+{1} links)</value></data>
+  <data name="TransferFileSummaryNoSizeMultiFmt" xml:space="preserve"><value>{0} and {1} items</value></data>
+  <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0} ({1} links)</value></data>
+  <data name="TransferWaitingAccept" xml:space="preserve"><value>Waiting for recipient to accept…</value></data>
+  <data name="TransferConnecting" xml:space="preserve"><value>Connecting…</value></data>
+  <data name="TransferDeclinedByPeer" xml:space="preserve"><value>Declined by recipient</value></data>
   <data name="TransferBtnAccept" xml:space="preserve"><value>Accept</value></data>
   <data name="TransferBtnDecline" xml:space="preserve"><value>Decline</value></data>
   <data name="TransferBtnCancel" xml:space="preserve"><value>Cancel</value></data>
   <data name="TransferBtnOpenFolder" xml:space="preserve"><value>Open Folder</value></data>
   <data name="TransferBtnCopyImage" xml:space="preserve"><value>Copy Image</value></data>
   <data name="TransferBtnOpenBrowser" xml:space="preserve"><value>Open in Browser</value></data>
+  <data name="TransferBtnOpenAllBrowserFmt" xml:space="preserve"><value>Open All ({0})</value></data>
   <data name="TransferBtnCopyLink" xml:space="preserve"><value>Copy Link</value></data>
-  <data name="TransferCopiedToast" xml:space="preserve"><value>Copied to Clipboard</value></data>
+  <data name="TransferCopiedToast" xml:space="preserve"><value>Copied</value></data>
   <data name="TransferCompletedSavedFmt" xml:space="preserve"><value>Saved to {0}</value></data>
-  <data name="TransferSentCompleted" xml:space="preserve"><value>Transfer completed</value></data>
+  <data name="TransferSentCompleted" xml:space="preserve"><value>Sent successfully</value></data>
   <data name="TransferFailedTitle" xml:space="preserve"><value>Transfer Failed</value></data>
   <data name="TransferEtaSecondsFmt" xml:space="preserve"><value>~{0}s left</value></data>
   <data name="TransferEtaMinutesFmt" xml:space="preserve"><value>~{0}m {1}s left</value></data>
-  <data name="TransferReceivingStatus" xml:space="preserve"><value>Receiving</value></data>
-  <data name="TransferSendingStatus" xml:space="preserve"><value>Sending</value></data>
 
   <!-- Send Radar -->
-  <data name="RadarTitle" xml:space="preserve"><value>Send with JustDrop</value></data>
-  <data name="RadarSubtitle" xml:space="preserve"><value>Broadcasting BLE wakeups and scanning nearby Apple devices…</value></data>
-  <data name="RadarScanning" xml:space="preserve"><value>Scanning for nearby devices…</value></data>
-  <data name="RadarNoDevicesHint" xml:space="preserve"><value>Make sure the target device is unlocked and AirDrop is set to "Everyone for 10 Minutes".</value></data>
-  <data name="RadarClickToSend" xml:space="preserve"><value>Click a device to send immediately</value></data>
-  <data name="RadarSendingToFmt" xml:space="preserve"><value>Starting transfer to "{0}"…</value></data>
+  <data name="RadarTitle" xml:space="preserve"><value>Choose a Device</value></data>
+  <data name="RadarSubtitle" xml:space="preserve"><value>Looking for nearby iPhone, iPad, or Mac devices…</value></data>
+  <data name="RadarSubtitleAirDropOff" xml:space="preserve"><value>AirDrop is currently turned off on this PC</value></data>
+  <data name="RadarAirDropOffHint" xml:space="preserve"><value>Turn on AirDrop on this PC first to discover nearby Apple devices.</value></data>
+  <data name="RadarBtnEnableAirDrop" xml:space="preserve"><value>Turn On AirDrop</value></data>
+  <data name="RadarReceiveOnlyHint" xml:space="preserve"><value>Bluetooth is unavailable, so nearby devices may not wake automatically. Open AirDrop on the target device first.</value></data>
+  <data name="RadarNoDevicesHint" xml:space="preserve"><value>No devices found yet. Make sure the target device is unlocked and AirDrop is set to "Everyone for 10 Minutes".</value></data>
+  <data name="RadarClickToSend" xml:space="preserve"><value>Click a device below to send</value></data>
+  <data name="RadarSendingToFmt" xml:space="preserve"><value>Sending to "{0}"…</value></data>
   <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
-  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} and {1} files · {2}</value></data>
+  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} and {1} items · {2}</value></data>
+  <data name="RadarFilesSelectedNoSizeMultiFmt" xml:space="preserve"><value>{0} and {1} items</value></data>
   <data name="RadarFolderSelectedFmt" xml:space="preserve"><value>Folder: {0}</value></data>
-  <data name="RadarBtnSendFolder" xml:space="preserve"><value>Send Folder</value></data>
-  <data name="RadarBtnSendLink" xml:space="preserve"><value>Send Link</value></data>
-  <data name="RadarBtnSendFiles" xml:space="preserve"><value>Send Files</value></data>
+  <data name="RadarFolderSelectedSizeFmt" xml:space="preserve"><value>Folder: {0} · {1}</value></data>
+  <data name="RadarBtnAddFiles" xml:space="preserve"><value>Add More Files</value></data>
+  <data name="RadarBtnSendFolder" xml:space="preserve"><value>Choose Folder</value></data>
+  <data name="RadarBtnSendLink" xml:space="preserve"><value>Send Web Link</value></data>
+  <data name="RadarBtnSendFiles" xml:space="preserve"><value>Reselect Files</value></data>
   <data name="RadarBtnPasteLink" xml:space="preserve"><value>Paste Link</value></data>
-  <data name="RadarUrlPlaceholder" xml:space="preserve"><value>Paste or enter https://…</value></data>
-  <data name="RadarUrlInvalidHint" xml:space="preserve"><value>Enter a valid http:// or https:// web URL before selecting a device.</value></data>
+  <data name="RadarUrlPlaceholder" xml:space="preserve"><value>Paste a URL or share text and press Enter…</value></data>
+  <data name="RadarUrlInvalidHint" xml:space="preserve"><value>No valid web link found. Enter or paste a valid URL.</value></data>
   <data name="RadarBtnRefresh" xml:space="preserve"><value>Rescan</value></data>
   <data name="RadarBtnCancel" xml:space="preserve"><value>Close</value></data>
-  <data name="RadarServiceOfflineHint" xml:space="preserve"><value>Background service is offline. Enable JustDrop and try again.</value></data>
+  <data name="RadarServiceOfflineHint" xml:space="preserve"><value>Connecting to background service, please wait…</value></data>
 
   <!-- MainWindow Navigation (4 pages ONLY) -->
   <data name="MainWindowTitle" xml:space="preserve"><value>JustDrop</value></data>
@@ -140,118 +163,150 @@
 
   <!-- Overview Page -->
   <data name="OverviewTitle.Text" xml:space="preserve"><value>Overview</value></data>
-  <data name="OverviewSubtitle.Text" xml:space="preserve"><value>Quiet, native Windows 11 control center for Apple AirDrop</value></data>
-  <data name="OverviewAirDropSwitch.Header" xml:space="preserve"><value>JustDrop AirDrop Radio</value></data>
-  <data name="OverviewRadioCardTitle.Text" xml:space="preserve"><value>Radio &amp; Device Status</value></data>
-  <data name="OverviewVisibilityCardTitle.Text" xml:space="preserve"><value>Receiving Visibility</value></data>
-  <data name="OverviewDropZoneTitle.Text" xml:space="preserve"><value>Drag files or folders here to send</value></data>
-  <data name="OverviewDropZoneSubtitle.Text" xml:space="preserve"><value>Supports photos, Live Photos, videos, and multi-file transfers</value></data>
+  <data name="OverviewSubtitle.Text" xml:space="preserve"><value>Effortless local AirDrop sharing between Windows and iPhone, iPad, or Mac</value></data>
+  <data name="OverviewOnboardingTitle" xml:space="preserve"><value>Welcome to JustDrop</value></data>
+  <data name="OverviewOnboardingDesc" xml:space="preserve"><value>Turn on AirDrop and choose who can discover this PC to share photos, files, and links instantly.</value></data>
+  <data name="OverviewOnboardingEnableBtn" xml:space="preserve"><value>Turn On Now</value></data>
+  <data name="OverviewRadioCardTitle.Text" xml:space="preserve"><value>AirDrop Status</value></data>
+  <data name="OverviewDeviceNameFmt" xml:space="preserve"><value>Visible as: {0}</value></data>
+  <data name="OverviewVisibilityCardTitle.Text" xml:space="preserve"><value>Allow Discovery By</value></data>
+  <data name="OverviewDropZoneTitle.Text" xml:space="preserve"><value>Drop files, folders, or links here to send</value></data>
+  <data name="OverviewDropZoneSubtitle.Text" xml:space="preserve"><value>Supports photos, Live Photos, videos, folders, and web links</value></data>
   <data name="OverviewDropZoneBrowseBtn.Content" xml:space="preserve"><value>Choose Files</value></data>
   <data name="OverviewDropZoneFolderBtn.Content" xml:space="preserve"><value>Send Folder</value></data>
   <data name="OverviewDropZoneLinkBtn.Content" xml:space="preserve"><value>Send Link</value></data>
   <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>Recent Transfers</value></data>
-  <data name="OverviewClearHistoryBtn.Content" xml:space="preserve"><value>Clear History</value></data>
-  <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>No transfers yet. Incoming and outgoing items will appear here.</value></data>
-  <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>Open Save Folder</value></data>
-  <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>Built-in PCIe mode borrows Wi-Fi only while active and restores your OEM Windows driver automatically on close or fault.</value></data>
-  <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe</value></data>
-  <data name="OverviewAuthorizeExperimentalTier3Btn" xml:space="preserve"><value>Opt In &amp; Enable Experimental Tier 3</value></data>
-  <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>Open Compatibility</value></data>
+  <data name="OverviewClearHistoryBtn.Content" xml:space="preserve"><value>Clear</value></data>
+  <data name="OverviewClearHistoryConfirmTitle" xml:space="preserve"><value>Clear transfer history?</value></data>
+  <data name="OverviewClearHistoryConfirmBody" xml:space="preserve"><value>This only clears the recent list and will not delete any saved files on your PC.</value></data>
+  <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>No transfers yet. Received and sent items will appear here.</value></data>
+  <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>Open Folder</value></data>
+  <data name="OverviewHistoryFileMissingNotice" xml:space="preserve"><value>This file has been moved, renamed, or deleted.</value></data>
+  <data name="OverviewHistoryLinkInvalidNotice" xml:space="preserve"><value>This link is invalid and cannot be opened.</value></data>
+  <data name="OverviewHistoryFailedNoticeFmt" xml:space="preserve"><value>Transfer did not complete: {0}</value></data>
+  <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>When using built-in Wi-Fi, your connection is borrowed temporarily during transfers and restored automatically afterward.</value></data>
+  <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>Allow Built-in Wi-Fi &amp; Turn On</value></data>
+  <data name="OverviewAuthorizeExperimentalTier3Btn" xml:space="preserve"><value>Enable Compatibility Mode</value></data>
+  <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>Check Compatibility</value></data>
 
   <!-- Compatibility Page -->
-  <data name="CompatTitle.Text" xml:space="preserve"><value>Hardware Compatibility</value></data>
-  <data name="CompatSubtitle.Text" xml:space="preserve"><value>Inspect PCIe/USB Wi-Fi adapters and BLE advertising capabilities without administrator privileges</value></data>
-  <data name="CompatRefreshBtn.Content" xml:space="preserve"><value>Refresh Check</value></data>
-  <data name="CompatExportBtn.Content" xml:space="preserve"><value>Export Redacted Diagnostics</value></data>
-  <data name="CompatExportSuccessFmt" xml:space="preserve"><value>Redacted diagnostic bundle saved to: {0}</value></data>
-  <data name="CompatVerdictTitle.Text" xml:space="preserve"><value>Overall Verdict</value></data>
-  <data name="CompatAdaptersTitle.Text" xml:space="preserve"><value>Wireless Adapters (Tier 1 – Tier 4)</value></data>
-  <data name="CompatBleTitle.Text" xml:space="preserve"><value>Bluetooth LE Capabilities</value></data>
-  <data name="CompatGuidanceTitle.Text" xml:space="preserve"><value>Actionable Guidance</value></data>
-  <data name="CompatRecommendedUsbTitle.Text" xml:space="preserve"><value>Recommended Tier 1 USB Adapter Specs (Non-Commercial)</value></data>
-  <data name="CompatVerdictReady" xml:space="preserve"><value>Ready</value></data>
-  <data name="CompatVerdictPcieAuthRequired" xml:space="preserve"><value>Built-in Adapter Ready (Authorization Required)</value></data>
-  <data name="CompatVerdictPcieAuthReceiveOnly" xml:space="preserve"><value>Built-in Receive Only (Authorization Required)</value></data>
-  <data name="CompatVerdictPcieAuthNote" xml:space="preserve"><value>A Tier 2 built-in PCIe Wi-Fi adapter was detected. To prevent unexpected Wi-Fi interruptions, takeover is off by default—click below to authorize and enable, or plug in a Tier 1 USB adapter for zero Wi-Fi drop.</value></data>
-  <data name="CompatVerdictExperimentalTier3AuthRequired" xml:space="preserve"><value>Experimental Tier 3 Adapter Detected (Opt-In Required)</value></data>
-  <data name="CompatVerdictExperimentalTier3AuthReceiveOnly" xml:space="preserve"><value>Experimental Tier 3 Receive Only (Opt-In Required)</value></data>
-  <data name="CompatVerdictExperimentalTier3Ready" xml:space="preserve"><value>Experimental Tier 3 Mode Authorized (Ready to Enable)</value></data>
-  <data name="CompatVerdictExperimentalTier3Note" xml:space="preserve"><value>An experimental Tier 3 built-in PCIe adapter (such as Realtek RTL8821AE) was detected. Experimental backends are disabled by default; opt in below to test on-demand takeover, or plug in a Tier 1 USB adapter for stable zero-drop AirDrop.</value></data>
-  <data name="CompatVerdictExperimentalTier3AuthorizedNote" xml:space="preserve"><value>Experimental Tier 3 PCIe takeover is enabled. Built-in Wi-Fi will be borrowed temporarily while AirDrop is active and restored automatically on stop or fault; use Restore Windows Wi-Fi if needed.</value></data>
-  <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>Receive Only (Bluetooth off or BLE peripheral unsupported)</value></data>
-  <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>Compatible Wireless Adapter Required</value></data>
-  <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>Unsupported Windows Version</value></data>
-  <data name="CompatTier1Label" xml:space="preserve"><value>Tier 1 · Recommended Dedicated USB (Zero Wi-Fi Impact)</value></data>
-  <data name="CompatTier2Label" xml:space="preserve"><value>Tier 2 · Built-in On-Demand</value></data>
-  <data name="CompatTier3Label" xml:space="preserve"><value>Tier 3 · Experimental</value></data>
-  <data name="CompatTier4Label" xml:space="preserve"><value>Tier 4 · Unsupported</value></data>
-  <data name="CompatTier1Badge" xml:space="preserve"><value>Tier 1 · USB</value></data>
-  <data name="CompatTier2Badge" xml:space="preserve"><value>Tier 2 · Built-in</value></data>
-  <data name="CompatTier3Badge" xml:space="preserve"><value>Tier 3 · Experimental</value></data>
-  <data name="CompatTier4Badge" xml:space="preserve"><value>Tier 4 · Unsupported</value></data>
+  <data name="CompatTitle.Text" xml:space="preserve"><value>Device Compatibility</value></data>
+  <data name="CompatSubtitle.Text" xml:space="preserve"><value>Check whether this PC's Wi-Fi and Bluetooth support AirDrop</value></data>
+  <data name="CompatRefreshBtn.Content" xml:space="preserve"><value>Recheck</value></data>
+  <data name="CompatExportBtn.Content" xml:space="preserve"><value>Export Report</value></data>
+  <data name="CompatOpenExportFolderBtn" xml:space="preserve"><value>Open Folder</value></data>
+  <data name="CompatExportSuccessFmt" xml:space="preserve"><value>Diagnostic report saved to: {0}</value></data>
+  <data name="CompatVerdictTitle.Text" xml:space="preserve"><value>Result</value></data>
+  <data name="CompatWifiSummaryTitle" xml:space="preserve"><value>Wireless Network</value></data>
+  <data name="CompatWifiQuickUsb" xml:space="preserve"><value>A dedicated USB Wi-Fi adapter is connected, so transfers never interrupt your internet.</value></data>
+  <data name="CompatWifiQuickBuiltIn" xml:space="preserve"><value>Your built-in Wi-Fi adapter is supported. Wi-Fi is borrowed temporarily during transfers and restored automatically.</value></data>
+  <data name="CompatWifiQuickCompat" xml:space="preserve"><value>A built-in Wi-Fi adapter is supported via compatibility mode for on-demand transfers.</value></data>
+  <data name="CompatWifiQuickUnsupported" xml:space="preserve"><value>The built-in Wi-Fi adapter is not supported yet. Plug in a compatible USB Wi-Fi adapter to use AirDrop.</value></data>
+  <data name="CompatHardwareDetailsTitle" xml:space="preserve"><value>View Hardware Details</value></data>
+  <data name="CompatAdaptersTitle.Text" xml:space="preserve"><value>Detected Wi-Fi Adapters</value></data>
+  <data name="CompatBleTitle.Text" xml:space="preserve"><value>Bluetooth Discovery</value></data>
+  <data name="CompatOpenBluetoothSettingsBtn" xml:space="preserve"><value>Open Bluetooth Settings</value></data>
+  <data name="CompatGuidanceTitle.Text" xml:space="preserve"><value>Recommendations</value></data>
+  <data name="CompatRecommendedUsbTitle.Text" xml:space="preserve"><value>Recommended Compatible USB Wi-Fi Specs</value></data>
+  <data name="CompatVerdictReady" xml:space="preserve"><value>Ready to Send &amp; Receive</value></data>
+  <data name="CompatVerdictPcieAuthRequired" xml:space="preserve"><value>Built-in Wi-Fi Supported (Permission Needed)</value></data>
+  <data name="CompatVerdictPcieAuthReceiveOnly" xml:space="preserve"><value>Receive Ready (Wi-Fi Permission Needed)</value></data>
+  <data name="CompatVerdictPcieAuthNote" xml:space="preserve"><value>To avoid unexpected Wi-Fi interruptions, built-in Wi-Fi use requires your confirmation. Click below to enable it—your normal Wi-Fi returns automatically when done. Plug in a dedicated USB Wi-Fi adapter for zero interruption.</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthRequired" xml:space="preserve"><value>Built-in Wi-Fi Detected (Compatibility Mode)</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthReceiveOnly" xml:space="preserve"><value>Receive Only (Compatibility Mode Needed)</value></data>
+  <data name="CompatVerdictExperimentalTier3Ready" xml:space="preserve"><value>Compatibility Mode Ready</value></data>
+  <data name="CompatVerdictExperimentalTier3Note" xml:space="preserve"><value>Your built-in Wi-Fi adapter is supported in experimental compatibility mode (off by default). Enable it below to try it out; you can restore Windows Wi-Fi anytime in one click.</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthorizedNote" xml:space="preserve"><value>Compatibility mode is enabled. Built-in Wi-Fi is borrowed temporarily during transfers and restored automatically.</value></data>
+  <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>Receive Only (Check Bluetooth)</value></data>
+  <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>Compatible Wi-Fi Adapter Needed</value></data>
+  <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>Windows Version Too Old</value></data>
+  <data name="CompatTier1Badge" xml:space="preserve"><value>Dedicated USB</value></data>
+  <data name="CompatTier2Badge" xml:space="preserve"><value>Built-in Supported</value></data>
+  <data name="CompatTier3Badge" xml:space="preserve"><value>Compatibility Mode</value></data>
+  <data name="CompatTier4Badge" xml:space="preserve"><value>Not Supported</value></data>
   <data name="CompatBleSupported" xml:space="preserve"><value>Supported</value></data>
   <data name="CompatBleUnsupported" xml:space="preserve"><value>Unsupported</value></data>
-  <data name="CompatBleRadioOn" xml:space="preserve"><value>Bluetooth On</value></data>
-  <data name="CompatBleRadioOff" xml:space="preserve"><value>Bluetooth Off</value></data>
-  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>BLE Peripheral Role</value></data>
-  <data name="CompatBleOffloadLabel" xml:space="preserve"><value>Advertisement Offload</value></data>
-  <data name="CompatBleCanSend" xml:space="preserve"><value>Can broadcast BLE wakeups to nearby iPhone / iPad / Mac</value></data>
-  <data name="CompatBleReceiveOnly" xml:space="preserve"><value>Cannot broadcast BLE wakeups; receive-only mode</value></data>
-  <data name="CompatModeswitchBadge" xml:space="preserve"><value>USB Mode-Switch Needed</value></data>
-  <data name="CompatEnableUsbBtn" xml:space="preserve"><value>Enable Dedicated USB Radio (Zero Wi-Fi Drop)</value></data>
-  <data name="CompatEnablePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe (On-Demand)</value></data>
-  <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>Enable Built-in PCIe (On-Demand)</value></data>
-  <data name="CompatEnableExperimentalTier3Btn" xml:space="preserve"><value>Authorize &amp; Enable Experimental Tier 3</value></data>
-  <data name="CompatEnableExperimentalTier3AuthorizedBtn" xml:space="preserve"><value>Enable Experimental Tier 3 (On-Demand)</value></data>
-  <data name="CompatExperimentalTier3ToggleLabel.Text" xml:space="preserve"><value>Enable experimental Tier 3 built-in PCIe support (e.g., Realtek RTL8821AE; experimental)</value></data>
+  <data name="CompatBleRadioOn" xml:space="preserve"><value>On</value></data>
+  <data name="CompatBleRadioOff" xml:space="preserve"><value>Off</value></data>
+  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>Bluetooth LE Discovery</value></data>
+  <data name="CompatBleOffloadLabel" xml:space="preserve"><value>Background Advertising</value></data>
+  <data name="CompatBleCanSend" xml:space="preserve"><value>Bluetooth is ready to discover and wake nearby Apple devices.</value></data>
+  <data name="CompatBleReceiveOnly" xml:space="preserve"><value>Bluetooth is off or does not support waking nearby devices; receive-only mode.</value></data>
+  <data name="CompatEnableUsbBtn" xml:space="preserve"><value>Turn On AirDrop</value></data>
+  <data name="CompatEnablePcieBtn" xml:space="preserve"><value>Allow Built-in Wi-Fi &amp; Turn On</value></data>
+  <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>Turn On AirDrop</value></data>
+  <data name="CompatEnableExperimentalTier3Btn" xml:space="preserve"><value>Enable Compatibility Mode &amp; Turn On</value></data>
+  <data name="CompatEnableExperimentalTier3AuthorizedBtn" xml:space="preserve"><value>Turn On AirDrop</value></data>
+  <data name="CompatExperimentalTier3ToggleLabel.Text" xml:space="preserve"><value>Enable experimental built-in Wi-Fi compatibility mode</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>Settings</value></data>
-  <data name="SettingsSubtitle.Text" xml:space="preserve"><value>Clean, focused controls for startup, appearance, receiving, and Apple ID</value></data>
+  <data name="SettingsSubtitle.Text" xml:space="preserve"><value>Customize device name, save folder, appearance, trusted contacts, and network options</value></data>
   <data name="SettingsGeneralHeader.Text" xml:space="preserve"><value>General &amp; Storage</value></data>
-  <data name="SettingsDeviceName.Header" xml:space="preserve"><value>AirDrop Device Name</value></data>
-  <data name="SettingsDeviceNameDesc.Text" xml:space="preserve"><value>Displayed to nearby iPhone, iPad, and Mac devices (1–63 characters).</value></data>
+  <data name="SettingsDeviceName.Header" xml:space="preserve"><value>Visible Device Name</value></data>
+  <data name="SettingsDeviceNameDesc.Text" xml:space="preserve"><value>Shown to nearby iPhone, iPad, and Mac devices (1–63 characters).</value></data>
   <data name="SettingsDeviceNamePlaceholder" xml:space="preserve"><value>Enter device name</value></data>
   <data name="SettingsDeviceNameSaveBtn.Content" xml:space="preserve"><value>Save</value></data>
   <data name="SettingsDeviceNameSavedFmt" xml:space="preserve"><value>Device name updated to "{0}".</value></data>
-  <data name="SettingsDeviceNameSavedOfflineFmt" xml:space="preserve"><value>Saved "{0}" locally; it will sync automatically once the service reconnects.</value></data>
+  <data name="SettingsDeviceNameSavedOfflineFmt" xml:space="preserve"><value>Saved "{0}" locally; it will sync once the service connects.</value></data>
   <data name="SettingsDeviceNameInvalidWhat" xml:space="preserve"><value>Invalid device name.</value></data>
-  <data name="SettingsDeviceNameInvalidWhy" xml:space="preserve"><value>Device names must be 1 to 63 visible characters without control characters.</value></data>
-  <data name="SettingsDeviceNameInvalidFix" xml:space="preserve"><value>Enter a shorter plain-text name and click Save again.</value></data>
-  <data name="SettingsAutoStart.Header" xml:space="preserve"><value>Start quietly with Windows</value></data>
-  <data name="SettingsAutoStartDesc.Text" xml:space="preserve"><value>Uses DelayedAutoStart for the service while keeping idle tray memory under 35 MB.</value></data>
-  <data name="SettingsSaveDir.Header" xml:space="preserve"><value>Default Save Directory</value></data>
+  <data name="SettingsDeviceNameInvalidWhy" xml:space="preserve"><value>Use 1 to 63 visible characters without control characters.</value></data>
+  <data name="SettingsDeviceNameInvalidFix" xml:space="preserve"><value>Enter a standard name and try saving again.</value></data>
+  <data name="SettingsAutoStart.Header" xml:space="preserve"><value>Launch at Windows startup</value></data>
+  <data name="SettingsAutoStartDesc.Text" xml:space="preserve"><value>Starts quietly in the system tray so you can receive files anytime.</value></data>
+  <data name="SettingsAutoStartFailedWhat" xml:space="preserve"><value>Could not update startup setting.</value></data>
+  <data name="SettingsAutoStartFailedWhy" xml:space="preserve"><value>Windows policy or security software blocked updating the startup entry.</value></data>
+  <data name="SettingsAutoStartFailedFix" xml:space="preserve"><value>Check your security software or try again later.</value></data>
+  <data name="SettingsCloseBehavior.Header" xml:space="preserve"><value>When closing the main window</value></data>
+  <data name="SettingsCloseBehaviorDesc.Text" xml:space="preserve"><value>Staying in the tray keeps AirDrop ready to receive incoming files.</value></data>
+  <data name="SettingsCloseToTray" xml:space="preserve"><value>Minimize to system tray in background</value></data>
+  <data name="SettingsCloseExitApp" xml:space="preserve"><value>Exit JustDrop immediately</value></data>
+  <data name="SettingsSaveDir.Header" xml:space="preserve"><value>Save Folder</value></data>
   <data name="SettingsBrowseBtn.Content" xml:space="preserve"><value>Change Folder</value></data>
-  <data name="SettingsAutoOpenFolder.Header" xml:space="preserve"><value>Automatically open folder after transfer completes</value></data>
-  <data name="SettingsAutoCopyImage.Header" xml:space="preserve"><value>Offer one-click "Copy Image" on completed photo transfers</value></data>
-  <data name="SettingsCompactCapsule.Header" xml:space="preserve"><value>Collapse active transfers into compact progress capsule</value></data>
+  <data name="SettingsSaveDirSavedFmt" xml:space="preserve"><value>Save folder updated to: {0}</value></data>
+  <data name="SettingsSaveDirSavedOfflineFmt" xml:space="preserve"><value>Saved "{0}" locally; it will sync once the service connects.</value></data>
+  <data name="SettingsSaveDirFailedWhat" xml:space="preserve"><value>Could not use the selected folder.</value></data>
+  <data name="SettingsSaveDirFailedWhy" xml:space="preserve"><value>The folder is not writable, is a restricted link, or is outside your user profile.</value></data>
+  <data name="SettingsSaveDirFailedFix" xml:space="preserve"><value>Choose a writable local folder in your user profile and try again.</value></data>
+  <data name="SettingsAutoOpenFolder.Header" xml:space="preserve"><value>Open save folder automatically after receiving files</value></data>
+  <data name="SettingsAutoCopyImage.Header" xml:space="preserve"><value>Show "Copy Image" button when photos arrive</value></data>
+  <data name="SettingsCompactCapsule.Header" xml:space="preserve"><value>Use compact progress card during transfers</value></data>
   <data name="SettingsAppearanceHeader.Text" xml:space="preserve"><value>Appearance &amp; Language</value></data>
   <data name="SettingsTheme.Header" xml:space="preserve"><value>App Theme</value></data>
   <data name="SettingsThemeSystem" xml:space="preserve"><value>Follow System</value></data>
   <data name="SettingsThemeLight" xml:space="preserve"><value>Light</value></data>
   <data name="SettingsThemeDark" xml:space="preserve"><value>Dark</value></data>
   <data name="SettingsAccent.Header" xml:space="preserve"><value>Accent Color</value></data>
-  <data name="SettingsAccentBrand" xml:space="preserve"><value>JustDrop Sky Blue (#0071E3 / #0A84FF)</value></data>
-  <data name="SettingsAccentSystem" xml:space="preserve"><value>Follow Windows Accent Color</value></data>
-  <data name="SettingsLanguage.Header" xml:space="preserve"><value>Display Language (Instant Switch)</value></data>
+  <data name="SettingsAccentBrand" xml:space="preserve"><value>JustDrop Classic Blue</value></data>
+  <data name="SettingsAccentSystem" xml:space="preserve"><value>Follow Windows Accent</value></data>
+  <data name="SettingsLanguage.Header" xml:space="preserve"><value>Display Language</value></data>
   <data name="SettingsLangSystem" xml:space="preserve"><value>Follow Windows Language</value></data>
   <data name="SettingsLangZhCn" xml:space="preserve"><value>简体中文</value></data>
   <data name="SettingsLangEnUs" xml:space="preserve"><value>English</value></data>
-  <data name="SettingsCardCorner.Header" xml:space="preserve"><value>Transfer Card Corner</value></data>
+  <data name="SettingsCardCorner.Header" xml:space="preserve"><value>Transfer Notification Position</value></data>
   <data name="SettingsCornerBottomRight" xml:space="preserve"><value>Bottom-Right (Default)</value></data>
   <data name="SettingsCornerBottomLeft" xml:space="preserve"><value>Bottom-Left</value></data>
   <data name="SettingsCornerTopRight" xml:space="preserve"><value>Top-Right</value></data>
   <data name="SettingsCornerTopLeft" xml:space="preserve"><value>Top-Left</value></data>
-  <data name="SettingsReceivingHeader.Text" xml:space="preserve"><value>Receiving &amp; Radio Policy</value></data>
+  <data name="SettingsReceivingHeader.Text" xml:space="preserve"><value>Receiving &amp; Trusted Contacts</value></data>
   <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>Default Receiving Mode</value></data>
-  <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>Allow on-demand takeover of built-in Tier 2 PCIe adapters (e.g., RTL8852CE / AX210)</value></data>
-  <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>When no Tier 1 USB adapter is plugged in, built-in Wi-Fi is borrowed temporarily and automatically restored on stop.</value></data>
-  <data name="SettingsAllowExperimentalTier3.Header" xml:space="preserve"><value>Allow experimental Tier 3 built-in PCIe takeover (e.g., Realtek RTL8821AE)</value></data>
-  <data name="SettingsAllowExperimentalTier3Warning.Text" xml:space="preserve"><value>Experimental warning: intended for Tier 3 PCIe cards such as Realtek RTL8821AE that have not completed full hardware regression testing. Enabling this also authorizes built-in PCIe takeover; use Restore Windows Wi-Fi anytime to revert.</value></data>
-  <data name="SettingsAutoRelease.Header" xml:space="preserve"><value>Auto-release built-in PCIe Wi-Fi when idle (Single-Card Laptops)</value></data>
-  <data name="SettingsAutoReleaseDesc.Text" xml:space="preserve"><value>Automatically hands your built-in PCIe card back to OEM Windows Wi-Fi once AirDrop is idle with no active transfers, and seamlessly re-acquires it when you send or enable AirDrop.</value></data>
-  <data name="SettingsAutoReleaseIdle.Header" xml:space="preserve"><value>Idle Auto-Release Timeout</value></data>
-  <data name="SettingsAutoReleaseIdleDesc.Text" xml:space="preserve"><value>Wait time (1–60 minutes) before returning built-in PCIe Wi-Fi to Windows.</value></data>
+  <data name="SettingsContactsTitle.Text" xml:space="preserve"><value>Trusted Contacts</value></data>
+  <data name="SettingsContactsDesc.Text" xml:space="preserve"><value>In "Contacts Only" mode, only transfers from these people are shown. Stored encrypted on this PC—no Apple ID sign-in required.</value></data>
+  <data name="SettingsAddContactBtn.Content" xml:space="preserve"><value>Add Contact</value></data>
+  <data name="SettingsContactsEmpty.Text" xml:space="preserve"><value>No trusted contacts yet. Add an Apple ID email or phone number to get started.</value></data>
+  <data name="SettingsContactBadgeEmail" xml:space="preserve"><value>Email contact</value></data>
+  <data name="SettingsContactBadgePhone" xml:space="preserve"><value>Phone contact</value></data>
+  <data name="SettingsContactAddedFmt" xml:space="preserve"><value>Added trusted contact "{0}".</value></data>
+  <data name="SettingsContactRemoved" xml:space="preserve"><value>Removed trusted contact.</value></data>
+  <data name="SettingsNetworkAdvancedHeader" xml:space="preserve"><value>Network &amp; Advanced Options</value></data>
+  <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>Allow borrowing built-in Wi-Fi during transfers</value></data>
+  <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>When no dedicated USB Wi-Fi adapter is connected, built-in Wi-Fi is borrowed while AirDrop is active and restored automatically afterward.</value></data>
+  <data name="SettingsAllowExperimentalTier3.Header" xml:space="preserve"><value>Allow experimental built-in Wi-Fi compatibility mode</value></data>
+  <data name="SettingsAllowExperimentalTier3Warning.Text" xml:space="preserve"><value>For built-in Wi-Fi adapters in experimental testing. Use About → Restore Wi-Fi anytime if networking looks abnormal.</value></data>
+  <data name="SettingsAutoRelease.Header" xml:space="preserve"><value>Restore Windows Wi-Fi automatically when idle</value></data>
+  <data name="SettingsAutoReleaseDesc.Text" xml:space="preserve"><value>Returns your built-in Wi-Fi to normal internet access when idle, and reconnects automatically when you share again.</value></data>
+  <data name="SettingsAutoReleaseIdle.Header" xml:space="preserve"><value>Idle Timeout</value></data>
+  <data name="SettingsAutoReleaseIdleDesc.Text" xml:space="preserve"><value>Wait time before automatically restoring Windows Wi-Fi.</value></data>
   <data name="SettingsAutoRelease1Min" xml:space="preserve"><value>1 minute</value></data>
   <data name="SettingsAutoRelease3Min" xml:space="preserve"><value>3 minutes</value></data>
   <data name="SettingsAutoRelease5Min" xml:space="preserve"><value>5 minutes (Default)</value></data>
@@ -259,106 +314,102 @@
   <data name="SettingsAutoRelease15Min" xml:space="preserve"><value>15 minutes</value></data>
   <data name="SettingsAutoRelease30Min" xml:space="preserve"><value>30 minutes</value></data>
   <data name="SettingsAutoRelease60Min" xml:space="preserve"><value>60 minutes</value></data>
-  <data name="SettingsAutoReleaseSavedOnFmt" xml:space="preserve"><value>PCIe auto-release enabled (returns to OEM Wi-Fi after {0} min idle).</value></data>
-  <data name="SettingsAutoReleaseSavedOff" xml:space="preserve"><value>PCIe auto-release disabled.</value></data>
-  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Apple ID · Contacts Only &amp; Trusted Devices</value></data>
-  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>Not signed in. Import a short-lived session and certificate to enable "Contacts Only" and verified own-device auto-accept.</value></data>
-  <data name="SettingsAppleIdSignedInFmt" xml:space="preserve"><value>Signed in ({0}) · {1} own devices · {2} contact hashes</value></data>
-  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>Security Guarantee: JustDrop never asks for or stores plaintext passwords; only short-lived tokens and certificates are encrypted with Windows DPAPI.</value></data>
-  <data name="SettingsAppleIdSignInBtn.Content" xml:space="preserve"><value>Import Session…</value></data>
-  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>Sign Out &amp; Wipe</value></data>
-  <data name="SettingsAppleIdSignInSuccess" xml:space="preserve"><value>Identity session imported and encrypted with Windows DPAPI.</value></data>
-  <data name="SettingsAppleIdSignOutSuccess" xml:space="preserve"><value>Signed out and wiped all local DPAPI identity credentials.</value></data>
-  <data name="SettingsAppleIdSignInDpapiNotice" xml:space="preserve"><value>Zero plaintext passwords: enter only a short-lived session token and PEM certificate/key pair. All secrets are encrypted immediately with Windows Current-User DPAPI.</value></data>
-  <data name="SettingsAutoAcceptOwnDevices.Header" xml:space="preserve"><value>Auto-accept from cryptographically verified own devices</value></data>
-  <data name="SettingsContactsTitle.Text" xml:space="preserve"><value>Trusted Contacts (Contacts Only)</value></data>
-  <data name="SettingsContactsDesc.Text" xml:space="preserve"><value>Emails and E.164 phone numbers are stored strictly as SHA-256 and 2-byte BLE short hashes.</value></data>
-  <data name="SettingsAddContactBtn.Content" xml:space="preserve"><value>Add Contact</value></data>
-  <data name="SettingsContactsEmpty.Text" xml:space="preserve"><value>No trusted contacts yet. Add an email or phone number to match nearby Apple contacts.</value></data>
-  <data name="SettingsContactKindEmail" xml:space="preserve"><value>Email Address</value></data>
-  <data name="SettingsContactKindPhone" xml:space="preserve"><value>Phone Number (E.164)</value></data>
-  <data name="SettingsContactAddedFmt" xml:space="preserve"><value>Added trusted contact "{0}" (hashed locally).</value></data>
-  <data name="SettingsContactRemoved" xml:space="preserve"><value>Removed trusted contact hash.</value></data>
-  <data name="SettingsOwnDevicesTitle.Text" xml:space="preserve"><value>Verified Own Apple Devices</value></data>
-  <data name="SettingsOwnDevicesDesc.Text" xml:space="preserve"><value>Trusted by X.509 certificate SHA-256 fingerprint (display names are never trusted).</value></data>
+  <data name="SettingsAutoReleaseSavedOnFmt" xml:space="preserve"><value>Automatic Wi-Fi restore enabled (after {0} min idle).</value></data>
+  <data name="SettingsAutoReleaseSavedOff" xml:space="preserve"><value>Automatic Wi-Fi restore disabled.</value></data>
+  <data name="SettingsAppleIdHeader.Text" xml:space="preserve"><value>Advanced Identity Credentials (Developer)</value></data>
+  <data name="SettingsAppleIdSignedOut" xml:space="preserve"><value>No identity session imported. Regular users can use Trusted Contacts above without signing in.</value></data>
+  <data name="SettingsAppleIdSignedInFmt" xml:space="preserve"><value>Connected ({0}) · {1} own devices · {2} contacts</value></data>
+  <data name="SettingsAppleIdPrivacyNote.Text" xml:space="preserve"><value>For developers importing short-lived session credentials and device certificates to enable own-device auto-accept. Plaintext passwords are never requested or stored.</value></data>
+  <data name="SettingsAppleIdSignInBtn.Content" xml:space="preserve"><value>Import Credentials…</value></data>
+  <data name="SettingsAppleIdSignOutBtn.Content" xml:space="preserve"><value>Clear Credentials</value></data>
+  <data name="SettingsAppleIdSignInSuccess" xml:space="preserve"><value>Identity credentials encrypted and saved.</value></data>
+  <data name="SettingsAppleIdSignOutSuccess" xml:space="preserve"><value>Local identity credentials cleared.</value></data>
+  <data name="SettingsAppleIdSignInDpapiNotice" xml:space="preserve"><value>Zero plaintext passwords: enter only a short-lived session token and PEM certificate/key pair protected by Windows encryption.</value></data>
+  <data name="SettingsAutoAcceptOwnDevices.Header" xml:space="preserve"><value>Auto-accept transfers from registered own devices</value></data>
+  <data name="SettingsAutoAcceptSavedOn" xml:space="preserve"><value>Auto-accept for own devices enabled.</value></data>
+  <data name="SettingsAutoAcceptSavedOff" xml:space="preserve"><value>Auto-accept for own devices disabled.</value></data>
+  <data name="SettingsOwnDevicesTitle.Text" xml:space="preserve"><value>Registered Own Devices</value></data>
+  <data name="SettingsOwnDevicesDesc.Text" xml:space="preserve"><value>After importing credentials, register your own Apple devices by certificate.</value></data>
+  <data name="SettingsOwnDeviceVerifiedLabel" xml:space="preserve"><value>Certificate-verified own device</value></data>
   <data name="SettingsRegisterOwnDeviceBtn.Content" xml:space="preserve"><value>Register Device</value></data>
-  <data name="SettingsOwnDevicesEmpty.Text" xml:space="preserve"><value>No verified own devices registered yet.</value></data>
-  <data name="SettingsOwnDeviceAddedFmt" xml:space="preserve"><value>Registered verified device "{0}".</value></data>
-  <data name="SettingsOwnDeviceRemoved" xml:space="preserve"><value>Removed verified own device.</value></data>
-  <data name="SettingsDialogSignInTitle" xml:space="preserve"><value>Import Apple ID Session (DPAPI Protected)</value></data>
-  <data name="SettingsDialogSignInConfirmBtn" xml:space="preserve"><value>Encrypt &amp; Sign In</value></data>
-  <data name="SettingsDialogAccountHintHeader" xml:space="preserve"><value>Account Label / Hint (redacted in logs)</value></data>
+  <data name="SettingsOwnDevicesEmpty.Text" xml:space="preserve"><value>No own devices registered yet.</value></data>
+  <data name="SettingsOwnDeviceAddedFmt" xml:space="preserve"><value>Registered own device "{0}".</value></data>
+  <data name="SettingsOwnDeviceRemoved" xml:space="preserve"><value>Removed own device.</value></data>
+  <data name="SettingsDialogSignInTitle" xml:space="preserve"><value>Import Identity Credentials</value></data>
+  <data name="SettingsDialogSignInConfirmBtn" xml:space="preserve"><value>Save Credentials</value></data>
+  <data name="SettingsDialogAccountHintHeader" xml:space="preserve"><value>Account Label</value></data>
   <data name="SettingsDialogSessionTokenHeader" xml:space="preserve"><value>Short-Lived Session Token (never your password)</value></data>
-  <data name="SettingsDialogSessionTokenPlaceholder" xml:space="preserve"><value>Paste short-lived opaque session token</value></data>
-  <data name="SettingsDialogSessionExpiryHeader" xml:space="preserve"><value>Session Expiration</value></data>
+  <data name="SettingsDialogSessionTokenPlaceholder" xml:space="preserve"><value>Paste short-lived session token</value></data>
+  <data name="SettingsDialogSessionExpiryHeader" xml:space="preserve"><value>Validity</value></data>
   <data name="SettingsDialogExpiry24h" xml:space="preserve"><value>24 hours</value></data>
   <data name="SettingsDialogExpiry72h" xml:space="preserve"><value>72 hours</value></data>
   <data name="SettingsDialogExpiry7d" xml:space="preserve"><value>7 days</value></data>
   <data name="SettingsDialogExpiry30d" xml:space="preserve"><value>30 days</value></data>
   <data name="SettingsDialogCertPemHeader" xml:space="preserve"><value>Identity Certificate (PEM)</value></data>
   <data name="SettingsDialogKeyPemHeader" xml:space="preserve"><value>Identity Private Key (PEM)</value></data>
-  <data name="SettingsDialogLoadPemBtn" xml:space="preserve"><value>Load from .pem File…</value></data>
-  <data name="SettingsDialogSignInValidationError" xml:space="preserve"><value>Please provide an account hint, short-lived session token, certificate PEM, and private key PEM.</value></data>
+  <data name="SettingsDialogLoadPemBtn" xml:space="preserve"><value>Choose File…</value></data>
+  <data name="SettingsDialogSignInValidationError" xml:space="preserve"><value>Please fill in all fields.</value></data>
   <data name="SettingsDialogAddContactTitle" xml:space="preserve"><value>Add Trusted Contact</value></data>
-  <data name="SettingsDialogContactLabelHeader" xml:space="preserve"><value>Contact Display Label</value></data>
-  <data name="SettingsDialogContactLabelPlaceholder" xml:space="preserve"><value>e.g. Alice</value></data>
-  <data name="SettingsDialogContactKindHeader" xml:space="preserve"><value>Identifier Type</value></data>
-  <data name="SettingsDialogContactIdentifierHeader" xml:space="preserve"><value>Email or Phone Number</value></data>
-  <data name="SettingsDialogContactHashNote" xml:space="preserve"><value>Privacy: only the canonical SHA-256 hash and 2-byte BLE short hash are stored on disk.</value></data>
-  <data name="SettingsDialogRegisterOwnDeviceTitle" xml:space="preserve"><value>Register Verified Own Device</value></data>
+  <data name="SettingsDialogContactLabelHeader" xml:space="preserve"><value>Contact Name</value></data>
+  <data name="SettingsDialogContactLabelPlaceholder" xml:space="preserve"><value>e.g. Alice or My iPhone</value></data>
+  <data name="SettingsDialogContactIdentifierHeader" xml:space="preserve"><value>Apple ID Email or Phone Number</value></data>
+  <data name="SettingsDialogContactIdentifierPlaceholder" xml:space="preserve"><value>e.g. name@icloud.com or +8613800138000</value></data>
+  <data name="SettingsDialogContactAutoDetectHint" xml:space="preserve"><value>Automatically detects email addresses and phone numbers (include country code like +1 or +86).</value></data>
+  <data name="SettingsDialogContactDetectedEmail" xml:space="preserve"><value>Detected as email contact</value></data>
+  <data name="SettingsDialogContactDetectedPhone" xml:space="preserve"><value>Detected as international phone number</value></data>
+  <data name="SettingsDialogContactDetectedPhoneDefaultCodeFmt" xml:space="preserve"><value>Detected as phone number (default country code {0})</value></data>
+  <data name="SettingsDialogContactPhoneCountryCodeHint" xml:space="preserve"><value>Please include a country code (e.g. +1 or +86).</value></data>
+  <data name="SettingsDialogContactInvalidHint" xml:space="preserve"><value>Please enter a valid email address or phone number.</value></data>
+  <data name="SettingsDialogContactHashNote" xml:space="preserve"><value>Privacy: emails and phone numbers are stored only as one-way encrypted digests on this PC.</value></data>
+  <data name="SettingsDialogRegisterOwnDeviceTitle" xml:space="preserve"><value>Register Own Device</value></data>
   <data name="SettingsDialogOwnDeviceNameHeader" xml:space="preserve"><value>Device Name</value></data>
   <data name="SettingsDialogOwnDeviceNamePlaceholder" xml:space="preserve"><value>e.g. My iPhone 16 Pro</value></data>
-  <data name="SettingsDialogRequiredFieldsError" xml:space="preserve"><value>Please fill in all required fields before continuing.</value></data>
+  <data name="SettingsDialogRequiredFieldsError" xml:space="preserve"><value>Please fill in all required fields.</value></data>
 
   <!-- About Page -->
   <data name="AboutTitle.Text" xml:space="preserve"><value>About JustDrop</value></data>
-  <data name="AboutSubtitle.Text" xml:space="preserve"><value>Lightweight, open-source, privacy-first native Apple AirDrop client for Windows 11</value></data>
+  <data name="AboutSubtitle.Text" xml:space="preserve"><value>Lightweight, open-source, privacy-first AirDrop client for Windows</value></data>
   <data name="AboutVersionLabel.Text" xml:space="preserve"><value>Version</value></data>
-  <data name="AboutVersionValue" xml:space="preserve"><value>0.1.0-alpha.1</value></data>
   <data name="AboutCheckUpdatesBtn.Content" xml:space="preserve"><value>Check for Updates</value></data>
-  <data name="AboutUpdateUpToDate" xml:space="preserve"><value>You are running the latest preview release (0.1.0-alpha.1).</value></data>
   <data name="AboutUpdateUpToDateFmt" xml:space="preserve"><value>You are up to date (v{0}).</value></data>
   <data name="AboutUpdateAvailableTitleFmt" xml:space="preserve"><value>Update Available: v{0}</value></data>
-  <data name="AboutUpdatePackageMetaFmt" xml:space="preserve"><value>{0} · SHA-256 verified</value></data>
-  <data name="AboutUpdatePackageMetaMirrorFmt" xml:space="preserve"><value>CN Mirror · {0} · SHA-256 verified</value></data>
-  <data name="AboutUpdateInstallBtn" xml:space="preserve"><value>Download &amp; Install Update</value></data>
-  <data name="AboutUpdateDownloadingBtn" xml:space="preserve"><value>Downloading Update…</value></data>
-  <data name="AboutUpdateViewReleaseBtn" xml:space="preserve"><value>View Release Notes</value></data>
-  <data name="AboutUpdateDownloadingFmt" xml:space="preserve"><value>Downloading &amp; verifying installer… {0}% ({1} / {2})</value></data>
-  <data name="AboutUpdateLaunching" xml:space="preserve"><value>SHA-256 verified. Launching installer for in-place upgrade…</value></data>
-  <data name="AboutUpdateCancelled" xml:space="preserve"><value>Installation was cancelled. You can click "Download &amp; Install Update" again anytime.</value></data>
-  <data name="AboutUpdateTransferBusy" xml:space="preserve"><value>An AirDrop transfer is in progress. Please wait for it to finish before installing an update.</value></data>
-  <data name="AboutUpdateVerifyFailed" xml:space="preserve"><value>Installer SHA-256 integrity verification failed. The temporary file was removed; please retry.</value></data>
-  <data name="AboutUpdateTimeout" xml:space="preserve"><value>Update check timed out. Verify your internet connection to GitHub and try again.</value></data>
+  <data name="AboutUpdatePackageMetaFmt" xml:space="preserve"><value>{0} · Verified</value></data>
+  <data name="AboutUpdatePackageMetaMirrorFmt" xml:space="preserve"><value>Fast Mirror · {0}</value></data>
+  <data name="AboutUpdateInstallBtn" xml:space="preserve"><value>Download &amp; Install</value></data>
+  <data name="AboutUpdateDownloadingBtn" xml:space="preserve"><value>Downloading…</value></data>
+  <data name="AboutUpdateViewReleaseBtn" xml:space="preserve"><value>Release Notes</value></data>
+  <data name="AboutUpdateDownloadingFmt" xml:space="preserve"><value>Downloading update… {0}% ({1} / {2})</value></data>
+  <data name="AboutUpdateLaunching" xml:space="preserve"><value>Verification passed. Launching installer…</value></data>
+  <data name="AboutUpdateCancelled" xml:space="preserve"><value>Installation cancelled. You can install the update anytime.</value></data>
+  <data name="AboutUpdateTransferBusy" xml:space="preserve"><value>A transfer is in progress. Please wait for it to finish before updating.</value></data>
+  <data name="AboutUpdateVerifyFailed" xml:space="preserve"><value>Installer verification failed. The temporary file was removed; please try again.</value></data>
+  <data name="AboutUpdateTimeout" xml:space="preserve"><value>Update check timed out. Check your internet connection and try again.</value></data>
   <data name="AboutUpdateCheckFailedFmt" xml:space="preserve"><value>Update check failed: {0}</value></data>
-  <data name="AboutUpdateDownloadFailedFmt" xml:space="preserve"><value>Failed to download update: {0}</value></data>
-  <data name="AboutRestoreWifiTitle.Text" xml:space="preserve"><value>One-Click Restore Windows Wi-Fi</value></data>
-  <data name="AboutRestoreWifiDesc.Text" xml:space="preserve"><value>Immediately terminates any child radio process, removes awdl0 inbound firewall rules and crash markers, and returns your adapter to Windows OEM Wi-Fi.</value></data>
-  <data name="AboutRestoreWifiBtn.Content" xml:space="preserve"><value>Restore Windows Wi-Fi</value></data>
-  <data name="AboutRestoreWifiSuccess" xml:space="preserve"><value>Windows Wi-Fi recovery completed cleanly and all temporary rules were removed.</value></data>
-  <data name="AboutPrivacyTitle.Text" xml:space="preserve"><value>Privacy &amp; Security Notice</value></data>
-  <data name="AboutPrivacyBody.Text" xml:space="preserve"><value>All transfers happen peer-to-peer over local AWDL without cloud relays. Incoming files undergo strict path-traversal sanitization and receive Mark-of-the-Web (ZoneId=3) stamps; JustDrop never auto-executes received files. Inbound firewall rules are confined to awdl0 and fe80::/64.</value></data>
-  <data name="AboutLicensesTitle.Text" xml:space="preserve"><value>Open-Source Licenses &amp; Attributions</value></data>
-  <data name="AboutLicensesBody.Text" xml:space="preserve"><value>JustDrop core and this WinUI 3 desktop client are MIT-licensed. Built with gratitude to owly-awdl / owly-airdrop (MIT), Wintun (WireGuard), winawdl (MIT UMDF regproxy architecture), WirDrop (MIT DPAPI identity design), Microsoft Windows App SDK (MIT), and CommunityToolkit.Mvvm (MIT).</value></data>
-  <data name="AboutRepoLink.Content" xml:space="preserve"><value>Project Repository &amp; Documentation</value></data>
+  <data name="AboutUpdateDownloadFailedFmt" xml:space="preserve"><value>Download failed: {0}</value></data>
+  <data name="AboutRestoreWifiTitle.Text" xml:space="preserve"><value>Restore Windows Wi-Fi</value></data>
+  <data name="AboutRestoreWifiDesc.Text" xml:space="preserve"><value>Immediately stops AirDrop and restores your normal Windows Wi-Fi connection.</value></data>
+  <data name="AboutRestoreWifiBtn.Content" xml:space="preserve"><value>Restore Wi-Fi</value></data>
+  <data name="AboutRestoreWifiSuccess" xml:space="preserve"><value>Windows Wi-Fi has been restored.</value></data>
+  <data name="AboutRestoreWifiFailed" xml:space="preserve"><value>Could not finish restoring Windows Wi-Fi automatically.</value></data>
+  <data name="AboutRestoreWifiRebootHint" xml:space="preserve"><value>Please restart Windows to finish restoring your Wi-Fi driver.</value></data>
+  <data name="AboutRestoreWifiRetryHint" xml:space="preserve"><value>Try clicking "Restore Wi-Fi" again, or re-enable your wireless adapter in Device Manager.</value></data>
+  <data name="AboutPrivacyTitle.Text" xml:space="preserve"><value>Privacy &amp; Security</value></data>
+  <data name="AboutPrivacyBody.Text" xml:space="preserve"><value>All photos and files transfer directly between devices over your local wireless connection without cloud relays. Incoming files are checked for safety, marked with their origin, and never auto-executed.</value></data>
+  <data name="AboutLicensesTitle.Text" xml:space="preserve"><value>Open-Source Licenses</value></data>
+  <data name="AboutLicensesBody.Text" xml:space="preserve"><value>JustDrop is open-source under the MIT License. Built with gratitude to owly-awdl / owly-airdrop, Wintun, winawdl, WirDrop, Microsoft Windows App SDK, and CommunityToolkit.Mvvm.</value></data>
+  <data name="AboutRepoLink.Content" xml:space="preserve"><value>Project Home &amp; Documentation</value></data>
 
-  <!-- Bilingual 3-part Errors (never raw Win32 hex codes) -->
+  <!-- Bilingual 3-part Errors -->
   <data name="ErrorOfflineWhat" xml:space="preserve"><value>Could not connect to the JustDrop background service.</value></data>
-  <data name="ErrorOfflineWhy" xml:space="preserve"><value>justdrop-service is not currently running or is restarting, so the control pipe is unavailable.</value></data>
+  <data name="ErrorOfflineWhy" xml:space="preserve"><value>The background service is not running or is currently restarting.</value></data>
   <data name="ErrorOfflineFix" xml:space="preserve"><value>Wait a moment for automatic reconnection, or start "JustDrop AirDrop Service" in Windows Services.</value></data>
-  <data name="ErrorPipeBrokenWhat" xml:space="preserve"><value>Connection to the JustDrop background service was interrupted.</value></data>
-  <data name="ErrorPipeBrokenWhy" xml:space="preserve"><value>The service may be restoring Wi-Fi or reloading the radio backend.</value></data>
-  <data name="ErrorPipeBrokenFix" xml:space="preserve"><value>JustDrop will reconnect automatically. If networking looks abnormal, run About → Restore Windows Wi-Fi.</value></data>
+  <data name="ErrorPipeBrokenWhat" xml:space="preserve"><value>Connection to the background service was interrupted.</value></data>
+  <data name="ErrorPipeBrokenWhy" xml:space="preserve"><value>The service may be restoring Wi-Fi or restarting wireless components.</value></data>
+  <data name="ErrorPipeBrokenFix" xml:space="preserve"><value>JustDrop will reconnect automatically. If networking looks abnormal, use About → Restore Wi-Fi.</value></data>
   <data name="ErrorInvalidResponseWhat" xml:space="preserve"><value>Received an unrecognized response from the service.</value></data>
-  <data name="ErrorInvalidResponseWhy" xml:space="preserve"><value>The desktop app and background service may be running mismatched protocol versions.</value></data>
-  <data name="ErrorInvalidResponseFix" xml:space="preserve"><value>Reinstall matching versions of JustDrop.App and justdrop-service.</value></data>
-  <data name="ErrorPermissionDeniedWhat" xml:space="preserve"><value>Access to the JustDrop control channel was denied.</value></data>
-  <data name="ErrorPermissionDeniedWhy" xml:space="preserve"><value>To prevent local privilege escalation, the service pipe only permits the interactive desktop user and Administrators.</value></data>
-  <data name="ErrorPermissionDeniedFix" xml:space="preserve"><value>Run JustDrop in a standard interactive Windows desktop session rather than a restricted sandbox or remote session.</value></data>
-  <data name="ErrorFileReadWhat" xml:space="preserve"><value>Unable to read one or more selected files.</value></data>
-  <data name="ErrorFileReadWhy" xml:space="preserve"><value>The file may have been moved, deleted, or locked exclusively by another application.</value></data>
-  <data name="ErrorFileReadFix" xml:space="preserve"><value>Verify the file still exists and close any app locking it, then try sending again.</value></data>
-  <data name="ErrorLabelWhat" xml:space="preserve"><value>What happened</value></data>
-  <data name="ErrorLabelWhy" xml:space="preserve"><value>Why</value></data>
-  <data name="ErrorLabelFix" xml:space="preserve"><value>How to fix</value></data>
+  <data name="ErrorInvalidResponseWhy" xml:space="preserve"><value>The desktop app and background service versions may be mismatched.</value></data>
+  <data name="ErrorInvalidResponseFix" xml:space="preserve"><value>Reinstall the same version of JustDrop.</value></data>
+  <data name="ErrorPermissionDeniedWhat" xml:space="preserve"><value>Access to the JustDrop service was denied.</value></data>
+  <data name="ErrorPermissionDeniedWhy" xml:space="preserve"><value>For security, only the active interactive Windows desktop user may control JustDrop.</value></data>
+  <data name="ErrorPermissionDeniedFix" xml:space="preserve"><value>Run JustDrop in a standard interactive Windows desktop session.</value></data>
 </root>

@@ -1,5 +1,6 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Threading.Tasks;
@@ -8,7 +9,9 @@ using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.System;
 using WinRT.Interop;
 
 namespace JustDrop.App.Views;
@@ -16,11 +19,13 @@ namespace JustDrop.App.Views;
 /// <summary>
 /// Edge-to-edge Acrylic device-discovery radar launched from File Explorer right-click
 /// ("Send with JustDrop"), tray drag-and-drop, Send Folder, or Send Link, featuring
-/// concentric AirDrop pulse rings, per-device Apple icons, and staggered fade-in peer rows.
+/// concentric AirDrop pulse rings, flicker-free incremental peer rows, drag-and-drop file
+/// additions, and Enter-to-send URL input.
 /// </summary>
 public sealed partial class SendRadarWindow : Window
 {
     private readonly AppStateStore _store;
+    private readonly HashSet<string> _animatedPeerKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _hasAnimatedIn;
     private bool _isDismissing;
     private bool _isClosed;
@@ -86,7 +91,7 @@ public sealed partial class SendRadarWindow : Window
         {
             SyncRadarPulse();
         }
-        else if (e.PropertyName == nameof(SendRadarViewModel.ShowFiveSecondHint) && ViewModel.ShowFiveSecondHint)
+        else if (e.PropertyName == nameof(SendRadarViewModel.ShowNoDevicesBanner) && ViewModel.ShowNoDevicesBanner)
         {
             FluentMotion.AnimateStageCrossfade(FiveSecondHintBanner, _store.Theme.AreAnimationsEnabled, slideY: 6f);
         }
@@ -109,9 +114,13 @@ public sealed partial class SendRadarWindow : Window
 
     private void OnPeersContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (!args.InRecycleQueue && args.ItemContainer is UIElement container)
+        if (!args.InRecycleQueue && args.Item is PeerInfo peer && args.ItemContainer is UIElement container)
         {
-            FluentMotion.AnimateListItemEntrance(container, args.ItemIndex, _store.Theme.AreAnimationsEnabled);
+            var key = string.IsNullOrWhiteSpace(peer.PeerId) ? peer.Address : peer.PeerId;
+            if (_animatedPeerKeys.Add(key))
+            {
+                FluentMotion.AnimateListItemEntrance(container, args.ItemIndex, _store.Theme.AreAnimationsEnabled);
+            }
         }
     }
 
@@ -154,6 +163,47 @@ public sealed partial class SendRadarWindow : Window
             {
                 await DismissGracefullyAsync();
             }
+        }
+    }
+
+    private async void OnUrlInputKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            e.Handled = true;
+            var sent = await ViewModel.TrySubmitUrlOnEnterAsync();
+            if (sent)
+            {
+                await DismissGracefullyAsync();
+            }
+        }
+    }
+
+    private void OnRadarDragOver(object sender, DragEventArgs e) =>
+        FilePickerHelper.HandleFileDragOver(e);
+
+    private async void OnRadarDrop(object sender, DragEventArgs e)
+    {
+        var payload = await FilePickerHelper.ExtractDroppedPayloadAsync(e);
+        if (payload.HasFiles && payload.FilePaths is not null)
+        {
+            if (ViewModel.IsFileMode)
+                ViewModel.AddFiles(payload.FilePaths);
+            else
+                ViewModel.SetFiles(payload.FilePaths);
+        }
+        else if (payload.HasUrl)
+        {
+            SwitchToLinkMode(new[] { payload.Url! });
+        }
+    }
+
+    private async void OnAddFilesClicked(object sender, RoutedEventArgs e)
+    {
+        var paths = await FilePickerHelper.PickMultipleFilesAsync(WindowNative.GetWindowHandle(this));
+        if (paths is not null && paths.Count > 0)
+        {
+            ViewModel.AddFiles(paths);
         }
     }
 

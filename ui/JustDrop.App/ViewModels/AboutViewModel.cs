@@ -1,6 +1,7 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.ComponentModel;
 using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -13,9 +14,9 @@ using Microsoft.UI.Xaml;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for <c>AboutPage</c>: dynamic build version, live GitHub Releases update check
-/// with SHA-256 verified one-click upgrade, open-source license notices, privacy statement,
-/// and one-click <c>RestoreWifi</c>.
+/// ViewModel for <c>AboutPage</c>: dynamic build version, live update check with SHA-256 verified
+/// one-click upgrade, plain-language privacy statement, open-source notices, and one-click
+/// <c>RestoreWifi</c> with accurate <c>Succeeded</c> / <c>RebootRequired</c> &amp; error feedback.
 /// </summary>
 public sealed partial class AboutViewModel : ObservableObject, IDisposable
 {
@@ -63,6 +64,10 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     private string? _actionFeedbackMessage;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActionWarning))]
+    private string? _actionWarningMessage;
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasUpdateError))]
     private string? _updateErrorMessage;
 
@@ -71,6 +76,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     public bool CanInstallUpdate => HasAvailableUpdate && !IsDownloadingUpdate;
     public bool HasDownloadStatus => !string.IsNullOrWhiteSpace(DownloadStatusText);
     public bool HasActionFeedback => !string.IsNullOrWhiteSpace(ActionFeedbackMessage);
+    public bool HasActionWarning => !string.IsNullOrWhiteSpace(ActionWarningMessage);
     public bool HasUpdateError => !string.IsNullOrWhiteSpace(UpdateErrorMessage);
     public string InstallButtonText => IsDownloadingUpdate
         ? Loc.Get("AboutUpdateDownloadingBtn")
@@ -80,11 +86,15 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     public string VersionText => UpdateService.CurrentAppVersion;
     public UserFriendlyError? LastError => _store.LastError;
     public bool HasError => _store.LastError is not null;
+    public string ErrorDetailMessage => LastError is null
+        ? string.Empty
+        : $"{LastError.Why}\n{LastError.HowToFix}";
 
     public AboutViewModel(AppStateStore store)
     {
         _store = store;
         _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.PropertyChanged += OnStorePropertyChanged;
     }
 
     private void OnLanguageChanged(object? sender, string locale)
@@ -93,11 +103,26 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         OnPropertyChanged(string.Empty);
     }
 
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppStateStore.LastError) or "")
+        {
+            OnPropertyChanged(nameof(LastError));
+            OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
+        }
+    }
+
+    public void ClearActionFeedback() => ActionFeedbackMessage = null;
+    public void ClearActionWarning() => ActionWarningMessage = null;
+    public void ClearUpdateError() => UpdateErrorMessage = null;
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.PropertyChanged -= OnStorePropertyChanged;
     }
 
     [RelayCommand]
@@ -107,6 +132,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
 
         IsCheckingUpdates = true;
         ActionFeedbackMessage = null;
+        ActionWarningMessage = null;
         UpdateErrorMessage = null;
         DownloadStatusText = string.Empty;
         try
@@ -152,8 +178,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         if (_availableManifest is null || IsDownloadingUpdate)
             return;
 
-        // Idle-only install guard matching crates/justdrop-service/src/updater.rs
-        if (_store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
+        if (_store.HasActiveTransfer)
         {
             UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
             return;
@@ -162,6 +187,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         IsDownloadingUpdate = true;
         UpdateErrorMessage = null;
         ActionFeedbackMessage = null;
+        ActionWarningMessage = null;
         DownloadProgressPercent = 0;
         DownloadStatusText = Loc.Format("AboutUpdateDownloadingFmt", 0, "0.0 MB", LocalizationService.FormatBytes((ulong)_availableManifest.SizeBytes));
 
@@ -188,7 +214,6 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            // Exit the desktop client cleanly so Inno Setup can replace all files and relaunch the new build.
             Application.Current.Exit();
         }
         catch (InvalidDataException)
@@ -221,15 +246,37 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     {
         IsRestoringWifi = true;
         ActionFeedbackMessage = null;
+        ActionWarningMessage = null;
         try
         {
-            var report = await _store.RestoreWifiAsync();
+            var report = await _store.RestoreWifiAsync(emitTrayNotification: false);
             if (report is not null)
             {
-                ActionFeedbackMessage = Loc.IsChinese ? report.SummaryZh : report.SummaryEn;
+                var summary = Loc.IsChinese ? report.SummaryZh : report.SummaryEn;
+                if (report.Succeeded)
+                {
+                    if (report.RebootRequired)
+                    {
+                        ActionWarningMessage = string.IsNullOrWhiteSpace(summary)
+                            ? Loc.Get("AboutRestoreWifiRebootHint")
+                            : $"{summary}\n{Loc.Get("AboutRestoreWifiRebootHint")}";
+                    }
+                    else
+                    {
+                        ActionFeedbackMessage = string.IsNullOrWhiteSpace(summary)
+                            ? Loc.Get("AboutRestoreWifiSuccess")
+                            : summary;
+                    }
+                }
+                else
+                {
+                    // Succeeded == false is surfaced via Store.LastError Error InfoBar
+                    ActionFeedbackMessage = null;
+                }
             }
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
         }
         finally
         {

@@ -18,33 +18,50 @@ namespace JustDrop.App.Views;
 
 /// <summary>
 /// Implemented by pages hosted inside <see cref="MainWindow"/> so visual-tree teardown
-/// deterministically detaches store/theme/localization subscriptions and stops GPU
-/// Composition animations even though clearing <c>Frame.Content</c> does not invoke
-/// <c>Page.OnNavigatedFrom</c>.
+/// deterministically detaches subscriptions and hiding to tray pauses Composition animations.
 /// </summary>
 internal interface IReleasablePage
 {
     void ReleaseResources();
+    void SetAnimationsPaused(bool paused) { }
 }
 
 /// <summary>
-/// On-demand Fluent 2 main window with <see cref="MicaKind.BaseAlt"/> (<c>MicaAlt</c>) backdrop,
-/// <c>ExtendsContentIntoTitleBar</c>, synchronized Windows 11 DWM caption chrome, and strictly
-/// 4 core pages (<c>Overview</c>, <c>Compatibility</c>, <c>Settings</c>, <c>About</c>).
-/// Closing this window tears down the visual tree to keep background tray footprint ≤ 35 MB
-/// (<c>docs/UI_DESIGN.md</c> §4).
+/// Fluent 2 main window with <see cref="MicaKind.BaseAlt"/> backdrop, DPI-aware adaptive initial
+/// sizing &amp; minimum-size enforcement (780×580 DIP via DPI-aware Win32 <c>WM_GETMINMAXINFO</c>),
+/// persistent bounds, and close-to-tray background residency.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
+    private const int MinWindowWidthDip = 780;
+    private const int MinWindowHeightDip = 580;
+    private const int MaxDefaultWidthDip = 1220;
+    private const int MaxDefaultHeightDip = 840;
+
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
+    private readonly AppWindow _appWindow;
+    private WindowMinSizeGuard? _minSizeGuard;
     private string _currentPageTag = "Overview";
+    private bool _hasLoadedInitialPage;
+    private bool _allowActualClose;
+    private bool _isHiddenToTray;
+    private bool _animationsPaused;
+    private bool _pendingInitialMaximize;
+    private bool _lastKnownMaximized;
+    private bool _lastHaloActive;
+    private bool _lastHaloAnimEnabled;
+    private int _lastRestoredWidthDip;
+    private int _lastRestoredHeightDip;
 
-    public MainWindow(AppStateStore store, WindowLifecycleService windows)
+    public MainWindow(AppStateStore store, WindowLifecycleService windows, bool startHidden = false)
     {
         _store = store;
         _windows = windows;
         InitializeComponent();
+
+        var hwnd = WindowNative.GetWindowHandle(this);
+        _appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
 
         SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
         ExtendsContentIntoTitleBar = true;
@@ -55,17 +72,43 @@ public sealed partial class MainWindow : Window
         _store.Theme.RegisterWindow(this, isMainWindow: true);
 
         ApplyNavigationLabels();
-        UpdatePaneStatusFooter();
+        UpdatePaneStatusFooter(forceRefresh: true);
 
         _store.Localization.LanguageChanged += OnLanguageChanged;
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.Theme.ThemeOrMotionChanged += OnThemeOrMotionChanged;
 
-        ConfigureInitialSize();
+        _appWindow.Closing += OnAppWindowClosing;
+        _appWindow.Changed += OnAppWindowChanged;
+
+        ConfigureInitialSizeAndConstraints(startHidden);
+
+        if (startHidden)
+        {
+            HideToTray();
+        }
+    }
+
+    public void ShowAndNavigateTo(string pageTag)
+    {
+        _isHiddenToTray = false;
+        NavigateTo(pageTag);
+
+        NativeWindowChrome.BringWindowToForeground(this);
+
+        if (_pendingInitialMaximize && _appWindow.Presenter is OverlappedPresenter presenter)
+        {
+            _pendingInitialMaximize = false;
+            presenter.Maximize();
+        }
+
+        Activate();
+        SetAnimationsPaused(false);
     }
 
     public void NavigateTo(string pageTag)
     {
+        var previousTag = _currentPageTag;
         _currentPageTag = pageTag;
         var targetItem = pageTag switch
         {
@@ -79,17 +122,51 @@ public sealed partial class MainWindow : Window
         {
             MainNavView.SelectedItem = targetItem;
         }
-        else
+        else if (!_hasLoadedInitialPage || !string.Equals(previousTag, pageTag, StringComparison.Ordinal))
         {
             NavigateFrame(pageTag);
         }
     }
 
+    public void PrepareForActualExit()
+    {
+        _allowActualClose = true;
+        SaveWindowBounds();
+    }
+
+    public void HideToTray()
+    {
+        _isHiddenToTray = true;
+        SetAnimationsPaused(true);
+        try
+        {
+            _appWindow.IsShownInSwitchers = false;
+            _appWindow.Hide();
+        }
+        catch
+        {
+            // Window may be tearing down
+        }
+    }
+
     /// <summary>
-    /// Explicitly disconnects subscriptions and clears the visual tree when closed.
+    /// Explicitly disconnects subscriptions and clears the visual tree when closed on real exit.
     /// </summary>
     public void ReleaseVisualTree()
     {
+        _minSizeGuard?.Dispose();
+        _minSizeGuard = null;
+
+        try
+        {
+            _appWindow.Closing -= OnAppWindowClosing;
+            _appWindow.Changed -= OnAppWindowChanged;
+        }
+        catch
+        {
+            // AppWindow may already be disposed
+        }
+
         _store.Localization.LanguageChanged -= OnLanguageChanged;
         _store.PropertyChanged -= OnStorePropertyChanged;
         _store.Theme.ThemeOrMotionChanged -= OnThemeOrMotionChanged;
@@ -104,29 +181,173 @@ public sealed partial class MainWindow : Window
         Content = null;
     }
 
-    private void ConfigureInitialSize()
+    private void ConfigureInitialSizeAndConstraints(bool startHidden)
     {
+        _minSizeGuard = WindowMinSizeGuard.Attach(this, MinWindowWidthDip, MinWindowHeightDip);
+
         var hwnd = WindowNative.GetWindowHandle(this);
-        var id = Win32Interop.GetWindowIdFromWindow(hwnd);
-        var appWindow = AppWindow.GetFromWindowId(id);
-        appWindow.Resize(new SizeInt32(980, 700));
+        var metrics = NativeWindowChrome.GetMonitorMetricsForWindow(hwnd);
+        var scale = metrics.Scale;
+
+        var minW = Math.Min((int)Math.Round(MinWindowWidthDip * scale), Math.Max(360, metrics.WorkWidth - (int)Math.Round(16 * scale)));
+        var minH = Math.Min((int)Math.Round(MinWindowHeightDip * scale), Math.Max(300, metrics.WorkHeight - (int)Math.Round(16 * scale)));
+
+        int targetW;
+        int targetH;
+
+        if (_store.Settings.WindowWidth is > 0 and var savedW
+            && _store.Settings.WindowHeight is > 0 and var savedH)
+        {
+            targetW = Math.Clamp((int)Math.Round(savedW * scale), minW, metrics.WorkWidth);
+            targetH = Math.Clamp((int)Math.Round(savedH * scale), minH, metrics.WorkHeight);
+        }
+        else
+        {
+            var smartW = (int)Math.Round(metrics.WorkWidth * 0.78);
+            var smartH = (int)Math.Round(metrics.WorkHeight * 0.82);
+            var maxDefaultW = Math.Min((int)Math.Round(MaxDefaultWidthDip * scale), metrics.WorkWidth);
+            var maxDefaultH = Math.Min((int)Math.Round(MaxDefaultHeightDip * scale), metrics.WorkHeight);
+            targetW = Math.Clamp(smartW, minW, Math.Max(minW, maxDefaultW));
+            targetH = Math.Clamp(smartH, minH, Math.Max(minH, maxDefaultH));
+        }
+
+        var x = metrics.WorkLeft + ((metrics.WorkWidth - targetW) / 2);
+        var y = metrics.WorkTop + ((metrics.WorkHeight - targetH) / 2);
+
+        _lastRestoredWidthDip = (int)Math.Round(targetW / scale);
+        _lastRestoredHeightDip = (int)Math.Round(targetH / scale);
+
+        _appWindow.MoveAndResize(new RectInt32(x, y, targetW, targetH));
+
+        _lastKnownMaximized = _store.Settings.WindowMaximized;
+        if (_store.Settings.WindowMaximized)
+        {
+            if (startHidden)
+            {
+                _pendingInitialMaximize = true;
+            }
+            else if (_appWindow.Presenter is OverlappedPresenter presenter)
+            {
+                presenter.Maximize();
+            }
+        }
+    }
+
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        SaveWindowBounds();
+        if (!_allowActualClose && _store.Settings.MinimizeToTrayOnClose)
+        {
+            args.Cancel = true;
+            HideToTray();
+        }
+    }
+
+    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (!args.DidSizeChange && !args.DidPresenterChange)
+            return;
+        if (_isHiddenToTray || !sender.IsVisible)
+            return;
+
+        try
+        {
+            if (sender.Presenter is OverlappedPresenter presenter)
+            {
+                if (presenter.State == OverlappedPresenterState.Minimized)
+                {
+                    SetAnimationsPaused(true);
+                    return;
+                }
+
+                SetAnimationsPaused(false);
+                _lastKnownMaximized = presenter.State == OverlappedPresenterState.Maximized;
+                if (presenter.State == OverlappedPresenterState.Restored)
+                {
+                    var hwnd = WindowNative.GetWindowHandle(this);
+                    var scale = NativeWindowChrome.GetMonitorMetricsForWindow(hwnd).Scale;
+                    if (sender.Size.Width > 0 && sender.Size.Height > 0 && scale > 0)
+                    {
+                        _lastRestoredWidthDip = (int)Math.Round(sender.Size.Width / scale);
+                        _lastRestoredHeightDip = (int)Math.Round(sender.Size.Height / scale);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient resize query errors
+        }
+    }
+
+    private void SaveWindowBounds()
+    {
+        try
+        {
+            var isMaximized = _pendingInitialMaximize
+                ? true
+                : _appWindow.Presenter is OverlappedPresenter presenter
+                    ? (presenter.State == OverlappedPresenterState.Minimized
+                        ? _lastKnownMaximized
+                        : presenter.State == OverlappedPresenterState.Maximized)
+                    : _lastKnownMaximized;
+
+            if (!isMaximized && !_isHiddenToTray && _appWindow.IsVisible
+                && _appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
+            {
+                var hwnd = WindowNative.GetWindowHandle(this);
+                var scale = NativeWindowChrome.GetMonitorMetricsForWindow(hwnd).Scale;
+                if (_appWindow.Size.Width > 0 && _appWindow.Size.Height > 0 && scale > 0)
+                {
+                    _lastRestoredWidthDip = (int)Math.Round(_appWindow.Size.Width / scale);
+                    _lastRestoredHeightDip = (int)Math.Round(_appWindow.Size.Height / scale);
+                }
+            }
+
+            if (_lastRestoredWidthDip >= 400 && _lastRestoredHeightDip >= 300)
+            {
+                _store.PersistWindowGeometry(_lastRestoredWidthDip, _lastRestoredHeightDip, isMaximized);
+            }
+        }
+        catch
+        {
+            // Ignore non-fatal bounds save failure
+        }
+    }
+
+    private void SetAnimationsPaused(bool paused)
+    {
+        _animationsPaused = paused;
+        UpdatePaneStatusFooter(forceRefresh: true);
+        if (ContentFrame.Content is IReleasablePage page)
+        {
+            page.SetAnimationsPaused(paused);
+        }
     }
 
     private void OnLanguageChanged(object? sender, string locale)
     {
+        // Update chrome labels in-place WITHOUT recreating the active page (preserves form/scroll state).
         ApplyNavigationLabels();
-        UpdatePaneStatusFooter();
-        NavigateFrame(_currentPageTag);
+        UpdatePaneStatusFooter(forceRefresh: false);
     }
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        UpdatePaneStatusFooter();
+        if (e.PropertyName is nameof(AppStateStore.RadioState)
+            or nameof(AppStateStore.IsServiceConnected)
+            or nameof(AppStateStore.Settings)
+            or nameof(AppStateStore.IsPcieAuthorizationRequired)
+            or nameof(AppStateStore.IsExperimentalTier3AuthorizationRequired)
+            or "")
+        {
+            UpdatePaneStatusFooter(forceRefresh: false);
+        }
     }
 
     private void OnThemeOrMotionChanged(object? sender, EventArgs e)
     {
-        UpdatePaneStatusFooter();
+        UpdatePaneStatusFooter(forceRefresh: true);
     }
 
     private void ApplyNavigationLabels()
@@ -139,13 +360,14 @@ public sealed partial class MainWindow : Window
         NavAboutItem.Content = loc.Get("NavAbout.Content");
     }
 
-    private void UpdatePaneStatusFooter()
+    private void UpdatePaneStatusFooter(bool forceRefresh)
     {
         PaneDeviceNameText.Text = _store.Settings.DeviceName;
         PaneRadioStatusText.Text = _store.BuildRadioModeLabel();
 
-        var isReady = _store.IsServiceConnected
-            && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+        var isReady = _store.IsRadioReady;
+        var shouldPulse = isReady && !_isHiddenToTray && !_animationsPaused;
+        var animEnabled = _store.Theme.AreAnimationsEnabled;
 
         var dotColor = isReady
             ? (_store.Theme.IsEffectiveDarkTheme()
@@ -159,7 +381,12 @@ public sealed partial class MainWindow : Window
         PaneStatusDot.Fill = brush;
         PaneStatusHalo.Fill = brush;
 
-        FluentMotion.StartStatusBreathing(PaneStatusHalo, isReady, _store.Theme.AreAnimationsEnabled);
+        if (forceRefresh || _lastHaloActive != shouldPulse || _lastHaloAnimEnabled != animEnabled)
+        {
+            _lastHaloActive = shouldPulse;
+            _lastHaloAnimEnabled = animEnabled;
+            FluentMotion.StartStatusBreathing(PaneStatusHalo, shouldPulse, animEnabled);
+        }
     }
 
     private void OnNavigationPaneOpening(NavigationView sender, object args)
@@ -184,6 +411,7 @@ public sealed partial class MainWindow : Window
 
     private void NavigateFrame(string tag)
     {
+        _hasLoadedInitialPage = true;
         NavigationTransitionInfo transition = _store.Theme.AreAnimationsEnabled
             ? new EntranceNavigationTransitionInfo()
             : new SuppressNavigationTransitionInfo();
