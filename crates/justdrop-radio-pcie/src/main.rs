@@ -405,7 +405,7 @@ impl<T: RegProxyTransport> AnyPcieDriver<T> {
         }
     }
 
-    fn drain_rpq(&self) -> justdrop_radio_pcie::Result<usize> {
+    fn drain_rpq(&self) -> justdrop_radio_pcie::Result<u64> {
         match self {
             Self::Rtw89(d) => d.drain_rpq(),
             Self::Rtl8821ae(_) => Ok(0),
