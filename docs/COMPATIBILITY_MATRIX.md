@@ -12,10 +12,10 @@
 
 | 硬件 ID | 芯片型号 | 厂商 / 代表设备 | 规格 | 里程碑 | 验证状态 / 备注 |
 |---|---|---|---|---|---|
-| `USB\VID_0BDA&PID_8912` | Realtek RTL8912AU | Realtek — Realtek RTL8912AU Reference / OEM USB Wi-Fi 6 | Wi-Fi 6 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
-| `USB\VID_2357&PID_0146` | Realtek RTL8912AU | TP-Link (Realtek) — TP-Link BE6500UA | Wi-Fi 6 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
-| `USB\VID_2357&PID_0141` | Realtek RTL8912AU | TP-Link (Realtek) — TP-Link Archer TXE (RTL8912AU OEM) | Wi-Fi 6 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
-| `USB\VID_35BC&PID_0108` | Realtek RTL8912AU | Realtek OEM — OEM RTL8912AU USB Wi-Fi 6 Adapter | Wi-Fi 6 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
+| `USB\VID_0BDA&PID_8912` | Realtek RTL8912AU | Realtek — Realtek RTL8912AU Reference / OEM USB Wi-Fi 6 | Wi-Fi 6 | M1 | 实验性收录 |
+| `USB\VID_2357&PID_0146` | Realtek RTL8912AU | TP-Link (Realtek) — TP-Link BE6500UA | Wi-Fi 6 | M1 | 实验性收录 |
+| `USB\VID_2357&PID_0141` | Realtek RTL8912AU | TP-Link (Realtek) — TP-Link Archer TXE (RTL8912AU OEM) | Wi-Fi 6 | M1 | 实验性收录 |
+| `USB\VID_35BC&PID_0108` | Realtek RTL8912AU | Realtek OEM — OEM RTL8912AU USB Wi-Fi 6 Adapter | Wi-Fi 6 | M1 | 实验性收录 |
 | `USB\VID_0BDA&PID_B812` | Realtek RTL8812BU | Realtek — Realtek RTL8812BU / RTL8822BU Reference USB | Wi-Fi 5 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
 | `USB\VID_0BDA&PID_B82C` | Realtek RTL8812BU | Realtek — Realtek RTL8812BU OEM USB | Wi-Fi 5 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
 | `USB\VID_2357&PID_012D` | Realtek RTL8812BU | TP-Link (Realtek) — TP-Link Archer T3U | Wi-Fi 5 | M1 | Bringup 就绪（内置 BSD-3-Clause WinUSB 后端） |
@@ -55,8 +55,8 @@
 | `PCI\VEN_14C3&DEV_7922` | MediaTek MT7922 | MediaTek — MediaTek Wi-Fi 6E MT7922 | Wi-Fi 6E | M3 | 已收录（待独立驱动插件） |
 | `PCI\VEN_14C3&DEV_7925` | MediaTek MT7925 | MediaTek — MediaTek Wi-Fi 7 MT7925 (RZ717) | Wi-Fi 7 | M3 | 已收录（待独立驱动插件） |
 | `PCI\VEN_10EC&DEV_C852` | Realtek RTL8852CE | Realtek — Realtek Wi-Fi 6E RTL8852CE | Wi-Fi 6E | M3 | **已实机验证**（双向 AirDrop + VHT80 2SS / A-MPDU） |
-| `PCI\VEN_10EC&DEV_B852` | Realtek RTL8852BE | Realtek — Realtek Wi-Fi 6 RTL8852BE | Wi-Fi 6 | M3 | Bringup 就绪（内置 BSD-3-Clause `rtw89` PCIe 后端） |
-| `PCI\VEN_10EC&DEV_8922` | Realtek RTL8922AE | Realtek — Realtek Wi-Fi 7 RTL8922AE | Wi-Fi 7 | M3 | Bringup 就绪（内置 BSD-3-Clause `rtw89` PCIe 后端） |
+| `PCI\VEN_10EC&DEV_B852` | Realtek RTL8852BE | Realtek — Realtek Wi-Fi 6 RTL8852BE | Wi-Fi 6 | M3 | 已收录（待独立驱动插件） |
+| `PCI\VEN_10EC&DEV_8922` | Realtek RTL8922AE | Realtek — Realtek Wi-Fi 7 RTL8922AE | Wi-Fi 7 | M3 | 已收录（待独立驱动插件） |
 
 ## Tier 3 — 实验性支持（Wi-Fi 7 变体 / 需手动开启实验开关）
 

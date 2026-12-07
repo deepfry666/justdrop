@@ -828,4 +828,162 @@ fn radio_daemon_wakes_promptly_on_tx_and_handles_throttled_control() {
     let summary = bg.join().unwrap();
     assert_eq!(summary.tx_forwarded, 1);
     assert!(summary.control_requests >= 4);
+    assert!(!summary.device_disconnected);
+}
+
+#[test]
+fn radio_daemon_emits_device_disconnected_event_and_exits_without_spinning() {
+    struct DisconnectingBackend {
+        running: AtomicBool,
+        disconnected: AtomicBool,
+    }
+
+    impl RadioBackend for DisconnectingBackend {
+        fn capabilities(&self) -> ProtoResult<RadioCapabilities> {
+            Ok(RadioCapabilities {
+                chip_name: "DisconnectMock".to_string(),
+                backend_kind: BackendKind::Usb,
+                driver_version: "0.1.0".to_string(),
+                supported_bands: vec![Band::Band5Ghz],
+                supported_channels: vec![149],
+                supported_bandwidths: vec![ChannelBandwidth::Mhz80],
+                supports_ht: true,
+                supports_vht: true,
+                supports_he: false,
+                max_ampdu_len: 65535,
+                max_frame_size: 4096,
+                tx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
+                rx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
+                mac_address: TEST_MAC,
+            })
+        }
+        fn start(&self) -> ProtoResult<()> {
+            if self.disconnected.load(Ordering::Acquire) {
+                return Err(RadioError::Disconnected);
+            }
+            self.running.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn stop(&self) -> ProtoResult<()> {
+            self.running.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::Acquire)
+        }
+        fn set_channel(&self, _ch: u16, _bw: ChannelBandwidth) -> ProtoResult<()> {
+            if self.disconnected.load(Ordering::Acquire) {
+                return Err(RadioError::Disconnected);
+            }
+            Ok(())
+        }
+        fn current_channel(&self) -> (u16, ChannelBandwidth) {
+            (149, ChannelBandwidth::Mhz80)
+        }
+        fn set_mac_address(&self, _mac: [u8; 6]) -> ProtoResult<()> {
+            Ok(())
+        }
+        fn mac_address(&self) -> [u8; 6] {
+            TEST_MAC
+        }
+        fn configure_block_ack(&self, _cfg: BlockAckConfig) -> ProtoResult<()> {
+            Ok(())
+        }
+        fn send_frame(&self, _meta: &FrameMeta, _payload: &[u8]) -> ProtoResult<()> {
+            if self.disconnected.load(Ordering::Acquire) {
+                return Err(RadioError::Disconnected);
+            }
+            Ok(())
+        }
+        fn try_recv_frame(&self) -> ProtoResult<Option<RadioFrame>> {
+            if self.disconnected.load(Ordering::Acquire) {
+                return Err(RadioError::Disconnected);
+            }
+            Ok(None)
+        }
+        fn recv_frame_timeout(&self, _timeout: Duration) -> ProtoResult<Option<RadioFrame>> {
+            self.try_recv_frame()
+        }
+        fn stats(&self) -> ProtoResult<RadioStats> {
+            Ok(RadioStats::default())
+        }
+    }
+
+    let (cc, cs) = InMemoryControlChannel::pair();
+    let (svc_rings, radio_rings) = create_default_duplex_rings().unwrap();
+    let backend = Arc::new(DisconnectingBackend {
+        running: AtomicBool::new(false),
+        disconnected: AtomicBool::new(false),
+    });
+
+    struct ArcBackend(Arc<DisconnectingBackend>);
+    impl RadioBackend for ArcBackend {
+        fn capabilities(&self) -> ProtoResult<RadioCapabilities> {
+            self.0.capabilities()
+        }
+        fn start(&self) -> ProtoResult<()> {
+            self.0.start()
+        }
+        fn stop(&self) -> ProtoResult<()> {
+            self.0.stop()
+        }
+        fn is_running(&self) -> bool {
+            self.0.is_running()
+        }
+        fn set_channel(&self, ch: u16, bw: ChannelBandwidth) -> ProtoResult<()> {
+            self.0.set_channel(ch, bw)
+        }
+        fn current_channel(&self) -> (u16, ChannelBandwidth) {
+            self.0.current_channel()
+        }
+        fn set_mac_address(&self, mac: [u8; 6]) -> ProtoResult<()> {
+            self.0.set_mac_address(mac)
+        }
+        fn mac_address(&self) -> [u8; 6] {
+            self.0.mac_address()
+        }
+        fn configure_block_ack(&self, cfg: BlockAckConfig) -> ProtoResult<()> {
+            self.0.configure_block_ack(cfg)
+        }
+        fn send_frame(&self, meta: &FrameMeta, payload: &[u8]) -> ProtoResult<()> {
+            self.0.send_frame(meta, payload)
+        }
+        fn try_recv_frame(&self) -> ProtoResult<Option<RadioFrame>> {
+            self.0.try_recv_frame()
+        }
+        fn recv_frame_timeout(&self, timeout: Duration) -> ProtoResult<Option<RadioFrame>> {
+            self.0.recv_frame_timeout(timeout)
+        }
+        fn stats(&self) -> ProtoResult<RadioStats> {
+            self.0.stats()
+        }
+    }
+
+    let mut daemon = RadioDaemon::new(
+        cs,
+        radio_rings,
+        ArcBackend(Arc::clone(&backend)),
+        NoopDaemonLog,
+    );
+    let bg = thread::spawn(move || daemon.run(Duration::from_millis(5), 32));
+
+    let client = IpcRadioClient::connect(cc, svc_rings).unwrap();
+    client.start().unwrap();
+    assert_eq!(client.heartbeat(1, 100).unwrap().0, 1);
+
+    // Simulate physical hardware unplug while running.
+    backend.disconnected.store(true, Ordering::Release);
+
+    // Daemon must emit ControlEvent::DeviceDisconnected and exit promptly without spinning.
+    let summary = bg.join().expect("daemon thread must exit cleanly");
+    assert!(summary.device_disconnected);
+    assert!(!backend.is_running());
+
+    let event = client.try_recv_event().unwrap();
+    assert!(
+        matches!(event, Some(ControlEvent::DeviceDisconnected { .. })),
+        "expected DeviceDisconnected event, got {event:?}"
+    );
+    // Subsequent heartbeat must NOT succeed (daemon has exited, not spinning forever).
+    assert!(client.heartbeat(2, 200).is_err());
 }

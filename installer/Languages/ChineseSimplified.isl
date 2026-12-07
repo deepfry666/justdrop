@@ -92,6 +92,13 @@ ReadyMemoTasks=附加任务：
 
 WizardPreparing=正在准备安装
 PreparingDesc=安装程序正在准备在您的计算机上安装 [name]。
+ApplicationsFound=以下应用程序正在使用安装程序需要更新的文件。建议允许安装程序自动关闭这些应用程序。
+ApplicationsFound2=以下应用程序正在使用安装程序需要更新的文件。建议允许安装程序自动关闭这些应用程序。安装完成后，安装程序将尝试重新启动这些应用程序。
+CloseApplications=自动关闭应用程序(&A)
+DontCloseApplications=不要关闭应用程序(&D)
+ErrorCloseApplications=安装程序无法自动关闭所有应用程序。建议您在继续之前手动关闭所有正在使用待更新文件的应用程序。
+StatusClosingApplications=正在关闭应用程序...
+StatusRestartingApplications=正在重新启动应用程序...
 WizardInstalling=正在安装
 InstallingLabel=安装程序正在您的计算机上安装 [name]，请稍候。
 StatusExtractFiles=正在解压文件...
@@ -116,6 +123,29 @@ UninstalledAll=已成功从您的计算机中移除 %1。
 UninstalledMost=已完成 %1 的卸载。%n%n部分元素未能移除，您可以手动删除它们。
 UninstalledAndNeedsRestart=要完成 %1 的卸载，必须重新启动您的计算机。%n%n您现在要重新启动吗？
 UninstallDataCorrupted=「%1」文件已损坏，无法卸载。
+UninstallNotFound=文件「%1」不存在，无法卸载。
+UninstallOpenError=无法打开文件「%1」，无法卸载。
+UninstallUnsupportedVer=此版本的卸载程序无法识别卸载日志文件「%1」的格式，无法卸载。
+UninstallUnknownEntry=卸载日志中遇到未知条目（%1）。
+UninstallAppRunningError=卸载程序检测到 %1 正在运行。%n%n请先关闭它的所有实例，然后单击「确定」继续，或单击「取消」退出。
+SetupFileMissing=安装目录中缺少文件 %1。请修正问题或重新获取本程序的副本。
+SetupFileCorrupt=安装文件已损坏，请重新获取本程序的副本。
+SetupFileCorruptOrWrongVer=安装文件已损坏，或与此版本的安装程序不兼容。请修正问题或重新获取本程序的副本。
+SetupAborted=安装尚未完成。%n%n请修正问题后重新运行安装程序。
+WindowsVersionNotSupported=本程序不支持您计算机上运行的 Windows 版本。
+OnlyOnTheseArchitectures=本程序只能安装在专为以下处理器架构设计的 Windows 版本上：%n%n%1
+AdminPrivilegesRequired=安装本程序时您必须以管理员身份登录。
+ErrorCreatingDir=安装程序无法创建目录「%1」
+ErrorCreatingTemp=尝试在目标目录中创建文件时出错：
+ErrorReplacingExistingFile=尝试替换现有文件时出错：
+ErrorRestartReplace=RestartReplace 失败：
+ErrorRegOpenKey=打开注册表项时出错：%n%1\%2
+ErrorRegCreateKey=创建注册表项时出错：%n%1\%2
+ErrorRegWriteKey=写入注册表项时出错：%n%1\%2
 
 ExitSetupTitle=退出安装程序
 ExitSetupMessage=安装尚未完成。如果现在退出，将不会安装该程序。%n%n您可以稍后再次运行安装程序以完成安装。%n%n确定要退出安装程序吗？
+
+[CustomMessages]
+AdditionalIcons=附加选项：
+UninstallProgram=卸载 %1

@@ -6,11 +6,12 @@
     disabling Windows Secure Boot.
 
 .DESCRIPTION
-    1. Auto-detects or strictly validates a supported PCIe Wi-Fi adapter
-       (prioritizing Realtek RTL8852CE PCI\VEN_10EC&DEV_C852, followed by
-       RTL8852BE, RTL8922AE, Intel AX200-AX211, MediaTek MT7902/MT7922/MT7925,
-       and experimental Tier 3 Realtek RTL8821AE).
-       Ethernet and unsupported PCI devices are strictly refused.
+    1. Auto-detects or strictly validates a supported Realtek PCIe Wi-Fi adapter
+       handled by `justdrop-radio-pcie` (prioritizing Realtek RTL8852CE
+       PCI\VEN_10EC&DEV_C852, followed by experimental/bringup Realtek
+       RTL8852BE, RTL8922AE, and Tier 3 Realtek RTL8821AE).
+       Unimplemented Intel/MediaTek Wi-Fi cards, Ethernet NICs, and unsupported
+       PCI devices are strictly refused so host Wi-Fi is never cut unnecessarily.
     2. Persists the adapter's original OEM INF path and metadata atomically to
        %ProgramData%\JustDrop\regproxy-rollback.json BEFORE modifying any
        certificate or PnP driver state.
@@ -61,26 +62,12 @@ try {
 }
 
 # Ordered priority list: Realtek RTL8852CE is the primary first-class target.
-# Strictly whitelists supported Wi-Fi PCIe VEN/DEV pairs (never Ethernet NICs).
+# Strictly whitelists ONLY PCI VEN/DEV pairs actually implemented in `justdrop-radio-pcie`
+# (never Ethernet NICs and never unimplemented Intel/MediaTek adapters).
 $SupportedHardwareIds = @(
     'PCI\VEN_10EC&DEV_C852', # Realtek RTL8852CE (Primary, hardware-verified)
-    'PCI\VEN_10EC&DEV_B852', # Realtek RTL8852BE (Wi-Fi 6, bringup-ready)
-    'PCI\VEN_10EC&DEV_8922', # Realtek RTL8922AE (Wi-Fi 7, bringup-ready)
-    'PCI\VEN_8086&DEV_2723', # Intel AX200
-    'PCI\VEN_8086&DEV_02F0', # Intel AX201
-    'PCI\VEN_8086&DEV_06F0', # Intel AX201
-    'PCI\VEN_8086&DEV_A0F0', # Intel AX201
-    'PCI\VEN_8086&DEV_43F0', # Intel AX201
-    'PCI\VEN_8086&DEV_2725', # Intel AX210
-    'PCI\VEN_8086&DEV_51F0', # Intel AX211
-    'PCI\VEN_8086&DEV_51F1', # Intel AX211
-    'PCI\VEN_8086&DEV_54F0', # Intel AX211
-    'PCI\VEN_8086&DEV_7AF0', # Intel AX211
-    'PCI\VEN_8086&DEV_7E40', # Intel AX211
-    'PCI\VEN_14C3&DEV_7902', # MediaTek MT7902
-    'PCI\VEN_14C3&DEV_0616', # MediaTek MT7922
-    'PCI\VEN_14C3&DEV_7922', # MediaTek MT7922
-    'PCI\VEN_14C3&DEV_7925', # MediaTek MT7925
+    'PCI\VEN_10EC&DEV_B852', # Realtek RTL8852BE (Wi-Fi 6, experimental bringup)
+    'PCI\VEN_10EC&DEV_8922', # Realtek RTL8922AE (Wi-Fi 7, experimental bringup)
     'PCI\VEN_10EC&DEV_8821'  # Realtek RTL8821AE (Wi-Fi 5 1x1, experimental Tier 3)
 )
 
@@ -126,7 +113,7 @@ function Normalize-And-ValidateHardwareId {
 
     $baseHwid = "PCI\VEN_$($Matches[1])&DEV_$($Matches[2])"
     if ($SupportedHardwareIds -notcontains $baseHwid) {
-        throw "Refusing unsupported PCI HardwareId '$RequestedHwid' (base '$baseHwid'). Only supported Wi-Fi PCIe adapters are allowed (Ethernet and other devices are never touched)."
+        throw "Refusing unsupported PCI HardwareId '$RequestedHwid' (base '$baseHwid'). Only PCIe adapters implemented by justdrop-radio-pcie ($($SupportedHardwareIds -join ', ')) are allowed; Intel/MediaTek built-in Wi-Fi and Ethernet NICs are never touched (use a Tier 1 USB Wi-Fi adapter instead)."
     }
 
     return [PSCustomObject]@{
@@ -284,6 +271,14 @@ function Write-RollbackRecordAtomic {
     Move-Item -LiteralPath $tmpPath -Destination $Path -Force
 }
 
+$installedCertThumbprint = ''
+$addedPublishedInf       = ''
+$createdStageDir         = ''
+$hadPreexistingRollback  = Test-Path -LiteralPath $RollbackStatePath
+$wroteRollbackFile       = $false
+$bindSucceeded           = $false
+$targetInstanceId        = ''
+
 try {
     # -----------------------------------------------------------------------
     # 1. Validate driver package inputs
@@ -311,6 +306,7 @@ try {
     # 2. Discover target PCIe Wi-Fi adapter & capture original OEM INF
     # -----------------------------------------------------------------------
     $target = Resolve-TargetAdapter -RequestedHwid $HardwareId
+    $targetInstanceId = $target.InstanceId
     Write-Host "[regproxy] Selected adapter: $($target.Device.FriendlyName) ($($target.InstanceId))"
     Write-Host "[regproxy] Matched HWID:     $($target.MatchedHardwareId) (full: $($target.FullHardwareId))"
 
@@ -402,6 +398,7 @@ try {
 
     # Write rollback record atomically BEFORE modifying any certificate or PnP driver state.
     Write-RollbackRecordAtomic -Record $rollbackRecord -Path $RollbackStatePath
+    $wroteRollbackFile = $true
     Write-Host "[regproxy] Saved original OEM rollback metadata to $RollbackStatePath"
 
     # -----------------------------------------------------------------------
@@ -414,6 +411,7 @@ try {
         Remove-Item -LiteralPath $stageDir -Recurse -Force
     }
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+    $createdStageDir = $stageDir
 
     $stageInfPath = Join-Path $stageDir 'regproxy.inf'
     $stageDllPath = Join-Path $stageDir 'justdrop_regproxy.dll'
@@ -469,6 +467,7 @@ try {
 
         # Export PUBLIC-ONLY DER certificate (.cer) and trust it in Root & TrustedPublisher.
         Export-Certificate -Cert $ephemeralCert -FilePath $tempCerPath -Type CERT -Force | Out-Null
+        $installedCertThumbprint = $ephemeralCert.Thumbprint
         Import-Certificate -FilePath $tempCerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
         Import-Certificate -FilePath $tempCerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
 
@@ -502,7 +501,8 @@ try {
     }
     $pnpText = $pnpOut -join "`n"
     if ($pnpText -match '(oem\d+\.inf)') {
-        $rollbackRecord.regproxyPublishedInf = $Matches[1]
+        $addedPublishedInf = $Matches[1]
+        $rollbackRecord.regproxyPublishedInf = $addedPublishedInf
     }
 
     # Persist updated rollback record with published INF + cert thumbprint BEFORE PnP bind.
@@ -537,15 +537,57 @@ try {
     if (-not $bound) {
         throw "UpdateDriverForPlugAndPlayDevicesW failed with Win32 error 0x$($lastWin32Err.ToString('X8')). Run restore-oem-wifi.ps1 to recover."
     }
+    $bindSucceeded = $true
 
     Write-Host "[regproxy] SUCCESS: JustDrop UMDF 2 RegProxy bound to $($target.MatchedHardwareId) ($($target.InstanceId))."
     Write-Host "[regproxy] Rollback record: $RollbackStatePath"
     if ($rebootRequired) {
-        Write-Warning "[regproxy] Windows reported a reboot is recommended to finish device initialization."
+        Write-Warning "[regproxy] REBOOT REQUIRED (exit 3010): Windows requires a reboot before JustDrop UMDF 2 RegProxy can activate on $($target.InstanceId)."
+        Write-Warning "[regproxy] Until you reboot, this Wi-Fi adapter will remain unavailable. Reboot now to finish activation, or run restore-oem-wifi.ps1 to revert to your OEM Wi-Fi driver immediately."
+        exit 3010
     }
     exit 0
 }
 catch {
     [Console]::Error.WriteLine("[regproxy] ERROR: $($_.Exception.Message)")
+    if (-not $bindSucceeded) {
+        Write-Warning "[regproxy] Rolling back partial driver/certificate installation after binding failure..."
+        if (-not [string]::IsNullOrWhiteSpace($addedPublishedInf)) {
+            try {
+                Write-Host "[regproxy] Rollback: removing staged Driver Store package $addedPublishedInf..."
+                & pnputil.exe /delete-driver $addedPublishedInf /uninstall /force 2>&1 | Out-Null
+            } catch {
+                Write-Warning "[regproxy] Rollback: failed to delete $addedPublishedInf from Driver Store: $($_.Exception.Message)"
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($installedCertThumbprint)) {
+            foreach ($storeName in @('Root', 'TrustedPublisher', 'My')) {
+                $certPath = "Cert:\LocalMachine\$storeName\$installedCertThumbprint"
+                if (Test-Path -LiteralPath $certPath) {
+                    try {
+                        Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+                        Write-Host "[regproxy] Rollback: removed certificate $installedCertThumbprint from LocalMachine\$storeName"
+                    } catch {
+                        Write-Warning "[regproxy] Rollback: failed to remove certificate from LocalMachine\${storeName}: $($_.Exception.Message)"
+                    }
+                }
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($createdStageDir) -and (Test-Path -LiteralPath $createdStageDir)) {
+            Remove-Item -LiteralPath $createdStageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($wroteRollbackFile -and -not $hadPreexistingRollback -and (Test-Path -LiteralPath $RollbackStatePath)) {
+            $stillJustDrop = $false
+            if (-not [string]::IsNullOrWhiteSpace($targetInstanceId)) {
+                $curProv = [string](Get-PnpDeviceProperty -InstanceId $targetInstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue).Data
+                if ($curProv -eq 'JustDrop Project') {
+                    $stillJustDrop = $true
+                }
+            }
+            if (-not $stillJustDrop) {
+                Remove-Item -LiteralPath $RollbackStatePath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
     exit 1
 }

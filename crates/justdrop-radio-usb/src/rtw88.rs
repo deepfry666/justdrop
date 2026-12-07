@@ -1161,6 +1161,7 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
     /// Runs the verified BSD-3-Clause RTL8822B USB power-off sequence (`pwr_off`).
     pub fn power_off(&mut self) -> Result<()> {
         self.running.store(false, Ordering::Release);
+        self.transport.set_rx_streaming(false);
         self.write16(regs::REG_TXPAUSE, 0xFFFF)?;
         self.write32(regs::REG_RCR, 0)?;
         self.write16(regs::REG_RXFLTMAP0, 0)?;
@@ -1750,6 +1751,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8812buDriver<T> {
         self.write16(regs::REG_TXPAUSE, 0x0000)?;
         self.write16(regs::REG_CR, regs::CR_ENABLE_ALL)?;
         self.apply_awdl_rx_filter()?;
+        self.transport.set_rx_streaming(true);
         self.running.store(true, Ordering::Release);
         Ok(())
     }

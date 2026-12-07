@@ -92,6 +92,27 @@ pub const TIER1_USB_CATALOG: &[UsbCatalogEntry] = &[
         vendor_name: "Realtek",
         product_name: "RTL8912AU Wi-Fi 6 USB Adapter (e.g., ipTIME BE6500UA)",
     },
+    UsbCatalogEntry {
+        vid: 0x2357,
+        pid: 0x0146,
+        chipset: UsbChipset::Rtl8912au,
+        vendor_name: "TP-Link (Realtek)",
+        product_name: "TP-Link BE6500UA (RTL8912AU)",
+    },
+    UsbCatalogEntry {
+        vid: 0x2357,
+        pid: 0x0141,
+        chipset: UsbChipset::Rtl8912au,
+        vendor_name: "TP-Link (Realtek)",
+        product_name: "TP-Link Archer TXE (RTL8912AU OEM)",
+    },
+    UsbCatalogEntry {
+        vid: 0x35BC,
+        pid: 0x0108,
+        chipset: UsbChipset::Rtl8912au,
+        vendor_name: "Realtek OEM",
+        product_name: "OEM RTL8912AU USB Wi-Fi 6 Adapter",
+    },
     // RTL8812BU / RTL8822BU (Wi-Fi 5 / rtw88)
     UsbCatalogEntry {
         vid: 0x0BDA,

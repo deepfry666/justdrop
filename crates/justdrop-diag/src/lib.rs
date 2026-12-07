@@ -27,7 +27,8 @@ pub use database::{
 pub use error::DiagError;
 pub use i18n::Locale;
 pub use probe::{
-    classify_virtual_adapter_conflict, dedup_raw_adapters, is_benign_vpn_virtual_adapter,
+    classify_virtual_adapter_conflict, classify_virtual_adapter_conflict_with_context,
+    dedup_raw_adapters, is_benign_vpn_virtual_adapter, is_justdrop_own_awdl_adapter,
     is_virtual_wireless_miniport, BleCapabilities, ConflictKind, HostMetadata, MockProbe,
     NativeProbe, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, SystemProbe,
     TelemetrySnapshot, VirtualAdapterConflict, MIN_SUPPORTED_WINDOWS_BUILD,

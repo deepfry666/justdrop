@@ -460,6 +460,7 @@ impl PcieFirmwareStore {
         Err(
             last_error.unwrap_or_else(|| PcieRadioError::FirmwareNotFound {
                 relative_path: spec.relative_path.clone(),
+                searched_dirs: self.search_dirs.clone(),
             }),
         )
     }
