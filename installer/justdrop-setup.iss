@@ -94,6 +94,11 @@ chinesesimplified.StatusRestoreWifi=正在恢复 Windows 原厂 Wi-Fi 并清理 
 chinesesimplified.StatusRemoveService=正在停止并移除 JustDropService 系统服务...
 chinesesimplified.StatusUnregisterShellExt=正在注销 Windows 11 右键菜单（Sparse MSIX）...
 chinesesimplified.DisclaimerNotice=JustDrop 为独立开源项目（MIT），与 Apple Inc.、Microsoft Corporation 及各无线网卡厂商无任何关联。
+chinesesimplified.ErrUntrustedProgramData=出于安全保护，拒绝继续安装：已存在的目录“%1”归属于非信任账户或包含符号链接/挂载点（错误码 %2）。请以管理员身份手动移除该目录后重新运行安装程序。
+chinesesimplified.ErrHardenProgramData=无法加固目录“%1”的安全权限（退出码 %2），JustDropService 后台服务可能无法正常启动。
+chinesesimplified.ErrConfigureService=无法配置或注册 %1 系统服务（退出码 %2）。
+chinesesimplified.ErrStartService=无法启动 %1 系统服务（退出码 %2），请查看日志文件“%3”获取详细信息。
+chinesesimplified.WarnShellExtReg=Windows 11 文件右键菜单未能自动注册（退出码 %1）。未签名预览版需要开启 Windows 开发者模式，您仍可通过应用内或拖放发送文件，详情请参阅 docs/TROUBLESHOOTING.md。
 
 ; --- English ---
 english.TypeFull=Full installation (recommended: includes Explorer menu & built-in PCIe Wi-Fi component)
@@ -116,6 +121,11 @@ english.StatusRestoreWifi=Restoring Windows OEM Wi-Fi and removing awdl0 firewal
 english.StatusRemoveService=Stopping and deleting JustDropService...
 english.StatusUnregisterShellExt=Unregistering Windows 11 File Explorer context menu (Sparse MSIX)...
 english.DisclaimerNotice=JustDrop is an independent open-source project (MIT), not affiliated with Apple Inc., Microsoft Corporation, or adapter vendors.
+english.ErrUntrustedProgramData=Refusing to install: pre-existing "%1" is owned by an untrusted account or contains a symlink/reparse point (code %2). Please remove it manually as Administrator and re-run Setup.
+english.ErrHardenProgramData=Failed to harden ACL on "%1" (exit code %2). JustDropService may refuse to start.
+english.ErrConfigureService=Failed to configure or register %1 Windows Service (exit code %2).
+english.ErrStartService=Failed to start %1 Windows Service (exit code %2). Check "%3".
+english.WarnShellExtReg=Windows 11 File Explorer context menu registration returned exit code %1. Unsigned preview builds require Windows Developer Mode, or see docs/TROUBLESHOOTING.md.
 
 [Types]
 Name: "full"; Description: "{cm:TypeFull}"
@@ -340,7 +350,7 @@ begin
     'if ($rp) { exit 4 }; exit 0"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    Result := 'Refusing to install: pre-existing "' + DataDir + '" is owned by an untrusted account or contains a symlink/reparse point (code ' + IntToStr(ResultCode) + '). Please remove it manually as Administrator and re-run Setup.';
+    Result := FmtMessage(CustomMessage('ErrUntrustedProgramData'), [DataDir, IntToStr(ResultCode)]);
   end;
 end;
 
@@ -362,7 +372,7 @@ begin
   if not Exec('icacls.exe', '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
     Log('ERROR: icacls /inheritance:r /grant:r failed on ' + DataDir + ' (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to harden ACL on ' + DataDir + ' (exit code ' + IntToStr(ResultCode) + '). JustDropService may refuse to start.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrHardenProgramData'), [DataDir, IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
   end;
   if not Exec('icacls.exe', '"' + DataDir + '\*" /reset /T /C', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
@@ -372,7 +382,7 @@ end;
 
 procedure RegisterAndStartJustDropService();
 var
-  SvcBin, SvcArgs, ScVerb, FailAction: String;
+  SvcBin, SvcArgs, ScVerb, LogPath: String;
   QueryCode, ResultCode: Integer;
 begin
   // Issue #13: Invoke sc.exe directly with separate `option=` and value arguments so
@@ -381,20 +391,14 @@ begin
   SvcArgs := '{#MyServiceName} binPath= "\"' + SvcBin + '\"" start= delayed-auto DisplayName= "{#MyServiceDisplayName}" obj= LocalSystem';
 
   if Exec('sc.exe', 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, QueryCode) and (QueryCode = 0) then
-  begin
-    ScVerb := 'config';
-    FailAction := 'configure';
-  end
+    ScVerb := 'config'
   else
-  begin
     ScVerb := 'create';
-    FailAction := 'register';
-  end;
 
   if not Exec('sc.exe', ScVerb + ' ' + SvcArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
     Log('ERROR: sc.exe ' + ScVerb + ' failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to ' + FailAction + ' {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + ').', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrConfigureService'), ['{#MyServiceName}', IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
     Exit;
   end;
 
@@ -404,7 +408,8 @@ begin
   if not Exec('sc.exe', 'start {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or ((ResultCode <> 0) and (ResultCode <> 1056)) then
   begin
     Log('ERROR: sc.exe start failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Failed to start {#MyServiceName} Windows Service (exit code ' + IntToStr(ResultCode) + '). Check %ProgramData%\JustDrop\logs\justdrop-service.log.', mbError, MB_OK, IDOK);
+    LogPath := ExpandConstant('{commonappdata}\JustDrop\logs\justdrop-service.log');
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrStartService'), ['{#MyServiceName}', IntToStr(ResultCode), LogPath]), mbError, MB_OK, IDOK);
   end;
 end;
 
@@ -429,7 +434,7 @@ begin
   if not ExecAsOriginalUser('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
     Log('WARNING: Sparse MSIX registration failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox('Windows 11 File Explorer context menu registration returned exit code ' + IntToStr(ResultCode) + '. Unsigned preview builds require Windows Developer Mode, or see docs/TROUBLESHOOTING.md.', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage('WarnShellExtReg'), [IntToStr(ResultCode)]), mbInformation, MB_OK, IDOK);
   end;
 end;
 

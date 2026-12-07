@@ -1,69 +1,59 @@
 # JustDrop Windows Installer Packaging (`installer/`)
 
-MIT-licensed Inno Setup 6 packaging scripts for **JustDrop (Windows 10/11 x64)** with bilingual **简体中文 / English** setup UI, strict `awdl0` (`fe80::/64`) firewall provisioning, Windows 11 Sparse MSIX File Explorer context menu registration, optional `driver/regproxy` staging for built-in PCIe Wi-Fi adapters (such as **Realtek RTL8852CE**), and guaranteed zero-residue clean uninstall.
+MIT-licensed Windows x64 installer packaging for **JustDrop (Windows 10/11 x64)** featuring:
+
+- **Primary Release Installer (`installer/setup/`)**: A modern, single-file, GPU-smooth animated Simplified Chinese Windows installer & uninstaller built in pure Go (`mygo` + zstd self-extracting bundle + embedded UAC `requireAdministrator` manifest + non-elevated Explorer-token app launch).
+- **Legacy Fallback Script (`installer/justdrop-setup.iss`)**: Retained for compatibility/CI validation, with localized Simplified Chinese / English dialogs.
 
 ---
 
-## Prerequisites (Windows x64 Build Host)
+## Primary Modern Installer (`installer/setup/`)
 
-1. **Rust toolchain** (`stable-x86_64-pc-windows-msvc`, Edition 2024)
-2. **.NET 8 SDK** with Windows App SDK / WinUI 3 workload
-3. **Python 3.10+** (for `scripts/generate-third-party-notices.py`)
-4. **Inno Setup 6** (`iscc.exe` on `PATH`, e.g. `choco install innosetup` or `winget install JRSoftware.InnoSetup`)
-5. *(Optional)* **Windows Driver Kit (WDK 10.0.22621+)** if bundling prebuilt `justdrop_regproxy.dll` & `regproxy.cat`
+### Highlights
 
----
+- Frameless rounded modern window with automatic system dark/light theme following + manual theme toggle, JustDrop sky-blue aurora backdrop, animated device-link wave preview, and 4 concise capability cards.
+- One-click **立即安装 / 立即升级** with collapsible plain-language **自定义安装选项** (install directory + live disk space check, auto-start in system tray, desktop shortcut, File Explorer context menu, and built-in Wi-Fi driver reassurance).
+- Atomic same-volume staging + backup/rollback upgrade engine, Authenticode-compatible bundle reader, and stripped standalone `Uninstall.exe` registered in Windows Settings → Apps.
+- Full JustDrop security baseline:
+  - Stops existing JustDrop processes & polls `JustDropService` until `STOPPED` before replacing binaries.
+  - Verifies pre-existing `C:\ProgramData\JustDrop` is owned by `SYSTEM` or `Administrators` and contains zero symlinks/junctions before writing files, then hardens ACLs with `icacls`.
+  - Registers & starts `JustDropService` (`DelayedAutoStart`, `LocalSystem`, auto-restart recovery actions).
+  - Non-blocking File Explorer context menu registration (tries Windows 11 Sparse MSIX under interactive user token, automatically falls back to classic per-user `IExplorerCommand` registry registration without alarming popups).
+  - Launches `JustDrop.App.exe` **unelevated** via the desktop shell (`explorer.exe`) token so drag-and-drop works normally without UIPI interference.
+  - Safe uninstall order: **first** runs `justdrop-restore-wifi.exe --quiet` and cleans `awdl0` firewall rules, **then** stops & removes `JustDropService`, unregisters context menus, removes shortcuts/registry, and cleans tracked application files (with optional user data wipe switch).
+- **100% compatible with in-app silent auto-updater flags**: supports `/SP-`, `/SILENT`, `/VERYSILENT`, `/CLOSEAPPLICATIONS`, `/DIR=...`, as well as `-s`, `/S`, `--silent`, `--uninstall`, `/uninstall`, `--dir=`, `--launch`, `--no-launch`.
 
-## Step-by-Step Build & Staging
+### Prerequisites
 
-All build outputs go under `dist/` (which is gitignored). **Never commit `.dll`, `.exe`, `.bin`, or `.sys` binaries to git.**
+1. **Go 1.27+** (cross-compiles Windows x64 from macOS, Linux, or Windows with zero CGO)
+2. Staged release files under `dist\stage\` (built via Cargo, .NET 8 `dotnet publish`, `verify-wintun.ps1`, `verify-firmware.ps1`, and WDK regproxy build)
+
+### Packaging Command
+
+All build outputs go under `dist/` (gitignored). **Never commit `.dll`, `.exe`, `.bin`, `.sys`, or `.syso` files to git.**
 
 ```powershell
-$Version  = "0.1.0-alpha.1"
-$StageDir = "dist\stage"
-
-# 1. Build all Rust workspace release binaries & ShellExt COM DLL
-cargo build --workspace --release
-
-# 2. Publish self-contained WinUI 3 desktop client (x64)
-dotnet publish ui\JustDrop.App\JustDrop.App.csproj `
-    -c Release -r win-x64 -p:Platform=x64 `
-    -o "$StageDir\app"
-
-# 3. Stage Rust binaries (renaming justdrop_shell_ext.dll -> JustDrop.ShellExt.dll)
-New-Item -ItemType Directory -Force -Path "$StageDir\bin", "$StageDir\licenses" | Out-Null
-Copy-Item target\release\justdrop-service.exe      "$StageDir\bin\"
-Copy-Item target\release\justdrop-restore-wifi.exe "$StageDir\bin\"
-Copy-Item target\release\justdrop-radio-usb.exe    "$StageDir\bin\"
-Copy-Item target\release\justdrop-radio-pcie.exe   "$StageDir\bin\"
-Copy-Item target\release\justdrop.exe              "$StageDir\bin\"
-Copy-Item target\release\justdrop_shell_ext.dll    "$StageDir\bin\JustDrop.ShellExt.dll"
-
-# 4. Download & SHA-256 verify official WireGuard signed wintun.dll (0.14.1 amd64)
-.\installer\verify-wintun.ps1 `
-    -OutputDir "$StageDir\bin" `
-    -LicenseDir "$StageDir\licenses"
-
-# 5. Generate deterministic THIRD_PARTY_NOTICES.md & enforce zero copyleft compliance
-python scripts\generate-third-party-notices.py `
-    --check-compliance `
-    --output "$StageDir\licenses\THIRD_PARTY_NOTICES.md"
-
-# 6. (Optional) Package signed Sparse MSIX into $StageDir\msix\JustDrop.ShellExt.msix
-#    MakeAppx.exe pack /d ui\JustDrop.ShellExt /p "$StageDir\msix\JustDrop.ShellExt.msix" /nv
-
-# 7. Compile Inno Setup 6 x64 installer
-iscc /DMyAppVersion="$Version" /DStageDir="..\$StageDir" installer\justdrop-setup.iss
+$Version = "0.1.0-alpha.1"
+Push-Location installer\setup
+go test -count=1 ./...
+go run ./cmd/pack-installer `
+    -stage ..\..\dist\stage `
+    -repo ..\.. `
+    -out "..\..\dist\release\JustDrop-Setup-$Version-x64.exe" `
+    -version $Version `
+    -arch amd64 `
+    -icon ..\..\assets\brand\justdrop-logo-512.png
+Pop-Location
 ```
 
-The resulting installer is written to `dist\installer\JustDrop-Setup-<Version>-x64.exe`.
+The resulting single-file installer is written to `dist\release\JustDrop-Setup-<Version>-x64.exe`.
 
 ---
 
-## What the Installer Configures
+## Legacy Inno Setup 6 Fallback (`installer/justdrop-setup.iss`)
 
-| Phase | Actions |
-|---|---|
-| **Install (`[Files]`, `[Icons]`)** | Installs binaries, WinUI 3 client, `JustDrop.ShellExt.dll`, `AppxManifest.xml`, optional `driver\regproxy\` (staged only — OEM Wi-Fi is untouched until user opts in), `licenses\` (`LICENSE`, `THIRD_PARTY_NOTICES.md`, crate `NOTICE.md`s), Start Menu `JustDrop` shortcut, and standalone emergency shortcut **`JustDrop — 恢复 Windows Wi-Fi`** / **`JustDrop — Restore Windows Wi-Fi`**. |
-| **Post-Install (`[Run]`)** | Registers `JustDropService` (`DelayedAutoStart`, `LocalSystem`, auto-restart on failure), configures `awdl0`-only `fe80::/64` inbound Windows Firewall rules (TCP `8771` & UDP `5353`, zero LAN/Wi-Fi exposure), registers the Windows 11 Sparse MSIX context menu under the interactive user account, and optionally launches `JustDrop.App.exe`. |
-| **Uninstall (`[UninstallRun]`, `[UninstallDelete]`)** | **First** runs `justdrop-restore-wifi.exe --quiet` (restoring OEM Wi-Fi & removing `awdl0` firewall rules), **then** stops & deletes `JustDropService`, unregisters the Sparse MSIX context menu (`unregister-sparse-package.ps1`), and removes `%ProgramData%\JustDrop` runtime files for zero residue. |
+If you need to compile the legacy Inno Setup 6 script manually:
+
+```powershell
+iscc /DMyAppVersion="$Version" /DStageDir="..\dist\stage" /DRequireRegProxy=1 installer\justdrop-setup.iss
+```
