@@ -29,22 +29,22 @@ use crate::rtl8821ae_regs::{
     HIMR0_BEDOK, HIMR0_MGNTDOK, HIMR0_RDU, HIMR0_ROK, HIMR1_RXERR, HIMR1_RXFOVW, PCIE_POLL_BEQ,
     PCIE_POLL_MGQ, R21AE_PHY_STATUS_BYTES, R21AE_RX_DESC_SIZE, R21AE_TX_DESC_SIZE,
     R21AE_TX_SW_DESC_SIZE, RCR_AAP, RCR_AB, RCR_ACF, RCR_ADF, RCR_AM, RCR_AMF, RCR_APM,
-    RCR_APP_PHYSTS, RCR_APPFCS, RCR_DIS_CHK_14, RCR_HTC_LOC_CTRL, RCR_VHT_ACK, REG_BCNQ_DESA,
-    REG_BEQ_DESA, REG_BKQ_DESA, REG_BSSID0, REG_HIMR0, REG_HIMR1, REG_HISR0, REG_HISR1,
-    REG_HQ_DESA, REG_MACID0, REG_MAR, REG_MGQ_DESA, REG_PCIE_CTRL_REG, REG_RCR, REG_RX_DESA,
-    REG_RXFLTMAP0, REG_RXFLTMAP1, REG_RXFLTMAP2, REG_VIQ_DESA, REG_VOQ_DESA, RIDX_HT_MCS0,
-    RIDX_OFDM6, RIDX_OFDM12, RIDX_OFDM24, RIDX_OFDM54, RIDX_VHT_1SS_MCS0, RXDW0_CRCERR, RXDW0_EOR,
-    RXDW0_ICVERR, RXDW0_INFOSZ_MASK, RXDW0_INFOSZ_SHIFT, RXDW0_OWN, RXDW0_PHYST, RXDW0_PKTLEN_MASK,
-    RXDW0_SHIFT_MASK, RXDW0_SHIFT_SHIFT, RXDW2_RPT_C2H, RXDW3_RATE_MASK, RXDW4_BW_MASK,
-    RXDW4_BW_SHIFT, TX_FLAGS0_BMCAST, TX_FLAGS0_FSG, TX_FLAGS0_LSG, TX_FLAGS0_OWN, TXDW1_QSEL_BE,
-    TXDW1_QSEL_MGNT, TXDW1_RAID_11AC_1, TXDW1_RAID_11G, TXDW1_RAID_11GN_1, TXDW2_AGGBK,
-    TXDW3_DISDATAFB, TXDW3_DRVRATE, TXDW4_RETRY_LMT_ENA, TXDW5_DATA_BW_SHIFT, TXDW5_DATA_SHORT,
+    RCR_APP_ICV, RCR_APP_MIC, RCR_APP_PHYSTS, RCR_APPFCS, RCR_DIS_CHK_14, RCR_HTC_LOC_CTRL,
+    RCR_VHT_ACK, REG_BCNQ_DESA, REG_BEQ_DESA, REG_BKQ_DESA, REG_BSSID0, REG_HIMR0, REG_HIMR1,
+    REG_HISR0, REG_HISR1, REG_HQ_DESA, REG_MACID0, REG_MAR, REG_MGQ_DESA, REG_PCIE_CTRL_REG,
+    REG_RCR, REG_RX_DESA, REG_RXFLTMAP0, REG_RXFLTMAP1, REG_RXFLTMAP2, REG_VIQ_DESA, REG_VOQ_DESA,
+    RIDX_HT_MCS0, RIDX_OFDM6, RIDX_OFDM12, RIDX_OFDM24, RIDX_OFDM54, RIDX_VHT_1SS_MCS0,
+    RXDW0_CRCERR, RXDW0_EOR, RXDW0_ICVERR, RXDW0_INFOSZ_MASK, RXDW0_INFOSZ_SHIFT, RXDW0_OWN,
+    RXDW0_PHYST, RXDW0_PKTLEN_MASK, RXDW0_SHIFT_MASK, RXDW0_SHIFT_SHIFT, RXDW2_RPT_C2H,
+    RXDW3_RATE_MASK, RXDW4_BW_MASK, RXDW4_BW_SHIFT, TX_FLAGS0_BMCAST, TX_FLAGS0_FSG, TX_FLAGS0_LSG,
+    TX_FLAGS0_OWN, TXDW1_QSEL_BE, TXDW1_QSEL_MGNT, TXDW1_RAID_11AC_1, TXDW1_RAID_11G,
+    TXDW1_RAID_11GN_1, TXDW2_AGGBK, TXDW3_DISDATAFB, TXDW3_DRVRATE, TXDW4_RETRY_LMT_ENA,
+    TXDW5_DATA_BW_SHIFT, TXDW5_DATA_SHORT,
 };
 use crate::rtl8821ae_rf::{
     Rtl8821aeFwHeader, board_config_from_efuse, extend_rx_tsf_us, init_bb_and_rf_rtl8821ae,
     init_mac_and_llt_rtl8821ae, load_firmware_rtl8821ae, power_off_rtl8821ae, power_on_rtl8821ae,
-    read_tsf_us_rtl8821ae, run_iq_calib_rtl8821ae, run_lc_calib_rtl8821ae, set_rfe_type_rtl8821ae,
-    tune_channel_rtl8821ae,
+    read_tsf_us_rtl8821ae, run_iq_calib_rtl8821ae, set_rfe_type_rtl8821ae, tune_channel_rtl8821ae,
 };
 use crate::rtl8821ae_tables::Rtl8821aeBoardConfig;
 use crate::rtw89_pci::{
@@ -621,18 +621,36 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
             .unwrap_or((0, 0))
     }
 
-    /// Waits up to `timeout_ms` ms for an RTL8821AE RX interrupt (`HIMR0_ROK | HIMR0_RDU`) via
-    /// [`RegProxyTransport::wait_irq`] when [`REGPROXY_FLAG_IRQ_SUPPORTED`] is advertised.
+    /// Waits up to `timeout_ms` ms for an RTL8821AE RX interrupt
+    /// (`HIMR0_ROK | HIMR0_RDU | HIMR1_RXFOVW`) via [`RegProxyTransport::wait_irq`] when
+    /// [`REGPROXY_FLAG_IRQ_SUPPORTED`] is advertised.
     ///
     /// Returns `Ok(true)` if an RX interrupt was signaled, or `Ok(false)` on timeout or when
     /// interrupt delivery is unsupported by the underlying transport.
     pub fn wait_for_rx_irq(&self, timeout_ms: u32) -> Result<bool> {
+        self.wait_for_rx_irq_impl(timeout_ms)
+    }
+
+    fn wait_for_rx_irq_impl(&self, timeout_ms: u32) -> Result<bool> {
         if !self.supports_irq {
             return Ok(false);
         }
-        let mask = HIMR0_ROK | HIMR0_RDU;
+        let mask = HIMR0_ROK | HIMR0_RDU | HIMR1_RXFOVW;
         let irq = self.transport.wait_irq(timeout_ms, mask)?;
-        Ok(irq.status == REGPROXY_IRQ_SIGNALED && (irq.isr_value & mask) != 0)
+        if irq.status == REGPROXY_IRQ_SIGNALED {
+            if (irq.isr_value & (HIMR0_RDU | HIMR1_RXFOVW)) != 0
+                && let Ok(mut rt) = self.runtime.lock()
+            {
+                if (irq.isr_value & HIMR0_RDU) != 0 {
+                    rt.hisr_rdu_count = rt.hisr_rdu_count.saturating_add(1);
+                }
+                if (irq.isr_value & HIMR1_RXFOVW) != 0 {
+                    rt.hisr_rxfovw_count = rt.hisr_rxfovw_count.saturating_add(1);
+                }
+            }
+            return Ok((irq.isr_value & mask) != 0);
+        }
+        Ok(false)
     }
 
     /// Returns the permanent MAC decoded from eFuse, if valid.
@@ -702,6 +720,36 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         })
     }
 
+    fn write_rx_desc_ordered(
+        &self,
+        desc_handle: u32,
+        desc_off: u32,
+        desc: &Rtl8821aeRxDesc,
+    ) -> Result<()> {
+        let bytes = desc.to_le_bytes();
+        // Publish DW1..DW7 (including `rxbufaddr` and `rxbufaddr64 = 0`) BEFORE DW0 (`OWN = 1`),
+        // matching FreeBSD `rtwn_pci_setup_rx_desc` so DMA never observes `OWN` prematurely.
+        self.transport
+            .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
+        self.transport
+            .write_dma(desc_handle, desc_off, &bytes[0..4])
+    }
+
+    fn write_tx_desc_ordered(
+        &self,
+        desc_handle: u32,
+        desc_off: u32,
+        desc: &Rtl8821aeTxDesc,
+    ) -> Result<()> {
+        let bytes = desc.to_le_bytes();
+        // Publish DW1..DW15 (`txbufsize`, `txbufaddr`, `nextdescaddr`, rate/QSEL) BEFORE DW0
+        // (`OWN = 1`), matching FreeBSD `r21ae_tx_postsetup` + `rtwn_pci_tx_start_frame`.
+        self.transport
+            .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
+        self.transport
+            .write_dma(desc_handle, desc_off, &bytes[0..4])
+    }
+
     fn alloc_rx_ring(&self, ring_len: usize) -> Result<RxRingState> {
         let desc_bytes = (ring_len * R21AE_RX_DESC_SIZE) as u32;
         let desc_ring =
@@ -719,11 +767,8 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
                 RTL8821AE_DMA_SLOT_BYTES,
                 idx + 1 == ring_len,
             );
-            self.transport.write_dma(
-                desc_ring.handle,
-                (idx * R21AE_RX_DESC_SIZE) as u32,
-                &desc.to_le_bytes(),
-            )?;
+            let desc_off = (idx * R21AE_RX_DESC_SIZE) as u32;
+            self.write_rx_desc_ordered(desc_ring.handle, desc_off, &desc)?;
             slots.push(slot);
         }
         Ok(RxRingState {
@@ -758,17 +803,22 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
 
     fn program_ring_base_addrs(&self, rings: &Rtl8821aeRings) -> Result<()> {
         let dummy_addr = rings.dummy_tx_desc.device_addr as u32;
-        self.transport.write32(REG_BCNQ_DESA, dummy_addr)?;
-        self.transport.write32(REG_HQ_DESA, dummy_addr)?;
-        self.transport
-            .write32(REG_MGQ_DESA, rings.tx_mgmt.desc_ring.device_addr as u32)?;
-        self.transport.write32(REG_VOQ_DESA, dummy_addr)?;
-        self.transport.write32(REG_VIQ_DESA, dummy_addr)?;
-        self.transport
-            .write32(REG_BEQ_DESA, rings.tx_be.desc_ring.device_addr as u32)?;
-        self.transport.write32(REG_BKQ_DESA, dummy_addr)?;
-        self.transport
-            .write32(REG_RX_DESA, rings.rx.desc_ring.device_addr as u32)?;
+        let pairs = [
+            (REG_BCNQ_DESA, dummy_addr),
+            (REG_HQ_DESA, dummy_addr),
+            (REG_MGQ_DESA, rings.tx_mgmt.desc_ring.device_addr as u32),
+            (REG_VOQ_DESA, dummy_addr),
+            (REG_VIQ_DESA, dummy_addr),
+            (REG_BEQ_DESA, rings.tx_be.desc_ring.device_addr as u32),
+            (REG_BKQ_DESA, dummy_addr),
+            (REG_RX_DESA, rings.rx.desc_ring.device_addr as u32),
+        ];
+        for (reg, low_addr) in pairs {
+            // Clear upper 32-bit DESA half (`reg + 4`) first so a warm driver switch from a
+            // 64-bit OEM driver never leaves stale high address bits active.
+            self.transport.write32(reg + 4, 0)?;
+            self.transport.write32(reg, low_addr)?;
+        }
         Ok(())
     }
 
@@ -792,6 +842,9 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
             .write16(REG_RXFLTMAP1, if sniffer_mode { 0xFFFF } else { 0x0000 })?;
         self.transport.write16(REG_RXFLTMAP2, 0xFFFF)?;
 
+        // `RCR_TCP_OFFLD_EN` is intentionally omitted for raw 802.11 / AWDL operation; `RCR_APPFCS`
+        // prevents RTL8812A/8821A 4-byte truncation (`if_rtwn_rx.c`) and `RCR_APP_ICV | RCR_APP_MIC`
+        // preserves raw payload bytes under software crypto (`REG_SECCFG = 0`).
         let mut rcr = RCR_DIS_CHK_14
             | RCR_VHT_ACK
             | RCR_AAP
@@ -802,6 +855,8 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
             | RCR_AMF
             | RCR_HTC_LOC_CTRL
             | RCR_APP_PHYSTS
+            | RCR_APP_ICV
+            | RCR_APP_MIC
             | RCR_APPFCS;
         if sniffer_mode {
             rcr |= RCR_ACF;
@@ -1014,7 +1069,9 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
         )?;
         let is_5ghz = channel > 14;
         let iqk_ok = run_iq_calib_rtl8821ae(&self.transport, is_5ghz)?;
-        run_lc_calib_rtl8821ae(&self.transport)?;
+        // FreeBSD `r21a_pci_attach.c` sets `sc_lc_calib = rtwn_nop_softc` on RTL8821AE because
+        // `init_bb_and_rf_rtl8821ae` already executed RTL8821A's RF-table LC calibration in
+        // `RTL8821A_RF_SEG5` (`0xB4 = 0x1214C`, `0x18 = 0x1F12A`, 100 ms, `0x18 = 0x1712A`).
 
         let mut rt = self
             .runtime
@@ -1253,17 +1310,16 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                 .write_dma(slot.handle, 0, payload)
                 .map_err(|e| (submitted, e))?;
 
-            // 2. Write 64-byte TX descriptor with OWN=1 last so hardware sees complete frame.
+            // 2. Write 64-byte TX descriptor publishing DW1..DW15 before DW0 (`OWN = 1`).
             let mut desc = preview_desc;
             desc.txbufaddr = slot.device_addr as u32;
             desc.nextdescaddr = next_phys;
-            self.transport
-                .write_dma(
-                    ring.desc_ring.handle,
-                    (idx * R21AE_TX_DESC_SIZE) as u32,
-                    &desc.to_le_bytes(),
-                )
-                .map_err(|e| (submitted, e))?;
+            self.write_tx_desc_ordered(
+                ring.desc_ring.handle,
+                (idx * R21AE_TX_DESC_SIZE) as u32,
+                &desc,
+            )
+            .map_err(|e| (submitted, e))?;
 
             ring.head = next_idx;
             ring.queued += 1;
@@ -1382,11 +1438,10 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                 }
             }
 
-            // Re-arm descriptor back to hardware ownership (`OWN = 1`).
+            // Re-arm descriptor back to hardware ownership (DW1..DW7 before DW0 `OWN = 1`).
             let rearmed =
                 Rtl8821aeRxDesc::armed(slot_phys, RTL8821AE_DMA_SLOT_BYTES, cur + 1 == ring_len);
-            self.transport
-                .write_dma(desc_handle, desc_off, &rearmed.to_le_bytes())?;
+            self.write_rx_desc_ordered(desc_handle, desc_off, &rearmed)?;
 
             if let Some(ref mut rings) = rt.rings {
                 rings.rx.cur = (cur + 1) % ring_len;
@@ -1395,6 +1450,14 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
         }
 
         Ok(frames)
+    }
+
+    fn supports_irq(&self) -> bool {
+        self.supports_irq
+    }
+
+    fn wait_for_rx_irq(&self, timeout_ms: u32) -> Result<bool> {
+        self.wait_for_rx_irq_impl(timeout_ms)
     }
 
     fn counters(&self) -> PcieRadioCounters {

@@ -3228,3 +3228,108 @@ fn rtl8821ae_phase4_efuse_txpower_rfe_iqk_tsf_and_hisr_w1c() {
     drv.stop().unwrap();
     assert_eq!(mock.active_dma_count(), 0);
 }
+
+#[test]
+fn rtl8821ae_phase5_hardware_audit_lc_calib_dma_safety_and_irq_trait() {
+    use justdrop_radio_pcie::{
+        Rtl8821aePcieDriver, build_synthetic_rtl8821ae_fw_image, rf_write_rtl8821ae,
+        rtl8821ae_regs, run_lc_calib_rtl8821ae,
+    };
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset(
+        PcieChipset::Rtl8821ae,
+    ));
+    let mut drv = Rtl8821aePcieDriver::open(Arc::clone(&mock)).unwrap();
+    let fw_bytes = build_synthetic_rtl8821ae_fw_image(29, 3, &[0x90u8; 2048]);
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8821ae, fw_bytes).unwrap();
+    drv.init_and_load_firmware(&fw).unwrap();
+
+    // 1. LC calibration audit: init_and_load_firmware skips redundant r12a_lc_calib (matching
+    // FreeBSD r21a_pci_attach.c `sc_lc_calib = rtwn_nop_softc`), so LCSTART is never stuck set.
+    let rf18_after_init = mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_CHNLBW);
+    assert_eq!(rf18_after_init & rtl8821ae_regs::RF_CHNLBW_LCSTART, 0);
+    assert_eq!(
+        mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_LCK) & rtl8821ae_regs::RF_LCK_MODE,
+        0
+    );
+
+    // Explicit `run_lc_calib_rtl8821ae` follows `r12a_lc_calib`: preserves RF_REG_AC, restores
+    // RF_REG_CHNLBW without leaving LCSTART stuck set, clears RF_LCK_MODE, and unpauses TX.
+    rf_write_rtl8821ae(&*mock, rtl8821ae_regs::RF_REG_AC, 0x3210A).unwrap();
+    run_lc_calib_rtl8821ae(&*mock).unwrap();
+    assert_eq!(
+        mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_AC),
+        0x3210A
+    );
+    let rf18_after_lck = mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_CHNLBW);
+    assert_eq!(rf18_after_lck, rf18_after_init);
+    assert_eq!(rf18_after_lck & rtl8821ae_regs::RF_CHNLBW_LCSTART, 0);
+    assert_eq!(
+        mock.peek_rtl8821ae_rf_reg(rtl8821ae_regs::RF_REG_LCK) & rtl8821ae_regs::RF_LCK_MODE,
+        0
+    );
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_TXPAUSE), 0);
+
+    // 2. PCIe DMA safety: queues stay paused (`0x0301 == 0xFF`) across power-on/init until start().
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_PCIE_CTRL_REG + 1), 0xFF);
+    assert_eq!(mock.peek_reg32(rtl8821ae_regs::REG_INT_MIG), 0);
+    assert_eq!(mock.peek_reg32(rtl8821ae_regs::REG_MCUTST_1), 0);
+
+    // Simulate stale upper 32-bit DESA values from a 64-bit OEM driver before start().
+    for reg in [
+        rtl8821ae_regs::REG_BCNQ_DESA,
+        rtl8821ae_regs::REG_HQ_DESA,
+        rtl8821ae_regs::REG_MGQ_DESA,
+        rtl8821ae_regs::REG_VOQ_DESA,
+        rtl8821ae_regs::REG_VIQ_DESA,
+        rtl8821ae_regs::REG_BEQ_DESA,
+        rtl8821ae_regs::REG_BKQ_DESA,
+        rtl8821ae_regs::REG_RX_DESA,
+    ] {
+        mock.poke_reg32(reg + 4, 0xDEAD_BEEF);
+    }
+
+    drv.start().unwrap();
+    for reg in [
+        rtl8821ae_regs::REG_BCNQ_DESA,
+        rtl8821ae_regs::REG_HQ_DESA,
+        rtl8821ae_regs::REG_MGQ_DESA,
+        rtl8821ae_regs::REG_VOQ_DESA,
+        rtl8821ae_regs::REG_VIQ_DESA,
+        rtl8821ae_regs::REG_BEQ_DESA,
+        rtl8821ae_regs::REG_BKQ_DESA,
+        rtl8821ae_regs::REG_RX_DESA,
+    ] {
+        assert_ne!(mock.peek_reg32(reg), 0);
+        assert_eq!(mock.peek_reg32(reg + 4), 0);
+    }
+    assert_eq!(mock.peek_reg8(rtl8821ae_regs::REG_PCIE_CTRL_REG + 1), 0x00);
+
+    let rcr = mock.peek_reg32(rtl8821ae_regs::REG_RCR);
+    assert_ne!(rcr & rtl8821ae_regs::RCR_APPFCS, 0);
+    assert_ne!(rcr & rtl8821ae_regs::RCR_APP_ICV, 0);
+    assert_ne!(rcr & rtl8821ae_regs::RCR_APP_MIC, 0);
+    assert_ne!(rcr & rtl8821ae_regs::RCR_APP_PHYSTS, 0);
+    assert_eq!(rcr & rtl8821ae_regs::RCR_TCP_OFFLD_EN, 0);
+
+    // 3. PcieRadioDriver trait IRQ dispatch + overflow accounting on RDU/RXFOVW IRQ.
+    let dyn_drv: &dyn PcieRadioDriver = &drv;
+    assert!(dyn_drv.supports_irq());
+    assert!(!dyn_drv.wait_for_rx_irq(1).unwrap());
+    mock.signal_irq(
+        rtl8821ae_regs::HIMR0_RDU | rtl8821ae_regs::HIMR1_RXFOVW,
+        777_000,
+    );
+    assert!(dyn_drv.wait_for_rx_irq(1).unwrap());
+    assert_eq!(drv.rx_overflow_counters(), (1, 1));
+
+    // Rtw89PcieDriver uses default non-IRQ trait methods (`false` / `Ok(false)`).
+    let rtw89_mock = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8852ce);
+    let rtw89_drv = Rtw89PcieDriver::open(rtw89_mock).unwrap();
+    let dyn_rtw89: &dyn PcieRadioDriver = &rtw89_drv;
+    assert!(!dyn_rtw89.supports_irq());
+    assert!(!dyn_rtw89.wait_for_rx_irq(1).unwrap());
+
+    drv.stop().unwrap();
+    assert_eq!(mock.active_dma_count(), 0);
+}

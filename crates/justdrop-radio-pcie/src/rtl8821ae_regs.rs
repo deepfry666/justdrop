@@ -427,6 +427,9 @@ pub const RCR_AMF: u32 = 0x0000_2000;
 pub const RCR_HTC_LOC_CTRL: u32 = 0x0000_4000;
 /// RCR bit: disable check 14 (`R12A_RCR_DIS_CHK_14`).
 pub const RCR_DIS_CHK_14: u32 = 0x0020_0000;
+/// RCR bit: enable TCP/UDP RX checksum offload (`R12A_RCR_TCP_OFFLD_EN`, intentionally left clear
+/// for raw 802.11 / AWDL framing).
+pub const RCR_TCP_OFFLD_EN: u32 = 0x0200_0000;
 /// RCR bit: enable VHT ACK response (`R12A_RCR_VHT_ACK`).
 pub const RCR_VHT_ACK: u32 = 0x0400_0000;
 /// RCR bit: append PHY status block before 802.11 payload.

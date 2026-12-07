@@ -522,6 +522,20 @@ impl<T: RegProxyTransport> PcieRadioDriver for AnyPcieDriver<T> {
         }
     }
 
+    fn supports_irq(&self) -> bool {
+        match self {
+            Self::Rtw89(d) => d.supports_irq(),
+            Self::Rtl8821ae(d) => d.supports_irq(),
+        }
+    }
+
+    fn wait_for_rx_irq(&self, timeout_ms: u32) -> justdrop_radio_pcie::Result<bool> {
+        match self {
+            Self::Rtw89(d) => d.wait_for_rx_irq(timeout_ms),
+            Self::Rtl8821ae(d) => d.wait_for_rx_irq(timeout_ms),
+        }
+    }
+
     fn counters(&self) -> PcieRadioCounters {
         match self {
             Self::Rtw89(d) => d.counters(),
@@ -928,10 +942,29 @@ fn execute_sniff<T: RegProxyTransport>(
         if let Err(err) = driver.drain_rpq() {
             tracing::warn!("sniff drain_rpq error: {err}");
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let remaining = deadline - now;
+        if !mock_mode && driver.supports_irq() {
+            let wait_ms = remaining.as_millis().clamp(1, 25) as u32;
+            let wait_start = Instant::now();
+            match driver.wait_for_rx_irq(wait_ms) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if wait_start.elapsed() < Duration::from_millis(1) {
+                        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("sniff wait_for_rx_irq fallback: {err}");
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
     }
 
     let counters: PcieRadioCounters = driver.counters();

@@ -35,29 +35,30 @@ use crate::rtl8821ae_regs::{
     REG_BB_IQK_MATRIX_2_A, REG_BB_IQK_MATRIX_3_A, REG_BB_IQK_RX_GAIN_A, REG_BB_IQK_TX_GAIN_A,
     REG_BB_L1_PEAK_TH, REG_BB_LSSI_PARAM_A, REG_BB_LSSI_READBACK_A, REG_BB_OFDMCCK_EN,
     REG_BB_PAD_CTRL, REG_BB_PMPD_A, REG_BB_RFE_CTRL_A, REG_BB_RFE_INV_A, REG_BB_RFE_PINMUX_A,
-    REG_BB_RFMOD, REG_BB_SLEEP_NAV_A, REG_BB_TX_PATH, REG_BB_TX_PWR_TRAINING_A, REG_BB_TX_SCALE_A,
-    REG_BB_TX_SCALE_B, REG_BB_TXAGC_CCK11_1_A, REG_BB_TXAGC_MCS3_0_A, REG_BB_TXAGC_MCS7_4_A,
-    REG_BB_TXAGC_NSS1_3_0_A, REG_BB_TXAGC_NSS1_7_4_A, REG_BB_TXAGC_NSS2_1_1_8_A,
-    REG_BB_TXAGC_OFDM18_6_A, REG_BB_TXAGC_OFDM54_24_A, REG_BB_TXAGC_TABLE_SELECT, REG_BCN_CTRL0,
-    REG_BCN_CTRL1, REG_BCN_MAX_ERR, REG_BCNDMATIM, REG_BCNTCFG, REG_CCK_CHECK, REG_CR, REG_DARFRC,
-    REG_DATA_SEC, REG_DUAL_TSF_RST, REG_DWBCN1_CTRL, REG_EDCA_BE_PARAM, REG_EDCA_BK_PARAM,
-    REG_EDCA_VI_PARAM, REG_EDCA_VO_PARAM, REG_FAST_EDCA_CTRL, REG_FW_START_ADDR, REG_FWHW_TXQ_CTRL,
-    REG_GPIO_INTM, REG_GPIO_MUXCFG, REG_HIMR0, REG_HIMR1, REG_HISR0, REG_HISR1, REG_HMEBOX0,
-    REG_HMETFR, REG_HSIMR, REG_HWSEQ_CTRL, REG_INT_MIG, REG_LDO_SWR_CTRL, REG_LDOA15_CTRL,
-    REG_LEDCFG2, REG_LEDCFG3, REG_LLT_INIT, REG_MAC_PHY_CTRL, REG_MAC_SPEC_SIFS, REG_MCUFWDL,
-    REG_MCUTST_1, REG_MSR, REG_MULTI_FUNC_CTRL, REG_NAV_UPPER, REG_PBP, REG_PCIE_CTRL_REG,
-    REG_RARFRC, REG_RF_B_CTRL, REG_RF_CTRL, REG_RL, REG_RQPN, REG_RQPN_NPQ, REG_RRSR, REG_RSV_CTRL,
-    REG_RX_DRVINFO_SZ, REG_SCH_TXCMD, REG_SECCFG, REG_SIFS_CCK, REG_SIFS_OFDM, REG_SPEC_SIFS,
-    REG_SYS_CFG, REG_SYS_FUNC_EN, REG_SYS_ISO_CTRL, REG_TBTT_PROHIBIT, REG_TCR, REG_TDECTRL,
-    REG_TRXDMA_CTRL, REG_TRXFF_BNDY, REG_TSFTR, REG_TSFTR_HI, REG_TX_PTCL_CTRL, REG_TXPAUSE,
-    REG_TXPKT_EMPTY, REG_TXPKTBUF_BCNQ_BDNY, REG_TXPKTBUF_BCNQ1_BDNY, REG_TXPKTBUF_MGQ_BDNY,
-    REG_TXPKTBUF_WMAC_LBK_BF_HD, REG_USTIME_EDCA, REG_USTIME_TSF, REG_WMAC_TRXPTCL_CTL,
-    RF_CHNLBW_LCSTART, RF_CTRL_EN, RF_CTRL_RSTB, RF_CTRL_SDMRSTB, RF_LCK_MODE, RF_REG_AC,
-    RF_REG_CHNLBW, RF_REG_LCK, RFE_PINMUX_LNA_MASK, RFE_PINMUX_PA_A_MASK, RQPN_LD,
-    RRSR_RATE_BITMAP_MASK, RRSR_RATE_MASK_2GHZ, RRSR_RATE_MASK_5GHZ, RTL8821AE_FW_HEADER_SIZE,
-    RTL8821AE_FW_PAGE_SIZE, RTL8821AE_FW_SIGNATURE_PREFIX, RTL8821AE_MAX_FW_SIZE,
-    SYS_CFG_TRP_BT_EN, SYS_FUNC_EN_BB_GLB_RST, SYS_FUNC_EN_BBRSTB, SYS_FUNC_EN_CPUEN,
-    SYS_FUNC_EN_USBA, SYS_ISO_CTRL_IP2MAC, TX_QUEUE_AC, TX_QUEUE_ALL, TX_QUEUE_HIGH, TX_QUEUE_MGT,
+    REG_BB_RFMOD, REG_BB_SINGLETONE_CONT_TX, REG_BB_SLEEP_NAV_A, REG_BB_TX_PATH,
+    REG_BB_TX_PWR_TRAINING_A, REG_BB_TX_SCALE_A, REG_BB_TX_SCALE_B, REG_BB_TXAGC_CCK11_1_A,
+    REG_BB_TXAGC_MCS3_0_A, REG_BB_TXAGC_MCS7_4_A, REG_BB_TXAGC_NSS1_3_0_A, REG_BB_TXAGC_NSS1_7_4_A,
+    REG_BB_TXAGC_NSS2_1_1_8_A, REG_BB_TXAGC_OFDM18_6_A, REG_BB_TXAGC_OFDM54_24_A,
+    REG_BB_TXAGC_TABLE_SELECT, REG_BCN_CTRL0, REG_BCN_CTRL1, REG_BCN_MAX_ERR, REG_BCNDMATIM,
+    REG_BCNTCFG, REG_CCK_CHECK, REG_CR, REG_DARFRC, REG_DATA_SEC, REG_DUAL_TSF_RST,
+    REG_DWBCN1_CTRL, REG_EDCA_BE_PARAM, REG_EDCA_BK_PARAM, REG_EDCA_VI_PARAM, REG_EDCA_VO_PARAM,
+    REG_FAST_EDCA_CTRL, REG_FW_START_ADDR, REG_FWHW_TXQ_CTRL, REG_GPIO_INTM, REG_GPIO_MUXCFG,
+    REG_HIMR0, REG_HIMR1, REG_HISR0, REG_HISR1, REG_HMEBOX0, REG_HMETFR, REG_HSIMR, REG_HWSEQ_CTRL,
+    REG_INT_MIG, REG_LDO_SWR_CTRL, REG_LDOA15_CTRL, REG_LEDCFG2, REG_LEDCFG3, REG_LLT_INIT,
+    REG_MAC_PHY_CTRL, REG_MAC_SPEC_SIFS, REG_MCUFWDL, REG_MCUTST_1, REG_MSR, REG_MULTI_FUNC_CTRL,
+    REG_NAV_UPPER, REG_PBP, REG_PCIE_CTRL_REG, REG_RARFRC, REG_RF_B_CTRL, REG_RF_CTRL, REG_RL,
+    REG_RQPN, REG_RQPN_NPQ, REG_RRSR, REG_RSV_CTRL, REG_RX_DRVINFO_SZ, REG_SCH_TXCMD, REG_SECCFG,
+    REG_SIFS_CCK, REG_SIFS_OFDM, REG_SPEC_SIFS, REG_SYS_CFG, REG_SYS_FUNC_EN, REG_SYS_ISO_CTRL,
+    REG_TBTT_PROHIBIT, REG_TCR, REG_TDECTRL, REG_TRXDMA_CTRL, REG_TRXFF_BNDY, REG_TSFTR,
+    REG_TSFTR_HI, REG_TX_PTCL_CTRL, REG_TXPAUSE, REG_TXPKT_EMPTY, REG_TXPKTBUF_BCNQ_BDNY,
+    REG_TXPKTBUF_BCNQ1_BDNY, REG_TXPKTBUF_MGQ_BDNY, REG_TXPKTBUF_WMAC_LBK_BF_HD, REG_USTIME_EDCA,
+    REG_USTIME_TSF, REG_WMAC_TRXPTCL_CTL, RF_CHNLBW_LCSTART, RF_CTRL_EN, RF_CTRL_RSTB,
+    RF_CTRL_SDMRSTB, RF_LCK_MODE, RF_REG_CHNLBW, RF_REG_LCK, RFE_PINMUX_LNA_MASK,
+    RFE_PINMUX_PA_A_MASK, RQPN_LD, RRSR_RATE_BITMAP_MASK, RRSR_RATE_MASK_2GHZ, RRSR_RATE_MASK_5GHZ,
+    RTL8821AE_FW_HEADER_SIZE, RTL8821AE_FW_PAGE_SIZE, RTL8821AE_FW_SIGNATURE_PREFIX,
+    RTL8821AE_MAX_FW_SIZE, SYS_CFG_TRP_BT_EN, SYS_FUNC_EN_BB_GLB_RST, SYS_FUNC_EN_BBRSTB,
+    SYS_FUNC_EN_CPUEN, SYS_FUNC_EN_USBA, SYS_ISO_CTRL_IP2MAC, TX_QUEUE_AC, TX_QUEUE_ALL,
+    TX_QUEUE_HIGH, TX_QUEUE_MGT,
 };
 use crate::rtl8821ae_tables::{
     RTL8821A_BB_INIT, RTL8821A_MAC_INIT, Rtl8821aeBoardConfig, select_agc_tables, select_rf_tables,
@@ -359,6 +360,10 @@ pub fn power_on_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Resul
     transport.write8(REG_MAC_PHY_CTRL + 2, 0x82)?;
     setbits_u8(transport, REG_AFE_MISC, 0, 0x40)?;
 
+    // Keep all PCIe DMA queues paused across MAC power-on before enabling HCI DMA in `REG_CR`,
+    // preventing live hardware from DMA'ing against unprogrammed `REG_RX_DESA = 0` before `start()`.
+    transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF)?;
+
     // Enable MAC DMA, protocol, scheduler, and calibration timer (software crypto / raw monitor).
     transport.write16(REG_CR, 0x0000)?;
     setbits_u16(
@@ -595,6 +600,9 @@ pub fn init_mac_and_llt_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) 
         transport.write8(REG_DARFRC + i, (i + 1) as u8)?;
         transport.write8(REG_RARFRC + i, (i + 1) as u8)?;
     }
+
+    // Keep PCIe DMA queues paused until `start()` programs valid 32-bit ring base addresses.
+    transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF)?;
 
     // Enable MAC TX and RX engines after FIFO boundaries are programmed.
     setbits_u16(transport, REG_CR, 0, CR_MACTXEN | CR_MACRXEN)?;
@@ -1319,25 +1327,41 @@ pub const fn extend_rx_tsf_us(hw_tsf_us: u64, rx_tsf_low: u32) -> u64 {
     (hi << 32) | (rx_tsf_low as u64)
 }
 
-/// Runs a bounded Path A RF LC tank calibration (`r12a_lc_calib`).
+/// Runs a bounded Path A RF LC tank calibration (`r12a_calib.c:r12a_lc_calib`).
+///
+/// Note: FreeBSD `r21a_pci_attach.c` sets `sc_lc_calib = rtwn_nop_softc` on RTL8821AE because
+/// `init_bb_and_rf_rtl8821ae` already executes RTL8821A's RF-table LCK sequence in
+/// `RTL8821A_RF_SEG5` (`0xB4 = 0x1214C`, `0x18 = 0x1F12A`, 100 ms delay, `0x18 = 0x1712A`).
+/// [`crate::Rtl8821aePcieDriver::init_and_load_firmware`] therefore skips invoking this helper
+/// automatically; callers invoking it explicitly get the full `r12a_lc_calib` sequence with
+/// guaranteed restoration of `RF_REG_CHNLBW` (clearing `RF_CHNLBW_LCSTART`).
 pub fn run_lc_calib_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Result<()> {
-    let saved_txpause = transport.read8(REG_TXPAUSE)?;
-    transport.write8(REG_TXPAUSE, TX_QUEUE_ALL)?;
+    let txmode = transport.read8(REG_BB_SINGLETONE_CONT_TX + 2)?;
+    let cont_tx = (txmode & 0x07) != 0;
+    let saved_txpause = if cont_tx {
+        0
+    } else {
+        let prev = transport.read8(REG_TXPAUSE)?;
+        transport.write8(REG_TXPAUSE, TX_QUEUE_ALL)?;
+        prev
+    };
 
-    let saved_rf_ac = rf_read_rtl8821ae(transport, RF_REG_AC)?;
-    // Place RF Path A into standby mode (`mode = 1 << 16`).
-    rf_write_rtl8821ae(transport, RF_REG_AC, (saved_rf_ac & !0x70000) | 0x10000)?;
-
+    // Enter LCK mode (`r12a_calib.c`: set `R12A_RF_LCK_MODE` on RF `0xB4`, no RF `0x00` standby).
     let saved_lck = rf_read_rtl8821ae(transport, RF_REG_LCK)?;
     rf_write_rtl8821ae(transport, RF_REG_LCK, saved_lck | RF_LCK_MODE)?;
 
+    // Start LC calibration and wait 150 ms (`r12a_calib.c`).
     let chnlbw = rf_read_rtl8821ae(transport, RF_REG_CHNLBW)?;
     rf_write_rtl8821ae(transport, RF_REG_CHNLBW, chnlbw | RF_CHNLBW_LCSTART)?;
-    hw_delay_us(transport, 100_000);
+    hw_delay_us(transport, 150_000);
 
-    rf_write_rtl8821ae(transport, RF_REG_LCK, saved_lck)?;
-    rf_write_rtl8821ae(transport, RF_REG_AC, saved_rf_ac)?;
-    transport.write8(REG_TXPAUSE, saved_txpause)?;
+    // Leave LCK mode, restore TX pause state, and unconditionally restore RF `0x18` without
+    // leaving `RF_CHNLBW_LCSTART` stuck set (`r12a_calib.c` line 109).
+    rf_write_rtl8821ae(transport, RF_REG_LCK, saved_lck & !RF_LCK_MODE)?;
+    if !cont_tx {
+        transport.write8(REG_TXPAUSE, saved_txpause)?;
+    }
+    rf_write_rtl8821ae(transport, RF_REG_CHNLBW, chnlbw & !RF_CHNLBW_LCSTART)?;
     Ok(())
 }
 
