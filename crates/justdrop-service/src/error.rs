@@ -507,7 +507,8 @@ fn build_preflight_rejected_rpc_error(
             "Detected an experimental Tier 3 built-in wireless adapter, ",
             "which requires explicit opt-in before takeover.",
         );
-        const WHY_NONE_ZH: &str = "已检测到 Tier 3 实验性内置无线网卡，需手动开启实验模式授权后方可接管。";
+        const WHY_NONE_ZH: &str =
+            "已检测到 Tier 3 实验性内置无线网卡，需手动开启实验模式授权后方可接管。";
         const HOW_EN: &str = concat!(
             "Open Hardware Compatibility or Settings → Receiving & Radio Policy to opt into ",
             "experimental Tier 3 PCIe support, or plug in a Tier 1 dedicated USB adapter for ",

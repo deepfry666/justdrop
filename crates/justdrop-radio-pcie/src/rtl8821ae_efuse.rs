@@ -775,7 +775,9 @@ mod tests {
         let blank = parse_logical_efuse_map(&blank_map, 1);
         assert_eq!(blank.crystal_cap, 0x20);
         assert_eq!(blank.tx_power, Rtl8821aeTxPowerCal::default());
-        let p_blank = blank.tx_power.txpower_for_channel(149, ChannelBandwidth::Mhz80);
+        let p_blank = blank
+            .tx_power
+            .txpower_for_channel(149, ChannelBandwidth::Mhz80);
         assert_eq!(
             (p_blank.ofdm, p_blank.ht_mcs, p_blank.vht_1ss),
             (0x28, 0x28, 0x28)
