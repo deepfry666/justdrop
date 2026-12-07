@@ -9,16 +9,18 @@
 
 `justdrop_regproxy.dll` is a minimal, isolated **User-Mode Driver Framework 2 (UMDF 2)**
 PCIe register and common-buffer DMA proxy driver. It allows user-mode AWDL/AirDrop
-radio daemons (such as `crates/justdrop-radio-pcie` for **Realtek RTL8852CE**) to
-operate compatible built-in PCIe Wi-Fi adapters on Windows 10/11 **without writing a
-custom kernel-mode driver and without disabling Secure Boot**.
+radio daemons (such as `crates/justdrop-radio-pcie` for **Realtek RTL8852CE**,
+**RTL8852BE**, and **RTL8922AE**) to operate compatible built-in PCIe Wi-Fi adapters
+on Windows 10/11 **without writing a custom kernel-mode driver and without disabling
+Secure Boot**.
 
 ## Supported PCIe Hardware IDs
 
 | Priority | Vendor / Chipset | PCI Hardware ID(s) |
 |---|---|---|
-| **Primary (First-Class)** | Realtek RTL8852CE (Wi-Fi 6E) | `PCI\VEN_10EC&DEV_C852` |
-| Extensible | Realtek RTL8922AE (Wi-Fi 7) | `PCI\VEN_10EC&DEV_8922` |
+| **Primary (Hardware-Verified)** | Realtek RTL8852CE (Wi-Fi 6E) | `PCI\VEN_10EC&DEV_C852` |
+| Bringup-Ready | Realtek RTL8852BE (Wi-Fi 6) | `PCI\VEN_10EC&DEV_B852` |
+| Bringup-Ready | Realtek RTL8922AE (Wi-Fi 7) | `PCI\VEN_10EC&DEV_8922` |
 | Extensible | Intel Wi-Fi 6 AX200 / AX201 | `PCI\VEN_8086&DEV_2723`, `02F0`, `06F0`, `A0F0`, `43F0` |
 | Extensible | Intel Wi-Fi 6E AX210 / AX211 | `PCI\VEN_8086&DEV_2725`, `51F0`, `51F1`, `54F0`, `7AF0`, `7E40` |
 | Extensible | MediaTek MT7902 / MT7922 / MT7925 | `PCI\VEN_14C3&DEV_7902`, `0616`, `7922`, `7925` |
@@ -36,7 +38,7 @@ custom kernel-mode driver and without disabling Secure Boot**.
    If the user-mode radio process exits normally or crashes unexpectedly, UMDF
    immediately invokes `EvtFileCleanup` / `EvtFileClose`. The driver strictly:
    - Masks hardware interrupts and writes chip-specific DMA stop registers on the
-     mapped PCIe BAR (`RTL8852CE` / `RTL8922AE` / Intel / MediaTek),
+     mapped PCIe BAR (`RTL8852CE` / `RTL8852BE` / `RTL8922AE` / Intel / MediaTek),
    - Issues a PCIe posting read and drains in-flight bus-master transactions,
    - Zeroes (`SecureZeroMemory`) and releases all `WDFCOMMONBUFFER` allocations
      **only after hardware DMA has stopped**, preventing host memory corruption.

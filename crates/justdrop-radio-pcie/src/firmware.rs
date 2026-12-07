@@ -2,8 +2,9 @@
 //!
 //! **No binary firmware blobs are committed to the git repository.**
 //! At runtime, [`PcieFirmwareStore`] locates externally provisioned Realtek `rtw89` firmware files:
-//! - `rtw89/rtw8852c_fw-1.bin` for **RTL8852CE** (`10EC:C852`)
-//! - `rtw89/rtw8922a_fw-4.bin` for **RTL8922AE** (`10EC:8922`)
+//! - `rtw89/rtw8852c_fw-1.bin` for **RTL8852CE** (`10EC:C852`, hardware-verified)
+//! - `rtw89/rtw8852b_fw-1.bin` for **RTL8852BE** (`10EC:B852`, bringup-ready)
+//! - `rtw89/rtw8922a_fw-4.bin` for **RTL8922AE** (`10EC:8922`, bringup-ready)
 //!
 //! Every candidate file is checked for path-traversal safety, symlink rejection, regular-file
 //! status, byte-size bounds, SHA-256 allowlist/manifest match, and presence of
@@ -21,6 +22,9 @@ use std::path::{Component, Path, PathBuf};
 /// Relative firmware path for Realtek RTL8852CE (`rtw89`, Wi-Fi 6E).
 pub const RTW89_8852C_FW_PATH: &str = "rtw89/rtw8852c_fw-1.bin";
 
+/// Relative firmware path for Realtek RTL8852BE (`rtw89`, Wi-Fi 6).
+pub const RTW89_8852B_FW_PATH: &str = "rtw89/rtw8852b_fw-1.bin";
+
 /// Relative firmware path for Realtek RTL8922AE (`rtw89`, Wi-Fi 7).
 pub const RTW89_8922A_FW_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 
@@ -29,6 +33,11 @@ pub const RTW89_8922A_FW_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 pub const RTW89_8852C_FW_SHA256: &str =
     "95e4226f7a4c2a506a5ea2bb8b6247842dd12fc312639750881c5bfdec7bbec5";
 
+/// Verified upstream `linux-firmware` SHA-256 digest for `rtw89/rtw8852b_fw-1.bin`
+/// (upstream `linux-firmware`, 1,245,944 bytes).
+pub const RTW89_8852B_FW_SHA256: &str =
+    "5b68415e3bfe72715d63a70703d4471b04b5475b8ff69cfdc8cdf48233cd5d3a";
+
 /// Verified upstream `linux-firmware` SHA-256 digest for `rtw89/rtw8922a_fw-4.bin`
 /// (v0.35.80.3, 1,849,226 bytes).
 pub const RTW89_8922A_FW_SHA256: &str =
@@ -36,6 +45,9 @@ pub const RTW89_8922A_FW_SHA256: &str =
 
 /// Official upstream `linux-firmware` URL for `rtw89/rtw8852c_fw-1.bin`.
 pub const RTW89_8852C_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852c_fw-1.bin";
+
+/// Official upstream `linux-firmware` URL for `rtw89/rtw8852b_fw-1.bin`.
+pub const RTW89_8852B_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852b_fw-1.bin";
 
 /// Official upstream `linux-firmware` URL for `rtw89/rtw8922a_fw-4.bin`.
 pub const RTW89_8922A_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8922a_fw-4.bin";
@@ -82,6 +94,16 @@ impl FirmwareSpec {
                     RTW89_8852C_FW_SHA256.to_string(),
                 ],
             },
+            PcieChipset::Rtl8852be => Self {
+                relative_path: RTW89_8852B_FW_PATH.to_string(),
+                min_bytes: MIN_FIRMWARE_BYTES,
+                max_bytes: MAX_FIRMWARE_BYTES,
+                exact_bytes: None,
+                allowed_sha256: vec![
+                    // Official upstream linux-firmware rtw89/rtw8852b_fw-1.bin (1,245,944 B)
+                    RTW89_8852B_FW_SHA256.to_string(),
+                ],
+            },
             PcieChipset::Rtl8922ae => Self {
                 relative_path: RTW89_8922A_FW_PATH.to_string(),
                 min_bytes: MIN_FIRMWARE_BYTES,
@@ -113,7 +135,7 @@ impl FirmwareSpec {
 pub struct FirmwareManifest {
     /// Manifest schema version (currently `1`).
     pub version: u32,
-    /// Firmware specifications keyed by chipset name (`RTL8852CE`, `RTL8922AE`).
+    /// Firmware specifications keyed by chipset name (`RTL8852CE`, `RTL8852BE`, `RTL8922AE`).
     pub entries: HashMap<String, FirmwareSpec>,
 }
 
@@ -121,14 +143,16 @@ impl FirmwareManifest {
     /// Builds the default Tier 2 Realtek PCIe firmware manifest.
     pub fn default_tier2() -> Self {
         let mut entries = HashMap::new();
-        entries.insert(
-            PcieChipset::Rtl8852ce.name().to_string(),
-            FirmwareSpec::default_for_chipset(PcieChipset::Rtl8852ce),
-        );
-        entries.insert(
-            PcieChipset::Rtl8922ae.name().to_string(),
-            FirmwareSpec::default_for_chipset(PcieChipset::Rtl8922ae),
-        );
+        for chip in [
+            PcieChipset::Rtl8852ce,
+            PcieChipset::Rtl8852be,
+            PcieChipset::Rtl8922ae,
+        ] {
+            entries.insert(
+                chip.name().to_string(),
+                FirmwareSpec::default_for_chipset(chip),
+            );
+        }
         Self {
             version: 1,
             entries,

@@ -5,34 +5,52 @@
 //! batched single-doorbell TX, tight AWDL RX filtering, hardware DMA kill-switch on stop/drop,
 //! and full `PcieRadioDaemon` <-> `IpcRadioClient` loopback.
 
+use justdrop_radio_pcie::rtw89_chip::{
+    B_AX_RX_TRUNC_MODE_V0, B_AX_RXHCI_EN_V0, B_AX_STOP_PCIEIO_V0, B_AX_TX_TRUNC_MODE_V0,
+    B_AX_TXBD_CLR1_ALL_V0, B_AX_TXHCI_EN_V0, B_BE_DLFW_PATH_RDY, B_BE_H2C_PATH_RDY,
+    B_BE_HCI_AXIDMA_INT_EN0, B_BE_RXDMA_EN, B_BE_RXQ_RXBD_MODE_MASK, B_BE_STOP_AXI_MST,
+    B_BE_TX_STOP1_MASK, B_BE_TXDMA_EN, B_BE_WCPU_FWDL_STATUS_MASK, B_BE_WCPU_FWDL_STATUS_SHIFT,
+    B_BE_WLANCPU_FWDL_EN, BE_FWDL_STATUS_INIT_RDY, BE_RX_FLTR_CTRL_NONE, BE_RX_FLTR_DATA_ONLY,
+    BE_RX_FLTR_FRAME_TO_HOST, BE_RX_FLTR_MGNT_ACTION_ONLY, R_AX_HCI_FC_CTRL_V0,
+    R_AX_HCI_FUNC_EN_V0, R_AX_PUB_PAGE_CTRL1_V0, R_AX_PUB_PAGE_CTRL2_V0, R_BE_WMAC_RFMOD,
+};
 use justdrop_radio_pcie::rtw89_pci::regs;
 use justdrop_radio_pcie::rtw8852c_regs as r;
 use justdrop_radio_pcie::{
+    BTC_ANT_DEDICATED, BTC_ANT_SHARED, BTC_WLINK_V0_2G_STA, BTC_WLINK_V0_5G, BTC_WLINK_V0_NOLINK,
+    BTC_WRFK_START, BTC_WRFK_STOP, BTC_WSCB_5GHICH, BTC_WSCB_ACTIVE, BTC_WSCB_ON, BTC_WSCB_WL_OFF,
+    CXDRVINFO_CTRL, CXDRVINFO_INIT, CXDRVINFO_RFK, CXDRVINFO_ROLE, ChipSupportTier,
     DEFAULT_TX_WP_STALE_TIMEOUT, DMA_SLOT_BYTES, FirmwareSpec,
-    GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR, H2C_CAT_MAC, H2C_CL_BA_CAM,
-    H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG, H2C_CL_MAC_FW_OFLD, H2C_CL_MAC_FWDL,
-    H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_MAC_ADDR_CAM_UPD, H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_CCTLINFO_UD,
-    H2C_FUNC_MAC_CCTLINFO_UD_V1, H2C_FUNC_MAC_FWHDR_DL, H2C_FUNC_MAC_FWROLE_MAINTAIN,
-    H2C_FUNC_MAC_JOININFO, H2C_FUNC_MAC_MACID_PAUSE, H2C_FUNC_USR_EDCA, IOCTL_REGPROXY_ALLOC_DMA,
+    GUID_DEVINTERFACE_JUSTDROP_REGPROXY_STR, H2C_CAT_MAC, H2C_CAT_OUTSRC, H2C_CL_BA_CAM,
+    H2C_CL_BTC_SET, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_CL_MAC_FR_EXCHG, H2C_CL_MAC_FW_OFLD,
+    H2C_CL_MAC_FWDL, H2C_CL_MAC_MEDIA_RPT, H2C_FUNC_BTC_SET_DRV_INFO, H2C_FUNC_MAC_ADDR_CAM_UPD,
+    H2C_FUNC_MAC_BA_CAM, H2C_FUNC_MAC_CCTLINFO_UD, H2C_FUNC_MAC_CCTLINFO_UD_V1,
+    H2C_FUNC_MAC_FWHDR_DL, H2C_FUNC_MAC_FWROLE_MAINTAIN, H2C_FUNC_MAC_JOININFO,
+    H2C_FUNC_MAC_MACID_PAUSE, H2C_FUNC_USR_EDCA, IOCTL_REGPROXY_ALLOC_DMA,
     IOCTL_REGPROXY_BATCH_REG, IOCTL_REGPROXY_FREE_DMA, IOCTL_REGPROXY_GET_DEVICE_INFO,
     IOCTL_REGPROXY_READ_DMA, IOCTL_REGPROXY_READ_REG, IOCTL_REGPROXY_RESET_DMA,
-    IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA, IOCTL_REGPROXY_WRITE_REG,
-    MockRegProxyTransport, MockTxWdFrame, PcieChipset, PcieFirmwareStore, PcieRadioAdapter,
-    PcieRadioDaemon, PcieRadioDriver, PcieRadioError, PcieRateMode, REALTEK_FIRMWARE_LICENSE_FILE,
-    REALTEK_PCI_VENDOR_ID, REGPROXY_ABI_VERSION, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED,
-    REGPROXY_IRQ_TIMEOUT, RPQ_RING_LEN, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID,
-    RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
-    RTW89_FWCMD_TXDESC_V1_SIZE, RTW89_H2C_HEADER_LEN, RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXBD_SIZE,
-    RTW89_RX_DESC_SIZE, RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C,
-    RTW89_RX_TYPE_PPDU_STAT, RTW89_TX_DESC_SIZE, RX_RING_LEN, RegProxyBatchOp, RegProxyDeviceInfo,
-    RegProxyDmaAllocReq, RegProxyDmaAllocResp, RegProxyDmaFreeReq, RegProxyDmaIoHeader,
-    RegProxyRegAccess, RegProxyTransport, RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma,
-    Rtw89H2cHeader, Rtw89Mmio, Rtw89PciRxBd, Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc,
-    Rtw89TxDesc, TX_BE_INFLIGHT_CAP, TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN,
-    VerifiedPcieFirmware, build_synthetic_mfw_image, compute_8852c_channel_config,
-    compute_sha256_hex, inject_mock_raw_rx_packet, inject_mock_rpq_release, inject_mock_rx_frame,
-    lookup_pcie_device, parse_firmware_image, parse_pci_ven_dev_from_path, read_mock_ch12_slot,
-    read_mock_tx_wd_frame, rtw89_decode_rate, rtw89_encode_rate, validate_relative_firmware_path,
+    IOCTL_REGPROXY_WAIT_IRQ, IOCTL_REGPROXY_WRITE_DMA, IOCTL_REGPROXY_WRITE_REG, MacGen,
+    MockRegProxyTransport, MockTxWdFrame, PROFILE_RTL8852BE, PROFILE_RTL8852CE, PROFILE_RTL8922AE,
+    PcieChipset, PcieFirmwareStore, PcieRadioAdapter, PcieRadioDaemon, PcieRadioDriver,
+    PcieRadioError, PcieRateMode, REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_PCI_VENDOR_ID,
+    REGPROXY_ABI_VERSION, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_IRQ_SIGNALED, REGPROXY_IRQ_TIMEOUT,
+    RPQ_RING_LEN, RTL8852BE_PCI_DEVICE_ID, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID,
+    RTW89_8852B_FW_PATH, RTW89_8852B_FW_SHA256, RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256,
+    RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256, RTW89_FWCMD_TXDESC_V0_SIZE, RTW89_H2C_HEADER_LEN,
+    RTW89_PCI_RXBD_SIZE, RTW89_PCI_TXADDR_INFO_V0_SIZE, RTW89_PCI_TXBD_SIZE, RTW89_RX_DESC_SIZE,
+    RTW89_RX_TYPE_C2H, RTW89_RX_TYPE_FWDL, RTW89_RX_TYPE_H2C, RTW89_RX_TYPE_PPDU_STAT,
+    RTW89_TX_DESC_SIZE, RTW89_TXWD_V0_FULL_SIZE, RTW89_TXWD_V2_FULL_SIZE, RX_RING_LEN,
+    RegProxyBatchOp, RegProxyDeviceInfo, RegProxyDmaAllocReq, RegProxyDmaAllocResp,
+    RegProxyDmaFreeReq, RegProxyDmaIoHeader, RegProxyRegAccess, RegProxyTransport,
+    RegProxyWaitIrqReq, RegProxyWaitIrqResp, Rtw89ChDma, Rtw89H2cHeader, Rtw89Mmio, Rtw89PciRxBd,
+    Rtw89PciTxBd, Rtw89PcieDriver, Rtw89RxDesc, Rtw89TxDesc, RxDescFormat, TX_BE_INFLIGHT_CAP,
+    TX_BE_RING_LEN, TX_FW_RING_LEN, TX_MGMT_RING_LEN, TxWdFormat, VerifiedPcieFirmware,
+    ax_to_be_hw_rate, be_to_ax_hw_rate, build_h2c_btc_init_payload, build_synthetic_mfw_image,
+    chip_profile, compute_8852c_channel_config, compute_sha256_hex, encode_txwd_v0,
+    inject_mock_raw_rx_packet, inject_mock_rpq_release, inject_mock_rx_frame, lookup_pcie_device,
+    parse_efuse_for_profile, parse_firmware_image, parse_pci_ven_dev_from_path,
+    read_efuse_for_chip, read_efuse_mac_mmio_be, read_mock_ch12_slot, read_mock_tx_wd_frame,
+    rtw89_decode_rate, rtw89_encode_rate, validate_relative_firmware_path,
 };
 use justdrop_radio_proto::rtw89_desc::{
     RTW89_PCI_RXBD_INFO_SIZE, RTW89_PCI_TXADDR_INFO_V1_SIZE, RTW89_PCI_TXWP_INFO_SIZE,
@@ -154,11 +172,20 @@ fn wd_mg(mock: &Mock, slot: u16) -> MockTxWdFrame {
     read_mock_tx_wd_frame(mock, true, slot).unwrap()
 }
 
-fn assert_ch12_h2c_slot(mock: &Mock, slot: u16, class: u8, func: u8) -> Vec<u8> {
+fn assert_ch12_h2c_cat_slot(mock: &Mock, slot: u16, cat: u8, class: u8, func: u8) -> Vec<u8> {
+    let info = mock.device_info().unwrap();
+    let cs = lookup_pcie_device(info.vendor_id, info.device_id)
+        .unwrap()
+        .chipset;
+    let fwcmd_sz = chip_profile(cs).fwcmd_desc_size;
     let (_bd, pkt) = read_mock_ch12_slot(mock, slot).unwrap();
-    let h2c = Rtw89H2cHeader::decode(&pkt[RTW89_FWCMD_TXDESC_V1_SIZE..]).unwrap();
-    assert_eq!((h2c.cat, h2c.class, h2c.func), (H2C_CAT_MAC, class, func));
-    pkt[RTW89_FWCMD_TXDESC_V1_SIZE + RTW89_H2C_HEADER_LEN..].to_vec()
+    let h2c = Rtw89H2cHeader::decode(&pkt[fwcmd_sz..]).unwrap();
+    assert_eq!((h2c.cat, h2c.class, h2c.func), (cat, class, func));
+    pkt[fwcmd_sz + RTW89_H2C_HEADER_LEN..].to_vec()
+}
+
+fn assert_ch12_h2c_slot(mock: &Mock, slot: u16, class: u8, func: u8) -> Vec<u8> {
+    assert_ch12_h2c_cat_slot(mock, slot, H2C_CAT_MAC, class, func)
 }
 
 fn assert_ch12_fwdl_slot(mock: &Mock, slot: u16, expected_len: u32) {
@@ -281,15 +308,28 @@ fn pcie_catalog_matches_rtl8852ce_and_rtl8922ae_and_parses_paths() {
     assert_eq!(e8852.chipset, PcieChipset::Rtl8852ce);
     assert_eq!(e8852.chipset.firmware_rel_path(), RTW89_8852C_FW_PATH);
     assert_eq!(e8852.wifi_generation, "Wi-Fi 6E");
+    assert_eq!(e8852.support_tier, ChipSupportTier::HardwareVerified);
+    assert!(e8852.chipset.is_hardware_verified());
+
+    let e8852b = lookup_pcie_device(REALTEK_PCI_VENDOR_ID, RTL8852BE_PCI_DEVICE_ID).unwrap();
+    assert_eq!(e8852b.chipset, PcieChipset::Rtl8852be);
+    assert_eq!(e8852b.chipset.firmware_rel_path(), RTW89_8852B_FW_PATH);
+    assert_eq!(e8852b.wifi_generation, "Wi-Fi 6");
+    assert_eq!(e8852b.support_tier, ChipSupportTier::BringupReady);
+    assert!(!e8852b.chipset.is_hardware_verified());
 
     let e8922 = lookup_pcie_device(REALTEK_PCI_VENDOR_ID, RTL8922AE_PCI_DEVICE_ID).unwrap();
     assert_eq!(e8922.chipset, PcieChipset::Rtl8922ae);
     assert_eq!(e8922.chipset.firmware_rel_path(), RTW89_8922A_FW_PATH);
     assert_eq!(e8922.wifi_generation, "Wi-Fi 7");
+    assert_eq!(e8922.support_tier, ChipSupportTier::BringupReady);
+    assert!(!e8922.chipset.is_hardware_verified());
 
     assert!(lookup_pcie_device(0x8086, 0x2725).is_none());
     let p1 = r"\\?\pci#ven_10ec&dev_c852&subsys_c85210ec&rev_01#4&123456&0&00e0#{8b6e4a10-3c7d-4e5f-9a2b-1c0d8e7f6a52}";
     assert_eq!(parse_pci_ven_dev_from_path(p1), Some((0x10EC, 0xC852)));
+    let pb = r"PCI\VEN_10EC&DEV_B852&SUBSYS_B85210EC";
+    assert_eq!(parse_pci_ven_dev_from_path(pb), Some((0x10EC, 0xB852)));
     let p2 = r"PCI\VEN_10EC&DEV_8922&SUBSYS_892210EC";
     assert_eq!(parse_pci_ven_dev_from_path(p2), Some((0x10EC, 0x8922)));
     assert_eq!(parse_pci_ven_dev_from_path(r"USB\VID_0BDA&PID_8912"), None);
@@ -302,6 +342,12 @@ fn firmware_store_pins_real_upstream_sha256_and_rejects_tampered_traversal_and_s
     assert_eq!(
         RTW89_8852C_FW_SHA256,
         "95e4226f7a4c2a506a5ea2bb8b6247842dd12fc312639750881c5bfdec7bbec5"
+    );
+    let sb = FirmwareSpec::default_for_chipset(PcieChipset::Rtl8852be);
+    assert_eq!(sb.allowed_sha256, vec![RTW89_8852B_FW_SHA256]);
+    assert_eq!(
+        RTW89_8852B_FW_SHA256,
+        "5b68415e3bfe72715d63a70703d4471b04b5475b8ff69cfdc8cdf48233cd5d3a"
     );
     let s2 = FirmwareSpec::default_for_chipset(PcieChipset::Rtl8922ae);
     assert_eq!(s2.allowed_sha256, vec![RTW89_8922A_FW_SHA256]);
@@ -519,11 +565,26 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
     ] {
         assert_ch12_h2c_slot(&mock, slot, cl, func);
     }
+    // Slots 14..=16: BTC firmware init, ctrl, and initial 5 GHz role info H2C.
+    for (slot, sub_type) in [
+        (14, CXDRVINFO_INIT),
+        (15, CXDRVINFO_CTRL),
+        (16, CXDRVINFO_ROLE),
+    ] {
+        let pl = assert_ch12_h2c_cat_slot(
+            &mock,
+            slot,
+            H2C_CAT_OUTSRC,
+            H2C_CL_BTC_SET,
+            H2C_FUNC_BTC_SET_DRV_INFO,
+        );
+        assert_eq!(pl[0], sub_type);
+    }
 
     drv.set_mac_address(PEER_B).unwrap();
     let cam = assert_ch12_h2c_slot(
         &mock,
-        14,
+        17,
         H2C_CL_MAC_ADDR_CAM_UPDATE,
         H2C_FUNC_MAC_ADDR_CAM_UPD,
     );
@@ -540,11 +601,11 @@ fn rtw89_pcie_v1_bringup_fwdl_h2c_bb_rf_channel_and_c2h_filtering() {
     drv.configure_block_ack(ba).unwrap();
     assert_ch12_h2c_slot(
         &mock,
-        17,
+        20,
         H2C_CL_MAC_ADDR_CAM_UPDATE,
         H2C_FUNC_MAC_ADDR_CAM_UPD,
     );
-    assert_ch12_h2c_slot(&mock, 20, H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM);
+    assert_ch12_h2c_slot(&mock, 23, H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM);
 
     let fc0_reg = r::BB_CR_BASE + r::R_FC0_V1;
     let cck_reg = r::BB_CR_BASE + r::R_UPD_CLK_ADC;
@@ -790,10 +851,16 @@ fn rtw89_pcie_descriptors_and_dma_ring_framing_roundtrip() {
         (regs::R_AX_RX_FLTR_OPT, 0),
         (regs::R_AX_PCIE_DMA_STOP1, regs::PCIE_DMA_STOP_ALL),
         (regs::R_AX_PCIE_DMA_STOP2, regs::B_AX_TX_STOP2_ALL),
-        (regs::R_AX_PCIE_INIT_CFG1, regs::B_AX_STOP_PCIEIO),
     ] {
         assert_eq!(mock.peek_reg32(reg), exp);
     }
+    let init_cfg1 = mock.peek_reg32(regs::R_AX_PCIE_INIT_CFG1);
+    assert_ne!(init_cfg1 & regs::B_AX_STOP_PCIEIO, 0);
+    assert_eq!(init_cfg1 & (regs::B_AX_TXHCI_EN | regs::B_AX_RXHCI_EN), 0);
+    assert_eq!(
+        mock.peek_reg32(PROFILE_RTL8852CE.scoreboard_reg) & 0x00FF_FFFF,
+        BTC_WSCB_WL_OFF
+    );
     assert_eq!(mock.active_dma_count(), 0);
     assert!(mock.reset_dma_calls() >= 1);
 }
@@ -816,10 +883,16 @@ fn register_and_dma_kill_switch_triggers_automatically_on_drop() {
         (regs::R_AX_PCIE_HIMR00, 0),
         (regs::R_AX_RX_FLTR_OPT, 0),
         (regs::R_AX_PCIE_DMA_STOP1, regs::PCIE_DMA_STOP_ALL),
-        (regs::R_AX_PCIE_INIT_CFG1, regs::B_AX_STOP_PCIEIO),
     ] {
         assert_eq!(mock.peek_reg32(reg), exp);
     }
+    let init_cfg1 = mock.peek_reg32(regs::R_AX_PCIE_INIT_CFG1);
+    assert_ne!(init_cfg1 & regs::B_AX_STOP_PCIEIO, 0);
+    assert_eq!(init_cfg1 & (regs::B_AX_TXHCI_EN | regs::B_AX_RXHCI_EN), 0);
+    assert_eq!(
+        mock.peek_reg32(PROFILE_RTL8852CE.scoreboard_reg) & 0x00FF_FFFF,
+        BTC_WSCB_WL_OFF
+    );
     assert_eq!((mock.active_dma_count(), mock.reset_dma_calls()), (0, 1));
 }
 
@@ -1993,4 +2066,743 @@ fn p0_5_tight_awdl_rx_filter_vs_sniffer_mode() {
         assert_eq!(mock.peek_reg32(reg), regs::RX_FLTR_FRAME_TO_HOST);
     }
     drv.stop().unwrap();
+}
+
+#[test]
+fn rtl8852be_pcie_v0_bringup_efuse_tx_rx_rpq_and_teardown() {
+    let p = chip_profile(PcieChipset::Rtl8852be);
+    assert_eq!(*p, PROFILE_RTL8852BE);
+    assert_eq!(
+        (p.support_tier, p.mac_gen, p.txwd_fmt, p.rxd_fmt),
+        (
+            ChipSupportTier::BringupReady,
+            MacGen::AxV0,
+            TxWdFormat::V0,
+            RxDescFormat::AxV1
+        )
+    );
+    assert_eq!(
+        (p.tx_wd_size, p.fwcmd_desc_size, p.no_rxbd_fs),
+        (RTW89_TXWD_V0_FULL_SIZE, RTW89_FWCMD_TXDESC_V0_SIZE, false)
+    );
+
+    // Verify 8852B logical eFuse parsing (MAC at 0x400, rfe_type at 0xCA, xtal_k at 0xC9).
+    let mut logical = vec![0xFFu8; p.efuse.logical_size];
+    let mac_efuse = [0x02, 0x88, 0x52, 0xBE, 0x10, 0xEC];
+    logical[p.efuse.mac_addr_off..p.efuse.mac_addr_off + 6].copy_from_slice(&mac_efuse);
+    logical[p.efuse.channel_plan_off] = 0x7F;
+    logical[p.efuse.xtal_k_off] = 0x4A;
+    logical[p.efuse.rfe_type_off] = 0x05;
+    logical[p.efuse.country_code_off..p.efuse.country_code_off + 2].copy_from_slice(b"US");
+    logical[p.efuse.therm_a_off] = 0x24;
+    logical[p.efuse.therm_a_off + 1] = 0x26;
+    let parsed_efuse = parse_efuse_for_profile(p, &logical, true);
+    assert!(parsed_efuse.valid);
+    assert_eq!(parsed_efuse.mac_addr, mac_efuse);
+    assert_eq!(
+        (
+            parsed_efuse.rfe_type,
+            parsed_efuse.xtal_k,
+            parsed_efuse.channel_plan,
+            parsed_efuse.country_code,
+            parsed_efuse.thermal_a,
+            parsed_efuse.thermal_b
+        ),
+        (0x05, 0x4A, 0x7F, *b"US", 0x24, 0x26)
+    );
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8852be,
+        0x4_0000,
+    ));
+    let mut drv = Rtw89PcieDriver::open(Arc::clone(&mock)).unwrap();
+    let info = drv.chip_info();
+    assert_eq!(
+        (
+            info.name,
+            info.vendor_id,
+            info.device_id,
+            info.support_tier,
+            info.supports_he,
+            info.supports_eht
+        ),
+        (
+            "RTL8852BE",
+            REALTEK_PCI_VENDOR_ID,
+            RTL8852BE_PCI_DEVICE_ID,
+            ChipSupportTier::BringupReady,
+            true,
+            false
+        )
+    );
+    let caps = drv.capabilities();
+    assert!(caps.supported_bands.contains(&Band::Band5Ghz));
+    assert!(!caps.supported_bands.contains(&Band::Band6Ghz));
+
+    // Reject wrong chipset firmware.
+    let wrong_fw =
+        VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852ce, vec![0x11; 4096]).unwrap();
+    assert!(drv.init_and_load_firmware(&wrong_fw).is_err());
+
+    let mfw = build_synthetic_mfw_image((0, 29, 29, 0), &[(0x0010_0000, 2, &[0x5Au8; 1024])]);
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8852be, mfw).unwrap();
+    drv.init_and_load_firmware(&fw).unwrap();
+
+    // Verify V0 ring lengths, BDRAM, TX/RX_TRUNC_MODE, 192 KiB DLE, V0 HFC, and V0 LTE GNT
+    // (must NOT touch V1 HFC 0x1700 or V1 GNT 0xDA10, and must NOT emit AxV1 BTC H2Cs).
+    assert_eq!(p.txbd_clr1_all, B_AX_TXBD_CLR1_ALL_V0);
+    for (reg, exp) in [
+        (p.ach0.num, TX_BE_RING_LEN),
+        (p.ch8.num, TX_MGMT_RING_LEN),
+        (p.ch12.num, TX_FW_RING_LEN),
+        (p.rxq.num, RX_RING_LEN),
+        (p.rpq.num, RPQ_RING_LEN),
+    ] {
+        assert_eq!(mock.peek_reg16(reg), exp);
+    }
+    for bdram in [p.ach0.bdram, p.ch8.bdram, p.ch12.bdram] {
+        let (reg, val) = bdram.expect("V0 chip uses BDRAM");
+        assert_eq!(mock.peek_reg32(reg), val);
+    }
+    assert_eq!(
+        mock.peek_reg32(p.init_cfg1) & (B_AX_TX_TRUNC_MODE_V0 | B_AX_RX_TRUNC_MODE_V0),
+        B_AX_TX_TRUNC_MODE_V0 | B_AX_RX_TRUNC_MODE_V0
+    );
+    assert_ne!(mock.peek_reg32(R_AX_HCI_FUNC_EN_V0), 0);
+    assert_ne!(mock.peek_reg32(R_AX_HCI_FC_CTRL_V0), 0);
+    assert_eq!(mock.peek_reg32(R_AX_PUB_PAGE_CTRL1_V0), 446);
+    assert_eq!(mock.peek_reg32(R_AX_PUB_PAGE_CTRL2_V0), 446);
+    // 8852B 192 KiB DLE WDE QTA0 = 446/446 (0x01BE_01BE), NOT 8852C's 3228.
+    assert_eq!(mock.peek_reg32(r::R_AX_WDE_QTA0_CFG), 0x01BE_01BE);
+    // V0 must never write V1 HFC (0x1700) or V1 R_AX_GNT_SW_CTRL (0xDA48); uses LTE 0xDAF0/0xDAF4.
+    assert!(
+        !mock
+            .register_writes()
+            .iter()
+            .any(|w| w.offset == r::R_AX_HCI_FC_CTRL_V1 || w.offset == 0xDA48)
+    );
+    assert!(mock.register_writes().iter().any(|w| w.offset == 0xDAF0));
+    // Verify V0 24-byte CH12 FWCMD framing on slot 0 (FWHDR_DL) and NO incompatible AxV1 BTC H2C.
+    assert_ch12_h2c_slot(&mock, 0, H2C_CL_MAC_FWDL, H2C_FUNC_MAC_FWHDR_DL);
+    let ch12_after_init = mock.peek_reg16(p.ch12.idx);
+    assert_eq!(ch12_after_init, 12); // 1 FWHDR + 1 chunk + 10 VIF H2Cs (0 BTC v101 H2Cs)
+
+    // Verify exact `encode_txwd_v0` info1..info5 bitfield parity with `Rtw89TxWdV1::encode`.
+    let sample_wd = Rtw89TxWdV1 {
+        pkt_size: 256,
+        wp_offset: 0,
+        en_wd_info: true,
+        ch_dma: Rtw89ChDma::Ch0Be as u8,
+        hdr_llc_len: 13,
+        wd_page: true,
+        fw_dl: false,
+        addr_info_nr: 1,
+        mac_id: 2,
+        tid_indicate: true,
+        qsel: 0,
+        bk: false,
+        agg_en: true,
+        sw_seq: 0x0123,
+        use_rate: true,
+        data_bw: 2,
+        gi_ltf: 1,
+        data_rate: 0x109,
+        dis_data_fb: true,
+        port: 1,
+        ldpc: true,
+        stbc: true,
+        data_retry_lowest_rate: 0x008,
+        ampdu_num: 63,
+        tx_cnt_lmt_en: true,
+        tx_cnt_lmt: 4,
+        ampdu_density: 5,
+        rts_en: true,
+        hw_rts_en: true,
+        sw_define: 0x0A,
+    };
+    let v0_bytes = encode_txwd_v0(&sample_wd);
+    let v1_bytes = sample_wd.encode();
+    // `info1..info5` (`v0[28..48]` vs `v1[36..56]`) share identical upstream `struct rtw89_txwd_info`.
+    assert_eq!(&v0_bytes[28..48], &v1_bytes[36..56]);
+    assert_eq!(&v0_bytes[36..40], &[0, 0, 0, 0]); // info3 == 0
+
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    assert_eq!(mock.peek_reg8(p.wmac_rfmod) & 0x03, 2);
+    drv.set_channel(6, ChannelBandwidth::Mhz20).unwrap();
+    assert_eq!(mock.peek_reg8(p.wmac_rfmod) & 0x03, 0);
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    // BTC H2C helpers are no-ops on AxV0 (CH12 index unchanged across channel switches & RFK).
+    drv.send_btc_rfk_h2c(true, 149).unwrap();
+    assert_eq!(mock.peek_reg16(p.ch12.idx), ch12_after_init);
+
+    drv.start().unwrap();
+    assert_ne!(mock.peek_reg32(p.haxi_himr00), 0);
+
+    let sta = drv.station_mac();
+    let exp_v0_wd =
+        (RTW89_TXWD_V0_FULL_SIZE + RTW89_PCI_TXWP_INFO_SIZE + RTW89_PCI_TXADDR_INFO_V0_SIZE) as u16;
+    let mgmt = mf([0xFF; 6], sta, b"RTL8852BE_V0_AWDL_PSF");
+    drv.transmit_frame(&act_meta(10_000, mgmt.len()), &mgmt)
+        .unwrap();
+    let (mbd, mwd, mwp, mai, mpay) = wd_mg(&mock, 0);
+    assert_eq!(
+        (mbd.length, mwd.ch_dma),
+        (exp_v0_wd, Rtw89ChDma::Ch8Mgmt as u8)
+    );
+    assert!(mwd.wd_page && mwp.is_valid() && mai.len() == 1 && mai[0].last_segment && mpay == mgmt);
+
+    let data = df(PEER_A, sta, b"RTL8852BE_V0_UNICAST_DATA");
+    drv.transmit_frame(&ht_meta(11_000, data.len()), &data)
+        .unwrap();
+    let (bbd, bwd, bwp, bai, bpay) = wd_be(&mock, 0);
+    assert_eq!(
+        (bbd.length, bwd.ch_dma),
+        (exp_v0_wd, Rtw89ChDma::Ch0Be as u8)
+    );
+    assert!(bwd.wd_page && bwp.is_valid() && bai.len() == 1 && bpay == data);
+    assert!(bwd.tx_cnt_lmt_en && bwd.tx_cnt_lmt == 4 && bwd.data_retry_lowest_rate == 0x008);
+
+    // RX & RPQ roundtrip on V0 rings.
+    rx_in(&mock, act_meta(12_000, mgmt.len()), &mgmt);
+    let rxf = drv.receive_frames().unwrap();
+    assert_eq!((rxf.len(), rxf[0].payload.as_slice()), (1, mgmt.as_slice()));
+    rpq_in(
+        &mock,
+        &[
+            rpp_ok(0, QSEL_MGMT, mwp.seq()),
+            rpp_ok(0, QSEL_BE, bwp.seq()),
+        ],
+        13_000,
+    );
+    assert_eq!(drv.drain_rpq().unwrap(), 2);
+
+    // Suspend-safe V0 teardown.
+    drv.stop().unwrap();
+    assert_eq!(mock.peek_reg32(p.haxi_himr00), 0);
+    assert_eq!(mock.peek_reg32(p.haxi_himr10.unwrap()), 0);
+    assert_ne!(mock.peek_reg32(p.dma_stop1_reg) & B_AX_STOP_PCIEIO_V0, 0);
+    assert_eq!(
+        mock.peek_reg32(p.init_cfg1) & (B_AX_TXHCI_EN_V0 | B_AX_RXHCI_EN_V0),
+        0
+    );
+    assert_eq!(mock.peek_reg32(p.haxi_hisr00), 0xFFFF_FFFF);
+    assert_eq!(mock.peek_reg32(p.haxi_hisr10.unwrap()), 0xFFFF_FFFF);
+    assert_eq!(
+        mock.peek_reg32(p.scoreboard_reg) & 0x00FF_FFFF,
+        BTC_WSCB_WL_OFF
+    );
+    assert_eq!(mock.active_dma_count(), 0);
+    assert!(mock.reset_dma_calls() >= 1);
+}
+
+#[test]
+fn rtl8922ae_be_mac_v2_bringup_efuse_tx_rx_rpq_and_teardown() {
+    let p = chip_profile(PcieChipset::Rtl8922ae);
+    assert_eq!(*p, PROFILE_RTL8922AE);
+    assert_eq!(
+        (
+            p.support_tier,
+            p.mac_gen,
+            p.txwd_fmt,
+            p.rxd_fmt,
+            p.no_rxbd_fs
+        ),
+        (
+            ChipSupportTier::BringupReady,
+            MacGen::Be,
+            TxWdFormat::V2,
+            RxDescFormat::BeV2,
+            true
+        )
+    );
+
+    // Verify AX <-> BE hardware rate translation roundtrip across OFDM, HT, VHT 1SS/2SS, HE 1SS/2SS.
+    for ax_rate in [
+        0x004u16, 0x008, 0x080, 0x087, 0x104, 0x109, 0x119, 0x189, 0x199,
+    ] {
+        let be = ax_to_be_hw_rate(ax_rate);
+        assert_eq!(be_to_ax_hw_rate(be), ax_rate);
+    }
+
+    // 128 KiB BAR maps BE CMAC registers (0x10000..0x1142C) as well as HAXI (0xB000..0xB420).
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset_with_bar_len(
+        PcieChipset::Rtl8922ae,
+        0x2_0000,
+    ));
+    // Populate BE direct MMIO PCIe MAC at 0x3104..0x3109.
+    let expected_mac = [0x02, 0x89, 0x22, 0xAE, 0x10, 0xEC];
+    let mmio_reg = p.efuse.pcie_mac_mmio_reg.expect("BE has MMIO MAC reg");
+    mock.poke_reg32(
+        mmio_reg,
+        u32::from_le_bytes(expected_mac[0..4].try_into().unwrap()),
+    );
+    mock.poke_reg32(
+        mmio_reg + 4,
+        u32::from_le_bytes([expected_mac[4], expected_mac[5], 0, 0]),
+    );
+
+    // Verify BE RF eFuse logical map + MMIO MAC helper.
+    let mut drv = Rtw89PcieDriver::open(Arc::clone(&mock)).unwrap();
+    let mmio = drv.mmio_adapter();
+    assert_eq!(
+        read_efuse_mac_mmio_be(&mmio, mmio_reg).unwrap(),
+        expected_mac
+    );
+    let mut be_logical = vec![0xFFu8; p.efuse.logical_size];
+    be_logical[p.efuse.xtal_k_off] = 0x55;
+    be_logical[p.efuse.rfe_type_off] = 0x01;
+    be_logical[p.efuse.therm_a_off] = 0x20;
+    be_logical[p.efuse.therm_a_off + 1] = 0x22;
+    let be_efuse = parse_efuse_for_profile(p, &be_logical, true);
+    assert_eq!(
+        (
+            be_efuse.rfe_type,
+            be_efuse.xtal_k,
+            be_efuse.thermal_a,
+            be_efuse.thermal_b
+        ),
+        (0x01, 0x55, 0x20, 0x22)
+    );
+
+    // Verify BE profile hardware constants (rxbd_mode_bit, pcie_himr0, eFuse autoload BIT(11)).
+    assert_eq!(p.rxbd_mode_bit, B_BE_RXQ_RXBD_MODE_MASK);
+    assert_eq!(p.pcie_himr0, Some((0x30B0, B_BE_HCI_AXIDMA_INT_EN0)));
+    assert_eq!(
+        (p.efuse.physical_size, p.efuse.autoload_ok_bit),
+        (0x1300, 1 << 11)
+    );
+
+    // Verify BE `R_BE_HAXI_INIT_CFG1` mock preserves BIT(6) (`B_BE_RXDMA_ALIGN64B_EN`).
+    mock.write32(p.init_cfg1, 1 << 6).unwrap();
+    assert_eq!(mock.peek_reg32(p.init_cfg1) & (1 << 6), 1 << 6);
+
+    let mfw = build_synthetic_mfw_image((0, 35, 36, 0), &[(0x0010_0000, 2, &[0x3Cu8; 1024])]);
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8922ae, mfw).unwrap();
+    drv.init_and_load_firmware(&fw).unwrap();
+
+    // Verify BE pre-init stopped CH0/CH1 (`B_BE_TX_STOP1_MASK` = 0x7FFF on 0xB010).
+    assert!(mock.register_writes().iter().any(
+        |w| w.offset == p.dma_stop1_reg && (w.value & B_BE_TX_STOP1_MASK) == B_BE_TX_STOP1_MASK
+    ));
+    // Verify BE WCPU FWDL used BE bits (BIT(9) enable, BIT(0)|BIT(1) ready, GENMASK(29,26) == 3).
+    let be_fw_ctrl = mock.peek_reg32(p.wcpu_fw_ctrl);
+    assert_ne!(be_fw_ctrl & B_BE_WLANCPU_FWDL_EN, 0);
+    assert_eq!(
+        be_fw_ctrl & (B_BE_DLFW_PATH_RDY | B_BE_H2C_PATH_RDY),
+        B_BE_DLFW_PATH_RDY | B_BE_H2C_PATH_RDY
+    );
+    assert_eq!(
+        ((be_fw_ctrl & B_BE_WCPU_FWDL_STATUS_MASK) >> B_BE_WCPU_FWDL_STATUS_SHIFT) as u8,
+        BE_FWDL_STATUS_INIT_RDY
+    );
+
+    // Verify BE HAXI ring registers (0xB100..0xB160), no BDRAM, BE CMAC & 1-bit RX filters, V2 CH12.
+    for (reg, exp) in [
+        (p.ach0.num, TX_BE_RING_LEN),
+        (p.ch8.num, TX_MGMT_RING_LEN),
+        (p.ch12.num, TX_FW_RING_LEN),
+        (p.rxq.num, RX_RING_LEN),
+        (p.rpq.num, RPQ_RING_LEN),
+    ] {
+        assert_eq!(mock.peek_reg16(reg), exp);
+    }
+    assert!(p.ach0.bdram.is_none() && p.ch8.bdram.is_none() && p.ch12.bdram.is_none());
+    assert_eq!(
+        mock.peek_reg32(p.init_cfg1) & (B_BE_TXDMA_EN | B_BE_RXDMA_EN),
+        B_BE_TXDMA_EN | B_BE_RXDMA_EN
+    );
+    assert_eq!(mock.peek_reg32(p.cmac_func_en), p.cmac_func_en_val);
+    assert_eq!(mock.peek_reg32(p.rx_fltr_opt), regs::RX_FLTR_AWDL_MONITOR);
+    assert_eq!(mock.peek_reg32(p.ctrl_fltr), BE_RX_FLTR_CTRL_NONE);
+    assert_eq!(mock.peek_reg32(p.mgnt_fltr), BE_RX_FLTR_MGNT_ACTION_ONLY);
+    assert_eq!(mock.peek_reg32(p.data_fltr), BE_RX_FLTR_DATA_ONLY);
+    assert_ch12_h2c_slot(&mock, 0, H2C_CL_MAC_FWDL, H2C_FUNC_MAC_FWHDR_DL);
+    // BE must NOT emit incompatible 2-byte `cxhdr` AxV1 BTC H2C commands on CH12.
+    let be_ch12_after_init = mock.peek_reg16(p.ch12.idx);
+    assert_eq!(be_ch12_after_init, 5); // 1 FWHDR + 1 chunk + 3 BE VIF H2Cs (0 BTC v101 H2Cs)
+
+    // Tune 5 GHz AWDL channels and verify BE WMAC_RFMOD (0x10010).
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    assert_eq!(mock.peek_reg8(R_BE_WMAC_RFMOD) & 0x07, 2);
+    drv.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
+    assert_eq!(mock.peek_reg8(R_BE_WMAC_RFMOD) & 0x07, 2);
+    assert_eq!(mock.peek_reg16(p.ch12.idx), be_ch12_after_init);
+
+    // Sniffer mode uses BE 16-bit 0xFFFF subtype masks, then restore tight AWDL filter.
+    drv.set_sniffer_mode(true);
+    drv.start().unwrap();
+    assert_eq!(mock.peek_reg32(p.mgnt_fltr), BE_RX_FLTR_FRAME_TO_HOST);
+    assert_eq!(mock.peek_reg32(p.data_fltr), BE_RX_FLTR_FRAME_TO_HOST);
+    drv.set_sniffer_mode(false);
+    drv.start().unwrap();
+    assert_eq!(mock.peek_reg32(p.mgnt_fltr), BE_RX_FLTR_MGNT_ACTION_ONLY);
+    assert_eq!(mock.peek_reg32(p.data_fltr), BE_RX_FLTR_DATA_ONLY);
+    assert_eq!(
+        mock.peek_reg32(p.pcie_himr0.unwrap().0),
+        B_BE_HCI_AXIDMA_INT_EN0
+    );
+    assert_ne!(mock.peek_reg32(p.pcie_dma_himr.unwrap().0), 0);
+    assert_ne!(mock.peek_reg32(p.haxi_himr00), 0);
+
+    // Non-mock BE eFuse reader checks BIT(11) autoload & MMIO MAC without physical-as-logical corruption.
+    struct BeNonMockMmio {
+        autoload: u16,
+        mac: [u8; 6],
+    }
+    impl Rtw89Mmio for BeNonMockMmio {
+        fn is_mock(&self) -> bool {
+            false
+        }
+        fn bar_length(&self) -> u64 {
+            0x2_0000
+        }
+        fn read8(&self, offset: u32) -> justdrop_radio_pcie::Result<u8> {
+            Ok(match offset {
+                0x3104..=0x3109 => self.mac[(offset - 0x3104) as usize],
+                _ => 0xAA,
+            })
+        }
+        fn read16(&self, offset: u32) -> justdrop_radio_pcie::Result<u16> {
+            Ok(match offset {
+                0x000A => self.autoload,
+                0x3104 => u16::from_le_bytes([self.mac[0], self.mac[1]]),
+                0x3106 => u16::from_le_bytes([self.mac[2], self.mac[3]]),
+                0x3108 => u16::from_le_bytes([self.mac[4], self.mac[5]]),
+                _ => 0xAAAA,
+            })
+        }
+        fn read32(&self, offset: u32) -> justdrop_radio_pcie::Result<u32> {
+            Ok(match offset {
+                0x3104 => u32::from_le_bytes(self.mac[0..4].try_into().unwrap()),
+                0x3108 => u32::from_le_bytes([self.mac[4], self.mac[5], 0, 0]),
+                _ => 0xAAAA_AAAA,
+            })
+        }
+        fn write8(&self, _offset: u32, _value: u8) -> justdrop_radio_pcie::Result<()> {
+            Ok(())
+        }
+        fn write16(&self, _offset: u32, _value: u16) -> justdrop_radio_pcie::Result<()> {
+            Ok(())
+        }
+        fn write32(&self, _offset: u32, _value: u32) -> justdrop_radio_pcie::Result<()> {
+            Ok(())
+        }
+        fn write32_mask(
+            &self,
+            _offset: u32,
+            _mask: u32,
+            _data: u32,
+        ) -> justdrop_radio_pcie::Result<()> {
+            Ok(())
+        }
+        fn batch_write32(&self, _ops: &[(u32, u32)]) -> justdrop_radio_pcie::Result<()> {
+            Ok(())
+        }
+        fn delay_us(&self, _us: u32) {}
+    }
+    let be_ok = read_efuse_for_chip(
+        &BeNonMockMmio {
+            autoload: 1 << 11,
+            mac: expected_mac,
+        },
+        PcieChipset::Rtl8922ae,
+    )
+    .unwrap();
+    assert!(be_ok.valid);
+    assert_eq!(be_ok.mac_addr, expected_mac);
+    assert_ne!(be_ok.rfe_type, 0xAA); // never corrupted by raw physical dump bytes
+    let be_ax_bit_only = read_efuse_for_chip(
+        &BeNonMockMmio {
+            autoload: 1 << 5, // AX bit only, NOT BE BIT(11)
+            mac: expected_mac,
+        },
+        PcieChipset::Rtl8922ae,
+    )
+    .unwrap();
+    assert!(!be_ax_bit_only.valid);
+
+    let sta = drv.station_mac();
+    let exp_v2_wd =
+        (RTW89_TXWD_V2_FULL_SIZE + RTW89_PCI_TXWP_INFO_SIZE + RTW89_PCI_TXADDR_INFO_V1_SIZE) as u16;
+    let mgmt = mf([0xFF; 6], sta, b"RTL8922AE_V2_AWDL_PSF");
+    drv.transmit_frame(&act_meta(20_000, mgmt.len()), &mgmt)
+        .unwrap();
+    let (mbd, mwd, mwp, mai, mpay) = wd_mg(&mock, 0);
+    assert_eq!(
+        (mbd.length, mwd.ch_dma),
+        (exp_v2_wd, Rtw89ChDma::Ch8Mgmt as u8)
+    );
+    assert!(mwd.wd_page && mwp.is_valid() && mai.len() == 1 && mai[0].last_segment && mpay == mgmt);
+
+    let data = df(PEER_A, sta, b"RTL8922AE_V2_UNICAST_DATA");
+    drv.transmit_frame(&ht_meta(21_000, data.len()), &data)
+        .unwrap();
+    let (bbd, bwd, bwp, bai, bpay) = wd_be(&mock, 0);
+    assert_eq!(
+        (bbd.length, bwd.ch_dma),
+        (exp_v2_wd, Rtw89ChDma::Ch0Be as u8)
+    );
+    assert!(bwd.wd_page && bwp.is_valid() && bai.len() == 1 && bpay == data);
+
+    // BE RX V2 (40B long RXD, fs=false/ls=true per no_rxbd_fs=true) + BE RPQ V2 reclamation.
+    let mut rx_meta = test_meta(
+        22_000,
+        433,
+        FrameFlags::VHT | FrameFlags::SHORT_GI,
+        data.len(),
+    );
+    rx_meta.channel = 44;
+    rx_in(&mock, rx_meta, &data);
+    let rxf = drv.receive_frames().unwrap();
+    assert_eq!(
+        (rxf.len(), rxf[0].payload.as_slice(), rxf[0].meta.channel),
+        (1, data.as_slice(), 44)
+    );
+    rpq_in(
+        &mock,
+        &[
+            rpp_ok(0, QSEL_MGMT, mwp.seq()),
+            rpp_ok(0, QSEL_BE, bwp.seq()),
+        ],
+        23_000,
+    );
+    assert_eq!(drv.drain_rpq().unwrap(), 2);
+
+    // Suspend-safe BE teardown.
+    drv.stop().unwrap();
+    assert_eq!(mock.peek_reg32(p.pcie_himr0.unwrap().0), 0);
+    assert_eq!(mock.peek_reg32(p.pcie_dma_himr.unwrap().0), 0);
+    assert_eq!(mock.peek_reg32(p.haxi_himr00), 0);
+    assert_eq!(mock.peek_reg32(p.rx_fltr_opt), 0);
+    assert_eq!(mock.peek_reg32(p.dma_stop1_reg), p.dma_stop1_all_mask);
+    let be_cfg = mock.peek_reg32(p.init_cfg1);
+    assert_eq!(be_cfg & (B_BE_TXDMA_EN | B_BE_RXDMA_EN), 0);
+    assert_ne!(be_cfg & B_BE_STOP_AXI_MST, 0);
+    assert_eq!(mock.peek_reg32(p.pcie_hisr0.unwrap()), 0xFFFF_FFFF);
+    assert_eq!(mock.peek_reg32(p.pcie_dma_hisr.unwrap()), 0xFFFF_FFFF);
+    assert_eq!(mock.peek_reg32(p.haxi_hisr00), 0xFFFF_FFFF);
+    assert_eq!(
+        mock.peek_reg32(p.scoreboard_reg) & 0x00FF_FFFF,
+        BTC_WSCB_WL_OFF
+    );
+    assert_eq!(mock.active_dma_count(), 0);
+    assert!(mock.reset_dma_calls() >= 1);
+}
+
+#[test]
+fn rtl8852ce_btc_h2c_lifecycle_and_scoreboard_transitions() {
+    // 1 section (1024B): slot 0 = FWHDR_DL, slot 1 = chunk, slots 2..=11 = 10 VIF H2Cs,
+    // slots 12..=14 = BTC INIT / CTRL / ROLE.
+    let (mock, mut drv) = open_init_driver(0x4_0000, &[(0x0010_0000, 2, &[0xA5u8; 1024])]);
+    assert_eq!(*drv.profile(), PROFILE_RTL8852CE);
+
+    // Verify upstream `coex.h` BTC_ANT_SHARED = 0, BTC_ANT_DEDICATED = 1 (not inverted).
+    assert_eq!(
+        build_h2c_btc_init_payload(0x05, 0, true, true)[2],
+        BTC_ANT_SHARED
+    );
+    assert_eq!(
+        build_h2c_btc_init_payload(0x05, 0, false, true)[2],
+        BTC_ANT_DEDICATED
+    );
+
+    // 1. Verify initial BTC H2C commands emitted on CH12 (INIT, CTRL always_freerun, ROLE 5G ch149).
+    let init_pl = assert_ch12_h2c_cat_slot(
+        &mock,
+        12,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (init_pl[0], init_pl[1], init_pl[2], init_pl.len()),
+        (CXDRVINFO_INIT, 12, BTC_ANT_SHARED, 14)
+    );
+    let ctrl_pl = assert_ch12_h2c_cat_slot(
+        &mock,
+        13,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (ctrl_pl[0], ctrl_pl[1], ctrl_pl[2], ctrl_pl.len()),
+        (CXDRVINFO_CTRL, 4, 0x04, 6) // always_freerun = BIT(2)
+    );
+    let role_init = assert_ch12_h2c_cat_slot(
+        &mock,
+        14,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (role_init[0], role_init[1], role_init.len()),
+        (CXDRVINFO_ROLE, 56, 58)
+    );
+    assert_eq!(role_init[2], 1); // connect_cnt = 1
+    assert_eq!(role_init[3], BTC_WLINK_V0_5G);
+    assert_eq!(role_init[9], 149); // primary channel 149
+
+    // Hardware WL->BT scoreboard reflects 5 GHz high-band active state with toggle bit set.
+    let scb_reg = PROFILE_RTL8852CE.scoreboard_reg;
+    let scb_5g = mock.peek_reg32(scb_reg);
+    assert_ne!(scb_5g & (1 << 31), 0);
+    assert_eq!(
+        scb_5g & (BTC_WSCB_ACTIVE | BTC_WSCB_ON | BTC_WSCB_5GHICH),
+        BTC_WSCB_ACTIVE | BTC_WSCB_ON | BTC_WSCB_5GHICH
+    );
+
+    // 2. Switch to 2.4 GHz ch6 -> emits CXDRVINFO_ROLE (2G_STA) and clears 5GHICH scoreboard bit.
+    let slot_2g = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.set_channel(6, ChannelBandwidth::Mhz20).unwrap();
+    let role_2g = assert_ch12_h2c_cat_slot(
+        &mock,
+        slot_2g,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (role_2g[0], role_2g[2], role_2g[3], role_2g[9]),
+        (CXDRVINFO_ROLE, 1, BTC_WLINK_V0_2G_STA, 6)
+    );
+    let scb_2g = mock.peek_reg32(scb_reg);
+    assert_eq!(
+        scb_2g & (BTC_WSCB_ACTIVE | BTC_WSCB_ON),
+        BTC_WSCB_ACTIVE | BTC_WSCB_ON
+    );
+    assert_eq!(scb_2g & BTC_WSCB_5GHICH, 0);
+
+    // 3. Switch back to 5 GHz high-band ch149 @ 80 MHz -> restores 5G link mode and 5GHICH bit.
+    let slot_149 = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    let role_149 = assert_ch12_h2c_cat_slot(
+        &mock,
+        slot_149,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (role_149[0], role_149[2], role_149[3], role_149[9]),
+        (CXDRVINFO_ROLE, 1, BTC_WLINK_V0_5G, 149)
+    );
+    assert_ne!(mock.peek_reg32(scb_reg) & BTC_WSCB_5GHICH, 0);
+
+    // 4. Verify BTC RFK start/stop H2C notifications + NOLINK role payload format.
+    let slot_rfk_start = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.send_btc_rfk_h2c(true, 149).unwrap();
+    let rfk_start = assert_ch12_h2c_cat_slot(
+        &mock,
+        slot_rfk_start,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (rfk_start[0], rfk_start[1], rfk_start[2] & 0x03),
+        (CXDRVINFO_RFK, 4, BTC_WRFK_START)
+    );
+
+    let slot_rfk_stop = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.send_btc_rfk_h2c(false, 149).unwrap();
+    let rfk_stop = assert_ch12_h2c_cat_slot(
+        &mock,
+        slot_rfk_stop,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (rfk_stop[0], rfk_stop[1], rfk_stop[2] & 0x03),
+        (CXDRVINFO_RFK, 4, BTC_WRFK_STOP)
+    );
+
+    let slot_nolink = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.send_btc_role_h2c(false, 149, ChannelBandwidth::Mhz80)
+        .unwrap();
+    let role_off = assert_ch12_h2c_cat_slot(
+        &mock,
+        slot_nolink,
+        H2C_CAT_OUTSRC,
+        H2C_CL_BTC_SET,
+        H2C_FUNC_BTC_SET_DRV_INFO,
+    );
+    assert_eq!(
+        (role_off[0], role_off[2], role_off[3]),
+        (CXDRVINFO_ROLE, 0, BTC_WLINK_V0_NOLINK)
+    );
+
+    // 5. Stop -> emits CXDRVINFO_ROLE NOLINK on CH12 and clears WL->BT scoreboard to WL_OFF.
+    let slot_stop = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.stop().unwrap();
+    assert_eq!(
+        mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX),
+        (slot_stop + 1) % TX_FW_RING_LEN
+    );
+    let scb_off = mock.peek_reg32(scb_reg);
+    assert_ne!(scb_off & (1 << 31), 0);
+    assert_eq!(scb_off & 0x00FF_FFFF, BTC_WSCB_WL_OFF);
+}
+
+#[test]
+fn suspend_safe_teardown_quiesces_dma_masks_irqs_clears_hisr_and_is_idempotent() {
+    let (mock, mut drv) = open_started_driver();
+    let log_start = mock.register_writes().len();
+
+    drv.stop().unwrap();
+
+    let writes = mock.register_writes();
+    let stop_writes = &writes[log_start..];
+    let first_pos = |reg: u32, val_pred: &dyn Fn(u32) -> bool| -> usize {
+        stop_writes
+            .iter()
+            .position(|e| e.offset == reg && val_pred(e.value))
+            .unwrap_or_else(|| panic!("expected write to {reg:#x} during stop"))
+    };
+
+    let pos_scb_off = first_pos(PROFILE_RTL8852CE.scoreboard_reg, &|v| {
+        (v & 0x00FF_FFFF) == BTC_WSCB_WL_OFF && (v & (1 << 31)) != 0
+    });
+    let pos_himr_v1 = first_pos(regs::R_AX_PCIE_HIMR00_V1, &|v| v == 0);
+    let pos_himr_00 = first_pos(regs::R_AX_PCIE_HIMR00, &|v| v == 0);
+    let pos_himr_10 = first_pos(r::R_AX_HAXI_HIMR10, &|v| v == 0);
+    let pos_dma_stop1 = first_pos(regs::R_AX_PCIE_DMA_STOP1, &|v| v == regs::PCIE_DMA_STOP_ALL);
+    let pos_hci_clr = first_pos(regs::R_AX_PCIE_INIT_CFG1, &|v| {
+        (v & (regs::B_AX_TXHCI_EN | regs::B_AX_RXHCI_EN)) == 0 && (v & regs::B_AX_STOP_PCIEIO) == 0
+    });
+    let pos_axi_stop = first_pos(regs::R_AX_PCIE_INIT_CFG1, &|v| {
+        (v & regs::B_AX_STOP_PCIEIO) != 0
+    });
+    let pos_hisr_v1 = first_pos(regs::R_AX_PCIE_HISR00_V1, &|v| v == 0xFFFF_FFFF);
+    let pos_hisr_00 = first_pos(regs::R_AX_PCIE_HISR00, &|v| v == 0xFFFF_FFFF);
+    let pos_hisr_10 = first_pos(PROFILE_RTL8852CE.haxi_hisr10.unwrap(), &|v| {
+        v == 0xFFFF_FFFF
+    });
+
+    // Strict suspend-safe ordering:
+    // 1. BTC WL_OFF before masking IRQs & stopping DMA
+    assert!(pos_scb_off < pos_himr_v1);
+    assert!(
+        pos_himr_v1 < pos_dma_stop1 && pos_himr_00 < pos_dma_stop1 && pos_himr_10 < pos_dma_stop1
+    );
+    // 2. DMA channel stop + TX/RX HCI disable before STOP_AXI_MST & HISR ack
+    assert!(pos_dma_stop1 < pos_hci_clr && pos_hci_clr < pos_axi_stop);
+    assert!(pos_axi_stop < pos_hisr_v1 && pos_axi_stop < pos_hisr_00 && pos_axi_stop < pos_hisr_10);
+    assert_eq!((mock.active_dma_count(), mock.reset_dma_calls()), (0, 1));
+
+    // Second stop() + Drop are idempotent and must not ring CH12 again after de-init.
+    let ch12_after_stop1 = mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX);
+    drv.stop().unwrap();
+    assert_eq!(mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX), ch12_after_stop1);
+    assert_eq!(mock.active_dma_count(), 0);
+    drop(drv);
+    assert_eq!(mock.peek_reg16(regs::R_AX_CH12_TXBD_IDX), ch12_after_stop1);
+    assert_eq!(mock.peek_reg32(regs::R_AX_PCIE_HIMR00_V1), 0);
+    assert_ne!(
+        mock.peek_reg32(regs::R_AX_PCIE_INIT_CFG1) & regs::B_AX_STOP_PCIEIO,
+        0
+    );
+    assert_eq!(mock.active_dma_count(), 0);
 }

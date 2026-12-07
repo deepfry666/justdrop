@@ -8,7 +8,9 @@
 //! `rtw8852c_efuse_parsing_gain_offset`, `rtw8852c_phycap_parsing_tssi`) strictly
 //! under the **BSD-3-Clause** license option (`GPL-2.0 OR BSD-3-Clause`).
 
+use crate::device::PcieChipset;
 use crate::error::{PcieRadioError, Result};
+use crate::rtw89_chip::{ChipProfile, MacGen, chip_profile};
 use crate::rtw8852c_regs::{
     B_AX_ISO_EB2CORE, B_AX_PWC_EV2EF_B14, B_AX_PWC_EV2EF_B15, B_AX_SYSON_DIS_PMCR_AX_WRMSK,
     R_AX_PMC_DBG_CTRL2, R_AX_SYS_ISO_CTRL,
@@ -533,6 +535,226 @@ pub fn read_efuse_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<Rtl8852cEfuse> 
     );
 
     Ok(efuse)
+}
+
+/// Reads the 6-byte PCIe MAC address directly from BE-MAC MMIO (`rtw8922a_read_efuse_mac_addr`,
+/// `0x3104..0x3109` on RTL8922AE).
+pub fn read_efuse_mac_mmio_be<M: Rtw89Mmio + ?Sized>(io: &M, base_addr: u32) -> Result<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    for i in 0..3usize {
+        let val = io.read16(base_addr + (i as u32) * 2)?;
+        mac[i * 2] = (val & 0xFF) as u8;
+        mac[i * 2 + 1] = (val >> 8) as u8;
+    }
+    Ok(mac)
+}
+
+/// Dumps `dump_size` bytes from BE-MAC DDV physical eFuse (`rtw89_dump_physical_efuse_map_ddv_be`:
+/// 4-byte steps via `R_BE_EFUSE_CTRL = 0x0030` + `R_BE_EFUSE_CTRL_1_V1 = 0x0034`).
+pub fn dump_physical_efuse_ddv_be<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    dump_addr: u32,
+    dump_size: usize,
+) -> Result<Vec<u8>> {
+    const R_BE_EFUSE_CTRL: u32 = 0x0030;
+    const R_BE_EFUSE_CTRL_1_V1: u32 = 0x0034;
+    const B_BE_EF_RDY: u32 = 1 << 29;
+    const B_BE_EF_ADDR_MASK: u32 = 0x0000_FFFF;
+
+    set_efuse_pwr_cut_ddv(io, true)?;
+    let res = (|| -> Result<Vec<u8>> {
+        let mut map = vec![0xFFu8; dump_size];
+        let mut offset = 0usize;
+        while offset + 4 <= dump_size {
+            let addr = dump_addr.saturating_add(offset as u32);
+            let cmd = (addr & B_BE_EF_ADDR_MASK) & !B_BE_EF_RDY;
+            io.write32(R_BE_EFUSE_CTRL, cmd)?;
+            let mut ready = false;
+            for attempt in 0..2000u32 {
+                if (io.read32(R_BE_EFUSE_CTRL)? & B_BE_EF_RDY) != 0 {
+                    ready = true;
+                    break;
+                }
+                if attempt >= 4 {
+                    io.delay_us(5);
+                }
+            }
+            if !ready {
+                return Err(PcieRadioError::Transport(format!(
+                    "RTL8922AE BE eFuse read timeout at 0x{addr:04X}"
+                )));
+            }
+            let word = io.read32(R_BE_EFUSE_CTRL_1_V1)?;
+            map[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            offset += 4;
+        }
+        Ok(map)
+    })();
+    let _ = set_efuse_pwr_cut_ddv(io, false);
+    res
+}
+
+/// Decodes a logical eFuse map using a table-driven [`ChipProfile`] (`RTL8852CE`, `RTL8852BE`,
+/// or `RTL8922AE`).
+///
+/// For `RTL8852CE`, delegates directly to [`parse_efuse_8852c`] so its proven hardware path is
+/// completely unchanged.
+#[must_use]
+pub fn parse_efuse_for_profile(
+    profile: &ChipProfile,
+    log_map: &[u8],
+    autoload_ok: bool,
+) -> Rtl8852cEfuse {
+    if profile.chipset == PcieChipset::Rtl8852ce {
+        return parse_efuse_8852c(log_map, autoload_ok);
+    }
+
+    let ep = &profile.efuse;
+    let mut efuse = Rtl8852cEfuse {
+        mac_addr: ep.fallback_mac,
+        ..Rtl8852cEfuse::default()
+    };
+
+    let mut mac_valid = false;
+    if ep.pcie_mac_mmio_reg.is_none() && log_map.len() >= ep.mac_addr_off + 6 {
+        let mut raw_mac = [0u8; 6];
+        raw_mac.copy_from_slice(&log_map[ep.mac_addr_off..ep.mac_addr_off + 6]);
+        if is_valid_unicast_mac(&raw_mac) {
+            efuse.mac_addr = raw_mac;
+            mac_valid = true;
+        }
+    }
+
+    let get = |off: usize| -> u8 { log_map.get(off).copied().unwrap_or(0xFF) };
+    let rfe = get(ep.rfe_type_off);
+    if rfe != 0xFF {
+        efuse.rfe_type = rfe;
+    }
+    let xtal = get(ep.xtal_k_off);
+    if xtal != 0xFF {
+        efuse.xtal_k = xtal & 0x7F;
+    }
+    let th_a = get(ep.therm_a_off);
+    if th_a != 0xFF {
+        efuse.thermal_a = th_a;
+    }
+    let th_b = get(ep.therm_a_off + 1);
+    if th_b != 0xFF {
+        efuse.thermal_b = th_b;
+    }
+    let cc = [get(ep.country_code_off), get(ep.country_code_off + 1)];
+    if cc[0].is_ascii_alphanumeric() && cc[1].is_ascii_alphanumeric() {
+        efuse.country_code = cc;
+    }
+    let ch_plan = get(ep.channel_plan_off);
+    if ch_plan != 0xFF {
+        efuse.channel_plan = ch_plan;
+    }
+
+    // RTL8852BE shares AX-MAC 2.4/5 GHz TSSI & RX gain offsets (no 6 GHz section).
+    if profile.chipset == PcieChipset::Rtl8852be && log_map.len() > OFF_RX_GAIN_5G_HIGH {
+        let board = get(OFF_BOARD_COEX_INFO);
+        if board != 0xFF {
+            efuse.board_type = board;
+        }
+        for (path, &(cck_off, m2g_off, m5g_off)) in [
+            (
+                OFF_PATH_A_TSSI_CCK,
+                OFF_PATH_A_TSSI_MCS_2G,
+                OFF_PATH_A_TSSI_MCS_5G,
+            ),
+            (
+                OFF_PATH_B_TSSI_CCK,
+                OFF_PATH_B_TSSI_MCS_2G,
+                OFF_PATH_B_TSSI_MCS_5G,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for j in 0..6 {
+                efuse.tssi_cck[path][j] = decode_tssi_byte(log_map[cck_off + j]);
+            }
+            for j in 0..5 {
+                efuse.tssi_mcs_2g[path][j] = decode_tssi_byte(log_map[m2g_off + j]);
+            }
+            for j in 0..14 {
+                efuse.tssi_mcs_5g[path][j] = decode_tssi_byte(log_map[m5g_off + j]);
+            }
+        }
+        let mut gain_valid = false;
+        for (band_idx, off) in [
+            (gain_offset_idx::BAND_2G_CCK, OFF_RX_GAIN_2G_CCK),
+            (gain_offset_idx::BAND_2G_OFDM, OFF_RX_GAIN_2G_OFDM),
+            (gain_offset_idx::BAND_5G_LOW, OFF_RX_GAIN_5G_LOW),
+            (gain_offset_idx::BAND_5G_MID, OFF_RX_GAIN_5G_MID),
+            (gain_offset_idx::BAND_5G_HIGH, OFF_RX_GAIN_5G_HIGH),
+        ] {
+            let (ok, pa, pb) = decode_efuse_gain(log_map[off]);
+            gain_valid |= ok;
+            efuse.rx_gain_offset[0][band_idx] = pa;
+            efuse.rx_gain_offset[1][band_idx] = pb;
+        }
+        efuse.rx_gain_offset_valid = gain_valid;
+    }
+
+    efuse.valid = autoload_ok && (mac_valid || rfe != 0xFF || xtal != 0xFF);
+    efuse
+}
+
+/// Reads and parses hardware eFuse for any supported [`PcieChipset`].
+///
+/// - `RTL8852CE`: runs the proven [`read_efuse_8852c`] implementation directly.
+/// - `RTL8852BE`: reads DDV eFuse (`0x0030`) and parses the AX 8852B logical map.
+/// - `RTL8922AE`: reads the PCIe MAC directly from MMIO `0x3104..0x3109` and dumps BE eFuse.
+pub fn read_efuse_for_chip<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    chipset: PcieChipset,
+) -> Result<Rtl8852cEfuse> {
+    if chipset == PcieChipset::Rtl8852ce {
+        return read_efuse_8852c(io);
+    }
+    let profile = chip_profile(chipset);
+    let fallback = Rtl8852cEfuse {
+        mac_addr: profile.efuse.fallback_mac,
+        ..Rtl8852cEfuse::default()
+    };
+    if io.is_mock() {
+        tracing::debug!(%chipset, "rtw89_efuse: mock transport detected, using chip fallback eFuse");
+        return Ok(fallback);
+    }
+
+    let autoload_reg = io.read16(profile.efuse.sys_wl_efuse_ctrl)?;
+    let autoload_ok = (autoload_reg & profile.efuse.autoload_ok_bit) != 0;
+
+    match profile.mac_gen {
+        MacGen::AxV0 => {
+            let Ok(phy_map) = dump_physical_efuse_ddv(io, 0, profile.efuse.physical_size) else {
+                return Ok(fallback);
+            };
+            if phy_map.iter().all(|&b| b == 0x00) || phy_map.iter().all(|&b| b == 0xFF) {
+                return Ok(fallback);
+            }
+            let log_map = parse_logical_efuse_map_8852c(&phy_map)?;
+            Ok(parse_efuse_for_profile(profile, &log_map, autoload_ok))
+        }
+        MacGen::Be => {
+            // BE physical OTP (`0x1300` bytes) uses BE-specific packed RF/MAC blocks rather than
+            // raw logical offsets; never feed physical bytes directly into logical-offset parsing.
+            // Use verified hardware PCIe MAC directly from MMIO (`R_BE_PCIE_EFUSE_MAC_ADDR = 0x3104`)
+            // combined with safe BE bringup defaults until full BE RF-block logical decoding is wired.
+            let mut efuse = fallback;
+            if let Some(mac_reg) = profile.efuse.pcie_mac_mmio_reg
+                && let Ok(mmio_mac) = read_efuse_mac_mmio_be(io, mac_reg)
+                && is_valid_unicast_mac(&mmio_mac)
+            {
+                efuse.mac_addr = mmio_mac;
+                efuse.valid = autoload_ok;
+            }
+            Ok(efuse)
+        }
+        MacGen::AxV1 => read_efuse_8852c(io),
+    }
 }
 
 #[cfg(test)]

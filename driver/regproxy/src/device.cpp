@@ -556,12 +556,31 @@ RegProxyReadAndAckHardwareIsr(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
         }
         return pcieIsr | haxiIsr;
     }
-    case regproxy::PciChipFamily::RealtekRtw8922ae: {
-        const UINT32 isr = read32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR00);
-        if (isr != 0u) {
-            write32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR00, isr);
+    case regproxy::PciChipFamily::RealtekRtw8852be: {
+        const UINT32 isr0 = read32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR00);
+        if (isr0 != 0u) {
+            write32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR00, isr0);
         }
-        return isr;
+        const UINT32 isr1 = read32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR10);
+        if (isr1 != 0u) {
+            write32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR10, isr1);
+        }
+        return isr0 | isr1;
+    }
+    case regproxy::PciChipFamily::RealtekRtw8922ae: {
+        const UINT32 pcieIsr = read32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0);
+        if (pcieIsr != 0u) {
+            write32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0, pcieIsr);
+        }
+        const UINT32 dmaIsr = read32(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1);
+        if (dmaIsr != 0u) {
+            write32(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1, dmaIsr);
+        }
+        const UINT32 haxiIsr = read32(regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00);
+        if (haxiIsr != 0u) {
+            write32(regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00, haxiIsr);
+        }
+        return pcieIsr | dmaIsr | haxiIsr;
     }
     case regproxy::PciChipFamily::IntelIwl: {
         const UINT32 isr = read32(regproxy::intel_iwl_regs::CSR_INT);

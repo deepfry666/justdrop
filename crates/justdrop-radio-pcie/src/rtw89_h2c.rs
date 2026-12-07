@@ -9,6 +9,7 @@
 //! - Address & BSSID CAM update (`H2C_CL_MAC_ADDR_CAM_UPDATE` / `H2C_FUNC_MAC_ADDR_CAM_UPD`)
 //! - Block Ack CAM configuration (`H2C_CL_BA_CAM` / `H2C_FUNC_MAC_BA_CAM`)
 
+use crate::rtw89_chip::{TxWdFormat, encode_fwcmd_txdesc_v0, encode_fwcmd_txdesc_v2};
 use justdrop_radio_proto::BlockAckConfig;
 
 /// Fixed byte length of the RTL8852CE CH12 FWCMD TX descriptor (`sizeof(rtw89_rxdesc_short)`).
@@ -35,6 +36,48 @@ pub const FWCMD_TYPE_H2C: u8 = 0;
 
 /// H2C category: MAC firmware commands (`H2C_CAT_MAC = 1`).
 pub const H2C_CAT_MAC: u8 = 1;
+/// H2C category: Outsource / PHY / Bluetooth Coexistence commands (`H2C_CAT_OUTSRC = 2`).
+pub const H2C_CAT_OUTSRC: u8 = 2;
+
+/// H2C class (under `H2C_CAT_OUTSRC`): Bluetooth Coexistence Set (`BTFC_SET = 0x10`).
+pub const H2C_CL_BTC_SET: u8 = 0x10;
+/// H2C function (under `BTFC_SET`): Driver info update (`SET_DRV_INFO = 0x05`).
+pub const H2C_FUNC_BTC_SET_DRV_INFO: u8 = 0x05;
+
+/// `rtw89_btc_cxdrvinfo`: BTC initialization & module/antenna geometry (`CXDRVINFO_INIT = 0`).
+pub const CXDRVINFO_INIT: u8 = 0;
+/// `rtw89_btc_cxdrvinfo`: Active Wi-Fi role / channel / BW report (`CXDRVINFO_ROLE = 1`).
+pub const CXDRVINFO_ROLE: u8 = 1;
+/// `rtw89_btc_cxdrvinfo`: RF calibration start/stop notification (`CXDRVINFO_RFK = 4`).
+pub const CXDRVINFO_RFK: u8 = 4;
+/// `rtw89_btc_cxdrvinfo`: BTC control flags (`manual`, `ignore_bt`, `always_freerun`, `CXDRVINFO_CTRL = 6`).
+pub const CXDRVINFO_CTRL: u8 = 6;
+
+/// `btc_wl_link_mode_v0`: No active Wi-Fi link (`BTC_WLINK_V0_NOLINK = 0`).
+pub const BTC_WLINK_V0_NOLINK: u8 = 0;
+/// `btc_wl_link_mode_v0`: 2.4 GHz station/peer link (`BTC_WLINK_V0_2G_STA = 1`).
+pub const BTC_WLINK_V0_2G_STA: u8 = 1;
+/// `btc_wl_link_mode_v0`: 5 GHz / 6 GHz link (`BTC_WLINK_V0_5G = 9`).
+pub const BTC_WLINK_V0_5G: u8 = 9;
+
+/// `btc_wl_rfk_state`: RFK finished (`BTC_WRFK_STOP = 0`).
+pub const BTC_WRFK_STOP: u8 = 0;
+/// `btc_wl_rfk_state`: RFK starting (`BTC_WRFK_START = 1`).
+pub const BTC_WRFK_START: u8 = 1;
+
+/// `btc_ant_type`: shared WL/BT 2.4 GHz antenna (`BTC_ANT_SHARED = 0`, `coex.h`).
+pub const BTC_ANT_SHARED: u8 = 0;
+/// `btc_ant_type`: dedicated separate BT antenna (`BTC_ANT_DEDICATED = 1`, `coex.h`).
+pub const BTC_ANT_DEDICATED: u8 = 1;
+
+/// Byte size of `struct rtw89_h2c_cxinit` (`2B cxhdr + 12B payload = 14` bytes).
+pub const RTW89_H2C_BTC_INIT_LEN: usize = 14;
+/// Byte size of `CXDRVINFO_CTRL` (`2B cxhdr + 4B payload = 6` bytes).
+pub const RTW89_H2C_BTC_CTRL_LEN: usize = 6;
+/// Byte size of `struct rtw89_h2c_cxrole_v101` (`2B cxhdr + 4B hdr + 5*8B roles + 12B tail = 58` bytes).
+pub const RTW89_H2C_BTC_ROLE_V101_LEN: usize = 58;
+/// Byte size of `CXDRVINFO_RFK` (`2B cxhdr + 4B payload = 6` bytes).
+pub const RTW89_H2C_BTC_RFK_LEN: usize = 6;
 
 /// H2C class: Firmware Download (`H2C_CL_MAC_FWDL = 3`).
 pub const H2C_CL_MAC_FWDL: u8 = 3;
@@ -448,6 +491,194 @@ pub fn build_h2c_edca_payload(
     out[0..4].copy_from_slice(&w0.to_le_bytes());
     out[4..8].copy_from_slice(&w1.to_le_bytes());
     out
+}
+
+/// Wraps an H2C payload with the chip-appropriate CH12 FWCMD TXWD (`V0` 24B, `V1` 16B, or
+/// `V2` 24B) + 8-byte `fwcmd_hdr`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_h2c_packet_for_fmt(
+    fmt: TxWdFormat,
+    cat: u8,
+    class: u8,
+    func: u8,
+    h2c_seq: u8,
+    rec_ack: bool,
+    done_ack: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let h2c_total_len = (RTW89_H2C_HEADER_LEN + payload.len()) as u16;
+    let hdr = Rtw89H2cHeader {
+        cat,
+        class,
+        func,
+        del_type: FWCMD_TYPE_H2C,
+        h2c_seq,
+        total_len: h2c_total_len,
+        rec_ack,
+        done_ack,
+    }
+    .encode();
+
+    let mut out = Vec::with_capacity(24 + h2c_total_len as usize);
+    match fmt {
+        TxWdFormat::V0 => out.extend_from_slice(&encode_fwcmd_txdesc_v0(h2c_total_len, false)),
+        TxWdFormat::V1 => out.extend_from_slice(&encode_fwcmd_txdesc_v1(h2c_total_len, false)),
+        TxWdFormat::V2 => out.extend_from_slice(&encode_fwcmd_txdesc_v2(h2c_total_len, false)),
+    }
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Wraps a raw firmware section chunk with the chip-appropriate CH12 FWCMD TXWD.
+pub fn build_fwdl_chunk_packet_for_fmt(fmt: TxWdFormat, chunk: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + chunk.len());
+    match fmt {
+        TxWdFormat::V0 => out.extend_from_slice(&encode_fwcmd_txdesc_v0(chunk.len() as u16, true)),
+        TxWdFormat::V1 => out.extend_from_slice(&encode_fwcmd_txdesc_v1(chunk.len() as u16, true)),
+        TxWdFormat::V2 => out.extend_from_slice(&encode_fwcmd_txdesc_v2(chunk.len() as u16, true)),
+    }
+    out.extend_from_slice(chunk);
+    out
+}
+
+/// Builds the CH12 H2C packet uploading the tweaked firmware header for `fmt`.
+pub fn build_h2c_fwdl_header_packet_for_fmt(
+    fmt: TxWdFormat,
+    fw_hdr_bytes: &[u8],
+    h2c_seq: u8,
+) -> Vec<u8> {
+    build_h2c_packet_for_fmt(
+        fmt,
+        H2C_CAT_MAC,
+        H2C_CL_MAC_FWDL,
+        H2C_FUNC_MAC_FWHDR_DL,
+        h2c_seq,
+        false,
+        false,
+        fw_hdr_bytes,
+    )
+}
+
+/// Builds the 14-byte `CXDRVINFO_INIT` (`struct rtw89_h2c_cxinit`) BTC H2C payload
+/// (`fw.c:rtw89_fw_h2c_cxdrv_init`).
+pub fn build_h2c_btc_init_payload(
+    rfe_type: u8,
+    chip_cv: u8,
+    shared_ant: bool,
+    wl_init_ok: bool,
+) -> [u8; RTW89_H2C_BTC_INIT_LEN] {
+    // Upstream `coex.h`: `BTC_ANT_SHARED = 0`, `BTC_ANT_DEDICATED = 1`.
+    let ant_type = if shared_ant {
+        BTC_ANT_SHARED
+    } else {
+        BTC_ANT_DEDICATED
+    };
+    let ant_num = if shared_ant { 2u8 } else { 3u8 };
+    let ant_iso = if shared_ant { 10u8 } else { 30u8 };
+    // ant_info: single_pos[0]=0, diversity[1]=0, btg_pos[3:2]=1 (S1), stream_cnt[7:4]=2 (2SS)
+    let ant_info = (1u8 << 2) | (2u8 << 4);
+    // info: wl_only[0]=0, wl_init_ok[1], dbcc_en[2]=0, cx_other[3]=0, bt_only[4]=0
+    let info = (wl_init_ok as u8) << 1;
+
+    [
+        CXDRVINFO_INIT,
+        (RTW89_H2C_BTC_INIT_LEN - 2) as u8,
+        ant_type,
+        ant_num,
+        ant_iso,
+        ant_info,
+        rfe_type,
+        chip_cv,
+        0, // mod_info
+        0, // mod_adie_kt
+        0, // wl_gch
+        info,
+        0, // rsvd
+        0, // rsvd1
+    ]
+}
+
+/// Builds the 6-byte `CXDRVINFO_CTRL` BTC H2C payload (`fw.c:rtw89_fw_h2c_cxdrv_ctrl`).
+pub fn build_h2c_btc_ctrl_payload(
+    manual: bool,
+    ignore_bt: bool,
+    always_freerun: bool,
+) -> [u8; RTW89_H2C_BTC_CTRL_LEN] {
+    let w0: u32 = (manual as u32) | ((ignore_bt as u32) << 1) | ((always_freerun as u32) << 2);
+    let b = w0.to_le_bytes();
+    [
+        CXDRVINFO_CTRL,
+        (RTW89_H2C_BTC_CTRL_LEN - 2) as u8,
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+    ]
+}
+
+/// Builds the 58-byte `CXDRVINFO_ROLE` (`struct rtw89_h2c_cxrole_v101`) BTC H2C payload
+/// (`fw.c:rtw89_fw_h2c_cxdrv_role_v101`), notifying firmware of active Wi-Fi role, band, channel,
+/// and bandwidth so 2.4 GHz Bluetooth audio/HID stays smooth during 5 GHz AWDL bursts.
+///
+/// Pass `connected = false` on teardown to notify firmware of `BTC_WLINK_V0_NOLINK`.
+pub fn build_h2c_btc_role_v101_payload(
+    connected: bool,
+    channel: u16,
+    bw_code: u8,
+    wifi_role: u8,
+) -> [u8; RTW89_H2C_BTC_ROLE_V101_LEN] {
+    let mut out = [0u8; RTW89_H2C_BTC_ROLE_V101_LEN];
+    out[0] = CXDRVINFO_ROLE;
+    out[1] = (RTW89_H2C_BTC_ROLE_V101_LEN - 2) as u8;
+
+    let rf_band: u8 = if channel <= 14 { 0 } else { 1 }; // RTW89_BAND_2G=0, RTW89_BAND_5G=1
+    if connected {
+        out[2] = 1; // connect_cnt
+        out[3] = if rf_band == 0 {
+            BTC_WLINK_V0_2G_STA
+        } else {
+            BTC_WLINK_V0_5G
+        };
+        let role_map: u16 = 1u16.wrapping_shl(u32::from(wifi_role & 0x0F));
+        out[4..6].copy_from_slice(&role_map.to_le_bytes());
+
+        // Port 0 active role (`struct rtw89_btc_wl_active_role_v101`, bytes 6..14):
+        // map_role_status: connected[0] | pid[3:1]=0 | phy[4]=0 | noa[5]=0 | rf_band[7:6]
+        out[6] = 1u8 | ((rf_band & 0x03) << 6);
+        // map_clips_bw: client_ps[0]=0 | bw[7:1]
+        out[7] = (bw_code & 0x7F) << 1;
+        out[8] = wifi_role;
+        out[9] = channel as u8;
+    } else {
+        out[2] = 0; // connect_cnt
+        out[3] = BTC_WLINK_V0_NOLINK;
+    }
+    out
+}
+
+/// Builds the 6-byte `CXDRVINFO_RFK` BTC H2C payload (`fw.c:rtw89_fw_h2c_cxdrv_rfk`).
+pub fn build_h2c_btc_rfk_payload(
+    state: u8,
+    path_map: u8,
+    phy_map: u8,
+    band: u8,
+    rfk_type: u8,
+) -> [u8; RTW89_H2C_BTC_RFK_LEN] {
+    let w0: u32 = (u32::from(state) & 0x03)
+        | ((u32::from(path_map) & 0x0F) << 2)
+        | ((u32::from(phy_map) & 0x03) << 6)
+        | ((u32::from(band) & 0x03) << 8)
+        | (u32::from(rfk_type) << 10);
+    let b = w0.to_le_bytes();
+    [
+        CXDRVINFO_RFK,
+        (RTW89_H2C_BTC_RFK_LEN - 2) as u8,
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+    ]
 }
 
 /// Builds an 8-byte `rtw89_h2c_ba_cam` payload (`H2C_FUNC_MAC_BA_CAM`) using the

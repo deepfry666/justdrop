@@ -9,6 +9,7 @@
 //! (`GPL-2.0 OR BSD-3-Clause`).
 
 use crate::error::Result;
+use crate::rtw89_chip::{MacGen, R_BE_TXRATE_CHK, R_BE_WMAC_RFMOD};
 use crate::rtw8852c_efuse::{Rtl8852cEfuse, gain_offset_idx};
 use crate::rtw8852c_regs::{
     B_2P4G_BAND_SEL, B_AX_BAND_MODE, B_AX_BTCCA_EN, B_AX_CHECK_CCK_EN, B_AX_CHIP_VER_MASK,
@@ -107,7 +108,7 @@ const PHY_COND_BRANCH_END: u32 = 0xB;
 const PHY_COND_CHECK: u32 = 0x4;
 const PHY_COND_DONT_CARE: u8 = 0xFF;
 
-// System / XTAL-SI / Scoreboard MAC registers (`reg.h`, `mac.h`).
+// System / XTAL-SI / Scoreboard MAC registers (`reg.h`, `mac.h`, `coex.c`).
 const R_AX_SCOREBOARD: u32 = 0x00AC;
 const B_AX_TOGGLE: u32 = 1 << 31;
 const B_MAC_AX_SB_FW_MASK: u32 = 0x7F00_0000;
@@ -115,9 +116,18 @@ const B_MAC_AX_SB_DRV_MASK: u32 = 0x00FF_FFFF;
 const B_MAC_AX_BTGS1_NOTIFY: u32 = 1 << 0;
 const MAC_AX_NOTIFY_TP_MAJOR: u32 = 0x81;
 
-const BTC_WSCB_ACTIVE: u32 = 1 << 0;
-const BTC_WSCB_ON: u32 = 1 << 1;
-const BTC_WSCB_WLRFK: u32 = 1 << 11;
+/// WL->BT hardware scoreboard bit: Wi-Fi is active (`BTC_WSCB_ACTIVE = BIT(0)`).
+pub const BTC_WSCB_ACTIVE: u32 = 1 << 0;
+/// WL->BT hardware scoreboard bit: Wi-Fi is powered on (`BTC_WSCB_ON = BIT(1)`).
+pub const BTC_WSCB_ON: u32 = 1 << 1;
+/// WL->BT hardware scoreboard bit: Wi-Fi operating on 5 GHz high channel >= 149 (`BTC_WSCB_5GHICH = BIT(6)`).
+pub const BTC_WSCB_5GHICH: u32 = 1 << 6;
+/// WL->BT hardware scoreboard bit: Wi-Fi traffic busy (`BTC_WSCB_WLBUSY = BIT(7)`).
+pub const BTC_WSCB_WLBUSY: u32 = 1 << 7;
+/// WL->BT hardware scoreboard bit: Wi-Fi RF calibration in progress (`BTC_WSCB_WLRFK = BIT(11)`).
+pub const BTC_WSCB_WLRFK: u32 = 1 << 11;
+/// WL->BT hardware scoreboard value signaling Wi-Fi powered off (`WL_OFF = 0`, releasing BT RF).
+pub const BTC_WSCB_WL_OFF: u32 = 0;
 
 const XTAL_SI_XTAL_SC_XI: u8 = 0x04;
 const XTAL_SI_XTAL_SC_XO: u8 = 0x05;
@@ -1603,17 +1613,217 @@ pub fn init_bb_and_rf_8852c<M: Rtw89Mmio + ?Sized>(io: &M, efuse: &Rtl8852cEfuse
 // 8. Public API: 5 GHz Minimal Bluetooth Coexistence (`init_5g_min_btc_8852c`)
 // ---------------------------------------------------------------------------
 
-/// Writes the WL->BT hardware scoreboard (`R_AX_SCOREBOARD`, `rtw89_mac_cfg_sb`).
-fn write_scoreboard_8852c<M: Rtw89Mmio + ?Sized>(io: &M, drv_bits: u32) -> Result<()> {
-    let cur = io.read32(R_AX_SCOREBOARD)?;
+/// Writes the WL->BT hardware scoreboard (`R_AX_SCOREBOARD` / `R_BE_SCOREBOARD` at `0x00AC`,
+/// `rtw89_mac_cfg_sb`), preserving firmware bits `[30:24]` and toggling `BIT(31)`.
+pub fn set_btc_scoreboard<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    scoreboard_reg: u32,
+    drv_bits: u32,
+) -> Result<()> {
+    let cur = io.read32(scoreboard_reg)?;
     let mut fw_sb = (cur & B_MAC_AX_SB_FW_MASK) >> 24;
     fw_sb &= !B_MAC_AX_BTGS1_NOTIFY;
     fw_sb = (fw_sb | MAC_AX_NOTIFY_TP_MAJOR) & 0x7F;
     let val = B_AX_TOGGLE | (fw_sb << 24) | (drv_bits & B_MAC_AX_SB_DRV_MASK);
-    io.write32(R_AX_SCOREBOARD, val)?;
+    io.write32(scoreboard_reg, val)?;
     if !io.is_mock() {
         io.delay_us(1000);
     }
+    Ok(())
+}
+
+/// Writes the WL->BT hardware scoreboard (`R_AX_SCOREBOARD`, `rtw89_mac_cfg_sb`).
+fn write_scoreboard_8852c<M: Rtw89Mmio + ?Sized>(io: &M, drv_bits: u32) -> Result<()> {
+    set_btc_scoreboard(io, R_AX_SCOREBOARD, drv_bits)
+}
+
+/// Programs RTL8852B (AX-MAC V0) PTA GNT via LTE indirect register (`rtw89_mac_cfg_gnt` ->
+/// `R_AX_LTE_CTRL` `0xDAF0` / `R_AX_LTE_WDATA` `0xDAF4` -> `R_AX_LTE_SW_CFG_1` `0x0038`).
+fn cfg_gnt_v0_8852b<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    gnt_wl_sw: bool,
+    gnt_wl: bool,
+    gnt_bt_sw: bool,
+    gnt_bt: bool,
+) -> Result<()> {
+    const R_AX_LTE_CTRL: u32 = 0xDAF0;
+    const R_AX_LTE_WDATA: u32 = 0xDAF4;
+    const R_AX_LTE_SW_CFG_1: u32 = 0x0038;
+    if u64::from(R_AX_LTE_WDATA) + 4 > io.bar_length() {
+        return Ok(());
+    }
+    if !io.is_mock() {
+        for _ in 0..1000u32 {
+            if (io.read8(R_AX_LTE_CTRL + 3)? & (1 << 5)) != 0 {
+                break;
+            }
+            io.delay_us(50);
+        }
+    }
+    let mut val = 0u32;
+    if gnt_bt {
+        val |= (1 << 15) | (1 << 11) | (1 << 31) | (1 << 27);
+    }
+    if gnt_bt_sw {
+        val |= (1 << 14) | (1 << 10) | (1 << 30) | (1 << 26);
+    }
+    if gnt_wl {
+        val |= (1 << 13) | (1 << 9) | (1 << 29) | (1 << 25);
+    }
+    if gnt_wl_sw {
+        val |= (1 << 12) | (1 << 8) | (1 << 28) | (1 << 24);
+    }
+    io.write32(R_AX_LTE_WDATA, val)?;
+    io.write32(R_AX_LTE_CTRL, 0xC00F_0000 | R_AX_LTE_SW_CFG_1)
+}
+
+/// Updates WL->BT hardware scoreboard and PTA GNT arbitration state when switching channels
+/// (e.g. 5 GHz FREERUN with `BTC_WSCB_5GHICH` on ch >= 149 vs 2.4 GHz hardware PTA sharing).
+pub fn notify_btc_channel_state<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    scoreboard_reg: u32,
+    channel: u16,
+    shared_ant: bool,
+    mac_gen: MacGen,
+) -> Result<()> {
+    let mut bits = BTC_WSCB_ACTIVE | BTC_WSCB_ON;
+    if channel >= 149 {
+        bits |= BTC_WSCB_5GHICH;
+    }
+    set_btc_scoreboard(io, scoreboard_reg, bits)?;
+    match mac_gen {
+        MacGen::AxV1 => {
+            if channel > 14 {
+                // 5 GHz FREERUN: grant WL and BT simultaneously so 2.4 GHz BT audio/HID stays smooth.
+                cfg_gnt_v1_8852c(io, true, true, true, true, true, false)?;
+            } else if shared_ant {
+                // 2.4 GHz shared antenna: hand GNT back to hardware PTA arbitrator.
+                cfg_gnt_v1_8852c(io, false, false, false, false, false, false)?;
+            }
+        }
+        MacGen::AxV0 => {
+            if channel > 14 {
+                cfg_gnt_v0_8852b(io, true, true, true, true)?;
+            } else if shared_ant {
+                cfg_gnt_v0_8852b(io, false, false, false, false)?;
+            }
+        }
+        MacGen::Be => {}
+    }
+    Ok(())
+}
+
+/// Notifies Bluetooth firmware via hardware scoreboard that Wi-Fi is powering down (`WL_OFF = 0`,
+/// `rtw89_btc_ntfy_poweroff`) and releases software PTA GNT overrides so BT retains full RF access
+/// across Windows S3/S0ix sleep or OEM Wi-Fi handback.
+pub fn notify_btc_wl_off<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    scoreboard_reg: u32,
+    mac_gen: MacGen,
+) -> Result<()> {
+    match mac_gen {
+        MacGen::AxV1 => {
+            // Release SW GNT override back to hardware PTA / BT-only priority (`GNT_BT=SW_HI, GNT_WL=0`).
+            let _ = cfg_gnt_v1_8852c(io, true, false, true, true, true, false);
+        }
+        MacGen::AxV0 => {
+            let _ = cfg_gnt_v0_8852b(io, true, false, true, true);
+        }
+        MacGen::Be => {}
+    }
+    set_btc_scoreboard(io, scoreboard_reg, BTC_WSCB_WL_OFF)
+}
+
+/// Table-driven 2.4/5 GHz MAC/BB channel & TX-power tuning hook for **RTL8852BE (`10EC:B852`,
+/// AX-MAC PCIe V0, bringup-ready)** sharing common AX-MAC channel geometry and TX power logic.
+pub fn tune_channel_8852b<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    efuse: &Rtl8852cEfuse,
+    channel: u16,
+    bw: ChannelBandwidth,
+) -> Result<()> {
+    let info = compute_chan_info(channel, bw)?;
+
+    // 1. AX-MAC channel bandwidth, sub-carrier, and CCK/OFDM rate-check (`rtw8852bx_set_channel_mac`).
+    mac_write8_mask(io, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
+    io.write32(R_AX_TX_SUB_CARRIER_VALUE, info.txsc_val)?;
+    let mut chk = io.read8(R_AX_TXRATE_CHK)?;
+    if info.is_2g {
+        chk |= B_AX_BAND_MODE;
+        chk &= !(B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6);
+    } else {
+        chk &= !B_AX_BAND_MODE;
+        chk |= B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6;
+    }
+    io.write8(R_AX_TXRATE_CHK, chk)?;
+
+    // 2. BB center frequency, primary subchannel, and CCK enable/disable (when BB BAR space mapped).
+    phy_m(io, R_FC0_V1, B_FC0_MSK_V1, u32::from(info.central_freq))?;
+    phy_m(io, R_CHBW_MOD, B_CHBW_MOD_SBW, u32::from(info.bw_code))?;
+    phy_m(io, R_CHBW_MOD, B_CHBW_MOD_PRICH, u32::from(info.pri_ch_idx))?;
+    phy_m(io, R_UPD_CLK_ADC, B_ENABLE_CCK, u32::from(info.is_2g))?;
+
+    // 3. Program conservative AX-MAC TX power limits + update WL->BT scoreboard/PTA state.
+    set_txpwr_8852c(io, info.is_2g)?;
+    notify_btc_channel_state(
+        io,
+        R_AX_SCOREBOARD,
+        channel,
+        efuse.is_shared_antenna(),
+        MacGen::AxV0,
+    )?;
+
+    tracing::info!(
+        channel,
+        central_ch = info.central_ch,
+        central_freq = info.central_freq,
+        bw = %bw,
+        "rtw8852b: bringup-ready channel & TX power configured"
+    );
+    Ok(())
+}
+
+/// Table-driven 2.4/5 GHz MAC channel & BTC scoreboard tuning hook for **RTL8922AE (`10EC:8922`,
+/// BE-MAC PCIe V2, bringup-ready)**.
+pub fn tune_channel_8922a<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    efuse: &Rtl8852cEfuse,
+    channel: u16,
+    bw: ChannelBandwidth,
+) -> Result<()> {
+    let info = compute_chan_info(channel, bw)?;
+
+    // BE CMAC registers live at >= 0x10000; guard against 64 KiB mock BARs cleanly.
+    if u64::from(R_BE_WMAC_RFMOD) + 4 <= io.bar_length() {
+        mac_write8_mask(io, R_BE_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
+    }
+    if u64::from(R_BE_TXRATE_CHK) + 4 <= io.bar_length() {
+        let mut chk = io.read8(R_BE_TXRATE_CHK)?;
+        if info.is_2g {
+            chk |= B_AX_BAND_MODE;
+            chk &= !(B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6);
+        } else {
+            chk &= !B_AX_BAND_MODE;
+            chk |= B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6;
+        }
+        io.write8(R_BE_TXRATE_CHK, chk)?;
+    }
+
+    notify_btc_channel_state(
+        io,
+        R_AX_SCOREBOARD,
+        channel,
+        efuse.is_shared_antenna(),
+        MacGen::Be,
+    )?;
+
+    tracing::info!(
+        channel,
+        central_ch = info.central_ch,
+        central_freq = info.central_freq,
+        bw = %bw,
+        "rtw8922a: bringup-ready BE-MAC channel & scoreboard configured"
+    );
     Ok(())
 }
 

@@ -7,12 +7,13 @@ This crate (`justdrop-radio-pcie`) is dual-licensed under `MIT OR BSD-3-Clause` 
 
 ## 1. Realtek `rtw89` PCIe Register & Descriptor Conventions (BSD-3-Clause Lineage)
 
-The PCIe BAR register offsets, V1 HAXI TXBD/RXBD DMA ring conventions, MAC/BB/RF initialization
-steps, MFW/V0/V1 firmware container layout, H2C command framing, and 48-byte TXWD / 32-byte long
-RXD descriptor layouts implemented in `src/rtw8852c_regs.rs`, `src/rtw89_fw.rs`, `src/rtw89_h2c.rs`,
-and `src/rtw89_pci.rs` for **RTL8852CE (`10EC:C852`)** and **RTL8922AE (`10EC:8922`)** follow the
-conventions of the Realtek `rtw89` wireless driver in the Linux kernel, which is dual-licensed
-under `GPL-2.0 OR BSD-3-Clause`.
+The PCIe BAR register offsets, V0/V1/BE HAXI TXBD/RXBD DMA ring conventions, MAC/BB/RF
+initialization steps, MFW/V0/V1 firmware container layout, H2C/BTC command framing, and V0/V1/V2
+TXWD & RXD descriptor layouts implemented in `src/rtw89_chip.rs`, `src/rtw8852c_regs.rs`,
+`src/rtw89_fw.rs`, `src/rtw89_h2c.rs`, and `src/rtw89_pci.rs` for **RTL8852CE (`10EC:C852`,
+hardware-verified)**, **RTL8852BE (`10EC:B852`, bringup-ready)**, and **RTL8922AE (`10EC:8922`,
+bringup-ready)** follow the conventions of the Realtek `rtw89` wireless driver in the Linux kernel,
+which is dual-licensed under `GPL-2.0 OR BSD-3-Clause`.
 
 JustDrop strictly elects the **BSD-3-Clause** license option for all Realtek `rtw89` register,
 DMA ring, and descriptor definitions referenced by this crate.
@@ -70,8 +71,9 @@ firmware to the PCIe adapter:
 
 | Chipset | PCI ID | Firmware Relative Path | Upstream Source |
 |---|---|---|---|
-| RTL8852CE (`rtw89`, Wi-Fi 6E) | `10EC:C852` | `rtw89/rtw8852c_fw-1.bin` | `linux-firmware` (`rtw89/rtw8852c_fw-1.bin`) |
-| RTL8922AE (`rtw89`, Wi-Fi 7) | `10EC:8922` | `rtw89/rtw8922a_fw-4.bin` | `linux-firmware` (`rtw89/rtw8922a_fw-4.bin`) |
+| RTL8852CE (`rtw89`, Wi-Fi 6E, hardware-verified) | `10EC:C852` | `rtw89/rtw8852c_fw-1.bin` | `linux-firmware` (`rtw89/rtw8852c_fw-1.bin`) |
+| RTL8852BE (`rtw89`, Wi-Fi 6, bringup-ready) | `10EC:B852` | `rtw89/rtw8852b_fw-1.bin` | `linux-firmware` (`rtw89/rtw8852b_fw-1.bin`) |
+| RTL8922AE (`rtw89`, Wi-Fi 7, bringup-ready) | `10EC:8922` | `rtw89/rtw8922a_fw-4.bin` | `linux-firmware` (`rtw89/rtw8922a_fw-4.bin`) |
 
 Any installer, release package, or distribution that bundles or fetches Realtek binary firmware
 files MUST accompany them with the verbatim **`LICENCE.rtlwifi_firmware.txt`** license file from

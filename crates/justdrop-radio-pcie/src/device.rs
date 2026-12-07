@@ -1,4 +1,4 @@
-//! Tier 2 PCIe Wi-Fi adapter catalog (`RTL8852CE` / `RTL8922AE`) and device path parsing.
+//! Tier 2 PCIe Wi-Fi adapter catalog (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`) and device path parsing.
 
 use crate::abi::RegProxyDeviceInfo;
 use serde::{Deserialize, Serialize};
@@ -7,19 +7,51 @@ use std::fmt;
 /// Realtek Semiconductor Corp. PCI Vendor ID.
 pub const REALTEK_PCI_VENDOR_ID: u16 = 0x10EC;
 
-/// Realtek RTL8852CE Wi-Fi 6E PCI Device ID (`10EC:C852`).
+/// Realtek RTL8852CE Wi-Fi 6E PCI Device ID (`10EC:C852`, hardware-verified primary target).
 pub const RTL8852CE_PCI_DEVICE_ID: u16 = 0xC852;
 
-/// Realtek RTL8922AE Wi-Fi 7 PCI Device ID (`10EC:8922`).
+/// Realtek RTL8852BE Wi-Fi 6 PCI Device ID (`10EC:B852`, bringup-ready AX-MAC V0 target).
+pub const RTL8852BE_PCI_DEVICE_ID: u16 = 0xB852;
+
+/// Realtek RTL8922AE Wi-Fi 7 PCI Device ID (`10EC:8922`, bringup-ready BE-MAC V2 target).
 pub const RTL8922AE_PCI_DEVICE_ID: u16 = 0x8922;
+
+/// Hardware validation maturity tier for a supported Tier 2 PCIe chipset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChipSupportTier {
+    /// Proven end-to-end on physical Windows hardware with live AWDL/AirDrop transfers (`RTL8852CE`).
+    HardwareVerified,
+    /// Table-driven register, descriptor, eFuse, and firmware profile ready for physical bring-up
+    /// (`RTL8852BE`, `RTL8922AE`).
+    BringupReady,
+}
+
+impl ChipSupportTier {
+    /// Returns a concise snake-case label (`"hardware_verified"` or `"bringup_ready"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareVerified => "hardware_verified",
+            Self::BringupReady => "bringup_ready",
+        }
+    }
+}
+
+impl fmt::Display for ChipSupportTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Supported Tier 2 Realtek PCIe Wi-Fi chipsets driven by the BSD-3-Clause `rtw89` backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PcieChipset {
-    /// Realtek RTL8852CE (Wi-Fi 6E, 802.11ax, `10EC:C852`, primary Tier 2 target).
+    /// Realtek RTL8852CE (Wi-Fi 6E, 802.11ax, `10EC:C852`, hardware-verified primary Tier 2 target).
     Rtl8852ce,
-    /// Realtek RTL8922AE (Wi-Fi 7, 802.11be / 802.11ax compatible, `10EC:8922`).
+    /// Realtek RTL8852BE (Wi-Fi 6, 802.11ax, `10EC:B852`, bringup-ready AX-MAC PCIe V0 target).
+    Rtl8852be,
+    /// Realtek RTL8922AE (Wi-Fi 7, 802.11be / 802.11ax compatible, `10EC:8922`, bringup-ready BE-MAC).
     Rtl8922ae,
 }
 
@@ -28,6 +60,7 @@ impl PcieChipset {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Rtl8852ce => "RTL8852CE",
+            Self::Rtl8852be => "RTL8852BE",
             Self::Rtl8922ae => "RTL8922AE",
         }
     }
@@ -41,6 +74,7 @@ impl PcieChipset {
     pub const fn firmware_rel_path(self) -> &'static str {
         match self {
             Self::Rtl8852ce => "rtw89/rtw8852c_fw-1.bin",
+            Self::Rtl8852be => "rtw89/rtw8852b_fw-1.bin",
             Self::Rtl8922ae => "rtw89/rtw8922a_fw-4.bin",
         }
     }
@@ -49,6 +83,7 @@ impl PcieChipset {
     pub const fn default_pci_id(self) -> (u16, u16) {
         match self {
             Self::Rtl8852ce => (REALTEK_PCI_VENDOR_ID, RTL8852CE_PCI_DEVICE_ID),
+            Self::Rtl8852be => (REALTEK_PCI_VENDOR_ID, RTL8852BE_PCI_DEVICE_ID),
             Self::Rtl8922ae => (REALTEK_PCI_VENDOR_ID, RTL8922AE_PCI_DEVICE_ID),
         }
     }
@@ -61,6 +96,20 @@ impl PcieChipset {
     /// Returns `true` if this chipset supports Wi-Fi 7 (802.11be EHT) hardware features.
     pub const fn supports_eht(self) -> bool {
         matches!(self, Self::Rtl8922ae)
+    }
+
+    /// Returns whether this chipset is hardware-verified (`RTL8852CE`) or bringup-ready
+    /// (`RTL8852BE`, `RTL8922AE`).
+    pub const fn support_tier(self) -> ChipSupportTier {
+        match self {
+            Self::Rtl8852ce => ChipSupportTier::HardwareVerified,
+            Self::Rtl8852be | Self::Rtl8922ae => ChipSupportTier::BringupReady,
+        }
+    }
+
+    /// Returns `true` if this chipset has been verified end-to-end on physical hardware.
+    pub const fn is_hardware_verified(self) -> bool {
+        matches!(self.support_tier(), ChipSupportTier::HardwareVerified)
     }
 }
 
@@ -83,11 +132,13 @@ pub struct PcieCatalogEntry {
     pub vendor_name: &'static str,
     /// Product description.
     pub product_name: &'static str,
-    /// Wi-Fi generation label (e.g., `"Wi-Fi 6E"`, `"Wi-Fi 7"`).
+    /// Wi-Fi generation label (e.g., `"Wi-Fi 6"`, `"Wi-Fi 6E"`, `"Wi-Fi 7"`).
     pub wifi_generation: &'static str,
+    /// Hardware validation tier (`HardwareVerified` vs `BringupReady`).
+    pub support_tier: ChipSupportTier,
 }
 
-/// Supported Tier 2 Realtek PCIe Wi-Fi adapter catalog (`RTL8852CE` & `RTL8922AE`).
+/// Supported Tier 2 Realtek PCIe Wi-Fi adapter catalog (`RTL8852CE`, `RTL8852BE`, `RTL8922AE`).
 pub const TIER2_PCIE_CATALOG: &[PcieCatalogEntry] = &[
     PcieCatalogEntry {
         vendor_id: REALTEK_PCI_VENDOR_ID,
@@ -96,6 +147,16 @@ pub const TIER2_PCIE_CATALOG: &[PcieCatalogEntry] = &[
         vendor_name: "Realtek",
         product_name: "RTL8852CE Wi-Fi 6E 802.11ax PCIe Adapter",
         wifi_generation: "Wi-Fi 6E",
+        support_tier: ChipSupportTier::HardwareVerified,
+    },
+    PcieCatalogEntry {
+        vendor_id: REALTEK_PCI_VENDOR_ID,
+        device_id: RTL8852BE_PCI_DEVICE_ID,
+        chipset: PcieChipset::Rtl8852be,
+        vendor_name: "Realtek",
+        product_name: "RTL8852BE Wi-Fi 6 802.11ax PCIe Adapter",
+        wifi_generation: "Wi-Fi 6",
+        support_tier: ChipSupportTier::BringupReady,
     },
     PcieCatalogEntry {
         vendor_id: REALTEK_PCI_VENDOR_ID,
@@ -104,6 +165,7 @@ pub const TIER2_PCIE_CATALOG: &[PcieCatalogEntry] = &[
         vendor_name: "Realtek",
         product_name: "RTL8922AE Wi-Fi 7 802.11be PCIe Adapter",
         wifi_generation: "Wi-Fi 7",
+        support_tier: ChipSupportTier::BringupReady,
     },
 ];
 

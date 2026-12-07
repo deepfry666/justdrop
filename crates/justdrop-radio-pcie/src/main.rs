@@ -1,5 +1,5 @@
 //! `justdrop-radio-pcie` — Out-of-process PCIe RAL daemon binary for Tier 2 Realtek adapters
-//! (`RTL8852CE` / `RTL8922AE`) over UMDF 2 `driver/regproxy`.
+//! (`RTL8852CE` / `RTL8852BE` / `RTL8922AE`) over UMDF 2 `driver/regproxy`.
 
 use clap::{Parser, ValueEnum};
 use justdrop_radio_pcie::{
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MockChipsetArg {
     Rtl8852ce,
+    Rtl8852be,
     Rtl8922ae,
 }
 
@@ -29,6 +30,7 @@ impl From<MockChipsetArg> for PcieChipset {
     fn from(value: MockChipsetArg) -> Self {
         match value {
             MockChipsetArg::Rtl8852ce => PcieChipset::Rtl8852ce,
+            MockChipsetArg::Rtl8852be => PcieChipset::Rtl8852be,
             MockChipsetArg::Rtl8922ae => PcieChipset::Rtl8922ae,
         }
     }
@@ -50,7 +52,7 @@ struct Cli {
     #[arg(long)]
     device_path: Option<String>,
 
-    /// Firmware root directory to search for `rtw89/rtw8852c_fw-1.bin` and `rtw89/rtw8922a_fw-4.bin`.
+    /// Firmware root directory to search for `rtw89/rtw8852c_fw-1.bin`, `rtw89/rtw8852b_fw-1.bin`, and `rtw89/rtw8922a_fw-4.bin`.
     #[arg(long = "firmware-dir")]
     firmware_dirs: Vec<PathBuf>,
 
@@ -62,7 +64,7 @@ struct Cli {
     #[arg(long)]
     mock: bool,
 
-    /// Chipset to emulate in `--mock` mode (`rtl8852ce` or `rtl8922ae`).
+    /// Chipset to emulate in `--mock` mode (`rtl8852ce`, `rtl8852be`, or `rtl8922ae`).
     #[arg(long, value_enum, default_value_t = MockChipsetArg::Rtl8852ce)]
     mock_chipset: MockChipsetArg,
 
@@ -221,6 +223,7 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
 
     let firmware = vec![
         fw_store.probe(PcieChipset::Rtl8852ce),
+        fw_store.probe(PcieChipset::Rtl8852be),
         fw_store.probe(PcieChipset::Rtl8922ae),
     ];
 
@@ -416,7 +419,7 @@ fn open_live_driver(
             .into_iter()
             .next()
             .ok_or_else(|| {
-                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8922AE) bound to regproxy found"
+                "no supported Tier 2 PCIe Wi-Fi adapter (RTL8852CE / RTL8852BE / RTL8922AE) bound to regproxy found"
                     .to_string()
             })?
             .device_path

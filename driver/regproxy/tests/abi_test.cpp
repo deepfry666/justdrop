@@ -177,7 +177,16 @@ void test_pci_id_parsing_and_classification() {
     EXPECT_EQ(id.subsystem_device_id, 0x4853u);
     EXPECT_EQ(id.subsystem_vendor_id, 0x17AAu);
 
-    /* Short form without SUBSYS/REV */
+    /* Realtek RTL8852BE (AX-MAC V0, Wi-Fi 6, bringup-ready) */
+    EXPECT_TRUE(regproxy::parse_pci_hardware_id(
+        "PCI\\VEN_10EC&DEV_B852&SUBSYS_B85210EC&REV_00", id));
+    EXPECT_TRUE(id.valid);
+    EXPECT_EQ(id.vendor_id, 0x10ECu);
+    EXPECT_EQ(id.device_id, 0xB852u);
+    EXPECT_EQ(regproxy::classify_pci_chip(id.vendor_id, id.device_id),
+              regproxy::PciChipFamily::RealtekRtw8852be);
+
+    /* Short form without SUBSYS/REV: Realtek RTL8922AE (BE-MAC V2, Wi-Fi 7, bringup-ready) */
     EXPECT_TRUE(regproxy::parse_pci_hardware_id("PCI\\VEN_10EC&DEV_8922", id));
     EXPECT_EQ(regproxy::classify_pci_chip(id.vendor_id, id.device_id),
               regproxy::PciChipFamily::RealtekRtw8922ae);
@@ -342,15 +351,38 @@ void test_batch_validation_and_execution() {
     EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852ce, barLen1M, delayTotalOver.data(), delayTotalOver.size()),
               ValidationStatus::DelayOutOfRange);
 
-    /* Access policy checks across chip families */
-    const RegProxyBatchOp rtw8922ReadDeniedReg = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x3000u, 0u);
-    const RegProxyBatchOp rtw8922WriteDeniedReg = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x3000u, 0u);
-    const RegProxyBatchOp rtw8922MaskDeniedReg = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x3100u, 1u, 1u);
-    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922ReadDeniedReg, 1u),
+    /* Access policy checks across chip families:
+     * - Supported Realtek rtw89 chipsets (RTL8852CE, RTL8852BE, RTL8922AE) permit
+     *   exclusive SYSTEM/Admin MMIO writes for user-mode FWDL & DMA ring setup.
+     * - Intel & MediaTek deny-list raw DMA ring/enable writes; Unknown fails closed. */
+    const RegProxyBatchOp rtw8852bWrite = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x1000u, 0u);
+    const RegProxyBatchOp rtw8922Write  = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0xB000u, 0u);
+    const RegProxyBatchOp rtw8922Mask   = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x30B0u, 1u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8852be, barLen1M, &rtw8852bWrite, 1u),
               ValidationStatus::Ok);
-    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922WriteDeniedReg, 1u),
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922Write, 1u),
+              ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922Mask, 1u),
+              ValidationStatus::Ok);
+
+    const RegProxyBatchOp intelReadDma  = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x1800u, 0u);
+    const RegProxyBatchOp intelWriteDma = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0x1800u, 0u);
+    const RegProxyBatchOp intelMaskDma  = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0x1A00u, 1u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::IntelIwl, barLen1M, &intelReadDma, 1u),
+              ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::IntelIwl, barLen1M, &intelWriteDma, 1u),
               ValidationStatus::AccessDenied);
-    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::RealtekRtw8922ae, barLen1M, &rtw8922MaskDeniedReg, 1u),
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::IntelIwl, barLen1M, &intelMaskDma, 1u),
+              ValidationStatus::AccessDenied);
+
+    const RegProxyBatchOp mtkReadDma  = make_op(REGPROXY_BATCH_OP_READ, 4u, 0xD4208u, 0u);
+    const RegProxyBatchOp mtkWriteDma = make_op(REGPROXY_BATCH_OP_WRITE, 4u, 0xD4208u, 0u);
+    const RegProxyBatchOp mtkMaskRing = make_op(REGPROXY_BATCH_OP_MASK_WRITE, 4u, 0xD4300u, 1u, 1u);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::MediaTekMt79, barLen1M, &mtkReadDma, 1u),
+              ValidationStatus::Ok);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::MediaTekMt79, barLen1M, &mtkWriteDma, 1u),
+              ValidationStatus::AccessDenied);
+    EXPECT_EQ(regproxy::validate_batch_ops(PciChipFamily::MediaTekMt79, barLen1M, &mtkMaskRing, 1u),
               ValidationStatus::AccessDenied);
 
     const RegProxyBatchOp unknownRead = make_op(REGPROXY_BATCH_OP_READ, 4u, 0x0080u, 0u);
@@ -589,10 +621,144 @@ void test_dma_kill_switch_and_lifecycle() {
     EXPECT_EQ(model.on_client_open(), ValidationStatus::Ok);
     EXPECT_TRUE(model.client_open());
 
+    /* Verify RTL8852BE (AX-MAC V0) full kill-switch MMIO sequence & ordering */
+    {
+        EXPECT_EQ(regproxy::rtw8852be_regs::R_AX_PCIE_INIT_CFG1, 0x1000u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::B_AX_TXHCI_EN,       0x00000800u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::B_AX_RXHCI_EN,       0x00002000u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::R_AX_PCIE_DMA_STOP1, 0x1010u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::R_AX_PCIE_HIMR00,    0x10B0u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::R_AX_PCIE_HISR00,    0x10B4u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::R_AX_PCIE_HIMR10,    0x13B0u);
+        EXPECT_EQ(regproxy::rtw8852be_regs::R_AX_PCIE_HISR10,    0x13B4u);
+
+        regproxy::DmaLifecycleModel bModel(regproxy::PciChipFamily::RealtekRtw8852be, 0x10000u);
+        EXPECT_EQ(bModel.on_client_open(), ValidationStatus::Ok);
+        uint32_t bh = 0u;
+        size_t bidx = 0u;
+        EXPECT_EQ(bModel.alloc_slot(4096u, 4096u, 0x50000000ull, bh, bidx), ValidationStatus::Ok);
+
+        std::unordered_map<uint32_t, uint32_t> bRegs;
+        bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_HIMR00]    = 0xFFFFFFFFu;
+        bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_HIMR10]    = 0xFFFFFFFFu;
+        /* BIT(11) TXHCI_EN | BIT(13) RXHCI_EN | unrelated bits 0x0055 */
+        bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_INIT_CFG1] = 0x00002855u;
+
+        bool bFreed = false;
+        bool bMmioAfterFree = false;
+        bool bFlushRead = false;
+        size_t bWrites = 0u;
+
+        const size_t freedCount = bModel.execute_kill_switch(
+            /* close_client = */ true,
+            [&](uint32_t offset) -> uint32_t {
+                if (bFreed) bMmioAfterFree = true;
+                if (offset == regproxy::rtw8852be_regs::R_AX_PCIE_INIT_CFG1 && bWrites >= 6u) {
+                    bFlushRead = true;
+                }
+                return bRegs[offset];
+            },
+            [&](uint32_t offset, uint32_t val) {
+                if (bFreed) bMmioAfterFree = true;
+                bRegs[offset] = val;
+                ++bWrites;
+            },
+            [&](size_t, uint32_t) { bFreed = true; }
+        );
+        EXPECT_EQ(freedCount, 1u);
+        EXPECT_TRUE(!bMmioAfterFree);
+        EXPECT_TRUE(bFlushRead);
+        EXPECT_EQ(bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_HIMR00],    0x00000000u);
+        EXPECT_EQ(bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_HIMR10],    0x00000000u);
+        EXPECT_EQ(bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_DMA_STOP1], regproxy::rtw8852be_regs::B_AX_DMA_STOP1_ALL);
+        EXPECT_EQ(bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_INIT_CFG1], 0x00000055u);
+        EXPECT_EQ(bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_HISR00],    0xFFFFFFFFu);
+        EXPECT_EQ(bRegs[regproxy::rtw8852be_regs::R_AX_PCIE_HISR10],    0xFFFFFFFFu);
+        EXPECT_TRUE(!bModel.client_open());
+    }
+
+    /* Verify RTL8922AE (BE-MAC HAXI) kill-switch AND idempotent D0Exit -> EvtFileCleanup double invocation */
+    {
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_HAXI_INIT_CFG1,    0xB000u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::B_BE_TXDMA_EN,          0x00000010u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::B_BE_RXDMA_EN,          0x00000020u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::B_BE_STOP_AXI_MST,      0x00000080u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_HAXI_DMA_STOP1,    0xB010u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_HAXI_HIMR00,       0xB0B0u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00,       0xB0B4u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_PCIE_HIMR0,        0x30B0u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0,        0x30B4u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_IMR_0_V1, 0x30B8u);
+        EXPECT_EQ(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1, 0x30BCu);
+
+        regproxy::DmaLifecycleModel beModel(regproxy::PciChipFamily::RealtekRtw8922ae, 0x10000u);
+        EXPECT_EQ(beModel.on_client_open(), ValidationStatus::Ok);
+        uint32_t beh1 = 0u, beh2 = 0u;
+        size_t beIdx = 0u;
+        EXPECT_EQ(beModel.alloc_slot(4096u, 4096u, 0x60000000ull, beh1, beIdx), ValidationStatus::Ok);
+        EXPECT_EQ(beModel.alloc_slot(8192u, 4096u, 0x60010000ull, beh2, beIdx), ValidationStatus::Ok);
+
+        std::unordered_map<uint32_t, uint32_t> beRegs;
+        beRegs[regproxy::rtw8922ae_regs::R_BE_PCIE_HIMR0]        = 0xFFFFFFFFu;
+        beRegs[regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_IMR_0_V1] = 0xFFFFFFFFu;
+        beRegs[regproxy::rtw8922ae_regs::R_BE_HAXI_HIMR00]       = 0xFFFFFFFFu;
+        /* BIT(4) TXDMA_EN | BIT(5) RXDMA_EN | unrelated bits 0x000A */
+        beRegs[regproxy::rtw8922ae_regs::R_BE_HAXI_INIT_CFG1]    = 0x0000003Au;
+
+        bool beFreed = false;
+        bool beMmioAfterFree = false;
+        bool beFlushRead = false;
+        size_t beWrites = 0u;
+
+        /* Step 1: Simulate Windows S3/S0ix EvtDeviceD0Exit (close_client = false) */
+        const size_t freedD0Exit = beModel.execute_kill_switch(
+            /* close_client = */ false,
+            [&](uint32_t offset) -> uint32_t {
+                if (beFreed) beMmioAfterFree = true;
+                if (offset == regproxy::rtw8922ae_regs::R_BE_HAXI_INIT_CFG1 && beWrites >= 8u) {
+                    beFlushRead = true;
+                }
+                return beRegs[offset];
+            },
+            [&](uint32_t offset, uint32_t val) {
+                if (beFreed) beMmioAfterFree = true;
+                beRegs[offset] = val;
+                ++beWrites;
+            },
+            [&](size_t, uint32_t) { beFreed = true; }
+        );
+        EXPECT_EQ(freedD0Exit, 2u);
+        EXPECT_TRUE(!beMmioAfterFree);
+        EXPECT_TRUE(beFlushRead);
+        EXPECT_TRUE(beModel.client_open()); /* client handle stays open across D0Exit until Cleanup/Close */
+        EXPECT_EQ(beModel.active_dma_count(), 0u);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_PCIE_HIMR0],        0x00000000u);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_IMR_0_V1], 0x00000000u);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_HAXI_HIMR00],       0x00000000u);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_HAXI_DMA_STOP1],    regproxy::rtw8922ae_regs::B_BE_DMA_STOP1_ALL);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_HAXI_INIT_CFG1],    0x0000000Au);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0],        0xFFFFFFFFu);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1], 0xFFFFFFFFu);
+        EXPECT_EQ(beRegs[regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00],       0xFFFFFFFFu);
+
+        /* Step 2: Follow-up EvtFileCleanup / EvtFileClose (close_client = true) is strictly idempotent */
+        const size_t freedClose = beModel.execute_kill_switch(
+            /* close_client = */ true,
+            [&](uint32_t offset) -> uint32_t { return beRegs[offset]; },
+            [&](uint32_t offset, uint32_t val) { beRegs[offset] = val; },
+            [&](size_t, uint32_t) { EXPECT_TRUE(false); } /* zero slots left to free */
+        );
+        EXPECT_EQ(freedClose, 0u);
+        EXPECT_TRUE(!beModel.client_open());
+        EXPECT_EQ(beModel.kill_switch_invocations(), 2u);
+    }
+
     /* Verify other chip families emit valid in-bounds sequences */
     regproxy::DmaKillSwitchOp ops[regproxy::MAX_KILL_SWITCH_OPS];
     EXPECT_TRUE(regproxy::build_dma_kill_switch_ops(
-        regproxy::PciChipFamily::RealtekRtw8922ae, 0x10000u, ops, regproxy::MAX_KILL_SWITCH_OPS) >= 7u);
+        regproxy::PciChipFamily::RealtekRtw8852be, 0x10000u, ops, regproxy::MAX_KILL_SWITCH_OPS) == 7u);
+    EXPECT_TRUE(regproxy::build_dma_kill_switch_ops(
+        regproxy::PciChipFamily::RealtekRtw8922ae, 0x10000u, ops, regproxy::MAX_KILL_SWITCH_OPS) == 9u);
     EXPECT_TRUE(regproxy::build_dma_kill_switch_ops(
         regproxy::PciChipFamily::IntelIwl, 0x10000u, ops, regproxy::MAX_KILL_SWITCH_OPS) >= 5u);
     EXPECT_TRUE(regproxy::build_dma_kill_switch_ops(
@@ -603,9 +769,9 @@ void test_dma_kill_switch_and_lifecycle() {
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x100u, ops, regproxy::MAX_KILL_SWITCH_OPS);
     EXPECT_EQ(tinyCount, 0u);
 
-    /* RTL8852CE V1 exclusive SYSTEM/Admin client is permitted to program V1 DMA
-     * ring/config registers (`0x1000`, `0x1100..0x13FF`); unknown chip families
-     * remain fail-closed and non-8852CE families retain their deny-lists. */
+    /* Exclusive SYSTEM/Admin client is permitted to program DMA ring/config
+     * registers for supported Realtek rtw89 chipsets (8852CE V1, 8852BE V0,
+     * 8922AE BE). Intel/MediaTek retain their DMA deny-lists and Unknown fails closed. */
     EXPECT_TRUE(!regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::RealtekRtw8852ce, regproxy::rtw8852ce_regs::R_AX_HAXI_INIT_CFG1, 4u));
     EXPECT_TRUE(!regproxy::is_usermode_write_denied(
@@ -616,8 +782,14 @@ void test_dma_kill_switch_and_lifecycle() {
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x13FCu, 4u));
     EXPECT_TRUE(!regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::RealtekRtw8852ce, 0x0080u, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8852be, regproxy::rtw8852be_regs::R_AX_PCIE_INIT_CFG1, 4u));
+    EXPECT_TRUE(!regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::RealtekRtw8922ae, regproxy::rtw8922ae_regs::R_BE_HAXI_INIT_CFG1, 4u));
     EXPECT_TRUE(regproxy::is_usermode_write_denied(
-        regproxy::PciChipFamily::RealtekRtw8922ae, regproxy::rtw8922ae_regs::R_BE_PCIE_INIT_CFG1, 4u));
+        regproxy::PciChipFamily::IntelIwl, 0x1800u, 4u));
+    EXPECT_TRUE(regproxy::is_usermode_write_denied(
+        regproxy::PciChipFamily::MediaTekMt79, regproxy::mtk_mt79_regs::MT_WFDMA0_GLO_CFG, 4u));
     EXPECT_TRUE(regproxy::is_usermode_write_denied(
         regproxy::PciChipFamily::Unknown, 0x0080u, 4u));
 }

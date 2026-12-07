@@ -28,14 +28,16 @@ constexpr uint16_t PCI_VENDOR_INTEL    = 0x8086u;
 constexpr uint16_t PCI_VENDOR_MEDIATEK = 0x14C3u;
 
 constexpr uint16_t PCI_DEVICE_RTL8852CE = 0xC852u;
+constexpr uint16_t PCI_DEVICE_RTL8852BE = 0xB852u;
 constexpr uint16_t PCI_DEVICE_RTL8922AE = 0x8922u;
 
 enum class PciChipFamily : uint8_t {
     Unknown          = 0,
-    RealtekRtw8852ce = 1, /* First-class target: PCI\VEN_10EC&DEV_C852 */
-    RealtekRtw8922ae = 2, /* PCI\VEN_10EC&DEV_8922 */
+    RealtekRtw8852ce = 1, /* First-class hardware-verified target: PCI\VEN_10EC&DEV_C852 */
+    RealtekRtw8922ae = 2, /* Bringup-ready BE-MAC Wi-Fi 7 target:  PCI\VEN_10EC&DEV_8922 */
     IntelIwl         = 3, /* AX200 / AX201 / AX210 / AX211 */
     MediaTekMt79     = 4, /* MT7902 / MT7922 / MT7925 */
+    RealtekRtw8852be = 5, /* Bringup-ready AX-MAC V0 Wi-Fi 6:      PCI\VEN_10EC&DEV_B852 */
 };
 
 struct PciIdentity {
@@ -51,6 +53,9 @@ inline PciChipFamily classify_pci_chip(uint16_t vendor_id, uint16_t device_id) n
     if (vendor_id == PCI_VENDOR_REALTEK) {
         if (device_id == PCI_DEVICE_RTL8852CE) {
             return PciChipFamily::RealtekRtw8852ce;
+        }
+        if (device_id == PCI_DEVICE_RTL8852BE) {
+            return PciChipFamily::RealtekRtw8852be;
         }
         if (device_id == PCI_DEVICE_RTL8922AE) {
             return PciChipFamily::RealtekRtw8922ae;
@@ -350,19 +355,55 @@ constexpr uint32_t R_AX_PCIE_HIMR00_V1 = 0x30B0u;
 constexpr uint32_t R_AX_PCIE_HISR00_V1 = 0x30B4u;
 } /* namespace rtw8852ce_regs */
 
-/* Realtek RTL8922AE (BE-MAC / rtw89) PCIe DMA & interrupt registers */
+/* Realtek RTL8852BE (AX-MAC / rtw89 PCIe V0) DMA & interrupt registers.
+ * Verified against upstream BSD-3-Clause Linux rtw89 (`rtw8852be.c`, `pci.h`):
+ *   - 0x1000: R_AX_PCIE_INIT_CFG1 (TXHCI_EN=BIT(11), RXHCI_EN=BIT(13))
+ *   - 0x1010: R_AX_PCIE_DMA_STOP1 (STOP_PCIEIO=BIT(20) | WPDMA | TX/RX channels)
+ *   - 0x10B0 / 0x10B4: R_AX_PCIE_HIMR00 / R_AX_PCIE_HISR00
+ *   - 0x13B0 / 0x13B4: R_AX_PCIE_HIMR10 / R_AX_PCIE_HISR10
+ */
+namespace rtw8852be_regs {
+constexpr uint32_t R_AX_PCIE_INIT_CFG1 = 0x1000u;
+constexpr uint32_t B_AX_TXHCI_EN       = 0x00000800u; /* BIT(11) */
+constexpr uint32_t B_AX_RXHCI_EN       = 0x00002000u; /* BIT(13) */
+constexpr uint32_t R_AX_PCIE_DMA_STOP1 = 0x1010u;
+constexpr uint32_t B_AX_STOP_PCIEIO    = 0x00100000u; /* BIT(20) */
+constexpr uint32_t B_AX_DMA_STOP1_ALL  = 0x001F0F03u;
+constexpr uint32_t R_AX_PCIE_HIMR00    = 0x10B0u;
+constexpr uint32_t R_AX_PCIE_HISR00    = 0x10B4u;
+constexpr uint32_t R_AX_PCIE_HIMR10    = 0x13B0u;
+constexpr uint32_t R_AX_PCIE_HISR10    = 0x13B4u;
+} /* namespace rtw8852be_regs */
+
+/* Realtek RTL8922AE (BE-MAC / rtw89 PCIe BE) DMA & interrupt registers.
+ * Verified against upstream BSD-3-Clause Linux rtw89 (`rtw8922ae.c`, `pci.h`, `reg.h`):
+ *   - 0xB000: R_BE_HAXI_INIT_CFG1 (TXDMA_EN=BIT(4), RXDMA_EN=BIT(5), STOP_AXI_MST=BIT(7))
+ *   - 0xB010: R_BE_HAXI_DMA_STOP1 (STOP_WPDMA=BIT(31) | CH0..CH14)
+ *   - 0xB0B0 / 0xB0B4: R_BE_HAXI_HIMR00 / R_BE_HAXI_HISR00
+ *   - 0x30B0 / 0x30B4: R_BE_PCIE_HIMR0 / R_BE_PCIE_HISR0
+ *   - 0x30B8 / 0x30BC: R_BE_PCIE_DMA_IMR_0_V1 / R_BE_PCIE_DMA_ISR_0_V1
+ */
 namespace rtw8922ae_regs {
-constexpr uint32_t R_BE_PCIE_INIT_CFG1 = 0x3000u;
-constexpr uint32_t B_BE_TXHCI_EN       = 0x00000100u;
-constexpr uint32_t B_BE_RXHCI_EN       = 0x00000200u;
-constexpr uint32_t R_BE_PCIE_DMA_STOP1 = 0x3010u;
-constexpr uint32_t B_BE_DMA_STOP1_ALL  = 0x000F1FFFu;
-constexpr uint32_t R_BE_PCIE_DMA_STOP2 = 0x3018u;
-constexpr uint32_t B_BE_DMA_STOP2_ALL  = 0x000000FFu;
-constexpr uint32_t R_BE_PCIE_HIMR00    = 0x30B0u;
-constexpr uint32_t R_BE_PCIE_HISR00    = 0x30B4u;
-constexpr uint32_t R_BE_PCIE_HIMR10    = 0x30B8u;
-constexpr uint32_t R_BE_PCIE_HISR10    = 0x30BCu;
+constexpr uint32_t R_BE_HAXI_INIT_CFG1    = 0xB000u;
+constexpr uint32_t R_BE_PCIE_INIT_CFG1    = R_BE_HAXI_INIT_CFG1;
+constexpr uint32_t B_BE_TXDMA_EN          = 0x00000010u; /* BIT(4) */
+constexpr uint32_t B_BE_RXDMA_EN          = 0x00000020u; /* BIT(5) */
+constexpr uint32_t B_BE_STOP_AXI_MST      = 0x00000080u; /* BIT(7) */
+constexpr uint32_t B_BE_TXHCI_EN          = B_BE_TXDMA_EN;
+constexpr uint32_t B_BE_RXHCI_EN          = B_BE_RXDMA_EN;
+constexpr uint32_t R_BE_HAXI_DMA_STOP1    = 0xB010u;
+constexpr uint32_t R_BE_PCIE_DMA_STOP1    = R_BE_HAXI_DMA_STOP1;
+constexpr uint32_t B_BE_DMA_STOP1_ALL     = 0x80007FFFu;
+constexpr uint32_t R_BE_HAXI_HIMR00       = 0xB0B0u;
+constexpr uint32_t R_BE_HAXI_HISR00       = 0xB0B4u;
+constexpr uint32_t R_BE_PCIE_HIMR0        = 0x30B0u;
+constexpr uint32_t R_BE_PCIE_HISR0        = 0x30B4u;
+constexpr uint32_t R_BE_PCIE_HIMR00       = R_BE_PCIE_HIMR0;
+constexpr uint32_t R_BE_PCIE_HISR00       = R_BE_PCIE_HISR0;
+constexpr uint32_t R_BE_PCIE_DMA_IMR_0_V1 = 0x30B8u;
+constexpr uint32_t R_BE_PCIE_DMA_ISR_0_V1 = 0x30BCu;
+constexpr uint32_t R_BE_PCIE_HIMR10       = R_BE_PCIE_DMA_IMR_0_V1;
+constexpr uint32_t R_BE_PCIE_HISR10       = R_BE_PCIE_DMA_ISR_0_V1;
 } /* namespace rtw8922ae_regs */
 
 /* Intel AX200-AX211 CSR interrupt & software reset registers */
@@ -412,21 +453,17 @@ inline bool is_usermode_write_denied(
 
     switch (family) {
     case PciChipFamily::RealtekRtw8852ce:
-        /* Approved architecture for RTL8852CE (PCIe V1): the exclusive
-         * SYSTEM/Administrator radio client (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` +
-         * Exclusive=1) requires MMIO write access to V1 DMA ring/config
-         * registers (`0x1000` HAXI_INIT_CFG1 and `0x1100..0x13FF` DMA_STOP2 /
-         * RWPTR_CLR / RXBD_IDX / DESA / BDRAM) for FWDL and 802.11 TX/RX over
-         * user-mode AWE DMA. BAR bounds/alignment validation and the mandatory
-         * EvtFileCleanup/EvtFileClose hardware DMA kill-switch remain enforced. */
+    case PciChipFamily::RealtekRtw8852be:
+    case PciChipFamily::RealtekRtw8922ae:
+        /* Approved architecture for supported Realtek rtw89 chipsets (RTL8852CE V1,
+         * RTL8852BE V0, RTL8922AE BE): the exclusive SYSTEM/Administrator radio client
+         * (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` + Exclusive=1) requires MMIO write access to
+         * the adapter's DMA ring/config windows for FWDL and 802.11 TX/RX over user-mode
+         * AWE DMA. BAR bounds/alignment validation and the mandatory EvtFileCleanup /
+         * EvtFileClose / EvtDeviceD0Exit hardware DMA kill-switch remain strictly enforced. */
         (void)off;
         (void)len;
         return false;
-
-    case PciChipFamily::RealtekRtw8922ae:
-        /* Block BE PCIe HCI DMA enable (0x3000) and TXBD/RXBD base registers (0x3100..0x33FF). */
-        return ranges_overlap(off, len, rtw8922ae_regs::R_BE_PCIE_INIT_CFG1, 4u) ||
-               ranges_overlap(off, len, 0x3100u, 0x300u);
 
     case PciChipFamily::IntelIwl:
         /* Block Intel FH/TFD/RFH DMA base address & control windows. */
@@ -621,17 +658,40 @@ inline size_t build_dma_kill_switch_ops(
         push(rtw8852ce_regs::R_AX_HAXI_INIT_CFG1, 0u, KillSwitchOpKind::FlushRead32);
         break;
 
-    case PciChipFamily::RealtekRtw8922ae:
-        push(rtw8922ae_regs::R_BE_PCIE_HIMR00, 0x00000000u, KillSwitchOpKind::Write32);
-        push(rtw8922ae_regs::R_BE_PCIE_HIMR10, 0x00000000u, KillSwitchOpKind::Write32);
-        push(rtw8922ae_regs::R_BE_PCIE_DMA_STOP1, rtw8922ae_regs::B_BE_DMA_STOP1_ALL, KillSwitchOpKind::Write32);
-        push(rtw8922ae_regs::R_BE_PCIE_DMA_STOP2, rtw8922ae_regs::B_BE_DMA_STOP2_ALL, KillSwitchOpKind::Write32);
-        push(rtw8922ae_regs::R_BE_PCIE_INIT_CFG1,
-             rtw8922ae_regs::B_BE_TXHCI_EN | rtw8922ae_regs::B_BE_RXHCI_EN,
+    case PciChipFamily::RealtekRtw8852be:
+        /* 1. Mask V0 PCIe host interrupts (0x10B0 & 0x13B0) */
+        push(rtw8852be_regs::R_AX_PCIE_HIMR00, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtw8852be_regs::R_AX_PCIE_HIMR10, 0x00000000u, KillSwitchOpKind::Write32);
+        /* 2. Assert V0 DMA channel + PCIe IO stops (0x1010) */
+        push(rtw8852be_regs::R_AX_PCIE_DMA_STOP1, rtw8852be_regs::B_AX_DMA_STOP1_ALL, KillSwitchOpKind::Write32);
+        /* 3. Clear V0 TX/RX HCI DMA enable bits (BIT(11) | BIT(13)) */
+        push(rtw8852be_regs::R_AX_PCIE_INIT_CFG1,
+             rtw8852be_regs::B_AX_TXHCI_EN | rtw8852be_regs::B_AX_RXHCI_EN,
              KillSwitchOpKind::ReadModifyClear32);
-        push(rtw8922ae_regs::R_BE_PCIE_HISR00, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
-        push(rtw8922ae_regs::R_BE_PCIE_HISR10, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
-        push(rtw8922ae_regs::R_BE_PCIE_INIT_CFG1, 0u, KillSwitchOpKind::FlushRead32);
+        /* 4. Acknowledge & clear latched V0 PCIe interrupts */
+        push(rtw8852be_regs::R_AX_PCIE_HISR00, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtw8852be_regs::R_AX_PCIE_HISR10, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        /* 5. Posting read to flush PCIe write buffer before freeing DMA RAM */
+        push(rtw8852be_regs::R_AX_PCIE_INIT_CFG1, 0u, KillSwitchOpKind::FlushRead32);
+        break;
+
+    case PciChipFamily::RealtekRtw8922ae:
+        /* 1. Mask BE master PCIe, DMA, and HAXI host interrupts (0x30B0, 0x30B8, 0xB0B0) */
+        push(rtw8922ae_regs::R_BE_PCIE_HIMR0, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_DMA_IMR_0_V1, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_HAXI_HIMR00, 0x00000000u, KillSwitchOpKind::Write32);
+        /* 2. Assert BE HAXI DMA channel & WPDMA stop (0xB010) */
+        push(rtw8922ae_regs::R_BE_HAXI_DMA_STOP1, rtw8922ae_regs::B_BE_DMA_STOP1_ALL, KillSwitchOpKind::Write32);
+        /* 3. Clear BE TXDMA/RXDMA enable bits (BIT(4) | BIT(5)) in 0xB000 */
+        push(rtw8922ae_regs::R_BE_HAXI_INIT_CFG1,
+             rtw8922ae_regs::B_BE_TXDMA_EN | rtw8922ae_regs::B_BE_RXDMA_EN,
+             KillSwitchOpKind::ReadModifyClear32);
+        /* 4. Acknowledge & clear latched BE PCIe and HAXI interrupts */
+        push(rtw8922ae_regs::R_BE_PCIE_HISR0, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtw8922ae_regs::R_BE_HAXI_HISR00, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        /* 5. Posting read to flush PCIe write buffer before freeing DMA RAM */
+        push(rtw8922ae_regs::R_BE_HAXI_INIT_CFG1, 0u, KillSwitchOpKind::FlushRead32);
         break;
 
     case PciChipFamily::IntelIwl:
