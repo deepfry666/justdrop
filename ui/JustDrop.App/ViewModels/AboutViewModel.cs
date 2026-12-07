@@ -176,7 +176,8 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
             return;
 
         // Idle-only install guard matching crates/justdrop-service/src/updater.rs
-        if (_store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
+        if (_store.CurrentTrayVisualState == TrayVisualState.ActiveTransfer
+            || _store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
         {
             UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
             return;

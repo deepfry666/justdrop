@@ -22,6 +22,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public static readonly ulong[] AutoReleaseIdlePresets = { 60, 180, 300, 600, 900, 1800, 3600 };
 
     private readonly AppStateStore _store;
+    private string _lastStoreDeviceName;
+    private string? _pendingSaveDirectory;
     private bool _isUpdatingAutoAccept;
     private bool _disposed;
 
@@ -67,7 +69,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public string SaveDirectory
     {
         get => _store.Settings.SaveDirectory;
-        set { _store.Settings.SaveDirectory = value; _store.SaveSettings(); OnPropertyChanged(); }
+        set
+        {
+            if (string.Equals(_store.Settings.SaveDirectory, value, StringComparison.OrdinalIgnoreCase))
+                return;
+            ClearFeedback();
+            _pendingSaveDirectory = value;
+            _store.Settings.SaveDirectory = value;
+            _store.SaveSettings();
+            OnPropertyChanged();
+        }
     }
 
     public bool AutoOpenFolderOnComplete
@@ -247,6 +258,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public SettingsViewModel(AppStateStore store)
     {
         _store = store;
+        _lastStoreDeviceName = store.Settings.DeviceName;
         _deviceNameInput = store.Settings.DeviceName;
         _store.Localization.LanguageChanged += OnLanguageChanged;
         _store.PropertyChanged += OnStorePropertyChanged;
@@ -281,6 +293,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var result = await _store.SetDeviceNameAsync(trimmed);
             if (result.Success && result.Value is not null)
             {
+                _lastStoreDeviceName = result.Value.DeviceName;
                 DeviceNameInput = result.Value.DeviceName;
                 ShowSuccess(Loc.Format("SettingsDeviceNameSavedFmt", result.Value.DeviceName));
             }
@@ -288,6 +301,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             {
                 if (result.Error.Code == ServiceErrorCode.ServiceOffline)
                 {
+                    _lastStoreDeviceName = trimmed;
                     DeviceNameInput = trimmed;
                     ShowSuccess(Loc.Format("SettingsDeviceNameSavedOfflineFmt", trimmed));
                 }
@@ -536,6 +550,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ClearFeedback()
     {
+        _pendingSaveDirectory = null;
         SuccessFeedbackMessage = null;
         ErrorFeedbackTitle = null;
         ErrorFeedbackDetail = string.Empty;
@@ -582,12 +597,40 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is nameof(AppStateStore.LastError) or nameof(AppStateStore.Settings) or "")
+        {
+            if (_pendingSaveDirectory is not null)
+            {
+                var rolledBack = !string.Equals(
+                    _store.Settings.SaveDirectory,
+                    _pendingSaveDirectory,
+                    StringComparison.OrdinalIgnoreCase);
+
+                if (_store.LastError is not null
+                    && (rolledBack || e.PropertyName == nameof(AppStateStore.LastError)))
+                {
+                    ShowRpcError(_store.LastError);
+                    _pendingSaveDirectory = null;
+                }
+                else if (e.PropertyName == nameof(AppStateStore.LastError) && _store.LastError is null)
+                {
+                    _pendingSaveDirectory = null;
+                }
+            }
+        }
+
         if (e.PropertyName is nameof(AppStateStore.Settings) or "")
         {
-            if (!IsSavingDeviceName && !string.Equals(DeviceNameInput, _store.Settings.DeviceName, StringComparison.Ordinal))
+            var storeDeviceName = _store.Settings.DeviceName;
+            if (!string.Equals(storeDeviceName, _lastStoreDeviceName, StringComparison.Ordinal))
             {
-                DeviceNameInput = _store.Settings.DeviceName;
+                _lastStoreDeviceName = storeDeviceName;
+                if (!IsSavingDeviceName)
+                {
+                    DeviceNameInput = storeDeviceName;
+                }
             }
+
             OnPropertyChanged(nameof(CanSaveDeviceName));
             OnPropertyChanged(nameof(SaveDirectory));
             OnPropertyChanged(nameof(DefaultVisibilityIndex));
