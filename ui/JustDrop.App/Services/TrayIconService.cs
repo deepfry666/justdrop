@@ -18,6 +18,12 @@ namespace JustDrop.App.Services;
 public sealed class TrayIconService : IDisposable
 {
     private const uint WmAppTrayCallback = 0x8000 + 42;
+    /// <summary>
+    /// Custom window message posted by the JustDrop installer/uninstaller to the hidden
+    /// <c>JustDropTrayHost</c> window to trigger an immediate graceful shutdown (bypassing
+    /// <c>MinimizeToTrayOnClose</c> so tray icon removal and window bounds saving run cleanly).
+    /// </summary>
+    public const uint WmAppGracefulExit = 0x8000 + 43;
     private const uint WmDestroy = 0x0002;
     private const uint WmLButtonDblClk = 0x0203;
     private const uint WmContextMenu = 0x007B;
@@ -64,6 +70,7 @@ public sealed class TrayIconService : IDisposable
     public event EventHandler<(int X, int Y)>? LeftClicked;
     public event EventHandler? DoubleClicked;
     public event EventHandler<(int X, int Y)>? ContextMenuRequested;
+    public event EventHandler? ExitRequested;
 
     public TrayIconService(AppStateStore store)
     {
@@ -178,6 +185,12 @@ public sealed class TrayIconService : IDisposable
             // Explorer restarted: recreate tray icon automatically
             _iconAdded = false;
             RegisterTrayIcon();
+            return IntPtr.Zero;
+        }
+
+        if (msg == WmAppGracefulExit)
+        {
+            ExitRequested?.Invoke(this, EventArgs.Empty);
             return IntPtr.Zero;
         }
 

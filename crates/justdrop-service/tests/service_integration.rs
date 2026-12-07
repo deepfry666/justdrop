@@ -3787,7 +3787,9 @@ async fn rtl8821ae_tier3_enable_airdrop_requires_experimental_opt_in_and_survive
         ServiceErrorCode::PreflightRejected,
     )
     .await;
-    assert!(err_default.what_happened_zh.contains("Tier 3"));
+    assert!(err_default.message.contains(" is Tier3 "));
+    assert!(err_default.what_happened_zh.contains("兼容模式"));
+    assert!(!err_default.what_happened_zh.contains("Tier 3"));
     assert_eq!(pcie.binder.bind_call_count(), 0);
 
     // 2. Enabling Tier 2 PCIe takeover alone (without allow_experimental_tier3) MUST still reject.

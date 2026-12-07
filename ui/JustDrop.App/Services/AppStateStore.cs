@@ -1148,47 +1148,13 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (result.Success && result.Value is not null)
         {
             var report = result.Value;
-            var summary = _localization.IsChinese ? report.SummaryZh : report.SummaryEn;
-            if (string.IsNullOrWhiteSpace(summary))
-            {
-                summary = report.Succeeded
-                    ? _localization.Get("AboutRestoreWifiSuccess")
-                    : _localization.Get("AboutRestoreWifiFailed");
-            }
-            if (report.RebootRequired)
-            {
-                summary = $"{summary} {_localization.Get("AboutRestoreWifiRebootHint")}";
-            }
-
             DispatchToUi(() =>
             {
-                RadioState = RadioLifecycleState.Idle;
-                ActiveRadio = null;
-                VisibilityMode = ServiceVisibilityMode.Off;
-                EveryoneExpiresAtUnixMs = null;
-                UpdateCountdownDisplay();
-
-                if (report.Succeeded)
-                {
-                    StatusBannerMessage = summary;
-                    LastError = null;
-                }
-                else
-                {
-                    StatusBannerMessage = null;
-                    LastError = new UserFriendlyError
-                    {
-                        Code = ServiceErrorCode.WatchdogError,
-                        WhatHappened = _localization.Get("AboutRestoreWifiFailed"),
-                        Why = summary,
-                        HowToFix = report.RebootRequired
-                            ? _localization.Get("AboutRestoreWifiRebootHint")
-                            : _localization.Get("AboutRestoreWifiRetryHint"),
-                    };
-                }
+                var summary = ApplyRestoreReportUi(report);
 
                 OnPropertyChanged(nameof(IsAirDropEnabled));
                 OnPropertyChanged(nameof(IsRadioReady));
+                OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
 
                 if (emitTrayNotification)
@@ -1213,6 +1179,48 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             }
         });
         return null;
+    }
+
+    private string ApplyRestoreReportUi(RestoreReport report)
+    {
+        var summary = _localization.IsChinese ? report.SummaryZh : report.SummaryEn;
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            summary = report.Succeeded
+                ? _localization.Get("AboutRestoreWifiSuccess")
+                : _localization.Get("AboutRestoreWifiFailed");
+        }
+        if (report.RebootRequired)
+        {
+            summary = $"{summary} {_localization.Get("AboutRestoreWifiRebootHint")}";
+        }
+
+        RadioState = RadioLifecycleState.Idle;
+        ActiveRadio = null;
+        VisibilityMode = ServiceVisibilityMode.Off;
+        EveryoneExpiresAtUnixMs = null;
+        UpdateCountdownDisplay();
+
+        if (report.Succeeded)
+        {
+            StatusBannerMessage = summary;
+            LastError = null;
+        }
+        else
+        {
+            StatusBannerMessage = null;
+            LastError = new UserFriendlyError
+            {
+                Code = ServiceErrorCode.WatchdogError,
+                WhatHappened = _localization.Get("AboutRestoreWifiFailed"),
+                Why = summary,
+                HowToFix = report.RebootRequired
+                    ? _localization.Get("AboutRestoreWifiRebootHint")
+                    : _localization.Get("AboutRestoreWifiRetryHint"),
+            };
+        }
+
+        return summary;
     }
 
     public void ApplyServiceEvent(ServiceEvent ev)
@@ -1426,12 +1434,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 break;
 
             case WifiRestoredEvent restored:
-                RadioState = RadioLifecycleState.Idle;
-                ActiveRadio = null;
-                VisibilityMode = ServiceVisibilityMode.Off;
-                EveryoneExpiresAtUnixMs = null;
-                UpdateCountdownDisplay();
-                StatusBannerMessage = _localization.IsChinese ? restored.Report.SummaryZh : restored.Report.SummaryEn;
+                ApplyRestoreReportUi(restored.Report);
                 break;
 
             case ShutdownRequestedEvent:

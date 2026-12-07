@@ -30,7 +30,7 @@ public sealed partial class AboutPage : Page, IReleasablePage
             ReleaseResources();
             _isReleased = false;
             _store = ctx.Item1;
-            ViewModel = new AboutViewModel(ctx.Item1);
+            ViewModel = new AboutViewModel(ctx.Item1, ctx.Item2.RequestExitApplication);
             ApplyLocalizedText();
             _store.Localization.LanguageChanged += OnLanguageChanged;
         }

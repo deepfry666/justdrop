@@ -166,6 +166,8 @@ func runHiddenCmd(ctx context.Context, name string, args ...string) ([]byte, err
 var (
 	user32DLL                    = windows.NewLazySystemDLL("user32.dll")
 	procEnumWindows              = user32DLL.NewProc("EnumWindows")
+	procFindWindowW              = user32DLL.NewProc("FindWindowW")
+	procFindWindowExW            = user32DLL.NewProc("FindWindowExW")
 	procGetWindowThreadProcessId = user32DLL.NewProc("GetWindowThreadProcessId")
 	procPostMessageW             = user32DLL.NewProc("PostMessageW")
 	procGetShellWindow           = user32DLL.NewProc("GetShellWindow")
@@ -191,8 +193,37 @@ var (
 	enumCloseCB      uintptr
 )
 
+const (
+	wmClose           = 0x0010
+	wmAppGracefulExit = 0x8000 + 43
+	trayHostTitle     = "JustDropTrayHost"
+)
+
+func postTrayGracefulExitToPIDs(pids []uint32) bool {
+	titlePtr, err := windows.UTF16PtrFromString(trayHostTitle)
+	if err != nil {
+		return false
+	}
+	targetSet := make(map[uint32]struct{}, len(pids))
+	for _, pid := range pids {
+		targetSet[pid] = struct{}{}
+	}
+
+	posted := false
+	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	for hwnd != 0 {
+		var pid uint32
+		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		if _, ok := targetSet[pid]; ok {
+			_, _, _ = procPostMessageW.Call(hwnd, wmAppGracefulExit, 0, 0)
+			posted = true
+		}
+		hwnd, _, _ = procFindWindowExW.Call(0, hwnd, 0, uintptr(unsafe.Pointer(titlePtr)))
+	}
+	return posted
+}
+
 func postWMCloseToPIDs(pids []uint32) {
-	const wmClose = 0x0010
 	enumCloseOnce.Do(func() {
 		enumCloseCB = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 			var pid uint32
@@ -304,6 +335,18 @@ func (windowsPlatform) CloseRunningApp(dir string) error {
 	}
 	if len(pids) == 0 {
 		return nil
+	}
+	// First request instant graceful shutdown through JustDropTrayHost (WM_APP + 43)
+	// so MinimizeToTrayOnClose=true does not intercept WM_CLOSE and tray icon cleanup
+	// + window bounds persistence finish cleanly in milliseconds.
+	if postTrayGracefulExitToPIDs(pids) {
+		pids, err = waitForAppExit(dir, 3*time.Second)
+		if err != nil {
+			return err
+		}
+		if len(pids) == 0 {
+			return nil
+		}
 	}
 	postWMCloseToPIDs(pids)
 	pids, err = waitForAppExit(dir, 6*time.Second)
@@ -668,8 +711,80 @@ func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResul
 	}
 }
 
+func interactiveUserSID() (string, error) {
+	shellHwnd, _, _ := procGetShellWindow.Call()
+	if shellHwnd == 0 {
+		return "", errors.New("explorer shell window unavailable")
+	}
+	var shellPID uint32
+	_, _, _ = procGetWindowThreadProcessId.Call(shellHwnd, uintptr(unsafe.Pointer(&shellPID)))
+	if shellPID == 0 {
+		return "", errors.New("explorer process id unavailable")
+	}
+
+	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, shellPID)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(hProc)
+
+	var hToken windows.Token
+	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &hToken); err != nil {
+		return "", err
+	}
+	defer hToken.Close()
+
+	tu, err := hToken.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		if err == nil {
+			err = errors.New("explorer token user SID unavailable")
+		}
+		return "", err
+	}
+	sid := strings.TrimSpace(tu.User.Sid.String())
+	if sid == "" {
+		return "", errors.New("empty explorer user SID")
+	}
+	return sid, nil
+}
+
 func hasClassicContextMenuKey() bool {
-	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Classes\*\shell\JustDropSend`, registry.QUERY_VALUE)
+	const (
+		classesVerbSubkey = `*\shell\JustDropSend`
+		hkcuVerbSubkey    = `Software\Classes\` + classesVerbSubkey
+	)
+	// Under cross-account UAC elevation (OTS UAC), HKCU belongs to the elevated
+	// administrator rather than the interactive desktop user that ran
+	// register-sparse-package.ps1 via Explorer's token. Inspect the interactive
+	// user's HKEY_USERS\<SID>_Classes (UsrClass.dat) and HKEY_USERS\<SID>\Software\Classes
+	// hives first, falling back to HKCU only if the desktop user's hive is unreachable.
+	if sid, err := interactiveUserSID(); err == nil {
+		checkedInteractiveHive := false
+		for _, probe := range []struct {
+			hive   string
+			subkey string
+		}{
+			{sid + "_Classes", classesVerbSubkey},
+			{sid, hkcuVerbSubkey},
+		} {
+			rootKey, herr := registry.OpenKey(registry.USERS, probe.hive, registry.QUERY_VALUE)
+			if herr != nil {
+				continue
+			}
+			checkedInteractiveHive = true
+			k, kerr := registry.OpenKey(rootKey, probe.subkey, registry.QUERY_VALUE)
+			_ = rootKey.Close()
+			if kerr == nil {
+				_ = k.Close()
+				return true
+			}
+		}
+		if checkedInteractiveHive {
+			return false
+		}
+	}
+
+	k, err := registry.OpenKey(registry.CURRENT_USER, hkcuVerbSubkey, registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
