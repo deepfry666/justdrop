@@ -12,18 +12,302 @@ use crate::rtl8821ae_regs::{
     EFUSE_CTRL_DATA_MASK, EFUSE_CTRL_VALID, EFUSE_LOGICAL_MAP_LEN, EFUSE_MAX_PHYSICAL_LEN,
     EFUSE_OFF_CHANNEL_PLAN, EFUSE_OFF_CRYSTAL_CAP, EFUSE_OFF_LNA_TYPE_2G, EFUSE_OFF_LNA_TYPE_5G,
     EFUSE_OFF_PA_TYPE, EFUSE_OFF_PCI_DID, EFUSE_OFF_PCI_MAC_ADDR, EFUSE_OFF_PCI_SMID,
-    EFUSE_OFF_PCI_SVID, EFUSE_OFF_PCI_VID, EFUSE_OFF_RFE_OPTION, EFUSE_OFF_THERMAL_METER, REG_CR,
-    REG_EFUSE_ACCESS, REG_EFUSE_CTRL, REG_HIMR0, REG_HIMR1, REG_HISR0, REG_HISR1, REG_MACID0,
-    REG_PCIE_CTRL_REG, REG_SYS_CFG, REG_SYS_CLKR, REG_SYS_FUNC_EN, SYS_CFG_BT_FUNC,
-    SYS_CFG_CHIP_VER_MASK, SYS_CFG_CHIP_VER_SHIFT, SYS_CFG_VENDOR_UMC, SYS_CLKR_ANA8M,
-    SYS_CLKR_LOADER_EN, SYS_FUNC_EN_ELDR,
+    EFUSE_OFF_PCI_SVID, EFUSE_OFF_PCI_VID, EFUSE_OFF_RF_BOARD_OPT, EFUSE_OFF_RF_BT_OPT,
+    EFUSE_OFF_RFE_OPTION, EFUSE_OFF_THERMAL_METER, EFUSE_OFF_TX_BBSWING_2G,
+    EFUSE_OFF_TX_BBSWING_5G, EFUSE_OFF_TX_PWR_2G_BW20_OFDM_DIFF, EFUSE_OFF_TX_PWR_2G_CCK,
+    EFUSE_OFF_TX_PWR_2G_HT40, EFUSE_OFF_TX_PWR_5G_BW20_OFDM_DIFF,
+    EFUSE_OFF_TX_PWR_5G_BW80_BW160_DIFF, EFUSE_OFF_TX_PWR_5G_HT40, R21A_DEFAULT_TX_PWR_INDEX,
+    R21A_MAX_TX_PWR_INDEX, REG_CR, REG_EFUSE_ACCESS, REG_EFUSE_CTRL, REG_HIMR0, REG_HIMR1,
+    REG_HISR0, REG_HISR1, REG_MACID0, REG_PCIE_CTRL_REG, REG_SYS_CFG, REG_SYS_CLKR,
+    REG_SYS_FUNC_EN, SYS_CFG_BT_FUNC, SYS_CFG_CHIP_VER_MASK, SYS_CFG_CHIP_VER_SHIFT,
+    SYS_CFG_VENDOR_UMC, SYS_CLKR_ANA8M, SYS_CLKR_LOADER_EN, SYS_FUNC_EN_ELDR,
 };
+use crate::rtw89_pci::compute_8852c_channel_config;
+use justdrop_radio_proto::ChannelBandwidth;
 use serde::Serialize;
 use std::thread;
 use std::time::Duration;
 
 /// Maximum polling iterations when reading a single physical eFuse byte.
 const EFUSE_READ_POLL_LIMIT: usize = 200;
+
+/// Parsed Path A 2.4 GHz and 5 GHz TX power calibration tables from RTL8821AE logical eFuse
+/// (`struct r12a_rom` in FreeBSD `sys/dev/rtwn/rtl8812a/r12a_rom_image.h` and `r12a_rom.c`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rtl8821aeTxPowerCal {
+    /// Path A 2.4 GHz CCK base TX power indices (`0x0010..=0x0015`, 6 channel groups).
+    pub cck_txpwr: [u8; 6],
+    /// Path A 2.4 GHz HT40 base TX power indices (`0x0016..=0x001A`, 5 channel groups).
+    pub ht40_txpwr_2g: [u8; 5],
+    /// Path A 2.4 GHz 1SS BW20 power differential relative to HT40 (`0x001B[7:4]`, signed 4-bit).
+    pub bw20_diff_2g: i8,
+    /// Path A 2.4 GHz 1SS OFDM power differential relative to HT40 (`0x001B[3:0]`, signed 4-bit).
+    pub ofdm_diff_2g: i8,
+    /// Path A 5 GHz HT40 base TX power indices (`0x0022..=0x002F`, 14 channel groups).
+    pub ht40_txpwr_5g: [u8; 14],
+    /// Path A 5 GHz 1SS BW20 power differential relative to HT40 (`0x0030[7:4]`, signed 4-bit).
+    pub bw20_diff_5g: i8,
+    /// Path A 5 GHz 1SS OFDM power differential relative to HT40 (`0x0030[3:0]`, signed 4-bit).
+    pub ofdm_diff_5g: i8,
+    /// Path A 5 GHz 1SS VHT80 power differential relative to HT40 (`0x0036[7:4]`, signed 4-bit).
+    pub bw80_diff_5g: i8,
+    /// Path A 5 GHz 1SS VHT160 power differential relative to HT40 (`0x0036[3:0]`, signed 4-bit).
+    pub bw160_diff_5g: i8,
+    /// 2.4 GHz baseband TX swing selector (`0x00C6`, `0` when unprogrammed `0xFF`).
+    pub tx_bbswing_2g: u8,
+    /// 5 GHz baseband TX swing selector (`0x00C7`, `0` when unprogrammed `0xFF`).
+    pub tx_bbswing_5g: u8,
+    /// Regulatory domain index decoded from `rf_board_opt` (`0x00C1[2:0]`).
+    pub regulatory: u8,
+}
+
+impl Default for Rtl8821aeTxPowerCal {
+    fn default() -> Self {
+        Self {
+            cck_txpwr: [R21A_DEFAULT_TX_PWR_INDEX; 6],
+            ht40_txpwr_2g: [R21A_DEFAULT_TX_PWR_INDEX; 5],
+            bw20_diff_2g: 0,
+            ofdm_diff_2g: 0,
+            ht40_txpwr_5g: [R21A_DEFAULT_TX_PWR_INDEX; 14],
+            bw20_diff_5g: 0,
+            ofdm_diff_5g: 0,
+            bw80_diff_5g: 0,
+            bw160_diff_5g: 0,
+            tx_bbswing_2g: 0,
+            tx_bbswing_5g: 0,
+            regulatory: 0,
+        }
+    }
+}
+
+/// Resolved per-rate-class Path A TXAGC power indices (`0..=63`) for one channel and bandwidth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rtl8821aeChannelTxPower {
+    /// Center channel used for power-group lookup.
+    pub center_channel: u16,
+    /// Power group index within the 2.4 GHz (`0..=4`) or 5 GHz (`0..=13`) table.
+    pub group: u8,
+    /// `true` when operating in the 5 GHz band (`center_channel > 14`).
+    pub is_5ghz: bool,
+    /// CCK 1/2/5.5/11 Mbps TXAGC index (2.4 GHz only; `0` on 5 GHz).
+    pub cck: u8,
+    /// Legacy OFDM 6..54 Mbps TXAGC index.
+    pub ofdm: u8,
+    /// 802.11n HT 1SS MCS0..7 TXAGC index.
+    pub ht_mcs: u8,
+    /// 802.11ac VHT 1SS MCS0..9 TXAGC index.
+    pub vht_1ss: u8,
+    /// Baseband TX swing register value (`0x200`, `0x16A`, `0x101`, or `0x0B6`) for Path A.
+    pub bb_swing_a: u16,
+    /// Baseband TX swing register value (`0x200`, `0x16A`, `0x101`, or `0x0B6`) for Path B.
+    pub bb_swing_b: u16,
+}
+
+/// Sign-extends a 4-bit two's-complement nibble (`0x0..=0xF`) into `i8` (`-8..=+7`),
+/// matching FreeBSD `RTWN_SIGN4TO8` (`r92c_rom_defs.h`).
+#[inline]
+pub const fn sign4_to_i8(nibble: u8) -> i8 {
+    let n = nibble & 0x0F;
+    if (n & 0x08) != 0 {
+        (n | 0xF0) as i8
+    } else {
+        n as i8
+    }
+}
+
+/// Decodes a 2-bit BB TX swing selector (`0..=3`) for `path` (`0` = Path A, `1` = Path B) into the
+/// 11-bit `REG_BB_TX_SCALE_*[31:21]` scale factor (`r12a_chan.c:r12a_set_band`).
+#[inline]
+pub const fn decode_bb_swing_scale(swing_byte: u8, path: u8) -> u16 {
+    match (swing_byte >> (path * 2)) & 0x03 {
+        1 => 0x16A, // -3 dB
+        2 => 0x101, // -6 dB
+        3 => 0x0B6, // -9 dB
+        _ => 0x200, //  0 dB
+    }
+}
+
+/// Maps a 2.4 GHz center channel (`1..=14`) to its 5-entry HT40/OFDM power group (`0..=4`),
+/// matching FreeBSD `r12a_chan.c:r12a_get_power_group`.
+#[inline]
+pub const fn power_group_2g(center_channel: u16) -> usize {
+    match center_channel {
+        0..=2 => 0,
+        3..=5 => 1,
+        6..=8 => 2,
+        9..=11 => 3,
+        _ => 4,
+    }
+}
+
+/// Maps a 2.4 GHz center channel (`1..=14`) to its 6-entry CCK power group (`0..=5`).
+#[inline]
+pub const fn cck_power_group_2g(center_channel: u16) -> usize {
+    match center_channel {
+        0..=2 => 0,
+        3..=5 => 1,
+        6..=8 => 2,
+        9..=11 => 3,
+        12..=13 => 4,
+        _ => 5,
+    }
+}
+
+/// Maps a 5 GHz center channel (`36..=177`) to its 14-entry HT40/VHT power group (`0..=13`),
+/// matching FreeBSD `r12a_chan.c:r12a_get_power_group`.
+#[inline]
+pub const fn power_group_5g(center_channel: u16) -> usize {
+    match center_channel {
+        0..=42 => 0,
+        43..=48 => 1,
+        49..=58 => 2,
+        59..=64 => 3,
+        65..=106 => 4,
+        107..=114 => 5,
+        115..=122 => 6,
+        123..=130 => 7,
+        131..=138 => 8,
+        139..=144 => 9,
+        145..=155 => 10,
+        156..=161 => 11,
+        162..=171 => 12,
+        _ => 13,
+    }
+}
+
+#[inline]
+fn clamp_tx_pwr(base: u8, diff: i8) -> u8 {
+    (i16::from(base) + i16::from(diff)).clamp(0, i16::from(R21A_MAX_TX_PWR_INDEX)) as u8
+}
+
+#[inline]
+fn decode_diff_pair(raw: u8) -> (i8, i8) {
+    if raw == 0xFF {
+        (0, 0)
+    } else {
+        (sign4_to_i8(raw >> 4), sign4_to_i8(raw & 0x0F))
+    }
+}
+
+/// Parses Path A 2.4 GHz / 5 GHz TX power calibration tables from a decoded 512-byte logical
+/// eFuse map (`r12a_rom.c:r12a_parse_rom_common`), falling back to [`R21A_DEFAULT_TX_PWR_INDEX`]
+/// (`0x28`) and `0` diffs whenever an eFuse byte is unprogrammed (`0xFF`).
+pub fn parse_tx_power_cal(map: &[u8; EFUSE_LOGICAL_MAP_LEN]) -> Rtl8821aeTxPowerCal {
+    let rom_or_default = |b: u8, def: u8| if b == 0xFF { def } else { b };
+
+    let mut cck_txpwr = [R21A_DEFAULT_TX_PWR_INDEX; 6];
+    for (idx, dst) in cck_txpwr.iter_mut().enumerate() {
+        *dst = rom_or_default(
+            map[EFUSE_OFF_TX_PWR_2G_CCK + idx],
+            R21A_DEFAULT_TX_PWR_INDEX,
+        );
+    }
+
+    let mut ht40_txpwr_2g = [R21A_DEFAULT_TX_PWR_INDEX; 5];
+    for (idx, dst) in ht40_txpwr_2g.iter_mut().enumerate() {
+        *dst = rom_or_default(
+            map[EFUSE_OFF_TX_PWR_2G_HT40 + idx],
+            R21A_DEFAULT_TX_PWR_INDEX,
+        );
+    }
+
+    let (bw20_diff_2g, ofdm_diff_2g) = decode_diff_pair(map[EFUSE_OFF_TX_PWR_2G_BW20_OFDM_DIFF]);
+
+    let mut ht40_txpwr_5g = [R21A_DEFAULT_TX_PWR_INDEX; 14];
+    for (idx, dst) in ht40_txpwr_5g.iter_mut().enumerate() {
+        *dst = rom_or_default(
+            map[EFUSE_OFF_TX_PWR_5G_HT40 + idx],
+            R21A_DEFAULT_TX_PWR_INDEX,
+        );
+    }
+
+    let (bw20_diff_5g, ofdm_diff_5g) = decode_diff_pair(map[EFUSE_OFF_TX_PWR_5G_BW20_OFDM_DIFF]);
+    let (bw80_diff_5g, bw160_diff_5g) = decode_diff_pair(map[EFUSE_OFF_TX_PWR_5G_BW80_BW160_DIFF]);
+
+    let tx_bbswing_2g = rom_or_default(map[EFUSE_OFF_TX_BBSWING_2G], 0);
+    let tx_bbswing_5g = rom_or_default(map[EFUSE_OFF_TX_BBSWING_5G], 0);
+    let rf_board_opt = map[EFUSE_OFF_RF_BOARD_OPT];
+    let regulatory = if rf_board_opt == 0xFF {
+        0
+    } else {
+        rf_board_opt & 0x07
+    };
+
+    Rtl8821aeTxPowerCal {
+        cck_txpwr,
+        ht40_txpwr_2g,
+        bw20_diff_2g,
+        ofdm_diff_2g,
+        ht40_txpwr_5g,
+        bw20_diff_5g,
+        ofdm_diff_5g,
+        bw80_diff_5g,
+        bw160_diff_5g,
+        tx_bbswing_2g,
+        tx_bbswing_5g,
+        regulatory,
+    }
+}
+
+impl Rtl8821aeTxPowerCal {
+    /// Computes clamped (`0..=63`) Path A per-rate TXAGC indices for `channel` and `bw`,
+    /// matching FreeBSD `r12a_chan.c:r12a_get_txpower`.
+    pub fn txpower_for_channel(
+        &self,
+        channel: u16,
+        bw: ChannelBandwidth,
+    ) -> Rtl8821aeChannelTxPower {
+        let center_channel = compute_8852c_channel_config(channel, bw)
+            .map(|c| c.center_ch)
+            .unwrap_or(channel);
+        let is_5ghz = center_channel > 14;
+
+        if !is_5ghz {
+            let cck_grp = cck_power_group_2g(center_channel);
+            let ht_grp = power_group_2g(center_channel);
+            let base = self.ht40_txpwr_2g[ht_grp];
+            let cck = clamp_tx_pwr(self.cck_txpwr[cck_grp], 0);
+            let ofdm = clamp_tx_pwr(base, self.ofdm_diff_2g);
+            let bw_diff = match bw {
+                ChannelBandwidth::Mhz20 => self.bw20_diff_2g,
+                ChannelBandwidth::Mhz40 | ChannelBandwidth::Mhz80 => 0,
+            };
+            let ht_mcs = clamp_tx_pwr(base, bw_diff);
+            Rtl8821aeChannelTxPower {
+                center_channel,
+                group: ht_grp as u8,
+                is_5ghz: false,
+                cck,
+                ofdm,
+                ht_mcs,
+                vht_1ss: ht_mcs,
+                bb_swing_a: decode_bb_swing_scale(self.tx_bbswing_2g, 0),
+                bb_swing_b: decode_bb_swing_scale(self.tx_bbswing_2g, 1),
+            }
+        } else {
+            let grp = power_group_5g(center_channel);
+            let base = self.ht40_txpwr_5g[grp];
+            let ofdm = clamp_tx_pwr(base, self.ofdm_diff_5g);
+            let bw_diff = match bw {
+                ChannelBandwidth::Mhz20 => self.bw20_diff_5g,
+                ChannelBandwidth::Mhz40 => 0,
+                ChannelBandwidth::Mhz80 => self.bw80_diff_5g,
+            };
+            let ht_vht = clamp_tx_pwr(base, bw_diff);
+            Rtl8821aeChannelTxPower {
+                center_channel,
+                group: grp as u8,
+                is_5ghz: true,
+                cck: 0,
+                ofdm,
+                ht_mcs: ht_vht,
+                vht_1ss: ht_vht,
+                bb_swing_a: decode_bb_swing_scale(self.tx_bbswing_5g, 0),
+                bb_swing_b: decode_bb_swing_scale(self.tx_bbswing_5g, 1),
+            }
+        }
+    }
+}
 
 /// Parsed read-only RTL8821AE logical eFuse summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -52,8 +336,14 @@ pub struct Rtl8821aeEfuse {
     pub lna_type_2g: u8,
     /// External 5 GHz LNA type byte (`0x00BF`).
     pub lna_type_5g: u8,
+    /// RF board and regulatory option byte (`0x00C1`).
+    pub rf_board_opt: u8,
+    /// BT coexistence option byte (`0x00C3`, bit 0 = single-antenna shared BT).
+    pub rf_bt_opt: u8,
     /// RF front-end option byte (`0x00CA`).
     pub rfe_option: u8,
+    /// Decoded Path A 2.4 GHz / 5 GHz per-channel TX power calibration tables.
+    pub tx_power: Rtl8821aeTxPowerCal,
     /// Number of physical eFuse bytes consumed before hitting the `0xFF` end marker.
     pub physical_bytes_read: usize,
 }
@@ -236,6 +526,8 @@ pub fn parse_logical_efuse_map(
         raw_crystal & 0x3F
     };
 
+    let tx_power = parse_tx_power_cal(map);
+
     Rtl8821aeEfuse {
         mac_address,
         mac_address_display,
@@ -249,7 +541,10 @@ pub fn parse_logical_efuse_map(
         pa_type: map[EFUSE_OFF_PA_TYPE],
         lna_type_2g: map[EFUSE_OFF_LNA_TYPE_2G],
         lna_type_5g: map[EFUSE_OFF_LNA_TYPE_5G],
+        rf_board_opt: map[EFUSE_OFF_RF_BOARD_OPT],
+        rf_bt_opt: map[EFUSE_OFF_RF_BT_OPT],
         rfe_option: map[EFUSE_OFF_RFE_OPTION],
+        tx_power,
         physical_bytes_read,
     }
 }
@@ -358,9 +653,38 @@ pub fn build_synthetic_efuse_stream(mac: [u8; 6]) -> Vec<u8> {
         }
     };
 
+    // Block 0x02 (logical 0x0010..0x0017): Path A 2.4 GHz CCK[0..6] + HT40[0..2] (mask = 0x00)
+    push_ext_block(
+        0x02,
+        0x00,
+        &[[0x2B, 0x2C], [0x2D, 0x2C], [0x2B, 0x2A], [0x29, 0x2A]],
+    );
+
+    // Block 0x03 (logical 0x0018..0x001F): Path A 2.4 GHz HT40[2..5] + BW20/OFDM diff (0xE2: -2/+2)
+    // Enable words 0 (0x18..0x19) and 1 (0x1A..0x1B) -> mask = 0b1100 = 0x0C
+    push_ext_block(0x03, 0x0C, &[[0x2B, 0x2A], [0x29, 0xE2]]);
+
+    // Block 0x04 (logical 0x0020..0x0027): Path A 5 GHz HT40[0..6] (0x22..0x27) -> mask = 0x01
+    push_ext_block(0x04, 0x01, &[[0x26, 0x27], [0x28, 0x29], [0x2A, 0x2B]]);
+
+    // Block 0x05 (logical 0x0028..0x002F): Path A 5 GHz HT40[6..14] -> mask = 0x00
+    push_ext_block(
+        0x05,
+        0x00,
+        &[[0x2B, 0x2C], [0x2C, 0x2D], [0x2E, 0x2D], [0x2C, 0x2B]],
+    );
+
+    // Block 0x06 (logical 0x0030..0x0037): 5G BW20/OFDM diff (0x30 = 0xF1: -1/+1) and
+    // 5G BW80/BW160 diff (0x36 = 0xE0: -2/0) -> words 0 & 3 (mask = 0b0110 = 0x06)
+    push_ext_block(0x06, 0x06, &[[0xF1, 0x00], [0xE0, 0x00]]);
+
     // Block 0x17 (logical 0x00B8..0x00BF): channel_plan=0x21, crystal_cap=0x24, thermal=0x1C, pa=0x00
     // Enable words 0 (0xB8..0xB9), 1 (0xBA..0xBB), 2 (0xBC..0xBD) -> mask = 0b1000 = 0x08
     push_ext_block(0x17, 0x08, &[[0x21, 0x24], [0x1C, 0x00], [0x00, 0x00]]);
+
+    // Block 0x18 (logical 0x00C0..0x00C7): rf_board_opt=0x41 (reg=1), rf_bt_opt=0x01, bbswing=0
+    // Enable words 0 (0xC0..0xC1), 1 (0xC2..0xC3), 3 (0xC6..0xC7) -> mask = 0b0100 = 0x04
+    push_ext_block(0x18, 0x04, &[[0xFF, 0x41], [0x00, 0x01], [0x00, 0x00]]);
 
     // Block 0x19 (logical 0x00C8..0x00CF): word 1 = 0xCA..0xCB (rfe_option = 0x02) -> mask = 0b1101 = 0x0D
     push_ext_block(0x19, 0x0D, &[[0x02, 0xFF]]);
@@ -422,7 +746,80 @@ mod tests {
         assert_eq!(parsed.pci_smid, 0x8821);
         assert_eq!(parsed.channel_plan, 0x21);
         assert_eq!(parsed.crystal_cap, 0x24);
+        assert_eq!(parsed.rf_board_opt, 0x41);
+        assert_eq!(parsed.rf_bt_opt, 0x01);
         assert_eq!(parsed.rfe_option, 0x02);
+        assert_eq!(
+            parsed.tx_power.cck_txpwr,
+            [0x2B, 0x2C, 0x2D, 0x2C, 0x2B, 0x2A]
+        );
+        assert_eq!(
+            parsed.tx_power.ht40_txpwr_2g,
+            [0x29, 0x2A, 0x2B, 0x2A, 0x29]
+        );
+        assert_eq!(parsed.tx_power.bw20_diff_2g, -2);
+        assert_eq!(parsed.tx_power.ofdm_diff_2g, 2);
+        assert_eq!(parsed.tx_power.ht40_txpwr_5g[0], 0x26);
+        assert_eq!(parsed.tx_power.ht40_txpwr_5g[10], 0x2E);
+        assert_eq!(parsed.tx_power.bw20_diff_5g, -1);
+        assert_eq!(parsed.tx_power.ofdm_diff_5g, 1);
+        assert_eq!(parsed.tx_power.bw80_diff_5g, -2);
+        assert_eq!(parsed.tx_power.bw160_diff_5g, 0);
+        assert_eq!(parsed.tx_power.regulatory, 1);
+    }
+
+    #[test]
+    fn txpower_parsing_handles_unprogrammed_ff_and_negative_4bit_diffs() {
+        // All-0xFF unprogrammed logical eFuse falls back safely to 0x28 index and 0 diffs.
+        let blank_map = [0xFFu8; EFUSE_LOGICAL_MAP_LEN];
+        let blank = parse_logical_efuse_map(&blank_map, 1);
+        assert_eq!(blank.crystal_cap, 0x20);
+        assert_eq!(blank.tx_power, Rtl8821aeTxPowerCal::default());
+        let p_blank = blank.tx_power.txpower_for_channel(149, ChannelBandwidth::Mhz80);
+        assert_eq!(
+            (p_blank.ofdm, p_blank.ht_mcs, p_blank.vht_1ss),
+            (0x28, 0x28, 0x28)
+        );
+        assert_eq!((p_blank.bb_swing_a, p_blank.bb_swing_b), (0x200, 0x200));
+
+        // Explicit sign4_to_i8 edge cases (-8..=+7) and clamping at 0..=63.
+        assert_eq!(sign4_to_i8(0x0), 0);
+        assert_eq!(sign4_to_i8(0x7), 7);
+        assert_eq!(sign4_to_i8(0x8), -8);
+        assert_eq!(sign4_to_i8(0xE), -2);
+        assert_eq!(sign4_to_i8(0xF), -1);
+
+        let mut map = [0xFFu8; EFUSE_LOGICAL_MAP_LEN];
+        map[EFUSE_OFF_TX_PWR_2G_CCK + 2] = 0x3E; // ch 6..8 CCK
+        map[EFUSE_OFF_TX_PWR_2G_HT40 + 2] = 0x03; // ch 6..8 HT40 (low base to test floor clamp)
+        map[EFUSE_OFF_TX_PWR_2G_BW20_OFDM_DIFF] = 0x87; // BW20 = -8 (clamps to 0), OFDM = +7
+        map[EFUSE_OFF_TX_PWR_5G_HT40] = 0x3E; // ch 36..42 (incl. ch 44 @ 80MHz center 42)
+        map[EFUSE_OFF_TX_PWR_5G_HT40 + 10] = 0x3C; // ch 145..155 (ch 149 @ 80MHz center 155)
+        map[EFUSE_OFF_TX_PWR_5G_BW20_OFDM_DIFF] = 0x7E; // BW20 = +7 (clamps to 63), OFDM = -2
+        map[EFUSE_OFF_TX_PWR_5G_BW80_BW160_DIFF] = 0xC9; // BW80 = -4, BW160 = -7
+        map[EFUSE_OFF_TX_BBSWING_5G] = 0x09; // Path A = 1 (-3dB = 0x16A), Path B = 2 (-6dB = 0x101)
+
+        let cal = parse_tx_power_cal(&map);
+        let p6 = cal.txpower_for_channel(6, ChannelBandwidth::Mhz20);
+        assert!(!p6.is_5ghz);
+        assert_eq!((p6.cck, p6.ofdm, p6.ht_mcs), (0x3E, 0x0A, 0));
+
+        let p44_80 = cal.txpower_for_channel(44, ChannelBandwidth::Mhz80);
+        assert!(p44_80.is_5ghz);
+        assert_eq!((p44_80.center_channel, p44_80.group), (42, 0));
+        assert_eq!((p44_80.cck, p44_80.ofdm, p44_80.vht_1ss), (0, 0x3C, 0x3A));
+        assert_eq!((p44_80.bb_swing_a, p44_80.bb_swing_b), (0x16A, 0x101));
+
+        let p149_20 = cal.txpower_for_channel(149, ChannelBandwidth::Mhz20);
+        assert_eq!((p149_20.center_channel, p149_20.group), (149, 10));
+        assert_eq!(p149_20.vht_1ss, R21A_MAX_TX_PWR_INDEX); // 0x3C + 7 = 67 -> clamped to 63
+
+        let p149_80 = cal.txpower_for_channel(149, ChannelBandwidth::Mhz80);
+        assert_eq!((p149_80.center_channel, p149_80.group), (155, 10));
+        assert_eq!(
+            (p149_80.ofdm, p149_80.ht_mcs, p149_80.vht_1ss),
+            (0x3A, 0x38, 0x38)
+        );
     }
 
     #[test]

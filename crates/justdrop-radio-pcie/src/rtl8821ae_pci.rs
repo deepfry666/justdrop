@@ -16,7 +16,10 @@
 //!   interrupts (`0x0B0`/`0x0B8`), stop PCIe queues (`0x0301 = 0xFF`), clear `REG_CR`, power off,
 //!   and invoke [`RegProxyTransport::reset_dma`] before freeing any DMA memory.
 
-use crate::abi::{REGPROXY_DMA_FLAG_ZERO_INIT, REGPROXY_FLAG_BATCH_IOCTL};
+use crate::abi::{
+    REGPROXY_DMA_FLAG_ZERO_INIT, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_FLAG_IRQ_SUPPORTED,
+    REGPROXY_IRQ_SIGNALED,
+};
 use crate::device::{ChipSupportTier, PcieChipset, REALTEK_PCI_VENDOR_ID, RTL8821AE_PCI_DEVICE_ID};
 use crate::error::{PcieRadioError, Result};
 use crate::firmware::VerifiedPcieFirmware;
@@ -38,9 +41,10 @@ use crate::rtl8821ae_regs::{
     TXDW3_DISDATAFB, TXDW3_DRVRATE, TXDW4_RETRY_LMT_ENA, TXDW5_DATA_BW_SHIFT, TXDW5_DATA_SHORT,
 };
 use crate::rtl8821ae_rf::{
-    Rtl8821aeFwHeader, board_config_from_efuse, init_bb_and_rf_rtl8821ae,
+    Rtl8821aeFwHeader, board_config_from_efuse, extend_rx_tsf_us, init_bb_and_rf_rtl8821ae,
     init_mac_and_llt_rtl8821ae, load_firmware_rtl8821ae, power_off_rtl8821ae, power_on_rtl8821ae,
-    run_lc_calib_rtl8821ae, tune_channel_rtl8821ae,
+    read_tsf_us_rtl8821ae, run_iq_calib_rtl8821ae, run_lc_calib_rtl8821ae, set_rfe_type_rtl8821ae,
+    tune_channel_rtl8821ae,
 };
 use crate::rtl8821ae_tables::Rtl8821aeBoardConfig;
 use crate::rtw89_pci::{
@@ -499,6 +503,10 @@ struct Rtl8821aeRuntime {
     sniffer_mode: bool,
     fw_loaded: bool,
     running: bool,
+    last_iqk_band_5ghz: Option<bool>,
+    iqk_runs: u64,
+    hisr_rdu_count: u64,
+    hisr_rxfovw_count: u64,
 }
 
 /// Clean-room BSD-2-Clause Realtek **RTL8821AE (`10EC:8821`)** PCIe driver over UMDF 2 `regproxy`.
@@ -507,6 +515,7 @@ pub struct Rtl8821aePcieDriver<T: RegProxyTransport> {
     bar_index: u8,
     bar_length: u64,
     supports_batch_ioctl: bool,
+    supports_irq: bool,
     efuse: Rtl8821aeEfuse,
     board: Rtl8821aeBoardConfig,
     fw_header: Option<Rtl8821aeFwHeader>,
@@ -538,6 +547,7 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
             bar_index: info.bar_index,
             bar_length: info.bar_length,
             supports_batch_ioctl: (info.flags & REGPROXY_FLAG_BATCH_IOCTL) != 0,
+            supports_irq: (info.flags & REGPROXY_FLAG_IRQ_SUPPORTED) != 0,
             efuse,
             board,
             fw_header: None,
@@ -550,6 +560,10 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
                 sniffer_mode: false,
                 fw_loaded: false,
                 running: false,
+                last_iqk_band_5ghz: None,
+                iqk_runs: 0,
+                hisr_rdu_count: 0,
+                hisr_rxfovw_count: 0,
             }),
         })
     }
@@ -577,6 +591,48 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
     /// Returns whether `IOCTL_REGPROXY_BATCH_REG` is supported by the transport.
     pub const fn supports_batch_ioctl(&self) -> bool {
         self.supports_batch_ioctl
+    }
+
+    /// Returns whether `IOCTL_REGPROXY_WAIT_IRQ` is supported by the transport.
+    pub const fn supports_irq(&self) -> bool {
+        self.supports_irq
+    }
+
+    /// Borrows the parsed hardware eFuse snapshot (including per-channel TX power tables).
+    pub const fn efuse(&self) -> &Rtl8821aeEfuse {
+        &self.efuse
+    }
+
+    /// Borrows the resolved RF board configuration (external PA/LNA, BT coex, RFE option).
+    pub const fn board_config(&self) -> &Rtl8821aeBoardConfig {
+        &self.board
+    }
+
+    /// Returns the number of Path A IQ calibrations executed since open (initial + band switches).
+    pub fn iqk_runs(&self) -> u64 {
+        self.runtime.lock().map(|r| r.iqk_runs).unwrap_or(0)
+    }
+
+    /// Returns observed `(HIMR0_RDU, HIMR1_RXFOVW)` RX descriptor/FIFO overflow interrupt counts.
+    pub fn rx_overflow_counters(&self) -> (u64, u64) {
+        self.runtime
+            .lock()
+            .map(|r| (r.hisr_rdu_count, r.hisr_rxfovw_count))
+            .unwrap_or((0, 0))
+    }
+
+    /// Waits up to `timeout_ms` ms for an RTL8821AE RX interrupt (`HIMR0_ROK | HIMR0_RDU`) via
+    /// [`RegProxyTransport::wait_irq`] when [`REGPROXY_FLAG_IRQ_SUPPORTED`] is advertised.
+    ///
+    /// Returns `Ok(true)` if an RX interrupt was signaled, or `Ok(false)` on timeout or when
+    /// interrupt delivery is unsupported by the underlying transport.
+    pub fn wait_for_rx_irq(&self, timeout_ms: u32) -> Result<bool> {
+        if !self.supports_irq {
+            return Ok(false);
+        }
+        let mask = HIMR0_ROK | HIMR0_RDU;
+        let irq = self.transport.wait_irq(timeout_ms, mask)?;
+        Ok(irq.status == REGPROXY_IRQ_SIGNALED && (irq.isr_value & mask) != 0)
     }
 
     /// Returns the permanent MAC decoded from eFuse, if valid.
@@ -791,6 +847,7 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         desc: &Rtl8821aeRxDesc,
         buf: &[u8],
         channel: u16,
+        hw_tsf_us: u64,
         counters: Option<&mut PcieRadioCounters>,
     ) -> Result<Option<RadioFrame>> {
         if (desc.rxdw2 & RXDW2_RPT_C2H) != 0 {
@@ -856,7 +913,7 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         }
 
         let meta = FrameMeta {
-            timestamp_us: desc.tsf_low as u64,
+            timestamp_us: extend_rx_tsf_us(hw_tsf_us, desc.tsf_low),
             channel,
             bandwidth: bw,
             rssi_dbm,
@@ -932,6 +989,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
 
         init_mac_and_llt_rtl8821ae(&self.transport)?;
         init_bb_and_rf_rtl8821ae(&self.transport, &self.board)?;
+        set_rfe_type_rtl8821ae(&self.transport, &self.board)?;
 
         let (channel, bw, mac, sniffer) = {
             let rt = self
@@ -947,7 +1005,15 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
         };
 
         self.program_mac_and_rx_filter(mac, sniffer)?;
-        tune_channel_rtl8821ae(&self.transport, &self.board, channel, bw)?;
+        tune_channel_rtl8821ae(
+            &self.transport,
+            &self.board,
+            &self.efuse.tx_power,
+            channel,
+            bw,
+        )?;
+        let is_5ghz = channel > 14;
+        let iqk_ok = run_iq_calib_rtl8821ae(&self.transport, is_5ghz)?;
         run_lc_calib_rtl8821ae(&self.transport)?;
 
         let mut rt = self
@@ -955,18 +1021,35 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
             .lock()
             .map_err(|_| PcieRadioError::InvalidState("runtime lock poisoned".to_string()))?;
         rt.fw_loaded = true;
+        if iqk_ok {
+            rt.last_iqk_band_5ghz = Some(is_5ghz);
+            rt.iqk_runs = rt.iqk_runs.saturating_add(1);
+        }
         Ok(())
     }
 
     fn set_channel(&mut self, channel: u16, bw: ChannelBandwidth) -> Result<()> {
         validate_channel_bandwidth(channel, bw)?;
-        let fw_loaded = self
-            .runtime
-            .lock()
-            .map_err(|_| PcieRadioError::InvalidState("runtime lock poisoned".to_string()))?
-            .fw_loaded;
+        let (fw_loaded, last_iqk_band_5ghz) = {
+            let rt = self
+                .runtime
+                .lock()
+                .map_err(|_| PcieRadioError::InvalidState("runtime lock poisoned".to_string()))?;
+            (rt.fw_loaded, rt.last_iqk_band_5ghz)
+        };
+        let is_5ghz = channel > 14;
+        let mut ran_iqk = false;
         if fw_loaded {
-            tune_channel_rtl8821ae(&self.transport, &self.board, channel, bw)?;
+            tune_channel_rtl8821ae(
+                &self.transport,
+                &self.board,
+                &self.efuse.tx_power,
+                channel,
+                bw,
+            )?;
+            if last_iqk_band_5ghz != Some(is_5ghz) {
+                ran_iqk = run_iq_calib_rtl8821ae(&self.transport, is_5ghz)?;
+            }
         }
         let mut rt = self
             .runtime
@@ -974,6 +1057,10 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
             .map_err(|_| PcieRadioError::InvalidState("runtime lock poisoned".to_string()))?;
         rt.current_channel = channel;
         rt.current_bw = bw;
+        if ran_iqk {
+            rt.last_iqk_band_5ghz = Some(is_5ghz);
+            rt.iqk_runs = rt.iqk_runs.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -1045,6 +1132,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
             .map_err(|_| PcieRadioError::InvalidState("runtime lock poisoned".to_string()))?;
         let was_active = rt.running || rt.rings.is_some();
         rt.running = false;
+        rt.last_iqk_band_5ghz = None;
         let rings = rt.rings.take();
         drop(rt);
 
@@ -1080,8 +1168,14 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
             .lock()
             .map(|r| r.current_channel)
             .unwrap_or(149);
-        match Self::decode_rx_packet_parts(&desc, &raw_dma_packet[R21AE_RX_DESC_SIZE..], ch, None)?
-        {
+        let hw_tsf_us = read_tsf_us_rtl8821ae(&self.transport).unwrap_or(0);
+        match Self::decode_rx_packet_parts(
+            &desc,
+            &raw_dma_packet[R21AE_RX_DESC_SIZE..],
+            ch,
+            hw_tsf_us,
+            None,
+        )? {
             Some(frame) => Ok(vec![frame]),
             None => Ok(Vec::new()),
         }
@@ -1205,10 +1299,37 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
             return Ok(Vec::new());
         }
 
+        // Read & write-1-to-clear (`W1C`) pending interrupt status (`r88ee_get_intr_status`).
+        let hisr0 = self.transport.read32(REG_HISR0)?;
+        if hisr0 != 0 && hisr0 != 0xFFFF_FFFF {
+            self.transport.write32(REG_HISR0, hisr0)?;
+            if (hisr0 & HIMR0_RDU) != 0 {
+                rt.hisr_rdu_count = rt.hisr_rdu_count.saturating_add(1);
+                tracing::debug!(
+                    hisr0 = format_args!("{hisr0:#010x}"),
+                    rdu_count = rt.hisr_rdu_count,
+                    "RTL8821AE RX descriptor unavailable (HIMR0_RDU)"
+                );
+            }
+        }
+        let hisr1 = self.transport.read32(REG_HISR1)?;
+        if hisr1 != 0 && hisr1 != 0xFFFF_FFFF {
+            self.transport.write32(REG_HISR1, hisr1)?;
+            if (hisr1 & HIMR1_RXFOVW) != 0 {
+                rt.hisr_rxfovw_count = rt.hisr_rxfovw_count.saturating_add(1);
+                tracing::debug!(
+                    hisr1 = format_args!("{hisr1:#010x}"),
+                    rxfovw_count = rt.hisr_rxfovw_count,
+                    "RTL8821AE RX FIFO overflow (HIMR1_RXFOVW)"
+                );
+            }
+        }
+
         let channel = rt.current_channel;
         let mut frames = Vec::new();
         let mut desc_raw = [0u8; R21AE_RX_DESC_SIZE];
         let mut slot_buf = vec![0u8; RTL8821AE_DMA_SLOT_BYTES];
+        let mut hw_tsf_us: Option<u64> = None;
 
         for _ in 0..RTL8821AE_RX_RING_LEN {
             let (cur, desc_handle, slot_handle, slot_phys, ring_len) = {
@@ -1234,6 +1355,15 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                 break;
             }
 
+            let tsf_now = match hw_tsf_us {
+                Some(tsf) => tsf,
+                None => {
+                    let tsf = read_tsf_us_rtl8821ae(&self.transport)?;
+                    hw_tsf_us = Some(tsf);
+                    tsf
+                }
+            };
+
             let pktlen = (desc.rxdw0 & RXDW0_PKTLEN_MASK) as usize;
             let infosz = (((desc.rxdw0 & RXDW0_INFOSZ_MASK) >> RXDW0_INFOSZ_SHIFT) as usize) * 8;
             let shift = ((desc.rxdw0 & RXDW0_SHIFT_MASK) >> RXDW0_SHIFT_SHIFT) as usize;
@@ -1245,6 +1375,7 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                     &desc,
                     &slot_buf[..total_len],
                     channel,
+                    tsf_now,
                     Some(&mut rt.counters),
                 ) {
                     frames.push(frame);

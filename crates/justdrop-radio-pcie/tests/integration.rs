@@ -3105,3 +3105,126 @@ fn rtl8821ae_phase3_tx_rx_descriptors_and_ipc_daemon_roundtrip() {
     let _summary = server_thread.join().unwrap();
     assert_eq!(mock.active_dma_count(), 0);
 }
+
+#[test]
+fn rtl8821ae_phase4_efuse_txpower_rfe_iqk_tsf_and_hisr_w1c() {
+    use justdrop_radio_pcie::{
+        Rtl8821aePcieDriver, build_synthetic_rtl8821ae_fw_image, inject_mock_rtl8821ae_rx_frame,
+        rtl8821ae_regs,
+    };
+
+    let mock = Arc::new(MockRegProxyTransport::new_for_chipset(
+        PcieChipset::Rtl8821ae,
+    ));
+    let mut drv = Rtl8821aePcieDriver::open(Arc::clone(&mock)).unwrap();
+    let fw_bytes = build_synthetic_rtl8821ae_fw_image(29, 3, &[0x90u8; 2048]);
+    let fw = VerifiedPcieFirmware::synthetic_for_mock(PcieChipset::Rtl8821ae, fw_bytes).unwrap();
+    drv.init_and_load_firmware(&fw).unwrap();
+
+    // 1. Initial bring-up tuned 5 GHz ch 149 @ 80 MHz, ran IQK once, and wrote eFuse TXAGC.
+    assert_eq!(drv.iqk_runs(), 1);
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_OFDM18_6_A),
+        0x2F2F_2F2F
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_NSS1_3_0_A),
+        0x2C2C_2C2C
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_NSS2_1_1_8_A),
+        0x0000_2C2C
+    );
+    assert_eq!(
+        mock.peek_rtl8821ae_page_c1_reg(rtl8821ae_regs::REG_BB_IQK_MATRIX_1_A),
+        0x3C00_0000
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_TABLE_SELECT)
+            & rtl8821ae_regs::BB_PAGE_C1_SELECT,
+        0
+    );
+
+    // 2. Same-band AWDL hop (ch 149 -> ch 44 @ 80 MHz) skips redundant IQK but updates TXAGC.
+    drv.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
+    assert_eq!(drv.iqk_runs(), 1);
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_OFDM18_6_A),
+        0x2727_2727
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_NSS1_3_0_A),
+        0x2424_2424
+    );
+
+    // 3. Cross-band switch (5 GHz -> 2.4 GHz ch 6 @ 20 MHz) triggers IQK, RFE 2G pinmux, CCK TXAGC.
+    drv.set_channel(6, ChannelBandwidth::Mhz20).unwrap();
+    assert_eq!(drv.iqk_runs(), 2);
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_CCK11_1_A),
+        0x2D2D_2D2D
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_OFDM18_6_A),
+        0x2D2D_2D2D
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_TXAGC_MCS3_0_A),
+        0x2929_2929
+    );
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_RFE_PINMUX_A) & 0x0000_FFFF,
+        0x7777
+    );
+
+    // 4. Switching back to 5 GHz (ch 149 @ 80 MHz) runs IQK again and switches RFE to 5 GHz.
+    drv.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
+    assert_eq!(drv.iqk_runs(), 3);
+    assert_eq!(
+        mock.peek_reg32(rtl8821ae_regs::REG_BB_RFE_PINMUX_A) & 0x0000_FFFF,
+        0x5747
+    );
+
+    // 5. Start DMA, verify wait_for_rx_irq, HISR0/HISR1 W1C ack, and full 64-bit TSF assembly.
+    drv.start().unwrap();
+    assert!(drv.supports_irq());
+    assert!(!drv.wait_for_rx_irq(1).unwrap());
+    mock.signal_irq(rtl8821ae_regs::HIMR0_ROK, 555_000);
+    assert!(drv.wait_for_rx_irq(1).unwrap());
+
+    mock.set_rtl8821ae_tsf_us(0x0000_0012_0002_0000);
+    mock.poke_reg32(
+        rtl8821ae_regs::REG_HISR0,
+        rtl8821ae_regs::HIMR0_ROK | rtl8821ae_regs::HIMR0_RDU,
+    );
+    mock.poke_reg32(rtl8821ae_regs::REG_HISR1, rtl8821ae_regs::HIMR1_RXFOVW);
+
+    let awdl_frame = build_dot11_frame(
+        0x00D0,
+        [0xFF; 6],
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        AWDL_BSSID,
+        &[0x7F, 0x00, 0x17, 0xF2, 0x08, 0x08, 0x10, 0x00],
+    );
+    inject_mock_rtl8821ae_rx_frame(
+        &mock,
+        0,
+        &awdl_frame,
+        -39,
+        rtl8821ae_regs::RIDX_OFDM12,
+        ChannelBandwidth::Mhz80,
+        false,
+    )
+    .unwrap();
+
+    let rx = drv.receive_frames().unwrap();
+    assert_eq!(rx.len(), 1);
+    assert_eq!(rx[0].meta.timestamp_us, (0x0000_0012u64 << 32) | 123_456);
+    // HISR0 and HISR1 were write-1-to-cleared and overflow counters recorded RDU + RXFOVW.
+    assert_eq!(mock.peek_reg32(rtl8821ae_regs::REG_HISR0), 0);
+    assert_eq!(mock.peek_reg32(rtl8821ae_regs::REG_HISR1), 0);
+    assert_eq!(drv.rx_overflow_counters(), (1, 1));
+
+    drv.stop().unwrap();
+    assert_eq!(mock.active_dma_count(), 0);
+}

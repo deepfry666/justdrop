@@ -112,9 +112,11 @@ pub use regproxy::{
     validate_batch_ops,
 };
 pub use rtl8821ae_efuse::{
-    Rtl8821aeEfuse, Rtl8821aeHardwareProbe, build_synthetic_efuse_stream, decode_logical_efuse_map,
-    encode_efuse_read_cmd, format_mac, is_valid_unicast_mac, parse_logical_efuse_map,
-    probe_rtl8821ae_hardware, read_efuse_physical_byte, read_rtl8821ae_efuse,
+    Rtl8821aeChannelTxPower, Rtl8821aeEfuse, Rtl8821aeHardwareProbe, Rtl8821aeTxPowerCal,
+    build_synthetic_efuse_stream, cck_power_group_2g, decode_bb_swing_scale,
+    decode_logical_efuse_map, encode_efuse_read_cmd, format_mac, is_valid_unicast_mac,
+    parse_logical_efuse_map, parse_tx_power_cal, power_group_2g, power_group_5g,
+    probe_rtl8821ae_hardware, read_efuse_physical_byte, read_rtl8821ae_efuse, sign4_to_i8,
 };
 pub use rtl8821ae_pci::{
     RTL8821AE_DMA_SLOT_BYTES, RTL8821AE_RX_RING_LEN, RTL8821AE_TX_BE_RING_LEN,
@@ -124,9 +126,11 @@ pub use rtl8821ae_pci::{
 };
 pub use rtl8821ae_rf::{
     Rtl8821aeFwHeader, board_config_from_efuse, build_synthetic_rtl8821ae_fw_image,
-    fw_reset_rtl8821ae, init_bb_and_rf_rtl8821ae, init_mac_and_llt_rtl8821ae,
+    extend_rx_tsf_us, fw_reset_rtl8821ae, init_bb_and_rf_rtl8821ae, init_mac_and_llt_rtl8821ae,
     load_firmware_rtl8821ae, parse_rtl8821ae_fw_header, power_off_rtl8821ae, power_on_rtl8821ae,
-    rf_read_rtl8821ae, rf_write_rtl8821ae, run_lc_calib_rtl8821ae, tune_channel_rtl8821ae,
+    read_tsf_us_rtl8821ae, resolve_rfe_type_rtl8821ae, rf_read_rtl8821ae, rf_write_rtl8821ae,
+    run_iq_calib_rtl8821ae, run_lc_calib_rtl8821ae, send_h2c_iq_calib_rtl8821ae,
+    set_rfe_type_rtl8821ae, set_txpower_rtl8821ae, tune_channel_rtl8821ae,
 };
 pub use rtl8821ae_tables::Rtl8821aeBoardConfig;
 pub use rtw89_chip::{

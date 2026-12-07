@@ -118,6 +118,9 @@ pub const REG_LEDCFG2: u32 = 0x004E;
 pub const REG_LEDCFG3: u32 = 0x004F;
 /// Host system interrupt mask register (`0x0058..0x005B`).
 pub const REG_HSIMR: u32 = 0x0058;
+/// Baseband pad control register (`R88E_BB_PAD_CTRL`, `0x0064..0x0067`; byte +3 bits `0x30` mux
+/// `PAPE_G`/`PAPE_A`/`LNAON` to WL BB).
+pub const REG_BB_PAD_CTRL: u32 = 0x0064;
 /// Multi-function control register (`0x0068`, bit 18 = BT coex function enable).
 pub const REG_MULTI_FUNC_CTRL: u32 = 0x0068;
 /// BT function enable bit in [`REG_MULTI_FUNC_CTRL`].
@@ -235,8 +238,18 @@ pub const REG_TRXDMA_CTRL: u32 = 0x010C;
 pub const REG_TRXFF_BNDY: u32 = 0x0114;
 /// MCU test register 1 (32-bit, zeroed on PCIe init).
 pub const REG_MCUTST_1: u32 = 0x01C0;
+/// 8051 H2C mailbox busy status flags (`R92C_HMETFR`, bits `[3:0]` = mailboxes 0..3).
+pub const REG_HMETFR: u32 = 0x01CC;
+/// 8051 H2C mailbox 0 base register (`R92C_HMEBOX(idx) = 0x01D0 + idx * 4`, 4 mailboxes).
+pub const REG_HMEBOX0: u32 = 0x01D0;
 /// Linked-List Table (LLT) initialization register (32-bit).
 pub const REG_LLT_INIT: u32 = 0x01E0;
+/// 8051 H2C mailbox 0 extension word (`R88E_HMEBOX_EXT(idx) = 0x01F0 + idx * 4`, 4 mailboxes).
+pub const REG_HMEBOX_EXT0: u32 = 0x01F0;
+/// H2C command ID: firmware-assisted IQ calibration (`R12A_CMD_IQ_CALIBRATE`).
+pub const R12A_CMD_IQ_CALIBRATE: u8 = 0x45;
+/// C2H report ID: firmware IQ calibration finished (`R12A_C2H_IQK_FINISHED`).
+pub const R12A_C2H_IQK_FINISHED: u8 = 0x11;
 /// LLT operation field mask (`bits [31:30]`).
 pub const LLT_INIT_OP_MASK: u32 = 0xC000_0000;
 /// LLT write operation command (`1 << 30`).
@@ -351,14 +364,26 @@ pub const REG_SIFS_CCK: u32 = 0x0514;
 pub const REG_SIFS_OFDM: u32 = 0x0516;
 /// A-MPDU aggregation break time register (8-bit).
 pub const REG_AGGR_BREAK_TIME: u32 = 0x051A;
+/// TX protocol control register (`R92C_TX_PTCL_CTRL`, 32-bit; byte +2 is [`REG_TXPAUSE`]).
+pub const REG_TX_PTCL_CTRL: u32 = 0x0520;
 /// TX queue pause register (8-bit, `0xFF` pauses all queues).
 pub const REG_TXPAUSE: u32 = 0x0522;
+/// TX pause mask for all four EDCA access-category queues (`VO | VI | BE | BK`).
+pub const TX_QUEUE_AC: u8 = 0x0F;
+/// TX pause bit for the Management queue (`R92C_TX_QUEUE_MGT`).
+pub const TX_QUEUE_MGT: u8 = 0x10;
+/// TX pause bit for the High-priority queue (`R92C_TX_QUEUE_HIGH`).
+pub const TX_QUEUE_HIGH: u8 = 0x20;
+/// TX pause mask pausing every hardware TX queue (`R92C_TX_QUEUE_ALL`).
+pub const TX_QUEUE_ALL: u8 = 0xFF;
 /// TBTT prohibit register (16-bit).
 pub const REG_TBTT_PROHIBIT: u32 = 0x0540;
 /// Beacon control port 0 register (8-bit).
 pub const REG_BCN_CTRL0: u32 = 0x0550;
 /// Beacon control port 1 register (8-bit).
 pub const REG_BCN_CTRL1: u32 = 0x0551;
+/// Beacon function enable bit in [`REG_BCN_CTRL0`] / [`REG_BCN_CTRL1`] (`R92C_BCN_CTRL_EN_BCN`).
+pub const BCN_CTRL_EN_BCN: u8 = 0x08;
 /// Dual TSF reset / TXOK response register (8-bit).
 pub const REG_DUAL_TSF_RST: u32 = 0x0553;
 /// Respond TXOK to scheduler bit in [`REG_DUAL_TSF_RST`].
@@ -369,6 +394,14 @@ pub const REG_BCNDMATIM: u32 = 0x0559;
 pub const REG_USTIME_TSF: u32 = 0x055C;
 /// Beacon maximum error counter register (8-bit).
 pub const REG_BCN_MAX_ERR: u32 = 0x055D;
+/// Hardware 64-bit TSF timer port 0 low 32 bits (`R92C_TSFTR(0)`, microsecond counter).
+pub const REG_TSFTR: u32 = 0x0560;
+/// Hardware 64-bit TSF timer port 0 high 32 bits (`R92C_TSFTR(0) + 4`).
+pub const REG_TSFTR_HI: u32 = 0x0564;
+/// Hardware 64-bit TSF timer port 1 low 32 bits (`R92C_TSFTR(1)`).
+pub const REG_TSFTR1: u32 = 0x0568;
+/// Hardware 64-bit TSF timer port 1 high 32 bits (`R92C_TSFTR(1) + 4`).
+pub const REG_TSFTR1_HI: u32 = 0x056C;
 /// MAC TX scheduler command queue status register (`R88E_SCH_TXCMD`, 32-bit).
 pub const REG_SCH_TXCMD: u32 = 0x05F8;
 
@@ -448,6 +481,10 @@ pub const BB_OFDMCCK_EN_OFDM: u32 = 0x2000_0000;
 pub const REG_BB_TX_PATH: u32 = 0x080C;
 /// AGC table write port register (32-bit, `0x081C` on RTL8812A/8821A).
 pub const REG_BB_AGC_TABLE_WRITE: u32 = 0x081C;
+/// TXAGC table select & Page C/C1 bank switch register (`R12A_TXAGC_TABLE_SELECT`, 32-bit).
+pub const REG_BB_TXAGC_TABLE_SELECT: u32 = 0x082C;
+/// Page C1 bank select bit in [`REG_BB_TXAGC_TABLE_SELECT`] (`0` = Page C, `1` = Page C1 IQK).
+pub const BB_PAGE_C1_SELECT: u32 = 0x8000_0000;
 /// Secondary channel CCA control register (32-bit).
 pub const REG_BB_CCA_ON_SEC: u32 = 0x0838;
 /// CCA secondary channel mask (`bits [31:28]`).
@@ -470,6 +507,12 @@ pub const BB_RFMOD_EXT_CHAN_SHIFT: u32 = 2;
 pub const REG_BB_HSSI_PARAM2: u32 = 0x08B0;
 /// ADC buffer clock control register (32-bit, bit 30 = ADC 160 MHz for 80 MHz BW).
 pub const REG_BB_ADC_BUF_CLK: u32 = 0x08C4;
+/// Antenna switch control register (`R12A_ANTSEL_SW`, 32-bit).
+pub const REG_BB_ANTSEL_SW: u32 = 0x0900;
+/// FPGA1 TX info register (`R92C_FPGA1_TXINFO`, 32-bit, saved/restored around IQK).
+pub const REG_BB_FPGA1_TXINFO: u32 = 0x090C;
+/// Single-tone continuous TX mode register (`R12A_SINGLETONE_CONT_TX`, 32-bit).
+pub const REG_BB_SINGLETONE_CONT_TX: u32 = 0x0914;
 /// CCK system register (32-bit, bit 4 = sideband for 40 MHz 2.4 GHz).
 pub const REG_BB_CCK0_SYSTEM: u32 = 0x0A00;
 /// CCK RX path register (32-bit).
@@ -478,6 +521,10 @@ pub const REG_BB_CCK_RX_PATH: u32 = 0x0A04;
 pub const REG_BB_HSSI_PARAM1_A: u32 = 0x0C00;
 /// PI mode select bit in [`REG_BB_HSSI_PARAM1_A`].
 pub const BB_HSSI_PARAM1_PI: u32 = 0x0000_0004;
+/// Path A TX IQK gain matrix register (`0x0000_0100` unity baseline from `r21a_priv.h`).
+pub const REG_BB_IQK_TX_GAIN_A: u32 = 0x0C10;
+/// Path A RX IQK gain matrix register (`0x0100_0000` unity baseline from `r21a_priv.h`).
+pub const REG_BB_IQK_RX_GAIN_A: u32 = 0x0C14;
 /// Path A TX BB swing / AGC table select register (32-bit).
 pub const REG_BB_TX_SCALE_A: u32 = 0x0C1C;
 /// Path A TXAGC CCK 11..1 Mbps register (32-bit).
@@ -490,6 +537,10 @@ pub const REG_BB_TXAGC_OFDM54_24_A: u32 = 0x0C28;
 pub const REG_BB_TXAGC_MCS3_0_A: u32 = 0x0C2C;
 /// Path A TXAGC HT MCS 7..4 register (32-bit).
 pub const REG_BB_TXAGC_MCS7_4_A: u32 = 0x0C30;
+/// Path A TXAGC HT MCS 11..8 register (`R12A_TXAGC_MCS11_8(0)`, 32-bit).
+pub const REG_BB_TXAGC_MCS11_8_A: u32 = 0x0C34;
+/// Path A TXAGC HT MCS 15..12 register (`R12A_TXAGC_MCS15_12(0)`, 32-bit).
+pub const REG_BB_TXAGC_MCS15_12_A: u32 = 0x0C38;
 /// Path A TXAGC VHT 1SS MCS 3..0 register (32-bit).
 pub const REG_BB_TXAGC_NSS1_3_0_A: u32 = 0x0C3C;
 /// Path A TXAGC VHT 1SS MCS 7..4 register (32-bit).
@@ -498,12 +549,45 @@ pub const REG_BB_TXAGC_NSS1_7_4_A: u32 = 0x0C40;
 pub const REG_BB_TXAGC_NSS2_1_1_8_A: u32 = 0x0C44;
 /// Path A initial gain register (32-bit).
 pub const REG_BB_INITIAL_GAIN_A: u32 = 0x0C50;
-/// Path A LSSI serial RF write register (`bits [27:20]` = RF addr, `bits [19:0]` = 20-bit data).
+/// Path A TX power training threshold register (`R12A_TX_PWR_TRAINING(0)`, 32-bit).
+pub const REG_BB_TX_PWR_TRAINING_A: u32 = 0x0C54;
+/// Path A AFE power control 0 register (`r21a_iq_afe_regs[0]`, 32-bit).
+pub const REG_BB_AFE_POWER_0_A: u32 = 0x0C5C;
+/// Path A AFE power control 1 register (`R12A_AFE_POWER_1(0)`, 32-bit).
+pub const REG_BB_AFE_POWER_1_A: u32 = 0x0C60;
+/// Path A AFE power control 2 register (`R12A_AFE_POWER_2(0)`, 32-bit).
+pub const REG_BB_AFE_POWER_2_A: u32 = 0x0C64;
+/// Path A AFE power control 3 register (`r21a_iq_afe_regs[3]`, 32-bit).
+pub const REG_BB_AFE_POWER_3_A: u32 = 0x0C68;
+/// Path A sleep NAV / Page C1 IQK control 0 register (`R12A_SLEEP_NAV(0)`, 32-bit).
+pub const REG_BB_SLEEP_NAV_A: u32 = 0x0C80;
+/// Path A PMPD / Page C1 IQK control 1 register (`R12A_PMPD(0)`, 32-bit).
+pub const REG_BB_PMPD_A: u32 = 0x0C84;
+/// Path A Page C1 IQK matrix register 0 (`0x0C88`, `r21a_calib.c`).
+pub const REG_BB_IQK_MATRIX_0_A: u32 = 0x0C88;
+/// Path A Page C1 IQK matrix register 1 (`0x0C8C`, `r21a_calib.c`).
+pub const REG_BB_IQK_MATRIX_1_A: u32 = 0x0C8C;
+/// Path A LSSI serial RF write register on Page C (`bits [27:20]` = RF addr, `[19:0]` = data),
+/// and Page C1 IQK matrix register 2 when [`BB_PAGE_C1_SELECT`] is set.
 pub const REG_BB_LSSI_PARAM_A: u32 = 0x0C90;
-/// Path A RFE pinmux register (32-bit).
+/// Path A Page C1 IQK matrix register 2 alias (`0x0C90`, `r21a_calib.c`).
+pub const REG_BB_IQK_MATRIX_2_A: u32 = 0x0C90;
+/// Path A Page C1 IQK matrix register 3 (`0x0C94`, `r21a_calib.c`).
+pub const REG_BB_IQK_MATRIX_3_A: u32 = 0x0C94;
+/// Path A RFE pinmux register (`R12A_RFE_PINMUX(0)`, 32-bit).
 pub const REG_BB_RFE_PINMUX_A: u32 = 0x0CB0;
-/// Path A RFE inversion register (32-bit).
+/// 5 GHz Path A PA pinmux nibble mask in [`REG_BB_RFE_PINMUX_A`] (`R12A_RFE_PINMUX_PA_A_MASK`).
+pub const RFE_PINMUX_PA_A_MASK: u32 = 0x0000_00F0;
+/// 5 GHz Path A LNA pinmux nibble mask in [`REG_BB_RFE_PINMUX_A`] (`R12A_RFE_PINMUX_LNA_MASK`).
+pub const RFE_PINMUX_LNA_MASK: u32 = 0x0000_F000;
+/// Path A RFE inversion register (`R12A_RFE_INV(0)`, 32-bit).
 pub const REG_BB_RFE_INV_A: u32 = 0x0CB4;
+/// Path A RFE control register (`R12A_RFE(0)`, 32-bit on Page C; IQK reset on Page C1).
+pub const REG_BB_RFE_CTRL_A: u32 = 0x0CB8;
+/// Path A Page C1 IQK configuration register 0 (`0x0CC4`, `r21a_calib.c`).
+pub const REG_BB_IQK_CFG_0_A: u32 = 0x0CC4;
+/// Path A Page C1 IQK configuration register 1 (`0x0CC8`, `r21a_calib.c`).
+pub const REG_BB_IQK_CFG_1_A: u32 = 0x0CC8;
 /// Path A HSPI RF readback register (`bits [19:0]` = 20-bit RF value).
 pub const REG_BB_HSPI_READBACK_A: u32 = 0x0D04;
 /// Path A LSSI RF readback register (`bits [19:0]` = 20-bit RF value).
@@ -651,6 +735,24 @@ pub const RIDX_VHT_1SS_MCS0: u8 = 44;
 pub const EFUSE_MAX_PHYSICAL_LEN: usize = 512;
 /// Decoded logical eFuse map size on RTL8821AE (bytes).
 pub const EFUSE_LOGICAL_MAP_LEN: usize = 512;
+/// Maximum valid hardware TXAGC power index (`R92C_MAX_TX_PWR = 0x3F = 63`).
+pub const R21A_MAX_TX_PWR_INDEX: u8 = 0x3F;
+/// Conservative default TXAGC power index (`0x28 = 40 / 63`) when eFuse bytes are unprogrammed.
+pub const R21A_DEFAULT_TX_PWR_INDEX: u8 = 0x28;
+
+/// Logical eFuse offset: Path A 2.4 GHz CCK base TX power table (`6` bytes, `0x0010..=0x0015`).
+pub const EFUSE_OFF_TX_PWR_2G_CCK: usize = 0x0010;
+/// Logical eFuse offset: Path A 2.4 GHz HT40 base TX power table (`5` bytes, `0x0016..=0x001A`).
+pub const EFUSE_OFF_TX_PWR_2G_HT40: usize = 0x0016;
+/// Logical eFuse offset: Path A 2.4 GHz 1SS BW20 (`[7:4]`) and OFDM (`[3:0]`) signed 4-bit diffs.
+pub const EFUSE_OFF_TX_PWR_2G_BW20_OFDM_DIFF: usize = 0x001B;
+/// Logical eFuse offset: Path A 5 GHz HT40 base TX power table (`14` bytes, `0x0022..=0x002F`).
+pub const EFUSE_OFF_TX_PWR_5G_HT40: usize = 0x0022;
+/// Logical eFuse offset: Path A 5 GHz 1SS BW20 (`[7:4]`) and OFDM (`[3:0]`) signed 4-bit diffs.
+pub const EFUSE_OFF_TX_PWR_5G_BW20_OFDM_DIFF: usize = 0x0030;
+/// Logical eFuse offset: Path A 5 GHz 1SS VHT80 (`[7:4]`) and VHT160 (`[3:0]`) signed 4-bit diffs
+/// (`struct r12a_rom: tx_pwr[0].pwr_diff_5g.ht80_ht160[0]` at `0x0036`).
+pub const EFUSE_OFF_TX_PWR_5G_BW80_BW160_DIFF: usize = 0x0036;
 
 /// Logical eFuse offset: regulatory channel plan byte.
 pub const EFUSE_OFF_CHANNEL_PLAN: usize = 0x00B8;
@@ -658,12 +760,20 @@ pub const EFUSE_OFF_CHANNEL_PLAN: usize = 0x00B8;
 pub const EFUSE_OFF_CRYSTAL_CAP: usize = 0x00B9;
 /// Logical eFuse offset: thermal meter reference value.
 pub const EFUSE_OFF_THERMAL_METER: usize = 0x00BA;
-/// Logical eFuse offset: external PA flags (2.4 GHz / 5 GHz).
+/// Logical eFuse offset: external PA flags (2.4 GHz bit 4 `0x10`, 5 GHz bit 0 `0x01`).
 pub const EFUSE_OFF_PA_TYPE: usize = 0x00BC;
-/// Logical eFuse offset: external 2.4 GHz LNA flags.
+/// Logical eFuse offset: external 2.4 GHz LNA flags (`bit 3 = 0x08`).
 pub const EFUSE_OFF_LNA_TYPE_2G: usize = 0x00BD;
-/// Logical eFuse offset: external 5 GHz LNA flags.
+/// Logical eFuse offset: external 5 GHz LNA flags (`bit 3 = 0x08`).
 pub const EFUSE_OFF_LNA_TYPE_5G: usize = 0x00BF;
+/// Logical eFuse offset: RF board & regulatory option byte (`[2:0]` regulatory, `[7:5]` board).
+pub const EFUSE_OFF_RF_BOARD_OPT: usize = 0x00C1;
+/// Logical eFuse offset: BT coexistence option byte (`bit 0 = R12A_RF_BT_OPT_ANT_NUM`).
+pub const EFUSE_OFF_RF_BT_OPT: usize = 0x00C3;
+/// Logical eFuse offset: 2.4 GHz baseband TX swing selector (`0x00C6`).
+pub const EFUSE_OFF_TX_BBSWING_2G: usize = 0x00C6;
+/// Logical eFuse offset: 5 GHz baseband TX swing selector (`0x00C7`).
+pub const EFUSE_OFF_TX_BBSWING_5G: usize = 0x00C7;
 /// Logical eFuse offset: RF front-end (RFE) option selector.
 pub const EFUSE_OFF_RFE_OPTION: usize = 0x00CA;
 /// Logical eFuse offset: permanent 6-byte PCIe MAC address (`EEPROM_MAC_ADDR_8821AE`).
