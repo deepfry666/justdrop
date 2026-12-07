@@ -3,6 +3,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -24,8 +26,13 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SynchronizationContext? _uiContext;
 
     private List<string> _selectedPaths = new();
+    private int _peerSyncScheduled;
+    private bool _isWakingRadio;
+    private bool _wasServiceConnected;
+    private bool _disposed;
 
     [ObservableProperty]
     private string _filesSummaryText = string.Empty;
@@ -45,6 +52,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     private string? _urlValidationError;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHintBannerVisible))]
     private bool _showFiveSecondHint;
 
     [ObservableProperty]
@@ -56,14 +64,43 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     public bool IsFileMode => !IsLinkMode;
     public bool HasUrlValidationError => !string.IsNullOrWhiteSpace(UrlValidationError);
 
-    public ObservableCollection<PeerInfo> DiscoveredPeers => _store.Peers;
+    /// <summary>
+    /// Locally diff-maintained peer list so background 1.25s/2.5s refreshes never clear
+    /// unchanged containers or steal focus / swallow clicks.
+    /// </summary>
+    public ObservableCollection<PeerInfo> DiscoveredPeers { get; } = new();
+
     public LocalizationService Loc => _store.Localization;
 
     public string TitleText => Loc.Get("RadarTitle");
-    public string SubtitleText => Loc.Get("RadarSubtitle");
-    public string NoDevicesHintText => !_store.IsServiceConnected
-        ? Loc.Get("RadarServiceOfflineHint")
-        : Loc.Get("RadarNoDevicesHint");
+    public string SubtitleText => _isWakingRadio
+        ? Loc.Get("RadarWakingRadioHint")
+        : Loc.Get("RadarSubtitle");
+
+    public string NoDevicesHintText
+    {
+        get
+        {
+            if (!_store.IsServiceConnected)
+                return Loc.Get("RadarServiceOfflineHint");
+            if (_store.IsPcieAuthorizationRequired || _store.IsExperimentalTier3AuthorizationRequired)
+                return Loc.Get("RadarPcieAuthRequiredHint");
+            if (_store.ActiveRadio?.ReceiveOnly == true)
+                return Loc.Get("RadarReceiveOnlyHint");
+            if (!_store.IsAirDropEnabled)
+                return Loc.Get("RadarRadioOffHint");
+            return Loc.Get("RadarNoDevicesHint");
+        }
+    }
+
+    public bool IsHintBannerVisible =>
+        DiscoveredPeers.Count == 0
+        && (ShowFiveSecondHint
+            || (!_isWakingRadio
+                && (!_store.IsServiceConnected
+                    || _store.ActiveRadio?.ReceiveOnly == true
+                    || (!_store.IsAirDropEnabled && _store.RadioState != RadioLifecycleState.Probing))));
+
     public string RefreshLabel => Loc.Get("RadarBtnRefresh");
     public string CloseLabel => Loc.Get("RadarBtnCancel");
     public string SendFolderBtnLabel => Loc.Get("RadarBtnSendFolder");
@@ -71,6 +108,16 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     public string SendFilesModeLabel => Loc.Get("RadarBtnSendFiles");
     public string PasteLinkLabel => Loc.Get("RadarBtnPasteLink");
     public string UrlPlaceholderText => Loc.Get("RadarUrlPlaceholder");
+
+    public string ScanningAutomationName => Loc.Get("RadarScanningAutomation");
+    public string PickFolderAutomationName => Loc.Get("RadarPickFolderAutomation");
+    public string SwitchLinkAutomationName => Loc.Get("RadarSwitchLinkAutomation");
+    public string UrlInputAutomationName => Loc.Get("RadarUrlInputAutomation");
+    public string PasteUrlAutomationName => Loc.Get("RadarPasteUrlAutomation");
+    public string PickFilesAutomationName => Loc.Get("RadarPickFilesAutomation");
+    public string PeersListAutomationName => Loc.Get("RadarPeersListAutomation");
+    public string RescanAutomationName => Loc.Get("RadarRescanAutomation");
+    public string CloseAutomationName => Loc.Get("RadarCloseAutomation");
 
     public SendRadarViewModel(
         AppStateStore store,
@@ -80,6 +127,9 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     {
         _store = store;
         _windows = windows;
+        _uiContext = SynchronizationContext.Current;
+        _wasServiceConnected = store.IsServiceConnected;
+
         if (startInLinkMode)
         {
             SetLinkMode(initialItems);
@@ -88,8 +138,18 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         {
             SetFiles(initialItems);
         }
+
+        SyncDiscoveredPeersInPlace(_store.Peers);
+
+        _store.PropertyChanged += OnStorePropertyChanged;
+        _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.Peers.CollectionChanged += OnStorePeersCollectionChanged;
+
         _ = RunScanLoopAsync(_cts.Token);
     }
+
+    public static string GetPeerKey(PeerInfo peer) =>
+        !string.IsNullOrWhiteSpace(peer.PeerId) ? peer.PeerId : peer.Address;
 
     partial void OnUrlInputTextChanged(string value)
     {
@@ -104,44 +164,62 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         IsLinkMode = false;
         UrlValidationError = null;
         _selectedPaths = new List<string>(paths);
+        UpdateFilesSummary();
+    }
 
+    private void UpdateFilesSummary()
+    {
         ulong totalBytes = 0;
-        var hasDirectory = false;
+        var folderCount = 0;
+        var fileCount = 0;
         foreach (var path in _selectedPaths)
         {
             try
             {
                 if (Directory.Exists(path))
                 {
-                    hasDirectory = true;
+                    folderCount++;
                 }
-                else if (File.Exists(path))
+                else
                 {
-                    totalBytes += (ulong)new FileInfo(path).Length;
+                    fileCount++;
+                    if (File.Exists(path))
+                    {
+                        totalBytes += (ulong)new FileInfo(path).Length;
+                    }
                 }
             }
             catch
             {
-                // Transient filesystem metadata lookup error
+                fileCount++;
             }
         }
 
-        PayloadIconGlyph = hasDirectory && _selectedPaths.Count == 1 ? "\uE8B7" : "\uE8A5";
+        var firstPath = _selectedPaths.FirstOrDefault() ?? string.Empty;
+        var trimmedPath = firstPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var first = Path.GetFileName(trimmedPath);
+        if (string.IsNullOrWhiteSpace(first))
+            first = trimmedPath;
 
-        var first = Path.GetFileName(
-            _selectedPaths.FirstOrDefault()?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            ?? string.Empty);
-
-        if (hasDirectory && _selectedPaths.Count == 1)
+        if (folderCount > 0 && fileCount == 0)
         {
-            FilesSummaryText = Loc.Format("RadarFolderSelectedFmt", first);
+            PayloadIconGlyph = "\uE8B7";
+            FilesSummaryText = folderCount == 1
+                ? Loc.Format("RadarFolderSelectedFmt", first)
+                : Loc.Format("RadarFoldersSelectedMultiFmt", first, folderCount - 1);
+        }
+        else if (folderCount > 0 && fileCount > 0)
+        {
+            PayloadIconGlyph = "\uE8B7";
+            FilesSummaryText = Loc.Format("RadarMixedItemsSelectedFmt", first, Math.Max(1, _selectedPaths.Count - 1));
         }
         else
         {
+            PayloadIconGlyph = "\uE8A5";
             var sizeStr = LocalizationService.FormatBytes(totalBytes);
             FilesSummaryText = _selectedPaths.Count <= 1
                 ? Loc.Format("RadarFilesSelectedSingleFmt", first, sizeStr)
-                : Loc.Format("RadarFilesSelectedMultiFmt", first, _selectedPaths.Count, sizeStr);
+                : Loc.Format("RadarFilesSelectedMultiFmt", first, _selectedPaths.Count - 1, sizeStr);
         }
     }
 
@@ -159,16 +237,44 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RescanAsync()
     {
+        if (_disposed) return;
+
+        CancellationToken ct;
+        try
+        {
+            ct = _cts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         ShowFiveSecondHint = false;
         IsScanning = true;
-        await _store.RefreshPeersAsync(_cts.Token);
-        if (_store.Peers.Count == 0)
+        try
         {
-            await Task.Delay(5000, _cts.Token);
-            if (_store.Peers.Count == 0)
+            await EnsureRadioReadyAsync(ct);
+            var peers = await _store.RefreshPeersAsync(ct);
+            if (_store.IsServiceConnected)
             {
-                ShowFiveSecondHint = true;
+                SyncDiscoveredPeersInPlace(peers);
             }
+            if (DiscoveredPeers.Count == 0)
+            {
+                await Task.Delay(5000, ct);
+                if (DiscoveredPeers.Count == 0)
+                {
+                    ShowFiveSecondHint = true;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Window closed during rescan
+        }
+        catch (ObjectDisposedException)
+        {
+            // Window closed during rescan
         }
     }
 
@@ -208,15 +314,50 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         return true;
     }
 
+    private async Task EnsureRadioReadyAsync(CancellationToken ct)
+    {
+        if (_disposed || !_store.IsServiceConnected)
+            return;
+
+        _isWakingRadio = true;
+        OnPropertyChanged(nameof(SubtitleText));
+        OnPropertyChanged(nameof(IsHintBannerVisible));
+        try
+        {
+            await _store.EnsureRadioReadyForSendAsync(ct);
+        }
+        finally
+        {
+            _isWakingRadio = false;
+            if (!_disposed)
+            {
+                OnPropertyChanged(nameof(SubtitleText));
+                OnPropertyChanged(nameof(NoDevicesHintText));
+                OnPropertyChanged(nameof(IsHintBannerVisible));
+            }
+        }
+    }
+
     private async Task RunScanLoopAsync(CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
         try
         {
+            await EnsureRadioReadyAsync(ct);
+
             while (!ct.IsCancellationRequested)
             {
-                await _store.RefreshPeersAsync(ct);
-                if (_store.Peers.Count > 0)
+                var peers = await _store.RefreshPeersAsync(ct);
+                if (_store.IsServiceConnected)
+                {
+                    SyncDiscoveredPeersInPlace(peers);
+                }
+                else
+                {
+                    SyncDiscoveredPeersInPlace(Array.Empty<PeerInfo>());
+                }
+
+                if (DiscoveredPeers.Count > 0)
                 {
                     ShowFiveSecondHint = false;
                 }
@@ -224,6 +365,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
                 {
                     ShowFiveSecondHint = true;
                 }
+                OnPropertyChanged(nameof(IsHintBannerVisible));
                 await Task.Delay(1250, ct);
             }
         }
@@ -233,8 +375,153 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void OnStorePeersCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_disposed) return;
+
+        // Coalesce AppStateStore's Clear() + Add(...) sequence onto the next UI tick so we
+        // diff against the completed snapshot instead of transiently seeing an empty list.
+        if (Interlocked.Exchange(ref _peerSyncScheduled, 1) != 0)
+            return;
+
+        if (_uiContext is not null)
+        {
+            _uiContext.Post(_ => FlushCoalescedPeerSync(), null);
+        }
+        else
+        {
+            FlushCoalescedPeerSync();
+        }
+    }
+
+    private void FlushCoalescedPeerSync()
+    {
+        Interlocked.Exchange(ref _peerSyncScheduled, 0);
+        if (_disposed) return;
+
+        SyncDiscoveredPeersInPlace(_store.IsServiceConnected ? _store.Peers : Array.Empty<PeerInfo>());
+    }
+
+    private void SyncDiscoveredPeersInPlace(IReadOnlyList<PeerInfo> latest)
+    {
+        if (_disposed) return;
+
+        var incomingByKey = new Dictionary<string, PeerInfo>(StringComparer.Ordinal);
+        var orderedIncoming = new List<PeerInfo>(latest.Count);
+        foreach (var peer in latest)
+        {
+            var key = GetPeerKey(peer);
+            if (string.IsNullOrEmpty(key) || incomingByKey.ContainsKey(key))
+                continue;
+            incomingByKey[key] = peer;
+            orderedIncoming.Add(peer);
+        }
+
+        // Remove disappeared peers only
+        for (var i = DiscoveredPeers.Count - 1; i >= 0; i--)
+        {
+            var existingKey = GetPeerKey(DiscoveredPeers[i]);
+            if (!incomingByKey.ContainsKey(existingKey))
+            {
+                DiscoveredPeers.RemoveAt(i);
+            }
+        }
+
+        // Update changed peers in place and append newly discovered peers
+        foreach (var incoming in orderedIncoming)
+        {
+            var incomingKey = GetPeerKey(incoming);
+            var existingIdx = -1;
+            for (var i = 0; i < DiscoveredPeers.Count; i++)
+            {
+                if (string.Equals(GetPeerKey(DiscoveredPeers[i]), incomingKey, StringComparison.Ordinal))
+                {
+                    existingIdx = i;
+                    break;
+                }
+            }
+
+            if (existingIdx < 0)
+            {
+                DiscoveredPeers.Add(incoming);
+            }
+            else
+            {
+                var current = DiscoveredPeers[existingIdx];
+                if (!string.Equals(current.ComputerName, incoming.ComputerName, StringComparison.Ordinal)
+                    || !string.Equals(current.ModelName, incoming.ModelName, StringComparison.Ordinal)
+                    || !string.Equals(current.Address, incoming.Address, StringComparison.Ordinal))
+                {
+                    DiscoveredPeers[existingIdx] = incoming;
+                }
+            }
+        }
+
+        if (DiscoveredPeers.Count > 0 && ShowFiveSecondHint)
+        {
+            ShowFiveSecondHint = false;
+        }
+        OnPropertyChanged(nameof(IsHintBannerVisible));
+    }
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_disposed) return;
+
+        var nowConnected = _store.IsServiceConnected;
+        var justConnected = !_wasServiceConnected && nowConnected;
+        _wasServiceConnected = nowConnected;
+
+        if (!nowConnected)
+        {
+            SyncDiscoveredPeersInPlace(Array.Empty<PeerInfo>());
+        }
+        else if (justConnected && !_store.IsAirDropEnabled && !_isWakingRadio)
+        {
+            _ = WakeOnReconnectAsync();
+        }
+
+        OnPropertyChanged(nameof(NoDevicesHintText));
+        OnPropertyChanged(nameof(IsHintBannerVisible));
+        OnPropertyChanged(nameof(SubtitleText));
+    }
+
+    private async Task WakeOnReconnectAsync()
+    {
+        if (_disposed) return;
+        try
+        {
+            var ct = _cts.Token;
+            await EnsureRadioReadyAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Window closed
+        }
+        catch (ObjectDisposedException)
+        {
+            // Window closed
+        }
+    }
+
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        if (_disposed) return;
+
+        if (!IsLinkMode)
+        {
+            UpdateFilesSummary();
+        }
+        OnPropertyChanged(string.Empty);
+    }
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _store.PropertyChanged -= OnStorePropertyChanged;
+        _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.Peers.CollectionChanged -= OnStorePeersCollectionChanged;
         _cts.Cancel();
         _cts.Dispose();
     }

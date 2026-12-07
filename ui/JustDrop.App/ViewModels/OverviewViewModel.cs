@@ -14,6 +14,23 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
+/// Presentation wrapper for a transfer history entry in <c>OverviewPage</c>,
+/// exposing explicit success/failure visual state and localized status badge copy.
+/// </summary>
+public sealed class TransferHistoryDisplayItem
+{
+    public TransferHistoryItem Source { get; init; } = null!;
+    public string PeerName => Source.PeerName;
+    public string Summary => Source.Summary;
+    public string CompletedAtDisplay => Source.CompletedAtDisplay;
+    public string DirectionGlyph => Source.DirectionGlyph;
+    public string DeviceFontGlyph => Source.DeviceFontGlyph;
+    public bool Succeeded => Source.Succeeded;
+    public bool IsFailed => !Source.Succeeded;
+    public string FailedBadgeText { get; init; } = string.Empty;
+}
+
+/// <summary>
 /// ViewModel for <c>OverviewPage</c>: radio status (USB / PCIe / Idle),
 /// visibility controls with live 10-min countdown, drag-drop / folder / link send zone,
 /// and persisted transfer history (up to 100 entries).
@@ -27,6 +44,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     public AppStateStore Store => _store;
     public LocalizationService Loc => _store.Localization;
     public ObservableCollection<TransferHistoryItem> RecentTransfers => _store.RecentTransfers;
+    public ObservableCollection<TransferHistoryDisplayItem> RecentTransferItems { get; } = new();
 
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
     public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
@@ -66,6 +84,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     {
         _store = store;
         _windows = windows;
+        RebuildRecentTransferItems();
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.RecentTransfers.CollectionChanged += OnRecentTransfersChanged;
         _store.Localization.LanguageChanged += OnLanguageChanged;
@@ -121,6 +140,10 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
 
     public void RevealTransferItem(TransferHistoryItem item)
     {
+        // Failed transfers have no committed target file; do not open an empty folder (UP-13).
+        if (!item.Succeeded)
+            return;
+
         if (item.IsUrlItem)
         {
             _store.OpenValidatedUrl(item.PrimaryUrl);
@@ -152,12 +175,30 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
 
     private void OnRecentTransfersChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        RebuildRecentTransferItems();
         OnPropertyChanged(nameof(HasNoRecentTransfers));
         OnPropertyChanged(nameof(HasRecentTransfers));
     }
 
-    private void OnLanguageChanged(object? sender, string locale) =>
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        RebuildRecentTransferItems();
         OnPropertyChanged(string.Empty);
+    }
+
+    private void RebuildRecentTransferItems()
+    {
+        var failedBadge = Loc.Get("OverviewHistoryFailedBadge");
+        RecentTransferItems.Clear();
+        foreach (var item in _store.RecentTransfers)
+        {
+            RecentTransferItems.Add(new TransferHistoryDisplayItem
+            {
+                Source = item,
+                FailedBadgeText = failedBadge,
+            });
+        }
+    }
 
     public void Dispose()
     {

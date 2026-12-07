@@ -66,6 +66,7 @@ public static class RpcMethods
     public const string RemoveContact = "RemoveContact";
     public const string RegisterOwnDevice = "RegisterOwnDevice";
     public const string RemoveOwnDevice = "RemoveOwnDevice";
+    public const string SetAutoAcceptOwnDevices = "SetAutoAcceptOwnDevices";
 
     public static readonly IReadOnlyList<string> Allowlist = new[]
     {
@@ -96,6 +97,7 @@ public static class RpcMethods
         RemoveContact,
         RegisterOwnDevice,
         RemoveOwnDevice,
+        SetAutoAcceptOwnDevices,
     };
 }
 
@@ -566,6 +568,18 @@ public sealed class RemoveOwnDeviceResult
 
     [JsonPropertyName("cert_fingerprint_sha256")]
     public string CertFingerprintSha256 { get; set; } = string.Empty;
+}
+
+public sealed class SetAutoAcceptOwnDevicesParams
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+}
+
+public sealed class SetAutoAcceptOwnDevicesResult
+{
+    [JsonPropertyName("auto_accept_own_devices")]
+    public bool AutoAcceptOwnDevices { get; set; }
 }
 
 public sealed class WaitEventsParams
@@ -1115,6 +1129,12 @@ public sealed class TransferIncomingEvent : ServiceEvent
 
     [JsonPropertyName("files")]
     public List<string> Files { get; set; } = new();
+
+    [JsonPropertyName("total_bytes")]
+    public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("urls")]
+    public List<string> Urls { get; set; } = new();
 }
 
 public sealed class TransferProgressEvent : ServiceEvent

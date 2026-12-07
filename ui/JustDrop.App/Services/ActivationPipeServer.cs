@@ -23,10 +23,13 @@ namespace JustDrop.App.Services;
 public sealed class ActivationPipeServer : IDisposable
 {
     private const string SingleInstanceMutexName = @"Local\JustDrop.App.SingleInstance.v1";
+    private const int MaxServerInstances = 4;
+    private const int ConcurrentListenerCount = 3;
+    private const int ForwardMaxAttempts = 5;
 
     private Mutex? _instanceMutex;
     private CancellationTokenSource? _cts;
-    private Task? _listenTask;
+    private Task[]? _listenTasks;
     private bool _disposed;
 
     public event EventHandler<ShellSendRequest>? SendRequested;
@@ -52,27 +55,35 @@ public sealed class ActivationPipeServer : IDisposable
     {
         if (_cts is not null) return;
         _cts = new CancellationTokenSource();
-        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+        var token = _cts.Token;
+        _listenTasks = new Task[ConcurrentListenerCount];
+        for (var i = 0; i < ConcurrentListenerCount; i++)
+        {
+            _listenTasks[i] = Task.Run(() => ListenLoopAsync(token));
+        }
     }
 
     /// <summary>
-    /// Parses cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments passed by
-    /// <c>JustDrop.ShellExt</c> via <c>CreateProcessW</c> when the tray app was not yet running.
+    /// Reads and sanitizes cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments WITHOUT
+    /// deleting the file yet, so callers can safely delete it via <see cref="DeleteTempManifest"/>
+    /// only after single-instance forwarding or primary startup succeeds.
     /// </summary>
-    public static ShellSendRequest? TryParseColdStartManifest(string[] args)
+    public static ShellSendRequest? TryReadColdStartManifest(string[] args, out string? manifestPath)
     {
+        manifestPath = null;
         for (var i = 0; i < args.Length - 1; i++)
         {
             if (!string.Equals(args[i], "--send-manifest", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            var manifestPath = args[i + 1];
-            if (string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
+            var candidatePath = args[i + 1];
+            if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
                 return null;
 
+            manifestPath = candidatePath;
             try
             {
-                var bytes = File.ReadAllBytes(manifestPath);
+                var bytes = File.ReadAllBytes(candidatePath);
                 if (bytes.Length == 0 || bytes.Length > JustDropProtocol.MaxRpcFrameBytes)
                     return null;
 
@@ -83,46 +94,94 @@ public sealed class ActivationPipeServer : IDisposable
             {
                 return null;
             }
-            finally
-            {
-                TryDeleteTempManifest(manifestPath);
-            }
         }
         return null;
     }
 
     /// <summary>
+    /// Parses cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments passed by
+    /// <c>JustDrop.ShellExt</c> via <c>CreateProcessW</c> when the tray app was not yet running,
+    /// cleaning up the temporary manifest file once read.
+    /// </summary>
+    public static ShellSendRequest? TryParseColdStartManifest(string[] args)
+    {
+        var request = TryReadColdStartManifest(args, out var manifestPath);
+        DeleteTempManifest(manifestPath);
+        return request;
+    }
+
+    /// <summary>
+    /// Deletes a temporary activation manifest if it resides inside the system temp directory
+    /// or <c>%LOCALAPPDATA%\JustDrop\Activation</c>.
+    /// </summary>
+    public static void DeleteTempManifest(string? path)
+    {
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            TryDeleteTempManifest(path);
+        }
+    }
+
+    /// <summary>
     /// Forwards a <see cref="ShellSendRequest"/> (or an empty focus ping) to the already-running
     /// primary instance over <c>\\.\pipe\JustDrop.App.Activation.v1</c> using the exact 4-byte LE
-    /// length-prefixed framing contract.
+    /// length-prefixed framing contract, with brief retry/backoff for startup races.
     /// </summary>
     public static async Task<bool> TryForwardToPrimaryInstanceAsync(
         ShellSendRequest? request,
         CancellationToken ct = default)
     {
-        try
+        var payload = request ?? new ShellSendRequest
         {
-            using var client = new NamedPipeClientStream(
-                serverName: ".",
-                pipeName: JustDropProtocol.ActivationPipeName,
-                direction: PipeDirection.Out,
-                options: PipeOptions.Asynchronous,
-                impersonationLevel: TokenImpersonationLevel.Identification);
+            Version = JustDropProtocol.ActivationProtocolVersion,
+            Source = "focus",
+            Paths = new List<string>(),
+        };
 
-            await client.ConnectAsync(1500, ct).ConfigureAwait(false);
-            var payload = request ?? new ShellSendRequest
-            {
-                Version = JustDropProtocol.ActivationProtocolVersion,
-                Source = "focus",
-                Paths = new List<string>(),
-            };
-            await ControlPipeClient.WriteFrameAsync(client, payload, ct).ConfigureAwait(false);
-            return true;
-        }
-        catch
+        var backoffMs = 80;
+        for (var attempt = 1; attempt <= ForwardMaxAttempts; attempt++)
         {
-            return false;
+            try
+            {
+                using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                attemptCts.CancelAfter(TimeSpan.FromSeconds(2));
+
+                using var client = new NamedPipeClientStream(
+                    serverName: ".",
+                    pipeName: JustDropProtocol.ActivationPipeName,
+                    direction: PipeDirection.Out,
+                    options: PipeOptions.Asynchronous,
+                    impersonationLevel: TokenImpersonationLevel.Identification);
+
+                await client.ConnectAsync(600, attemptCts.Token).ConfigureAwait(false);
+                await ControlPipeClient.WriteFrameAsync(client, payload, attemptCts.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                if (attempt == ForwardMaxAttempts)
+                {
+                    LogPipeWarning($"Activation forward failed after {ForwardMaxAttempts} attempts: {ex.GetType().Name}: {ex.Message}");
+                    return false;
+                }
+
+                try
+                {
+                    await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                backoffMs = Math.Min(backoffMs * 2, 400);
+            }
         }
+
+        return false;
     }
 
     /// <summary>
@@ -169,7 +228,9 @@ public sealed class ActivationPipeServer : IDisposable
                 server = CreateCurrentUserPipeServer();
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
-                var raw = await ControlPipeClient.ReadFrameAsync<ShellSendRequest>(server, ct).ConfigureAwait(false);
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(TimeSpan.FromSeconds(5));
+                var raw = await ControlPipeClient.ReadFrameAsync<ShellSendRequest>(server, readCts.Token).ConfigureAwait(false);
                 var sanitized = SanitizeRequest(raw);
                 if (sanitized is not null)
                 {
@@ -183,9 +244,13 @@ public sealed class ActivationPipeServer : IDisposable
                     }
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
+            }
+            catch (OperationCanceledException)
+            {
+                LogPipeWarning("Activation pipe client timed out while sending activation frame.");
             }
             catch (Exception ex)
             {
@@ -211,9 +276,12 @@ public sealed class ActivationPipeServer : IDisposable
 
     /// <summary>
     /// Restricts <c>\\.\pipe\JustDrop.App.Activation.v1</c> to the current user SID + local clients only.
+    /// Grants <see cref="PipeAccessRights.ReadWrite"/> | <see cref="PipeAccessRights.CreateNewInstance"/>
+    /// (bit <c>0x0004</c>) so both <c>JustDrop.ShellExt</c> (<c>GENERIC_WRITE</c>) and
+    /// <see cref="NamedPipeClientStream"/> (<see cref="PipeDirection.Out"/>) succeed for the current user,
+    /// while keeping concurrent server instances alive with zero rebuild gap.
     /// Does NOT combine <see cref="PipeOptions.CurrentUserOnly"/> with non-null <see cref="PipeSecurity"/>
-    /// (which throws <see cref="ArgumentException"/> in .NET, Issue #12), and omits
-    /// <see cref="PipeAccessRights.CreateNewInstance"/> to prevent peer pipe squatting.
+    /// (which throws <see cref="ArgumentException"/> in .NET, Issue #12).
     /// </summary>
     private static NamedPipeServerStream CreateCurrentUserPipeServer()
     {
@@ -223,14 +291,14 @@ public sealed class ActivationPipeServer : IDisposable
         {
             security.AddAccessRule(new PipeAccessRule(
                 currentUser,
-                PipeAccessRights.ReadWrite,
+                PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
                 AccessControlType.Allow));
         }
 
         return NamedPipeServerStreamAcl.Create(
             pipeName: JustDropProtocol.ActivationPipeName,
             direction: PipeDirection.In,
-            maxNumberOfServerInstances: 4,
+            maxNumberOfServerInstances: MaxServerInstances,
             transmissionMode: PipeTransmissionMode.Byte,
             options: PipeOptions.Asynchronous,
             inBufferSize: 64 * 1024,
@@ -283,9 +351,13 @@ public sealed class ActivationPipeServer : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _cts?.Cancel();
+        try { _cts?.Cancel(); } catch { /* ignore */ }
         _cts?.Dispose();
-        _instanceMutex?.ReleaseMutex();
-        _instanceMutex?.Dispose();
+        if (_instanceMutex is not null)
+        {
+            try { _instanceMutex.ReleaseMutex(); } catch { /* ignore cross-thread release */ }
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+        }
     }
 }

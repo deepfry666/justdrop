@@ -12,6 +12,124 @@ use std::sync::{Arc, Mutex};
 /// Canonical Mark-of-the-Web `Zone.Identifier` payload (ZoneId=3 = Internet zone).
 pub const MOTW_ZONE_CONTENT: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
 
+/// Win32 `GetVolumeInformationW` filesystem flag indicating Alternate Data Stream support
+/// (`FILE_NAMED_STREAMS`, `0x00040000`).
+pub const FILE_NAMED_STREAMS_FLAG: u32 = 0x0004_0000;
+
+/// Pure helper checking whether a Win32 `GetVolumeInformationW` filesystem flags bitmask
+/// reports NTFS Alternate Data Stream support (`FILE_NAMED_STREAMS`).
+pub const fn fs_flags_support_named_streams(fs_flags: u32) -> bool {
+    (fs_flags & FILE_NAMED_STREAMS_FLAG) != 0
+}
+
+/// Formats a Windows path string with the `\\?\` (or `\\?\UNC\`) extended-length prefix so
+/// Win32 APIs (`MoveFileExW`, `CreateFileW` for `:Zone.Identifier`, `FindFirstFileW`) succeed
+/// beyond the legacy 260-character `MAX_PATH` ceiling.
+///
+/// Cross-platform pure formatter so unit tests on macOS/Linux verify exact Windows path rules.
+pub fn format_windows_extended_path(raw: &str) -> String {
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        return raw.to_string();
+    }
+    let normalized = raw.replace('/', "\\");
+    if let Some(unc_rest) = normalized.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc_rest}")
+    } else {
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            format!(r"\\?\{normalized}")
+        } else {
+            normalized
+        }
+    }
+}
+
+/// Converts a filesystem `Path` on Windows into an extended-length (`\\?\...`) `OsString`,
+/// resolving relative paths against the current working directory first.
+#[cfg(windows)]
+pub fn to_windows_extended_path(path: &Path) -> OsString {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+
+    // Lexically collapse `.` and `..` without touching the filesystem (works for non-existent
+    // move targets as well as existing files).
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    if let Some(s) = clean.to_str() {
+        OsString::from(format_windows_extended_path(s))
+    } else {
+        clean.into_os_string()
+    }
+}
+
+/// Probes whether the volume hosting `path` supports NTFS Alternate Data Streams
+/// (`FILE_NAMED_STREAMS` via `GetVolumeInformationW` on Windows).
+///
+/// Returns `Ok(false)` on exFAT, FAT32, and other filesystems that do not support named
+/// streams so callers can warn cleanly instead of failing every transfer after acceptance.
+/// On non-Windows targets, returns `Ok(true)`.
+pub fn volume_supports_ads(path: &Path) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        use windows::core::PCWSTR;
+
+        let probe_path = if Path::new(&to_windows_extended_path(path)).exists() {
+            path.to_path_buf()
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| path.to_path_buf())
+        };
+        let extended = to_windows_extended_path(&probe_path);
+        let wide: Vec<u16> = extended.encode_wide().chain(std::iter::once(0)).collect();
+
+        // Determine volume mount root (handles drive roots, NTFS junctions, volume mounts).
+        let mut vol_buf = vec![0u16; wide.len().max(260) + 64];
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `vol_buf` is a valid mutable output slice.
+        let got_vol = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut vol_buf) };
+        let vol_root_ptr = if got_vol.is_ok() {
+            PCWSTR(vol_buf.as_ptr())
+        } else {
+            PCWSTR(wide.as_ptr())
+        };
+
+        let mut fs_flags: u32 = 0;
+        // SAFETY: `vol_root_ptr` is NUL-terminated UTF-16; optional buffers are `None`.
+        unsafe { GetVolumeInformationW(vol_root_ptr, None, None, None, Some(&mut fs_flags), None) }
+            .map_err(|e| {
+                std::io::Error::other(format!(
+                    "GetVolumeInformationW failed (0x{:08x}): {e}",
+                    e.code().0 as u32
+                ))
+            })?;
+        Ok(fs_flags_support_named_streams(fs_flags))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(true)
+    }
+}
+
 /// Constructs the NTFS Alternate Data Stream path `<path>:Zone.Identifier`.
 pub fn zone_identifier_path(path: &Path) -> OsString {
     let mut ads = OsString::from(path.as_os_str());
@@ -39,18 +157,16 @@ pub struct WindowsMotwWriter;
 
 #[cfg(windows)]
 impl WindowsMotwWriter {
-    fn write_ads(path: &Path) -> Result<()> {
+    fn write_ads(path: &Path, skip_if_already_stamped: bool) -> Result<()> {
         use std::io::Write;
-        use std::os::windows::fs::MetadataExt;
 
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let extended = to_windows_extended_path(path);
+        let ext_path = Path::new(&extended);
 
-        let meta = std::fs::symlink_metadata(path).map_err(|e| CoreError::MotwFailed {
+        let meta = std::fs::symlink_metadata(ext_path).map_err(|e| CoreError::MotwFailed {
             reason: format!("unable to inspect target file before MotW stamp: {e}"),
         })?;
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
+        if crate::staging::is_disallowed_reparse_or_symlink(path, &meta, false)? {
             return Err(CoreError::SymlinkEscape);
         }
         if !meta.is_file() {
@@ -59,7 +175,36 @@ impl WindowsMotwWriter {
             });
         }
 
-        let ads_path = zone_identifier_path(path);
+        // Detect non-ADS volumes (e.g. exFAT / FAT32 USB drives) cleanly instead of failing
+        // closed and destroying every received file after transfer completion.
+        match volume_supports_ads(path) {
+            Ok(false) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "target volume does not support NTFS Alternate Data Streams (e.g. exFAT/FAT32); skipping Mark-of-the-Web Zone.Identifier stamp"
+                );
+                return Ok(());
+            }
+            Ok(true) => {}
+            Err(err) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "volume ADS capability probe inconclusive; proceeding with fail-closed MotW stamp"
+                );
+            }
+        }
+
+        let ads_path = zone_identifier_path(ext_path);
+        if skip_if_already_stamped
+            && let Ok(existing) = std::fs::read(&ads_path)
+            && existing == MOTW_ZONE_CONTENT.as_bytes()
+        {
+            // Same-volume NTFS `MoveFileExW` preserves the `:Zone.Identifier` ADS written during
+            // `pre_commit_stamp`; skip redundant re-open + flush.
+            return Ok(());
+        }
+
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -72,7 +217,7 @@ impl WindowsMotwWriter {
             .map_err(|e| CoreError::MotwFailed {
                 reason: format!("unable to write Zone.Identifier payload: {e}"),
             })?;
-        file.sync_all().map_err(|e| CoreError::MotwFailed {
+        file.flush().map_err(|e| CoreError::MotwFailed {
             reason: format!("unable to flush Zone.Identifier stream: {e}"),
         })?;
         Ok(())
@@ -82,11 +227,11 @@ impl WindowsMotwWriter {
 #[cfg(windows)]
 impl MotwWriter for WindowsMotwWriter {
     fn pre_commit_stamp(&self, staged_path: &Path) -> Result<()> {
-        Self::write_ads(staged_path)
+        Self::write_ads(staged_path, false)
     }
 
     fn stamp_file(&self, path: &Path) -> Result<()> {
-        Self::write_ads(path)
+        Self::write_ads(path, true)
     }
 }
 
@@ -145,6 +290,7 @@ pub struct MotwStampRecord {
 pub struct RecordingMotwWriter {
     records: Mutex<Vec<MotwStampRecord>>,
     fail_all: Mutex<bool>,
+    fail_after: Mutex<Option<usize>>,
 }
 
 impl RecordingMotwWriter {
@@ -157,6 +303,14 @@ impl RecordingMotwWriter {
     pub fn set_fail_all(&self, fail: bool) {
         if let Ok(mut guard) = self.fail_all.lock() {
             *guard = fail;
+        }
+    }
+
+    /// Configures `stamp_file` to fail once `successes_before_fail` files have been recorded
+    /// (for testing mid-commit multi-file rollback).
+    pub fn set_fail_after(&self, successes_before_fail: Option<usize>) {
+        if let Ok(mut guard) = self.fail_after.lock() {
+            *guard = successes_before_fail;
         }
     }
 
@@ -184,6 +338,14 @@ impl MotwWriter for RecordingMotwWriter {
             return Err(CoreError::MotwFailed {
                 reason: "injected MotW write failure".to_string(),
             });
+        }
+        if let Ok(Some(limit)) = self.fail_after.lock().map(|g| *g) {
+            let current = self.records.lock().map(|g| g.len()).unwrap_or(0);
+            if current >= limit {
+                return Err(CoreError::MotwFailed {
+                    reason: format!("injected MotW write failure after {limit} file(s)"),
+                });
+            }
         }
         let meta = std::fs::symlink_metadata(path).map_err(|e| CoreError::MotwFailed {
             reason: format!("unable to inspect target file: {e}"),

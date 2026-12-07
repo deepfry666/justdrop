@@ -250,32 +250,10 @@ impl RedactionSession {
 
         let mut out = input.to_string();
 
-        // 1. Replace Windows & Unix user profile paths (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`)
-        out = win_user_path_re()
-            .replace_all(&out, |caps: &Captures| {
-                let prefix = &caps[1];
-                let user = &caps[2];
-                if user.starts_with("[USER-") {
-                    caps[0].to_string()
-                } else {
-                    let token = self.redact_user(user);
-                    format!("{prefix}{token}")
-                }
-            })
-            .into_owned();
-
-        out = unix_user_path_re()
-            .replace_all(&out, |caps: &Captures| {
-                let prefix = &caps[1];
-                let user = &caps[2];
-                if user.starts_with("[USER-") {
-                    caps[0].to_string()
-                } else {
-                    let token = self.redact_user(user);
-                    format!("{prefix}{token}")
-                }
-            })
-            .into_owned();
+        // 1. Replace Windows & Unix user profile paths (`C:\Users\<name>\...`, `/Users/<name>/...`, `/home/<name>/...`),
+        //    supporting usernames with spaces AND redacting full subpaths/filenames cleanly before literal replacement.
+        out = scrub_win_user_paths(&out, self);
+        out = scrub_unix_user_paths(&out, self);
 
         // 2. Replace UNC hostnames (`\\HOSTNAME\share`)
         out = unc_host_re()
@@ -322,16 +300,19 @@ impl RedactionSession {
                 let val = caps
                     .get(2)
                     .or_else(|| caps.get(3))
+                    .or_else(|| caps.get(4))
                     .map(|m| m.as_str())
                     .unwrap_or("");
-                if val.is_empty() || val.starts_with("[PEER-") {
+                if val.is_empty() || is_redacted_placeholder(val) {
                     caps[0].to_string()
                 } else {
                     let token = self.redact_peer(val);
                     if caps.get(2).is_some() {
                         format!("{prefix}\"{token}\"")
-                    } else {
+                    } else if caps.get(3).is_some() {
                         format!("{prefix}'{token}'")
+                    } else {
+                        format!("{prefix}{token}")
                     }
                 }
             })
@@ -343,16 +324,23 @@ impl RedactionSession {
                 let val = caps
                     .get(2)
                     .or_else(|| caps.get(3))
+                    .or_else(|| caps.get(4))
                     .map(|m| m.as_str())
                     .unwrap_or("");
-                if val.is_empty() || val.starts_with("[FILE-") {
+                if val.is_empty()
+                    || is_redacted_placeholder(val)
+                    || val.contains("[FILE-")
+                    || val.contains("[USER-")
+                {
                     caps[0].to_string()
                 } else {
                     let token = self.redact_file(val);
                     if caps.get(2).is_some() {
                         format!("{prefix}\"{token}\"")
-                    } else {
+                    } else if caps.get(3).is_some() {
                         format!("{prefix}'{token}'")
+                    } else {
+                        format!("{prefix}{token}")
                     }
                 }
             })
@@ -404,6 +392,52 @@ impl RedactionSession {
         }
 
         out
+    }
+
+    fn redact_user_subpath(&mut self, subpath: &str) -> String {
+        let trimmed = subpath.trim().trim_matches(|c| c == '\\' || c == '/');
+        if trimmed.is_empty() || is_redacted_placeholder(trimmed) {
+            return trimmed.to_string();
+        }
+        // If the trailing filename was already registered (e.g. from `HostMetadata.recent_files`),
+        // reuse its consistent `[FILE-N]` token while still hiding all parent folder names.
+        let basename = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_lowercase();
+        let token = if let Some(existing) = self.files.get(&basename).cloned() {
+            self.register_literal(trimmed, &existing);
+            existing
+        } else {
+            self.redact_file(trimmed)
+        };
+        token
+    }
+
+    fn match_registered_user_prefix(&self, rest: &str) -> Option<(usize, String)> {
+        let mut best: Option<(usize, String)> = None;
+        for (norm_user, token) in &self.users {
+            let len = norm_user.len();
+            if len == 0 || rest.len() < len || !rest.is_char_boundary(len) {
+                continue;
+            }
+            if rest[..len].eq_ignore_ascii_case(norm_user) {
+                let next_ok = match rest[len..].chars().next() {
+                    None => true,
+                    Some(c) => {
+                        c == '\\'
+                            || c == '/'
+                            || c.is_whitespace()
+                            || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '<' | '>' | '|')
+                    }
+                };
+                if next_ok && best.as_ref().is_none_or(|(b_len, _)| len > *b_len) {
+                    best = Some((len, token.clone()));
+                }
+            }
+        }
+        best
     }
 
     fn get_or_insert(&mut self, kind: RedactKind, normalized: String) -> String {
@@ -1109,16 +1143,187 @@ fn ipv4_re() -> &'static Regex {
     })
 }
 
-fn win_user_path_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)([A-Z]:[/\\]Users[/\\])([^/\\\s"'<>|]+)"#).expect("valid regex")
-    })
+fn is_redacted_placeholder(val: &str) -> bool {
+    [
+        "[MAC-", "[IP-", "[HOST-", "[USER-", "[PEER-", "[FILE-", "[SSID-",
+    ]
+    .iter()
+    .any(|p| val.starts_with(p))
 }
 
-fn unix_user_path_re() -> &'static Regex {
+fn scrub_win_user_paths(input: &str, session: &mut RedactionSession) -> String {
+    scrub_user_paths_with_prefix_re(input, win_user_path_prefix_re(), true, session)
+}
+
+fn scrub_unix_user_paths(input: &str, session: &mut RedactionSession) -> String {
+    scrub_user_paths_with_prefix_re(input, unix_user_path_prefix_re(), false, session)
+}
+
+fn scrub_user_paths_with_prefix_re(
+    input: &str,
+    prefix_re: &Regex,
+    allow_backslash: bool,
+    session: &mut RedactionSession,
+) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    for m in prefix_re.find_iter(input) {
+        let start = m.start();
+        let after_prefix = m.end();
+        if start < cursor {
+            continue;
+        }
+        // For Unix paths, require a non-path boundary before `/Users/` or `/home/`.
+        if !allow_backslash && start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b'-' {
+                continue;
+            }
+        }
+
+        let quote_char = if start > 0 && (bytes[start - 1] == b'"' || bytes[start - 1] == b'\'') {
+            Some(bytes[start - 1] as char)
+        } else {
+            None
+        };
+
+        let rest = &input[after_prefix..];
+        if rest.is_empty() {
+            continue;
+        }
+
+        let prefix_sep = input[..after_prefix].chars().last().unwrap_or('/');
+        let is_sep = |c: char| c == '/' || (allow_backslash && c == '\\');
+        let is_user_sep = |c: char| c == prefix_sep;
+        let is_hard_stop = |c: char| {
+            matches!(c, '\r' | '\n' | '<' | '>' | '|')
+                || (quote_char.is_some() && Some(c) == quote_char)
+                || (quote_char.is_none() && matches!(c, '"' | '\'' | ',' | ';' | ')' | ']'))
+        };
+
+        let (user_raw, sep_char, subpath_raw, consumed_len) = if let Some(q) = quote_char {
+            // Quoted path: consume up to closing quote (or hard stop), allowing spaces anywhere.
+            let end_idx = rest
+                .char_indices()
+                .find(|&(_, c)| c == q || matches!(c, '\r' | '\n' | '<' | '>' | '|'))
+                .map_or(rest.len(), |(i, _)| i);
+            let full = &rest[..end_idx];
+            if let Some((sep_idx, sep)) = full.char_indices().find(|&(_, c)| is_sep(c)) {
+                let user = &full[..sep_idx];
+                let sub = &full[sep_idx + sep.len_utf8()..];
+                (user, Some(sep), sub, end_idx)
+            } else {
+                (full, None, "", end_idx)
+            }
+        } else {
+            // Unquoted path:
+            // 1. Find whether a matching path separator follows a valid username segment
+            //    (which may include spaces like `John Doe`, never trailing space, `=`, `:`, or quotes).
+            let mut sep_pos: Option<(usize, char)> = None;
+            let mut prev_was_space = false;
+            for (i, c) in rest.char_indices() {
+                if is_user_sep(c) {
+                    if !prev_was_space && i > 0 {
+                        sep_pos = Some((i, c));
+                    }
+                    break;
+                }
+                if is_hard_stop(c) || matches!(c, '=' | ':' | '\t') || (allow_backslash && c == '/')
+                {
+                    break;
+                }
+                prev_was_space = c == ' ';
+            }
+
+            if let Some((sep_idx, sep)) = sep_pos {
+                let user = &rest[..sep_idx];
+                let after_sep = &rest[sep_idx + sep.len_utf8()..];
+                // Scan subpath: intermediate directory segments before `\`/`/` may contain spaces,
+                // while the final segment stops at whitespace or a hard stop so trailing log fields
+                // (`unc=...`, `peer=...`, `failed`) are never swallowed.
+                let mut sub_end = 0usize;
+                let mut in_space_run = false;
+                for (i, c) in after_sep.char_indices() {
+                    if is_hard_stop(c) || matches!(c, '=' | ':') || c == '\t' {
+                        break;
+                    }
+                    if c == ' ' {
+                        in_space_run = true;
+                        continue;
+                    }
+                    if is_sep(c) {
+                        // A separator confirms prior words/spaces belong to a directory name.
+                        in_space_run = false;
+                        sub_end = i + c.len_utf8();
+                        continue;
+                    }
+                    if in_space_run {
+                        // Look ahead to see if a separator appears before any stop/equals/colon;
+                        // if so, this space is inside a directory name (e.g. `My Documents\file.pdf`).
+                        let tail = &after_sep[i..];
+                        let has_later_sep = tail
+                            .chars()
+                            .take_while(|&tc| !is_hard_stop(tc) && !matches!(tc, '=' | ':' | '\t'))
+                            .any(is_sep);
+                        if !has_later_sep {
+                            break;
+                        }
+                        in_space_run = false;
+                    }
+                    sub_end = i + c.len_utf8();
+                }
+                let sub = &after_sep[..sub_end];
+                let total = sep_idx + sep.len_utf8() + sub_end;
+                (user, Some(sep), sub, total)
+            } else if let Some((reg_len, _)) = session.match_registered_user_prefix(rest) {
+                (&rest[..reg_len], None, "", reg_len)
+            } else {
+                let end_idx = rest
+                    .char_indices()
+                    .find(|&(_, c)| c.is_whitespace() || is_hard_stop(c) || matches!(c, '=' | ':'))
+                    .map_or(rest.len(), |(i, _)| i);
+                (&rest[..end_idx], None, "", end_idx)
+            }
+        };
+
+        let user_trimmed = user_raw.trim();
+        if user_trimmed.is_empty() {
+            continue;
+        }
+
+        out.push_str(&input[cursor..after_prefix]);
+        let user_token = if user_trimmed.starts_with("[USER-") {
+            user_trimmed.to_string()
+        } else {
+            session.redact_user(user_trimmed)
+        };
+        out.push_str(&user_token);
+
+        if let Some(sep) = sep_char {
+            out.push(sep);
+            if !subpath_raw.is_empty() {
+                let file_token = session.redact_user_subpath(subpath_raw);
+                out.push_str(&file_token);
+            }
+        }
+
+        cursor = after_prefix + consumed_len;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn win_user_path_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)(/(?:Users|home)/)([^/\s"'<>|]+)"#).expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r"(?i)[A-Z]:[/\\]Users[/\\]").expect("valid regex"))
+}
+
+fn unix_user_path_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)/(?:Users|home)/").expect("valid regex"))
 }
 
 fn unc_host_re() -> &'static Regex {
@@ -1139,15 +1344,19 @@ fn ssid_kv_re() -> &'static Regex {
 fn peer_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(\b(?:[a-z0-9_]*peer(?:_name)?)\s*[:=]\s*)(?:"([^"]+)"|'([^']+)')"#)
-            .expect("valid regex")
+        Regex::new(
+            r#"(?i)(\b(?:[a-z0-9_]*peer(?:_name)?)\s*[:=]\s*)(?:"([^"]+)"|'([^']+)'|([^\s,;]+))"#,
+        )
+        .expect("valid regex")
     })
 }
 
 fn file_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(\b(?:[a-z0-9_]*file(?:name)?)\s*[:=]\s*)(?:"([^"]+)"|'([^']+)')"#)
-            .expect("valid regex")
+        Regex::new(
+            r#"(?i)(\b(?:[a-z0-9_]*file(?:_?name|_path)?)\s*[:=]\s*)(?:"([^"]+)"|'([^']+)'|([^\s,;]+))"#,
+        )
+        .expect("valid regex")
     })
 }

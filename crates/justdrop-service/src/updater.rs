@@ -447,6 +447,7 @@ pub struct VerifiedUpdateArtifact {
 pub struct AutoUpdater {
     current_version: SemVer,
     channel: UpdateChannel,
+    host_windows_build: Option<u32>,
 }
 
 impl AutoUpdater {
@@ -461,7 +462,19 @@ impl AutoUpdater {
         Ok(Self {
             current_version: parsed,
             channel,
+            host_windows_build: detect_host_windows_build(),
         })
+    }
+
+    /// Overrides the detected host Windows build number (useful for cross-platform tests).
+    pub fn with_host_windows_build(mut self, host_windows_build: Option<u32>) -> Self {
+        self.host_windows_build = host_windows_build;
+        self
+    }
+
+    /// Returns the detected or overridden host Windows build number, if any.
+    pub const fn host_windows_build(&self) -> Option<u32> {
+        self.host_windows_build
     }
 
     /// Returns the parsed current version.
@@ -474,8 +487,18 @@ impl AutoUpdater {
         self.channel
     }
 
-    /// Evaluates `manifest` against `self.current_version` and `self.channel`.
+    /// Evaluates `manifest` against `self.current_version`, `self.channel`, and `min_windows_build`.
     pub fn check_manifest(&self, manifest: &UpdateManifest) -> UpdateResult<UpdateCheckResult> {
+        self.check_manifest_for_build(manifest, self.host_windows_build)
+    }
+
+    /// Evaluates `manifest` against `self.current_version`, `self.channel`, and an explicit
+    /// `host_windows_build` requirement (`SC-14`).
+    pub fn check_manifest_for_build(
+        &self,
+        manifest: &UpdateManifest,
+        host_windows_build: Option<u32>,
+    ) -> UpdateResult<UpdateCheckResult> {
         let candidate_ver = manifest.validate()?;
 
         if !self.channel.accepts(manifest.channel) {
@@ -502,6 +525,23 @@ impl AutoUpdater {
                 reason: format!(
                     "prerelease version '{}' is skipped on the stable channel",
                     manifest.version
+                ),
+            });
+        }
+
+        if let Some(host_build) = host_windows_build
+            && host_build > 0
+            && host_build < manifest.min_windows_build
+        {
+            return Ok(UpdateCheckResult {
+                current_version: self.current_version.to_string(),
+                channel: self.channel,
+                update_available: false,
+                latest_version: self.current_version.to_string(),
+                manifest: None,
+                reason: format!(
+                    "update {} requires Windows build >= {} (current host build: {})",
+                    manifest.version, manifest.min_windows_build, host_build
                 ),
             });
         }
@@ -644,6 +684,52 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+fn detect_host_windows_build() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct OsVersionInfoExW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+            w_service_pack_major: u16,
+            w_service_pack_minor: u16,
+            w_suite_mask: u16,
+            w_product_type: u8,
+            w_reserved: u8,
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut OsVersionInfoExW) -> i32;
+        }
+        let mut info = OsVersionInfoExW {
+            dw_os_version_info_size: std::mem::size_of::<OsVersionInfoExW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+            w_service_pack_major: 0,
+            w_service_pack_minor: 0,
+            w_suite_mask: 0,
+            w_product_type: 0,
+            w_reserved: 0,
+        };
+        // SAFETY: `info.dw_os_version_info_size` equals `size_of::<OsVersionInfoExW>()`.
+        if unsafe { RtlGetVersion(&mut info) } == 0 && info.dw_build_number > 0 {
+            return Some(info.dw_build_number);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -812,5 +898,38 @@ mod tests {
             .verify_ready_to_install(&manifest, &artifact, 0)
             .expect_err("truncated artifact must be rejected");
         assert!(matches!(err, UpdateError::SizeMismatch { .. }));
+    }
+
+    #[test]
+    fn check_manifest_enforces_min_windows_build() {
+        let tmp = TempDir::new().unwrap();
+        let payload = b"JustDrop-Setup-0.3.0-x64.exe";
+        let artifact = tmp.path().join("setup.exe");
+        std::fs::write(&artifact, payload).unwrap();
+
+        let mut manifest = sample_manifest("0.3.0", UpdateChannel::Stable, payload);
+        manifest.min_windows_build = 22621;
+
+        let older_win = AutoUpdater::new("0.1.0", UpdateChannel::Stable)
+            .unwrap()
+            .with_host_windows_build(Some(19045));
+        let res = older_win.check_manifest(&manifest).unwrap();
+        assert!(!res.update_available);
+        assert!(res.reason.contains("22621"));
+        assert!(matches!(
+            older_win.verify_ready_to_install(&manifest, &artifact, 0),
+            Err(UpdateError::NotApplicable { .. })
+        ));
+
+        let compatible_win = AutoUpdater::new("0.1.0", UpdateChannel::Stable)
+            .unwrap()
+            .with_host_windows_build(Some(22631));
+        let ok = compatible_win.check_manifest(&manifest).unwrap();
+        assert!(ok.update_available);
+        assert!(
+            compatible_win
+                .verify_ready_to_install(&manifest, &artifact, 0)
+                .is_ok()
+        );
     }
 }

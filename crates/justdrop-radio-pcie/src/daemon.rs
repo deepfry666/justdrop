@@ -312,6 +312,12 @@ impl DaemonLog for PcieDaemonLog {
         tracing::info!("RAL control peer disconnected; stopping PCIe radio cleanly");
     }
 
+    fn on_device_disconnected(&self) {
+        tracing::error!(
+            "PCIe radio hardware disconnected; emitted DeviceDisconnected event and stopping daemon"
+        );
+    }
+
     fn on_tick_error(&self, err: &RadioError) {
         tracing::warn!("RAL PCIe daemon tick error: {err}");
     }
@@ -351,6 +357,11 @@ impl<S: ControlServer, D: PcieRadioDriver> PcieRadioDaemon<S, D> {
         self.inner.summary()
     }
 
+    /// Returns `true` if the daemon exited due to physical PCIe hardware disconnection.
+    pub fn device_disconnected(&self) -> bool {
+        self.inner.device_disconnected()
+    }
+
     /// Processes at most one control RPC request and pumps up to `max_batch` TX/RX frames.
     pub fn pump_once(
         &mut self,
@@ -372,7 +383,11 @@ impl<S: ControlServer, D: PcieRadioDriver> PcieRadioDaemon<S, D> {
             match self.inner.pump_once(poll_timeout, max_batch) {
                 Ok(_) => {}
                 Err(RadioError::Disconnected) => {
-                    PcieDaemonLog.on_peer_disconnected();
+                    if self.inner.device_disconnected() {
+                        PcieDaemonLog.on_device_disconnected();
+                    } else {
+                        PcieDaemonLog.on_peer_disconnected();
+                    }
                     break;
                 }
                 Err(err) => {

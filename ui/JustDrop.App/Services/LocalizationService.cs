@@ -18,6 +18,8 @@ namespace JustDrop.App.Services;
 public sealed class LocalizationService
 {
     private static readonly Regex RawWin32HexRegex = new(@"0x[0-9A-Fa-f]{6,8}", RegexOptions.Compiled);
+    // Capture the original Windows display language once before ApplyPreference mutates CurrentUICulture.
+    private static readonly CultureInfo InitialSystemUiCulture = CultureInfo.CurrentUICulture;
 
     private readonly Dictionary<string, IReadOnlyDictionary<string, string>> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _fallbackCache = new();
@@ -40,7 +42,7 @@ public sealed class LocalizationService
         {
             LanguagePreference.ZhCn => "zh-CN",
             LanguagePreference.EnUs => "en-US",
-            _ => CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+            _ => InitialSystemUiCulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
                 ? "zh-CN"
                 : "en-US",
         };
@@ -145,7 +147,10 @@ public sealed class LocalizationService
 
     public string FormatEta(TimeSpan? eta)
     {
-        if (eta is null || eta.Value.TotalSeconds < 1)
+        if (eta is null)
+            return string.Empty;
+
+        if (eta.Value.TotalSeconds < 1)
             return Format("TransferEtaSecondsFmt", 1);
 
         var totalSeconds = (int)Math.Ceiling(eta.Value.TotalSeconds);

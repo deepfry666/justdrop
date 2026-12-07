@@ -777,6 +777,14 @@ fn run_live_daemon(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
 
     let mut daemon = PcieRadioDaemon::new(control_server, radio_rings, driver);
     let summary = daemon.run(Duration::from_millis(5), 64);
+    if summary.device_disconnected {
+        tracing::error!(
+            ?summary,
+            %chipset,
+            "PCIe radio hardware disconnected; exiting with failure status"
+        );
+        return ExitCode::FAILURE;
+    }
     tracing::info!(?summary, %chipset, "PCIe RAL daemon stopped cleanly");
     ExitCode::SUCCESS
 }

@@ -183,13 +183,14 @@ pub fn run(args: &RadioProbeArgs) -> Result<String> {
         WinRegProxyEnumerator::new().enumerate()?
     };
 
-    let fw_store = FirmwareStore::new(vec![PathBuf::from("firmware")]);
+    let fw_dirs = default_firmware_search_dirs();
+    let fw_store = FirmwareStore::new(fw_dirs.clone());
     let adapters: Vec<ProbedUsbAdapter> = devices
         .into_iter()
         .map(|dev| enrich_device(dev, &fw_store))
         .collect();
 
-    let pcie_fw_store = PcieFirmwareStore::new(vec![PathBuf::from("firmware")]);
+    let pcie_fw_store = PcieFirmwareStore::new(fw_dirs);
     let pcie_adapters: Vec<ProbedPcieAdapter> = pcie_devices
         .into_iter()
         .filter_map(|dev| enrich_pcie_device(dev, &pcie_fw_store).ok())
@@ -210,6 +211,27 @@ pub fn run(args: &RadioProbeArgs) -> Result<String> {
     }
 
     Ok(render_human_report(&report))
+}
+
+/// Returns the ordered firmware search directories used by `justdrop radio-probe` (`SC-15`):
+/// 1. Installed service firmware directory (`%ProgramData%\JustDrop\firmware` on Windows)
+/// 2. Sibling `<exe_dir>/firmware` directory next to `justdrop.exe`
+/// 3. Local working-directory `./firmware`
+pub fn default_firmware_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    push_unique(justdrop_service::default_service_data_dir().join("firmware"));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        push_unique(parent.join("firmware"));
+    }
+    push_unique(PathBuf::from("firmware"));
+    dirs
 }
 
 fn enrich_device(dev: UsbDeviceInfo, fw_store: &FirmwareStore) -> ProbedUsbAdapter {

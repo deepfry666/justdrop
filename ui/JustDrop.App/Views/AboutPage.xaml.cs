@@ -4,6 +4,7 @@ using System;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
 
@@ -87,5 +88,22 @@ public sealed partial class AboutPage : Page, IReleasablePage
         LicensesTitle.Text = loc.Get("AboutLicensesTitle.Text");
         LicensesBody.Text = loc.Get("AboutLicensesBody.Text");
         RepoLink.Content = loc.Get("AboutRepoLink.Content");
+
+        AutomationProperties.SetName(CheckUpdatesBtn, loc.Get("AboutCheckUpdatesBtn.Content"));
+        AutomationProperties.SetName(CheckingUpdatesProgressBar, loc.Get("AboutCheckingUpdatesAutomation"));
+        AutomationProperties.SetName(DownloadProgressBar, loc.Get("AboutDownloadProgressAutomation"));
+        AutomationProperties.SetName(ViewReleaseBtn, loc.Get("AboutUpdateViewReleaseBtn"));
+        AutomationProperties.SetName(RestoreWifiBtn, loc.Get("AboutRestoreWifiBtn.Content"));
+        AutomationProperties.SetName(RepoLink, loc.Get("AboutRepoLink.Content"));
+    }
+
+    private void OnUpdateErrorClosed(InfoBar sender, object args)
+    {
+        ViewModel?.ClearUpdateError();
+    }
+
+    private void OnActionFeedbackClosed(InfoBar sender, object args)
+    {
+        ViewModel?.ClearActionFeedback();
     }
 }

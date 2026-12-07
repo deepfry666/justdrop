@@ -13,23 +13,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Safe Win32 Named Pipe access mask for Interactive User (`IU`):
-/// `FILE_GENERIC_READ (0x00120089) | FILE_WRITE_DATA (0x0002) | FILE_WRITE_EA (0x0010) | FILE_WRITE_ATTRIBUTES (0x0100)`.
+/// `FILE_GENERIC_READ (0x00120089) | FILE_GENERIC_WRITE (0x00120116) = 0x0012019F`.
 ///
-/// Crucially **excludes** `FILE_APPEND_DATA` (`0x0004` = `FILE_CREATE_PIPE_INSTANCE`),
-/// preventing any unprivileged interactive user from creating rogue server instances
-/// of `\\.\pipe\JustDrop.Control.v1` and spoofing `justdrop-service` (Issue #8).
-pub const IU_SAFE_PIPE_RIGHTS_MASK: u32 = 0x0012_019B;
-
-/// `FILE_CREATE_PIPE_INSTANCE` (same bit as `FILE_APPEND_DATA`) — MUST NEVER be granted to `IU`.
-const FILE_CREATE_PIPE_INSTANCE_BIT: u32 = 0x0004;
+/// Includes `0x0004` (`FILE_APPEND_DATA` / `FILE_CREATE_PIPE_INSTANCE`) because Win32 maps
+/// `GENERIC_WRITE` (requested by WinUI `PipeDirection.InOut`, Tokio `ClientOptions::open`,
+/// `WindowsNamedPipeClient::connect`, and PowerShell clients) to `0x00120116`.
+///
+/// Server-side pipe spoofing is prevented by `FILE_FLAG_FIRST_PIPE_INSTANCE` on initial bind,
+/// `PIPE_REJECT_REMOTE_CLIENTS`, keeping a continuous replacement listener active, and
+/// client-side `verify_pipe_owner_is_privileged` (`S-1-5-18` / `S-1-5-32-544`), while this
+/// mask strictly withholds `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, and `GENERIC_ALL` from `IU`.
+pub const IU_SAFE_PIPE_RIGHTS_MASK: u32 = 0x0012_019F;
 
 /// Default strict SDDL applied to `\\.\pipe\JustDrop.Control.v1`.
 ///
 /// - `D:P` — Protected DACL (no inherited ACEs)
 /// - `(A;;GA;;;SY)` — Allow `GENERIC_ALL` to Local SYSTEM
 /// - `(A;;GA;;;BA)` — Allow `GENERIC_ALL` to Built-in Administrators
-/// - `(A;;0x0012019B;;;IU)` — Allow read/write data to Interactive User WITHOUT `FILE_CREATE_PIPE_INSTANCE`
-pub const CONTROL_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)";
+/// - `(A;;0x0012019F;;;IU)` — Allow `FILE_GENERIC_READ | FILE_GENERIC_WRITE` to Interactive User
+pub const CONTROL_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)";
 
 /// Explicitly forbidden SIDs / trustee abbreviations that must NEVER appear in an Allow ACE
 /// on the JustDrop Control Pipe.
@@ -258,8 +260,9 @@ fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<
         )));
     }
 
-    // Issue #8: Interactive User (IU) MUST NOT be granted `GW` / `FW` / `GA` or any mask
-    // setting `FILE_CREATE_PIPE_INSTANCE` (`0x0004`), which allows spoofing the Named Pipe server.
+    // Interactive User (IU) MUST NOT be granted administrative, delete, execute, or
+    // DACL/owner modification rights (`GA`, `FA`, `SD`, `WD`, `WO`, or any bit outside
+    // `FILE_GENERIC_READ | FILE_GENERIC_WRITE = 0x0012019F`).
     if trustee == AllowedTrustee::InteractiveUser {
         if let Some(hex) = r.strip_prefix("0X") {
             let mask = u32::from_str_radix(hex, 16).map_err(|_| {
@@ -272,14 +275,9 @@ fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<
                     "Interactive User (IU) rights mask must be non-zero",
                 ));
             }
-            if (mask & FILE_CREATE_PIPE_INSTANCE_BIT) != 0 {
-                return Err(sddl_violation(format!(
-                    "Interactive User (IU) rights mask '{r}' includes FILE_CREATE_PIPE_INSTANCE (0x4)"
-                )));
-            }
             if (mask & !IU_SAFE_PIPE_RIGHTS_MASK) != 0 {
                 return Err(sddl_violation(format!(
-                    "Interactive User (IU) rights mask '{r}' exceeds safe non-spoofable pipe mask 0x{IU_SAFE_PIPE_RIGHTS_MASK:08X}"
+                    "Interactive User (IU) rights mask '{r}' exceeds safe pipe read/write mask 0x{IU_SAFE_PIPE_RIGHTS_MASK:08X}"
                 )));
             }
             return Ok(());
@@ -292,10 +290,9 @@ fn validate_rights_for_trustee(trustee: AllowedTrustee, rights: &str) -> Result<
         }
         for chunk in r.as_bytes().as_chunks::<2>().0 {
             let code = std::str::from_utf8(chunk).unwrap_or("");
-            // Only read-only symbolic rights are safe without hex; GW/FW include FILE_CREATE_PIPE_INSTANCE.
-            if !matches!(code, "GR" | "FR") {
+            if !matches!(code, "GR" | "FR" | "GW" | "FW") {
                 return Err(sddl_violation(format!(
-                    "Interactive User (IU) must not be granted '{code}' (GW/FW include FILE_CREATE_PIPE_INSTANCE; use 0x0012019B)"
+                    "Interactive User (IU) must not be granted '{code}' (only read/write pipe rights or 0x0012019F are allowed)"
                 )));
             }
         }
@@ -312,6 +309,30 @@ pub const PROGRAMDATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OI
 /// ONLY — zero Built-in Users read access so staged copies of a user's files cannot be read by
 /// other local users during an outbound transfer, Issue #1).
 pub const PRIVATE_STAGING_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// User-writable SDDL for fallback shared receive directories created by `LocalSystem`
+/// (`SYSTEM` + `Administrators` Full Control, `Interactive User` Modify = `0x001301BF` so
+/// standard users can move, rename, and delete files received via AirDrop).
+pub const USER_WRITABLE_RECEIVE_DIR_SDDL: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301BF;;;IU)";
+
+/// Ensures a fallback receive directory exists, is not a symlink/reparse point, and on Windows
+/// grants `Interactive User` Modify permissions so standard users are never locked out of their
+/// own received files.
+pub fn ensure_user_writable_receive_dir(path: &std::path::Path) -> Result<()> {
+    if !path.exists() {
+        std::fs::create_dir_all(path)
+            .map_err(|e| ServiceError::io("create default receive directory", e))?;
+    }
+    justdrop_core::verify_no_reparse_or_symlink(path, path)?;
+
+    #[cfg(windows)]
+    {
+        apply_hardened_dacl(path, USER_WRITABLE_RECEIVE_DIR_SDDL, false)?;
+    }
+
+    Ok(())
+}
 
 /// Verifies that a privileged service data directory is not a symlink/reparse point and
 /// (on Windows under `%ProgramData%`) is owned by SYSTEM or Administrators with no
@@ -727,3 +748,58 @@ impl Drop for WindowsSecurityAttributes {
 unsafe impl Send for WindowsSecurityAttributes {}
 #[cfg(windows)]
 unsafe impl Sync for WindowsSecurityAttributes {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_control_pipe_sddl_grants_generic_read_write_to_interactive_user() {
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+        const DELETE: u32 = 0x0001_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+
+        assert_eq!(
+            IU_SAFE_PIPE_RIGHTS_MASK,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE
+        );
+        assert_eq!(IU_SAFE_PIPE_RIGHTS_MASK & 0x0004, 0x0004);
+        assert_eq!(
+            IU_SAFE_PIPE_RIGHTS_MASK & (DELETE | WRITE_DAC | WRITE_OWNER),
+            0
+        );
+        assert!(CONTROL_PIPE_SDDL.contains("0x0012019F"));
+
+        let validated = validate_control_pipe_sddl(CONTROL_PIPE_SDDL)
+            .expect("default CONTROL_PIPE_SDDL must validate");
+        assert_eq!(validated.aces.len(), 3);
+        assert!(validated.dacl_flags.contains('P'));
+
+        // Symbolic GRGW maps to FILE_GENERIC_READ | FILE_GENERIC_WRITE and is accepted.
+        assert!(validate_control_pipe_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)").is_ok());
+        // Narrower read-only mask 0x00120089 is also accepted.
+        assert!(
+            validate_control_pipe_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120089;;;IU)").is_ok()
+        );
+
+        // Escalated rights for IU (DELETE / WRITE_DAC / WRITE_OWNER / GA / FA) MUST be rejected.
+        for bad in [
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0013019F;;;IU)", // adds DELETE
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0016019F;;;IU)", // adds WRITE_DAC
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x001A019F;;;IU)", // adds WRITE_OWNER
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;FA;;;IU)",
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWSD;;;IU)",
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;WD)",
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;AU)",
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;BU)",
+        ] {
+            assert!(
+                validate_control_pipe_sddl(bad).is_err(),
+                "expected SDDL violation for '{bad}'"
+            );
+        }
+    }
+}

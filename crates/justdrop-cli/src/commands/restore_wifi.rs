@@ -5,9 +5,10 @@ use crate::{LangArg, default_service_data_dir};
 use clap::Args;
 use justdrop_diag::Locale;
 use justdrop_service::{
-    CrashMarkerStore, FirewallManager, MockFirewallManager, MockRadioProcessController,
-    OsRadioProcessController, RadioProcessController, RestoreReport, RestoreTrigger, WifiRestorer,
-    default_firewall, render_restore_report,
+    CrashMarkerStore, MockFirewallManager, MockOemWifiDriverRestorer, MockRadioProcessController,
+    OsOemWifiDriverRestorer, OsRadioProcessController, RestoreReport, RestoreTrigger, ServiceError,
+    WifiRestorer, default_firewall, discover_installed_oem_wifi_script, render_restore_report,
+    stop_justdrop_service_if_running,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -56,11 +57,7 @@ pub fn run(args: &RestoreWifiArgs) -> Result<String> {
     let real_crash_marker_present = real_marker_path.exists();
 
     let _dry_tmp;
-    let (marker_store, firewall, proc_ctrl): (
-        CrashMarkerStore,
-        Arc<dyn FirewallManager>,
-        Arc<dyn RadioProcessController>,
-    ) = if args.dry_run {
+    let restorer = if args.dry_run {
         // Exercise `WifiRestorer` end-to-end against non-destructive mock backends and an
         // isolated temp marker path so no OS state is modified during `--dry-run`.
         let temp_dir = tempfile::tempdir().map_err(|e| {
@@ -68,36 +65,45 @@ pub fn run(args: &RestoreWifiArgs) -> Result<String> {
         })?;
         let store = CrashMarkerStore::new(temp_dir.path().join("dry_run_marker.json"));
         _dry_tmp = Some(temp_dir);
-        (
+        WifiRestorer::new(
             store,
             Arc::new(MockFirewallManager::new()),
             Arc::new(MockRadioProcessController::new()),
         )
+        .with_oem_restorer(Arc::new(MockOemWifiDriverRestorer::new()))
     } else {
         _dry_tmp = None;
-        (
+        let _ = stop_justdrop_service_if_running()?;
+        WifiRestorer::new(
             CrashMarkerStore::new(&real_marker_path),
             default_firewall(),
             Arc::new(OsRadioProcessController::new(None)?),
         )
+        .with_oem_restorer(Arc::new(OsOemWifiDriverRestorer::new(
+            discover_installed_oem_wifi_script(),
+        )))
     };
-    let report = WifiRestorer::new(marker_store, firewall, proc_ctrl)
-        .restore_wifi(RestoreTrigger::ManualRequest)?;
+    let report = restorer.restore_wifi(RestoreTrigger::ManualRequest)?;
 
-    if args.json {
+    let rendered = if args.json {
         let payload = RestoreWifiJsonOutput {
             dry_run: args.dry_run,
             locale,
             real_crash_marker_present,
-            report,
+            report: report.clone(),
         };
-        return Ok(serde_json::to_string_pretty(&payload)?);
+        serde_json::to_string_pretty(&payload)?
+    } else {
+        render_restore_report(&report, locale, args.dry_run, real_crash_marker_present)
+    };
+
+    if !args.dry_run && !report.is_oem_recovery_verified() {
+        print!("{rendered}");
+        return Err(ServiceError::Watchdog {
+            reason: report.summary_en,
+        }
+        .into());
     }
 
-    Ok(render_restore_report(
-        &report,
-        locale,
-        args.dry_run,
-        real_crash_marker_present,
-    ))
+    Ok(rendered)
 }

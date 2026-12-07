@@ -12,7 +12,7 @@ use justdrop_service::{
     CrashMarkerStore, MockFirewallManager, MockOemWifiDriverRestorer, MockRadioProcessController,
     OsOemWifiDriverRestorer, OsRadioProcessController, RestoreReport, RestoreTrigger, WifiRestorer,
     default_firewall, default_service_data_dir, discover_installed_oem_wifi_script,
-    render_restore_report,
+    render_restore_report, stop_justdrop_service_if_running,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -85,7 +85,7 @@ struct RestoreJsonPayload {
     report: RestoreReport,
 }
 
-fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
+fn run(cli: &Cli) -> Result<(String, bool), Box<dyn std::error::Error>> {
     let locale: Locale = cli.lang.into();
     let real_marker_path = cli
         .crash_marker
@@ -109,6 +109,9 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
             r.with_oem_restorer(Arc::new(MockOemWifiDriverRestorer::new()))
         }
     } else {
+        // Stop JustDropService first if running so it releases its Job Object, Wintun awdl0,
+        // and any active radio daemon before rolling back OEM Wi-Fi.
+        let _ = stop_justdrop_service_if_running()?;
         let oem_script = cli
             .oem_script
             .clone()
@@ -125,6 +128,7 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         }
     };
     let report = restorer.restore_wifi(RestoreTrigger::ManualRequest)?;
+    let oem_verified = cli.skip_oem_rollback || report.is_oem_recovery_verified();
 
     if cli.json {
         let payload = RestoreJsonPayload {
@@ -133,25 +137,32 @@ fn run(cli: &Cli) -> Result<String, Box<dyn std::error::Error>> {
             real_crash_marker_present,
             report,
         };
-        return Ok(serde_json::to_string_pretty(&payload)?);
+        return Ok((serde_json::to_string_pretty(&payload)?, oem_verified));
     }
 
-    Ok(render_restore_report(
-        &report,
-        locale,
-        cli.dry_run,
-        real_crash_marker_present,
+    Ok((
+        render_restore_report(&report, locale, cli.dry_run, real_crash_marker_present),
+        oem_verified,
     ))
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
-        Ok(output) => {
+        Ok((output, oem_verified)) => {
             if !cli.quiet {
                 print!("{output}");
             }
-            ExitCode::SUCCESS
+            if oem_verified {
+                ExitCode::SUCCESS
+            } else {
+                if !cli.quiet && !cli.json {
+                    eprintln!(
+                        "justdrop-restore-wifi failed: OEM Wi-Fi driver rollback did not complete; crash marker preserved."
+                    );
+                }
+                ExitCode::FAILURE
+            }
         }
         Err(err) => {
             if !cli.quiet {

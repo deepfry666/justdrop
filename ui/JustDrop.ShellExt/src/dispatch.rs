@@ -34,6 +34,50 @@ pub const MAX_SELECTED_PATHS: usize = 256;
 /// Maximum serialized activation payload size in bytes (4 MiB).
 pub const MAX_ACTIVATION_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum attempts when connecting to the running `JustDrop.App` activation pipe before
+/// falling back to cold-start `CreateProcessW`.
+pub const ACTIVATION_PIPE_MAX_ATTEMPTS: usize = 5;
+
+/// Backoff schedule (milliseconds) between activation pipe connection retries.
+pub const ACTIVATION_PIPE_RETRY_BACKOFF_MS: [u64; 4] = [40, 80, 140, 200];
+
+/// Returns the retry wait in milliseconds for zero-based `attempt` and Win32 error code,
+/// or `None` when the dispatcher should fall back to cold-start launch immediately.
+///
+/// - `ERROR_ACCESS_DENIED` (5): do not spin; fall back immediately.
+/// - `ERROR_FILE_NOT_FOUND` (2): retry once briefly (40 ms) in case a pipe listener is rotating,
+///   then fall back to cold-start without noticeable delay.
+/// - `ERROR_PIPE_BUSY` (231): retry across the full backoff schedule (paired with `WaitNamedPipeW`).
+/// - Other transient errors: retry up to 2 times.
+pub const fn activation_pipe_retry_delay_ms(attempt: usize, win32_error: u32) -> Option<u64> {
+    const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+    const ERROR_ACCESS_DENIED_CODE: u32 = 5;
+    const ERROR_PIPE_BUSY_CODE: u32 = 231;
+
+    if win32_error == ERROR_ACCESS_DENIED_CODE {
+        return None;
+    }
+    if win32_error == ERROR_FILE_NOT_FOUND_CODE {
+        return if attempt == 0 {
+            Some(ACTIVATION_PIPE_RETRY_BACKOFF_MS[0])
+        } else {
+            None
+        };
+    }
+    if win32_error == ERROR_PIPE_BUSY_CODE {
+        return if attempt < ACTIVATION_PIPE_RETRY_BACKOFF_MS.len() {
+            Some(ACTIVATION_PIPE_RETRY_BACKOFF_MS[attempt])
+        } else {
+            None
+        };
+    }
+    if attempt < 2 {
+        Some(ACTIVATION_PIPE_RETRY_BACKOFF_MS[attempt])
+    } else {
+        None
+    }
+}
+
 static MANIFEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors produced during selection validation, payload framing, or app activation dispatch.
@@ -366,15 +410,19 @@ pub fn format_cold_start_command_line(
 #[cfg(windows)]
 pub mod windows_dispatch {
     use super::{
-        ACTIVATION_PIPE_PATH, DispatchError, ShellSendRequest, format_cold_start_command_line,
-        write_temp_manifest,
+        ACTIVATION_PIPE_MAX_ATTEMPTS, ACTIVATION_PIPE_PATH, DispatchError, ShellSendRequest,
+        activation_pipe_retry_delay_ms, format_cold_start_command_line, write_temp_manifest,
     };
     use std::path::{Path, PathBuf};
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use std::time::Duration;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_BUSY, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT, WriteFile,
     };
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
     use windows::Win32::System::Threading::{
         CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
     };
@@ -414,36 +462,68 @@ pub mod windows_dispatch {
         Ok(())
     }
 
-    /// Sends `request` to a running `JustDrop.App` instance over `\\.\pipe\JustDrop.App.Activation.v1`.
+    /// Sends `request` to a running `JustDrop.App` instance over `\\.\pipe\JustDrop.App.Activation.v1`,
+    /// retrying briefly with backoff on `ERROR_PIPE_BUSY` or transient listener rotation.
     pub fn send_via_activation_pipe(request: &ShellSendRequest) -> Result<(), DispatchError> {
         let frame = request.encode_pipe_frame()?;
         let pipe_wide = encode_wide_nul(ACTIVATION_PIPE_PATH);
         let sqos_flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
-        // SAFETY: `pipe_wide` is NUL-terminated UTF-16. `SECURITY_IDENTIFICATION` prevents a
-        // malicious pipe squatter from impersonating the Explorer user token.
-        let raw_handle = unsafe {
-            CreateFileW(
-                PCWSTR(pipe_wide.as_ptr()),
-                GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                sqos_flags,
-                None,
-            )
+        let mut last_err = None;
+        for attempt in 0..ACTIVATION_PIPE_MAX_ATTEMPTS {
+            // SAFETY: `pipe_wide` is NUL-terminated UTF-16. `SECURITY_IDENTIFICATION` prevents a
+            // malicious pipe squatter from impersonating the Explorer user token.
+            let open_res = unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_wide.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    sqos_flags,
+                    None,
+                )
+            };
+
+            match open_res {
+                Ok(raw_handle) => {
+                    let handle = OwnedHandle(raw_handle);
+                    write_all_handle(handle.0, &frame)?;
+
+                    // SAFETY: `handle.0` is a valid open Named Pipe handle.
+                    unsafe {
+                        let _ = FlushFileBuffers(handle.0);
+                    }
+
+                    return Ok(());
+                }
+                Err(err) => {
+                    let win32_code = WIN32_ERROR::from_error(&err).map_or(0, |e| e.0);
+                    let formatted = format!("CreateFileW({ACTIVATION_PIPE_PATH}): {err}");
+                    last_err = Some(formatted);
+
+                    if let Some(delay_ms) = activation_pipe_retry_delay_ms(attempt, win32_code) {
+                        if win32_code == ERROR_PIPE_BUSY.0 {
+                            // SAFETY: `pipe_wide` is a valid NUL-terminated UTF-16 pipe path.
+                            let waited = unsafe {
+                                WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), delay_ms as u32)
+                            };
+                            if !waited.as_bool() {
+                                std::thread::sleep(Duration::from_millis(delay_ms.min(50)));
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
         }
-        .map_err(|e| DispatchError::Io(format!("CreateFileW({ACTIVATION_PIPE_PATH}): {e}")))?;
 
-        let handle = OwnedHandle(raw_handle);
-        write_all_handle(handle.0, &frame)?;
-
-        // SAFETY: `handle.0` is a valid open Named Pipe handle.
-        unsafe {
-            let _ = FlushFileBuffers(handle.0);
-        }
-
-        Ok(())
+        Err(DispatchError::Io(last_err.unwrap_or_else(|| {
+            format!("CreateFileW({ACTIVATION_PIPE_PATH}): failed")
+        })))
     }
 
     fn activation_manifest_dir() -> PathBuf {

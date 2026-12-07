@@ -147,15 +147,15 @@ pub fn build_mock_probe(tier: u8) -> Result<MockProbe> {
             let mut p = MockProbe::tier1_ready();
             let snap = p.snapshot_mut();
             snap.adapters = vec![RawAdapter {
-                friendly_name: "Intel(R) Wi-Fi 7 BE200 320MHz".to_string(),
-                description: Some("Intel(R) Wi-Fi 7 BE200 320MHz".to_string()),
-                manufacturer: Some("Intel Corporation".to_string()),
+                friendly_name: "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC".to_string(),
+                description: Some("Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC".to_string()),
+                manufacturer: Some("Realtek Semiconductor Corp.".to_string()),
                 hardware_ids: vec![
-                    "PCI\\VEN_8086&DEV_272B&SUBSYS_00F48086&REV_1A".to_string(),
-                    "PCI\\VEN_8086&DEV_272B".to_string(),
+                    "PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00".to_string(),
+                    "PCI\\VEN_10EC&DEV_8821".to_string(),
                 ],
-                driver_version: Some("23.80.0.7".to_string()),
-                driver_provider: Some("Intel".to_string()),
+                driver_version: Some("2024.10.228.0".to_string()),
+                driver_provider: Some("Realtek".to_string()),
                 bus_hint: BusType::Pci,
                 is_present: true,
                 is_enabled: true,
@@ -163,10 +163,10 @@ pub fn build_mock_probe(tier: u8) -> Result<MockProbe> {
                 mac_address: Some("22:33:44:55:66:77".to_string()),
                 ipv4_addresses: vec!["10.0.0.25".to_string()],
                 ipv6_addresses: vec!["fe80::2233:44ff:fe55:6677".to_string()],
-                connected_ssid: Some("LabWiFi-7".to_string()),
+                connected_ssid: Some("LabWiFi-5G".to_string()),
             }];
             snap.telemetry.recent_error_lines = vec![
-                "2026-01-01T12:00:00Z WARN experimental Wi-Fi 7 adapter mac=22:33:44:55:66:77 ipv4=10.0.0.25".to_string(),
+                "2026-01-01T12:00:00Z WARN experimental RTL8821AE adapter mac=22:33:44:55:66:77 ipv4=10.0.0.25".to_string(),
             ];
             p
         }
@@ -202,13 +202,23 @@ fn export_and_verify_bundle(
     locale: Locale,
     dir: &Path,
 ) -> Result<ExportedBundleSummary> {
-    let redacted = redact_report(report, locale);
-    let paths: BundlePaths = redacted.write_bundle_dir(dir, locale)?;
+    fs::create_dir_all(dir)
+        .map_err(|e| CliError::io(format!("create export directory {}", dir.display()), e))?;
 
-    let error_log_path = match paths.error_log_path {
+    // Stage in a sibling temporary directory inside `dir` first and verify zero PII leaks
+    // BEFORE moving files into place so a verification failure never leaves dirty files behind (`SC-15`).
+    let staging = tempfile::Builder::new()
+        .prefix(".justdrop-export-staging-")
+        .tempdir_in(dir)
+        .map_err(|e| CliError::io("create temporary diagnostic export staging dir", e))?;
+
+    let redacted = redact_report(report, locale);
+    let staged_paths: BundlePaths = redacted.write_bundle_dir(staging.path(), locale)?;
+
+    let staged_error_log = match staged_paths.error_log_path {
         Some(p) => p,
         None => {
-            let p = dir.join("error-log-redacted.txt");
+            let p = staging.path().join("error-log-redacted.txt");
             fs::write(&p, "# No recent error log entries recorded.\n")
                 .map_err(|e| CliError::io("write empty error-log-redacted.txt", e))?;
             p
@@ -218,39 +228,276 @@ fn export_and_verify_bundle(
     verify_zero_pii_leaked(
         report,
         &[
-            paths.json_path.as_path(),
-            paths.markdown_path.as_path(),
-            error_log_path.as_path(),
+            staged_paths.json_path.as_path(),
+            staged_paths.markdown_path.as_path(),
+            staged_error_log.as_path(),
         ],
     )?;
 
+    let final_json = dir.join(
+        staged_paths
+            .json_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("diagnostic-report.json")),
+    );
+    let final_md = dir.join(
+        staged_paths
+            .markdown_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("diagnostic-summary.md")),
+    );
+    let final_log = dir.join(
+        staged_error_log
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("error-log-redacted.txt")),
+    );
+
+    fs::rename(&staged_paths.json_path, &final_json)
+        .map_err(|e| CliError::io("commit diagnostic-report.json", e))?;
+    fs::rename(&staged_paths.markdown_path, &final_md)
+        .map_err(|e| CliError::io("commit diagnostic-summary.md", e))?;
+    fs::rename(&staged_error_log, &final_log)
+        .map_err(|e| CliError::io("commit error-log-redacted.txt", e))?;
+
     Ok(ExportedBundleSummary {
-        json_path: paths.json_path,
-        markdown_path: paths.markdown_path,
-        error_log_path,
+        json_path: final_json,
+        markdown_path: final_md,
+        error_log_path: final_log,
         redaction_summary: redacted.redaction_summary,
         zero_pii_leaked: true,
     })
 }
 
+/// Checks whether `needle` (already lowercase) appears in `haystack` (already lowercase)
+/// bounded by non-ASCII-alphanumeric characters on both sides so short usernames like `user`,
+/// `pc`, `win`, `li`, or `id` never collide with compound words like `user_count`, `pcie`,
+/// `windows`, or `hardware_id` (`SC-15`).
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_token_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < bytes.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Common short words that legitimately appear standalone in fixed JustDrop diagnostic
+/// headings/labels (e.g. "Hardware ID", "JustDrop PC", "Windows", "User"). When a user's
+/// Windows username/hostname happens to equal one of these words, we verify PII-context
+/// patterns (`\users\<w>`, `user=<w>`, JSON `host`/`telemetry` fields) rather than matching
+/// fixed template boilerplate (`SC-15`).
+fn is_common_template_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "id" | "pc"
+            | "os"
+            | "ip"
+            | "ok"
+            | "no"
+            | "on"
+            | "yes"
+            | "off"
+            | "mac"
+            | "usb"
+            | "ble"
+            | "win"
+            | "dev"
+            | "pro"
+            | "user"
+            | "host"
+            | "file"
+            | "peer"
+            | "ssid"
+            | "tier"
+            | "wifi"
+            | "wi-fi"
+            | "home"
+            | "ready"
+            | "windows"
+            | "justdrop"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct SecretNeedle {
+    lower: String,
+    exact_substring: bool,
+    common_template_word: bool,
+}
+
+/// Strips canonical `justdrop-diag` redaction placeholders (`[user-1]`, `[host-1]`, `[mac-1]`,
+/// `[ip-1]`, `[ssid-1]`, `[peer-1]`, `[file-1]`) from a lowercased string so a Windows username
+/// like `"user"` or hostname like `"host"` never false-positives on its own redaction token!
+fn strip_redaction_placeholders(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len());
+    let mut rest = lower;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let mut matched_len = None;
+        for prefix in ["user-", "host-", "mac-", "ip-", "ssid-", "peer-", "file-"] {
+            if let Some(after_prefix) = after_open.strip_prefix(prefix)
+                && let Some(close) = after_prefix.find(']')
+            {
+                let digits = &after_prefix[..close];
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    matched_len = Some(1 + prefix.len() + close + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(skip) = matched_len {
+            rest = &rest[open + skip..];
+        } else {
+            out.push('[');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonFieldKind {
+    StructuredPii,
+    FreeTextLog,
+    HardwareLabel,
+}
+
+fn secret_leaked_in_value(value_lower: &str, needle: &SecretNeedle, kind: JsonFieldKind) -> bool {
+    let sanitized = strip_redaction_placeholders(value_lower);
+    if needle.exact_substring {
+        return sanitized.contains(&needle.lower);
+    }
+    match kind {
+        JsonFieldKind::StructuredPii => contains_token_bounded(&sanitized, &needle.lower),
+        JsonFieldKind::FreeTextLog => leaked_in_text_file(&sanitized, needle),
+        JsonFieldKind::HardwareLabel => {
+            if needle.common_template_word {
+                false
+            } else {
+                contains_token_bounded(&sanitized, &needle.lower)
+            }
+        }
+    }
+}
+
+fn collect_pii_json_strings<'a>(
+    val: &'a serde_json::Value,
+    path: &str,
+    out: &mut Vec<(&'a str, JsonFieldKind)>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            // Inspect only JSON values in PII-capable fields (never JSON object keys or fixed
+            // enum/hardware catalog constants like `os.platform`, `adapters.bus`, `verdict`).
+            if path.starts_with("telemetry.") {
+                out.push((s.as_str(), JsonFieldKind::FreeTextLog));
+            } else if path.starts_with("host.")
+                || path.ends_with(".mac_address")
+                || path.ends_with(".ipv4_addresses")
+                || path.ends_with(".ipv6_addresses")
+                || path.ends_with(".connected_ssid")
+                || path.starts_with("conflicting_virtual_adapters.")
+            {
+                out.push((s.as_str(), JsonFieldKind::StructuredPii));
+            } else if path.ends_with(".friendly_name")
+                || path.ends_with(".description")
+                || path == "ble.adapter_name"
+                || path == "ble.probe_error"
+            {
+                out.push((s.as_str(), JsonFieldKind::HardwareLabel));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_pii_json_strings(item, path, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                collect_pii_json_strings(v, &child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn leaked_in_text_file(lower_content: &str, needle: &SecretNeedle) -> bool {
+    let sanitized = strip_redaction_placeholders(lower_content);
+    if needle.exact_substring {
+        return sanitized.contains(&needle.lower);
+    }
+    if !needle.common_template_word {
+        return contains_token_bounded(&sanitized, &needle.lower);
+    }
+    // For short template-colliding usernames/hostnames (`user`, `pc`, `win`, `id`), check
+    // concrete PII path/key-value contexts so real leaks are caught without false positives on
+    // static headings like "Hardware ID" or "Windows".
+    let w = &needle.lower;
+    let pii_patterns = [
+        format!("\\users\\{w}"),
+        format!("/users/{w}"),
+        format!("user={w}"),
+        format!("username={w}"),
+        format!("host={w}"),
+        format!("hostname={w}"),
+        format!("profile={w}"),
+        format!("user: {w}"),
+        format!("hostname: {w}"),
+        format!("username: {w}"),
+    ];
+    pii_patterns
+        .iter()
+        .any(|pat| contains_token_bounded(&sanitized, pat))
+}
+
 fn verify_zero_pii_leaked(report: &DiagnosticReport, files: &[&Path]) -> Result<()> {
-    let mut raw_secrets = Vec::new();
-    let mut push = |s: &str, min_len: usize| {
+    let mut raw_secrets: Vec<SecretNeedle> = Vec::new();
+    let mut push = |s: &str, min_len: usize, exact_substring: bool| {
         let trimmed = s.trim();
         if trimmed.len() >= min_len {
-            raw_secrets.push(trimmed.to_ascii_lowercase());
+            let lower = trimmed.to_ascii_lowercase();
+            raw_secrets.push(SecretNeedle {
+                common_template_word: !exact_substring && is_common_template_word(&lower),
+                lower,
+                exact_substring,
+            });
         }
     };
+    for s in report.host.hostname.iter().chain(&report.host.username) {
+        push(s, 2, false);
+    }
     for s in report
         .host
-        .hostname
+        .known_peers
         .iter()
-        .chain(&report.host.username)
-        .chain(&report.host.known_peers)
         .chain(&report.host.recent_files)
         .chain(&report.host.recent_ssids)
     {
-        push(s, 2);
+        push(s, 2, false);
     }
     for adapter in &report.adapters {
         for s in adapter
@@ -259,17 +506,44 @@ fn verify_zero_pii_leaked(report: &DiagnosticReport, files: &[&Path]) -> Result<
             .chain(&adapter.ipv4_addresses)
             .chain(&adapter.ipv6_addresses)
         {
-            push(s, 1);
+            push(s, 1, true);
         }
         if let Some(ssid) = &adapter.connected_ssid {
-            push(ssid, 2);
+            push(ssid, 2, false);
         }
     }
+
     for path in files {
-        let lower = fs::read_to_string(path)
-            .map_err(|e| CliError::io(format!("verify redacted file {}", path.display()), e))?
-            .to_ascii_lowercase();
-        if raw_secrets.iter().any(|needle| lower.contains(needle)) {
+        let content = fs::read_to_string(path)
+            .map_err(|e| CliError::io(format!("verify redacted file {}", path.display()), e))?;
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let leaked = if is_json {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
+                let mut values = Vec::new();
+                collect_pii_json_strings(&parsed, "", &mut values);
+                values.into_iter().any(|(val, kind)| {
+                    let val_lower = val.to_ascii_lowercase();
+                    raw_secrets
+                        .iter()
+                        .any(|needle| secret_leaked_in_value(&val_lower, needle, kind))
+                })
+            } else {
+                let lower = content.to_ascii_lowercase();
+                raw_secrets
+                    .iter()
+                    .any(|needle| leaked_in_text_file(&lower, needle))
+            }
+        } else {
+            let lower = content.to_ascii_lowercase();
+            raw_secrets
+                .iter()
+                .any(|needle| leaked_in_text_file(&lower, needle))
+        };
+
+        if leaked {
             return Err(CliError::RedactionLeakDetected {
                 file: path.display().to_string(),
             });
@@ -445,5 +719,69 @@ fn truncate(s: &str, max_chars: usize) -> String {
         out
     } else {
         s.chars().take(max_chars).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use justdrop_diag::SystemProbe;
+
+    #[test]
+    fn sc15_short_usernames_and_hostnames_do_not_false_positive_in_diag_export() {
+        for (username, hostname) in [
+            ("user", "PC"),
+            ("win", "ID"),
+            ("li", "USB"),
+            ("pro", "HOME"),
+        ] {
+            let mut probe = MockProbe::tier1_ready();
+            let snap = probe.snapshot_mut();
+            snap.host.username = Some(username.to_string());
+            snap.host.hostname = Some(hostname.to_string());
+            snap.telemetry.recent_error_lines = vec![format!(
+                r"2026-12-07T12:00:00Z INFO user C:\Users\{username}\Downloads\file.txt on {hostname} mac=AA:BB:CC:DD:EE:FF"
+            )];
+            let report = DiagnosticReport::evaluate(&probe.probe().unwrap());
+            for locale in [Locale::EnUs, Locale::ZhCn] {
+                let dir = tempfile::tempdir().unwrap();
+                let exported = export_and_verify_bundle(&report, locale, dir.path())
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "unexpected PII false positive for user={username} host={hostname} locale={locale:?}: {e}"
+                        )
+                    });
+                assert!(exported.zero_pii_leaked);
+                assert!(exported.json_path.is_file());
+                assert!(exported.markdown_path.is_file());
+                assert!(exported.error_log_path.is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn sc15_verify_zero_pii_leaked_catches_real_leaks_in_json_and_text() {
+        let mut probe = MockProbe::tier1_ready();
+        let snap = probe.snapshot_mut();
+        snap.host.username = Some("user".to_string());
+        snap.host.hostname = Some("secret-rig-42".to_string());
+        let report = DiagnosticReport::evaluate(&probe.probe().unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_json = dir.path().join("bad.json");
+        fs::write(&bad_json, r#"{"host":{"username":"user"}}"#).unwrap();
+        assert!(verify_zero_pii_leaked(&report, &[bad_json.as_path()]).is_err());
+
+        let bad_log = dir.path().join("bad.txt");
+        fs::write(&bad_log, r"WARN path C:\Users\user\secret.pdf").unwrap();
+        assert!(verify_zero_pii_leaked(&report, &[bad_log.as_path()]).is_err());
+
+        let clean_json = dir.path().join("clean.json");
+        fs::write(
+            &clean_json,
+            r#"{"redaction_summary":{"user_count":1},"host":{"username":"<USER_1>"}}"#,
+        )
+        .unwrap();
+        assert!(verify_zero_pii_leaked(&report, &[clean_json.as_path()]).is_ok());
     }
 }

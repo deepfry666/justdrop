@@ -312,13 +312,9 @@ public sealed class UpdateService
         var manifestVer = ValidateManifest(manifest);
         if (!allowPre && (manifestVer.IsPrerelease || !string.Equals(manifest.Channel, "stable", StringComparison.OrdinalIgnoreCase)))
         {
-            return new UpdateCheckOutcome
-            {
-                IsUpdateAvailable = false,
-                CurrentVersion = CurrentAppVersion,
-                LatestVersion = CurrentAppVersion,
-                IsDomesticMirror = true,
-            };
+            // Mirror latest.json currently advertises a prerelease/non-stable build; return null
+            // so CheckForUpdatesAsync falls back to GitHub Releases API to find the latest stable release.
+            return null;
         }
 
         var isNewer = currentVer is not null && manifestVer.CompareTo(currentVer) > 0;

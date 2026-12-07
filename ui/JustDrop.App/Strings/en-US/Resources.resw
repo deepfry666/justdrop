@@ -79,8 +79,19 @@
   <data name="FlyoutDeviceNameLabel" xml:space="preserve"><value>Visible Device Name</value></data>
   <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>Receiving Visibility</value></data>
   <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>Radio Mode</value></data>
-  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>Drop files to send to nearby Apple devices</value></data>
-  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>Or click to pick files / folders</value></data>
+  <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>Select or drop files to send nearby</value></data>
+  <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>Click to pick, or pin above to drag from Explorer</value></data>
+  <data name="FlyoutDropZonePinnedSubtitle" xml:space="preserve"><value>Pinned on top · Drag files or folders from Explorer</value></data>
+  <data name="FlyoutPinTooltip" xml:space="preserve"><value>Pin on top to drag files from Explorer</value></data>
+  <data name="FlyoutUnpinTooltip" xml:space="preserve"><value>Unpin flyout (auto-dismiss when unfocused)</value></data>
+  <data name="FlyoutPinAutomation" xml:space="preserve"><value>Pin quick flyout on top</value></data>
+  <data name="FlyoutUnpinAutomation" xml:space="preserve"><value>Unpin quick flyout</value></data>
+  <data name="FlyoutPcieAuthHint" xml:space="preserve"><value>Authorize built-in PCIe takeover to enable, or plug in a USB adapter.</value></data>
+  <data name="FlyoutTier3AuthHint" xml:space="preserve"><value>An experimental Tier 3 adapter was detected and requires opt-in.</value></data>
+  <data name="FlyoutOpenSettingsAction" xml:space="preserve"><value>Open Settings</value></data>
+  <data name="FlyoutDropZoneAutomation" xml:space="preserve"><value>Drop or select files to send with JustDrop</value></data>
+  <data name="FlyoutSendFolderAutomation" xml:space="preserve"><value>Select a folder to send via AirDrop</value></data>
+  <data name="FlyoutSendLinkAutomation" xml:space="preserve"><value>Send a web link via AirDrop</value></data>
   <data name="FlyoutBtnSendFolder" xml:space="preserve"><value>Send Folder</value></data>
   <data name="FlyoutBtnSendLink" xml:space="preserve"><value>Send Link</value></data>
   <data name="FlyoutLinkCompatibility" xml:space="preserve"><value>Hardware Check</value></data>
@@ -92,9 +103,28 @@
   <data name="TransferFromDeviceFmt" xml:space="preserve"><value>From "{0}"</value></data>
   <data name="TransferUrlFromDeviceFmt" xml:space="preserve"><value>Link from "{0}"</value></data>
   <data name="TransferToDeviceFmt" xml:space="preserve"><value>Sending to "{0}"</value></data>
+  <data name="TransferSentToDeviceFmt" xml:space="preserve"><value>Sent to "{0}"</value></data>
+  <data name="TransferSendFailedToDeviceFmt" xml:space="preserve"><value>Failed to send to "{0}"</value></data>
+  <data name="TransferReceiveFailedFromDeviceFmt" xml:space="preserve"><value>Failed to receive from "{0}"</value></data>
+  <data name="TransferWaitingForRecipient" xml:space="preserve"><value>Waiting for recipient…</value></data>
+  <data name="TransferSendingLinkStatus" xml:space="preserve"><value>Sending web link…</value></data>
+  <data name="TransferPreparingStatus" xml:space="preserve"><value>Preparing transfer…</value></data>
+  <data name="TransferAcceptFailedFallback" xml:space="preserve"><value>Could not accept this transfer. Ensure the service is running or ask the sender to try again.</value></data>
+  <data name="TransferOfferExpiredError" xml:space="preserve"><value>This transfer offer has expired or was cancelled by the sender.</value></data>
+  <data name="TransferBtnClose" xml:space="preserve"><value>Close</value></data>
+  <data name="TransferThumbnailAutomation" xml:space="preserve"><value>Incoming photo preview</value></data>
+  <data name="TransferDeclineAutomation" xml:space="preserve"><value>Decline incoming AirDrop transfer</value></data>
+  <data name="TransferAcceptAutomation" xml:space="preserve"><value>Accept incoming AirDrop transfer</value></data>
+  <data name="TransferCancelAutomation" xml:space="preserve"><value>Cancel active AirDrop transfer</value></data>
+  <data name="TransferProgressAutomation" xml:space="preserve"><value>AirDrop transfer progress</value></data>
+  <data name="TransferCloseAutomation" xml:space="preserve"><value>Close transfer notification</value></data>
+  <data name="TransferCopyLinkAutomation" xml:space="preserve"><value>Copy received link to clipboard</value></data>
+  <data name="TransferOpenBrowserAutomation" xml:space="preserve"><value>Open received link in browser</value></data>
+  <data name="TransferCopyImageAutomation" xml:space="preserve"><value>Copy received image to clipboard</value></data>
+  <data name="TransferOpenFolderAutomation" xml:space="preserve"><value>Open downloads folder</value></data>
   <data name="TransferFileSummarySingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
-  <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} and {1} items · {2}</value></data>
-  <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0} (+{1} links)</value></data>
+  <data name="TransferFileSummaryMultiFmt" xml:space="preserve"><value>{0} ({1} items) · {2}</value></data>
+  <data name="TransferUrlSummaryMultiFmt" xml:space="preserve"><value>{0} ({1} links)</value></data>
   <data name="TransferBtnAccept" xml:space="preserve"><value>Accept</value></data>
   <data name="TransferBtnDecline" xml:space="preserve"><value>Decline</value></data>
   <data name="TransferBtnCancel" xml:space="preserve"><value>Cancel</value></data>
@@ -119,8 +149,23 @@
   <data name="RadarClickToSend" xml:space="preserve"><value>Click a device to send immediately</value></data>
   <data name="RadarSendingToFmt" xml:space="preserve"><value>Starting transfer to "{0}"…</value></data>
   <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
-  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} and {1} files · {2}</value></data>
+  <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} (+{1} more) · {2}</value></data>
   <data name="RadarFolderSelectedFmt" xml:space="preserve"><value>Folder: {0}</value></data>
+  <data name="RadarFoldersSelectedMultiFmt" xml:space="preserve"><value>Folder: {0} (+{1} more)</value></data>
+  <data name="RadarMixedItemsSelectedFmt" xml:space="preserve"><value>{0} (+{1} more items incl. folders)</value></data>
+  <data name="RadarWakingRadioHint" xml:space="preserve"><value>Waking JustDrop radio…</value></data>
+  <data name="RadarRadioOffHint" xml:space="preserve"><value>Radio is off. Enable JustDrop in the tray flyout or main window, then rescan.</value></data>
+  <data name="RadarPcieAuthRequiredHint" xml:space="preserve"><value>Built-in PCIe takeover is not authorized yet. Authorize it in Overview or Compatibility.</value></data>
+  <data name="RadarReceiveOnlyHint" xml:space="preserve"><value>Bluetooth BLE advertising is unavailable (receive-only); nearby sleeping devices may not wake.</value></data>
+  <data name="RadarScanningAutomation" xml:space="preserve"><value>Scanning nearby Apple devices</value></data>
+  <data name="RadarPickFolderAutomation" xml:space="preserve"><value>Pick folder to send</value></data>
+  <data name="RadarSwitchLinkAutomation" xml:space="preserve"><value>Switch to Send Link mode</value></data>
+  <data name="RadarUrlInputAutomation" xml:space="preserve"><value>Web link URL to send via AirDrop</value></data>
+  <data name="RadarPasteUrlAutomation" xml:space="preserve"><value>Paste URL from clipboard</value></data>
+  <data name="RadarPickFilesAutomation" xml:space="preserve"><value>Pick files to send instead</value></data>
+  <data name="RadarPeersListAutomation" xml:space="preserve"><value>Discovered nearby Apple devices</value></data>
+  <data name="RadarRescanAutomation" xml:space="preserve"><value>Rescan nearby Apple devices</value></data>
+  <data name="RadarCloseAutomation" xml:space="preserve"><value>Close device radar</value></data>
   <data name="RadarBtnSendFolder" xml:space="preserve"><value>Send Folder</value></data>
   <data name="RadarBtnSendLink" xml:space="preserve"><value>Send Link</value></data>
   <data name="RadarBtnSendFiles" xml:space="preserve"><value>Send Files</value></data>
@@ -133,6 +178,7 @@
 
   <!-- MainWindow Navigation (4 pages ONLY) -->
   <data name="MainWindowTitle" xml:space="preserve"><value>JustDrop</value></data>
+  <data name="MainNavAutomation" xml:space="preserve"><value>JustDrop main navigation</value></data>
   <data name="NavOverview.Content" xml:space="preserve"><value>Overview</value></data>
   <data name="NavCompatibility.Content" xml:space="preserve"><value>Compatibility</value></data>
   <data name="NavSettings.Content" xml:space="preserve"><value>Settings</value></data>
@@ -157,6 +203,11 @@
   <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>Authorize &amp; Enable Built-in PCIe</value></data>
   <data name="OverviewAuthorizeExperimentalTier3Btn" xml:space="preserve"><value>Opt In &amp; Enable Experimental Tier 3</value></data>
   <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>Open Compatibility</value></data>
+  <data name="OverviewHistoryFailedBadge" xml:space="preserve"><value>Failed</value></data>
+  <data name="OverviewClearHistoryDialogTitle" xml:space="preserve"><value>Clear recent transfer history?</value></data>
+  <data name="OverviewClearHistoryDialogBodyFmt" xml:space="preserve"><value>This will permanently remove {0} recent transfer history entries (saved files on disk will not be deleted). This cannot be undone.</value></data>
+  <data name="OverviewClearHistoryConfirmBtn" xml:space="preserve"><value>Clear History</value></data>
+  <data name="OverviewRecentListAutomation" xml:space="preserve"><value>Recent AirDrop transfers</value></data>
 
   <!-- Compatibility Page -->
   <data name="CompatTitle.Text" xml:space="preserve"><value>Hardware Compatibility</value></data>
@@ -204,6 +255,12 @@
   <data name="CompatEnableExperimentalTier3Btn" xml:space="preserve"><value>Authorize &amp; Enable Experimental Tier 3</value></data>
   <data name="CompatEnableExperimentalTier3AuthorizedBtn" xml:space="preserve"><value>Enable Experimental Tier 3 (On-Demand)</value></data>
   <data name="CompatExperimentalTier3ToggleLabel.Text" xml:space="preserve"><value>Enable experimental Tier 3 built-in PCIe support (e.g., Realtek RTL8821AE; experimental)</value></data>
+  <data name="CompatExportWriteFailedTitle" xml:space="preserve"><value>Failed to write diagnostic bundle</value></data>
+  <data name="CompatExportWriteFailedDetailFmt" xml:space="preserve"><value>Could not save to "{0}" ({1}). Check folder write permissions or Windows Defender Controlled Folder Access and try again.</value></data>
+  <data name="CompatOfflineEmptyTitle" xml:space="preserve"><value>No hardware diagnostic report available</value></data>
+  <data name="CompatOfflineEmptyDesc" xml:space="preserve"><value>The background service is offline or the check has not completed. Ensure "JustDrop AirDrop Service" is running and retry.</value></data>
+  <data name="CompatAdaptersEmptyText" xml:space="preserve"><value>No wireless adapters were detected.</value></data>
+  <data name="CompatProgressAutomation" xml:space="preserve"><value>Running hardware compatibility diagnostics</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>Settings</value></data>
@@ -309,6 +366,14 @@
   <data name="SettingsDialogOwnDeviceNameHeader" xml:space="preserve"><value>Device Name</value></data>
   <data name="SettingsDialogOwnDeviceNamePlaceholder" xml:space="preserve"><value>e.g. My iPhone 16 Pro</value></data>
   <data name="SettingsDialogRequiredFieldsError" xml:space="preserve"><value>Please fill in all required fields before continuing.</value></data>
+  <data name="SettingsDefaultVisibilitySavedFmt" xml:space="preserve"><value>Default receiving mode set to "{0}" and synced to the service.</value></data>
+  <data name="SettingsDefaultVisibilitySavedOfflineFmt" xml:space="preserve"><value>Default receiving mode saved locally as "{0}"; it will apply when the service reconnects.</value></data>
+  <data name="SettingsAutoAcceptSavedOn" xml:space="preserve"><value>Auto-accept for verified own devices enabled.</value></data>
+  <data name="SettingsAutoAcceptSavedOff" xml:space="preserve"><value>Auto-accept for verified own devices disabled.</value></data>
+  <data name="SettingsDialogOperationFailed" xml:space="preserve"><value>Operation failed. Check your inputs or verify the background service is running, then try again.</value></data>
+  <data name="SettingsRequiresSignInTooltip" xml:space="preserve"><value>Import an Apple ID session first to manage contacts or own devices</value></data>
+  <data name="SettingsRemoveContactAutomation" xml:space="preserve"><value>Remove trusted contact</value></data>
+  <data name="SettingsRemoveOwnDeviceAutomation" xml:space="preserve"><value>Remove verified own device</value></data>
 
   <!-- About Page -->
   <data name="AboutTitle.Text" xml:space="preserve"><value>About JustDrop</value></data>
@@ -341,6 +406,9 @@
   <data name="AboutLicensesTitle.Text" xml:space="preserve"><value>Open-Source Licenses &amp; Attributions</value></data>
   <data name="AboutLicensesBody.Text" xml:space="preserve"><value>JustDrop core and this WinUI 3 desktop client are MIT-licensed. Built with gratitude to owly-awdl / owly-airdrop (MIT), Wintun (WireGuard), winawdl (MIT UMDF regproxy architecture), WirDrop (MIT DPAPI identity design), Microsoft Windows App SDK (MIT), and CommunityToolkit.Mvvm (MIT).</value></data>
   <data name="AboutRepoLink.Content" xml:space="preserve"><value>Project Repository &amp; Documentation</value></data>
+  <data name="AboutRestoreWifiFailedFallback" xml:space="preserve"><value>Could not restore Windows Wi-Fi. Ensure the background service is running and try again.</value></data>
+  <data name="AboutCheckingUpdatesAutomation" xml:space="preserve"><value>Checking for updates</value></data>
+  <data name="AboutDownloadProgressAutomation" xml:space="preserve"><value>Update download progress</value></data>
 
   <!-- Bilingual 3-part Errors (never raw Win32 hex codes) -->
   <data name="ErrorOfflineWhat" xml:space="preserve"><value>Could not connect to the JustDrop background service.</value></data>

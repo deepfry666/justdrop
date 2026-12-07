@@ -60,10 +60,12 @@
    - **台式机插网线**：完全不断网，有线网卡继续正常上网，内置 PCIe 网卡专职跑 AWDL。
    - **纯 Wi-Fi 笔记本**：推荐开启 **On-Demand PCIe 自动释放**（可在桌面端设置页或通过 `justdrop auto-release --enable --idle-secs 300` 开启），空闲达到阈值后自动归还原厂 Wi-Fi，发件或启用时自动重新接管；同时 Windows 进入睡眠/休眠前服务会自动停止 DMA 并归还原厂 Wi-Fi，避免唤醒断网。
 4. **固件文件放哪里？**
-   - JustDrop 仓库遵循开源合规红线，不直接提交厂商二进制固件（官方安装包会在发布流水线按 SHA-256 校验打包上游固件）。手动部署时请将来自 Linux `linux-firmware` 的对应固件放置于 `%ProgramData%\JustDrop\firmware\`：
-     - `RTL8852CE`: `rtw89/rtw8852c_fw-1.bin`
-     - `RTL8852BE`: `rtw89/rtw8852b_fw-1.bin`
-     - `RTL8922AE`: `rtw89/rtw8922a_fw-4.bin`
+   - JustDrop 仓库遵循开源合规红线，不直接提交厂商二进制固件（官方安装包会在发布流水线按 SHA-256 校验打包上游固件，且 `完整安装` 与 `精简安装` 均会自动部署 Tier 1 USB 所需固件）。手动部署时可运行 `installer\verify-firmware.ps1` 自动下载校验，或将来自 Linux `linux-firmware` 的对应固件放置于 `%ProgramData%\JustDrop\firmware\`：
+     - `RTL8812BU` / `RTL8822BU` (Tier 1 USB): `rtw88/rtw8822b_fw.bin`
+     - `RTL8852CE` (Tier 2 PCIe，已实机验证): `rtw89/rtw8852c_fw-1.bin`
+     - `RTL8852BE` (实验性 PCIe Bringup): `rtw89/rtw8852b_fw-1.bin`
+     - `RTL8922AE` / `RTL8912AU` (实验性 Bringup): `rtw89/rtw8922a_fw-4.bin`
+     - `RTL8821AE` (Tier 3 实验性 PCIe): `rtlwifi/rtl8821aefw_29.bin`
 
 ---
 
@@ -122,7 +124,28 @@ justdrop bench --mode live `
 
 ---
 
-## 9. 提交 Issue 前如何导出隐私脱敏诊断包？
+## 9. Windows 11 一级右键菜单（Sparse MSIX）与 Windows 10 经典菜单回退
+
+JustDrop 安装程序会自动根据操作系统版本与签名状态选择最合适的资源管理器右键菜单注册方式，**无需手动导入 `.reg` 文件**：
+
+1. **Windows 11（已签名正式版）**：
+   - 安装包内置已签名的 `JustDrop.ShellExt.msix`，安装程序会自动调用 `Add-AppxPackage -ExternalLocation` 注册 Sparse MSIX 身份，使 **「使用 JustDrop 发送 / Send with JustDrop」** 直接出现在 Windows 11 一级现代右键菜单中。
+2. **Windows 11（未签名预览版 / CI 构建）**：
+   - 若系统已开启 **Windows 开发者模式**（`设置 → 系统 → 开发者选项 → 开发人员模式`），安装程序会通过松散清单 `AppxManifest.xml` 注册一级菜单。
+   - 若未开启开发者模式，安装程序会**跳过 Sparse MSIX 注册（不弹报错）**，并自动使用实际安装目录 `{app}\JustDrop.ShellExt.dll` 注册经典右键菜单（右键文件 →「显示更多选项」即可见）。如需后续开启一级菜单，开启开发者模式后以普通用户运行：
+     ```powershell
+     & "C:\Program Files\JustDrop\scripts\register-sparse-package.ps1" `
+       -ExternalLocation "C:\Program Files\JustDrop" `
+       -ManifestPath "C:\Program Files\JustDrop\AppxManifest.xml"
+     ```
+3. **Windows 10（Build 19041–19045）**：
+   - Windows 10 不支持 Win11 现代一级 Sparse MSIX 菜单；安装程序会自动跳过 Sparse MSIX，并使用动态安装路径 `{app}\JustDrop.ShellExt.dll` 在 `HKLM\Software\Classes` 注册经典 `IExplorerCommand` 右键菜单，安装完成后即可在资源管理器中直接右键文件或文件夹发送到附近 Apple 设备。
+4. **卸载清理**：
+   - 卸载时会自动注销 Sparse MSIX 包并清理经典右键菜单注册表项；若右键菜单缓存未立即刷新，重启 `explorer.exe` 或重新打开资源管理器窗口即可。
+
+---
+
+## 10. 提交 Issue 前如何导出隐私脱敏诊断包？
 
 **切勿直接粘贴包含原始 MAC、IPv6、Windows 用户名或私密文件名的日志。** 请使用内置脱敏导出：
 

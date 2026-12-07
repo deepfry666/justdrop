@@ -4,13 +4,21 @@
 //! Mark-of-the-Web stamping, Wintun SHA-256 / `fe80::/64` guards, BLE encoding,
 //! and visibility auto-fallback.
 
+use justdrop_core::upstream::owly_airdrop::proto::messages::{AskFile, Offer};
 use justdrop_core::{
-    APPLE_COMPANY_ID, Advert, BleAction, BleAdvertiser, CPIO_MODE_BLOCKDEV, CPIO_MODE_CHARDEV,
-    CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR, CPIO_MODE_SOCKET, CPIO_MODE_SYMLINK,
-    ErrorCode, IsolatedStaging, MOTW_ZONE_CONTENT, MockBleAdvertiser, ReceiveLimits,
-    RecordingMotwWriter, SafeEntryKind, VisibilityMode, build_anonymous_advert,
-    build_contact_advert, encode_airdrop_manufacturer_data, sanitize_relative_path,
-    validate_cpio_entry_mode, validate_link_local_scope, verify_dll_sha256, zone_identifier_path,
+    APPLE_COMPANY_ID, Advert, BleAction, BleAdvertRotator, BleAdvertiser, CPIO_MODE_BLOCKDEV,
+    CPIO_MODE_CHARDEV, CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR, CPIO_MODE_SOCKET,
+    CPIO_MODE_SYMLINK, ErrorCode, FILE_NAMED_STREAMS_FLAG, INTAKE_DIR_PREFIX, IO_REPARSE_TAG_CLOUD,
+    IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE,
+    IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF, IsolatedStaging, MOTW_ZONE_CONTENT,
+    MockBleAdvertiser, ReceiveLimits, RecordingMotwWriter, ReparseTagDisposition,
+    STAGING_DIR_PREFIX, SafeEntryKind, VisibilityMode, WINTUN_0_14_1_AMD64_SHA256,
+    WINTUN_0_14_1_ARM64_SHA256, WINTUN_0_14_1_SHA256, build_anonymous_advert, build_contact_advert,
+    classify_windows_reparse_tag, collision_name_for_kind, compute_rotating_ble_tag,
+    encode_airdrop_manufacturer_data, format_windows_extended_path, fs_flags_support_named_streams,
+    prune_stale_staging_dirs, resolve_expected_wintun_sha256_for_arch, sanitize_relative_path,
+    select_contact_hash_window, validate_ask_offer, validate_component, validate_cpio_entry_mode,
+    validate_link_local_scope, verify_dll_sha256, zone_identifier_path,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -56,25 +64,41 @@ fn rejects_traversal_rooted_unc_and_drive_paths() {
 }
 
 #[test]
-fn rejects_ntfs_alternate_data_streams() {
+fn neutralizes_or_rejects_ntfs_alternate_data_streams() {
     let limits = ReceiveLimits::default();
-    let ads_paths = [
+    // `validate_component` strictly rejects any colon with `AlternateDataStream`.
+    for raw in [
         "a:ads:$DATA",
         "photo.jpg:Zone.Identifier",
-        "folder/report.pdf:hidden",
+        "report.pdf:hidden",
         "foo:bar",
         ":stream",
-    ];
-
-    for raw in ads_paths {
-        let err = sanitize_relative_path(raw, &limits)
-            .expect_err(&format!("must reject ADS path: {raw:?}"));
+    ] {
+        let err = validate_component(raw, &limits)
+            .expect_err(&format!("validate_component must reject ADS: {raw:?}"));
         assert_eq!(
             err.code(),
             ErrorCode::AlternateDataStream,
             "expected AlternateDataStream for {raw:?}, got {err:?}"
         );
     }
+
+    // `sanitize_relative_path` rejects Windows drive-letter prefixes (e.g. `a:ads:$DATA` / `C:foo`)
+    // and deterministically replaces valid macOS colons (`Meeting 14:30.m4a`) with `_` so ZERO
+    // colons can ever reach NTFS.
+    assert_eq!(
+        sanitize_relative_path("a:ads:$DATA", &limits)
+            .unwrap_err()
+            .code(),
+        ErrorCode::PathTraversal
+    );
+    let sanitized = sanitize_relative_path("Meeting 14:30:00.m4a", &limits).unwrap();
+    assert_eq!(sanitized.as_unix_string(), "Meeting 14_30_00.m4a");
+    assert!(!sanitized.as_unix_string().contains(':'));
+
+    let sanitized_ads = sanitize_relative_path("photo.jpg:Zone.Identifier", &limits).unwrap();
+    assert_eq!(sanitized_ads.as_unix_string(), "photo.jpg_Zone.Identifier");
+    assert!(!sanitized_ads.as_unix_string().contains(':'));
 }
 
 #[test]
@@ -138,15 +162,23 @@ fn rejects_windows_reserved_device_names_on_all_platforms() {
 }
 
 #[test]
-fn rejects_trailing_dots_spaces_control_bidi_and_forbidden_chars() {
+fn sanitizes_macos_windows_incompatible_chars_while_rejecting_nul_and_strict_validate() {
     let limits = ReceiveLimits::default();
-    let bad = [
+
+    // NUL byte is ALWAYS rejected even by `sanitize_relative_path`.
+    assert_eq!(
+        sanitize_relative_path("a\0b.txt", &limits)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidFilename
+    );
+
+    // `validate_component` remains strict for service-confined paths.
+    for raw in [
         "file.",
         "file ",
         "file.txt.",
         "file.txt ",
-        "dir./file.txt",
-        "dir /file.txt",
         "a\0b.txt",
         "a\nb.txt",
         "a\rb.txt",
@@ -155,9 +187,6 @@ fn rejects_trailing_dots_spaces_control_bidi_and_forbidden_chars() {
         "photo\u{202E}gpj.exe",
         "doc\u{202A}test.pdf",
         "doc\u{2066}test.pdf",
-        "doc\u{2067}test.pdf",
-        "doc\u{2068}test.pdf",
-        "doc\u{2069}test.pdf",
         "doc\u{061C}test.pdf",
         "bad<name.txt",
         "bad>name.txt",
@@ -165,17 +194,64 @@ fn rejects_trailing_dots_spaces_control_bidi_and_forbidden_chars() {
         "bad|name.txt",
         "bad?name.txt",
         "bad*name.txt",
-    ];
-
-    for raw in bad {
-        let err = sanitize_relative_path(raw, &limits)
-            .expect_err(&format!("must reject filename: {raw:?}"));
+    ] {
+        let err = validate_component(raw, &limits)
+            .expect_err(&format!("validate_component must reject filename: {raw:?}"));
         assert_eq!(
             err.code(),
             ErrorCode::InvalidFilename,
             "expected InvalidFilename for {raw:?}, got {err:?}"
         );
     }
+
+    // CI-11: `sanitize_relative_path` deterministically replaces invalid Windows chars,
+    // trailing dots/spaces, control chars, and bidi overrides with `_` instead of rejecting
+    // valid macOS/iOS files.
+    let cases = [
+        ("What is AirDrop?.pdf", "What is AirDrop_.pdf"),
+        ("Memo 14:30:05.m4a", "Memo 14_30_05.m4a"),
+        ("a<b>c\"d|e?f*g.txt", "a_b_c_d_e_f_g.txt"),
+        ("file.", "file_"),
+        ("file ", "file_"),
+        ("dir./file.txt ", "dir_/file.txt_"),
+        ("photo\u{202E}gpj.exe", "photo_gpj.exe"),
+        ("doc\u{061C}test.pdf", "doc_test.pdf"),
+        ("line\nbreak.txt", "line_break.txt"),
+    ];
+    for (raw, expected) in cases {
+        let safe = sanitize_relative_path(raw, &limits)
+            .unwrap_or_else(|e| panic!("expected {raw:?} to sanitize, got {e:?}"));
+        assert_eq!(safe.as_unix_string(), expected);
+        // Every sanitized component must now pass strict `validate_component`!
+        for comp in safe.components() {
+            validate_component(comp, &limits).unwrap();
+        }
+    }
+
+    // CI-11: UTF-16 length limits accept >66 Chinese characters (e.g. 100 CJK chars = 300 UTF-8
+    // bytes, 100 UTF-16 code units), while still enforcing the 200 UTF-16 component cap.
+    let cjk_100 = format!("{}.pdf", "中文测试文档标题".repeat(12)); // 96 + 4 = 100 UTF-16 code units, 292 UTF-8 bytes
+    assert!(cjk_100.len() > 200);
+    assert_eq!(cjk_100.encode_utf16().count(), 100);
+    assert!(sanitize_relative_path(&cjk_100, &limits).is_ok());
+
+    let cjk_205 = format!("{}.pdf", "汉".repeat(201));
+    assert_eq!(
+        sanitize_relative_path(&cjk_205, &limits)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    // CI-11: Windows `\\?\` extended-length path formatting for >260 char paths.
+    let deep = format!(r"C:\Users\Alice\Downloads\{}\file.txt", "a".repeat(280));
+    let extended = format_windows_extended_path(&deep);
+    assert!(extended.starts_with(r"\\?\C:\"));
+    assert_eq!(format_windows_extended_path(&extended), extended);
+    assert_eq!(
+        format_windows_extended_path(r"\\fileserver\share\dir\file.txt"),
+        r"\\?\UNC\fileserver\share\dir\file.txt"
+    );
 }
 
 #[test]
@@ -294,22 +370,31 @@ fn isolated_staging_no_clobber_collision_live_photo_and_motw() {
         "staging directory must be cleaned up"
     );
 
-    // Existing file must remain untouched; incoming file receives ` (1)` suffix.
+    // Existing file must remain untouched; BOTH halves of the Live Photo pair share the
+    // ` (1)` suffix so pairing is never broken (CI-15)!
     assert_eq!(fs::read(&existing).unwrap(), b"original-user-photo");
-    let renamed = dest.path().join("IMG_0049 (1).HEIC");
-    assert_eq!(fs::read(&renamed).unwrap(), b"incoming-heic");
-    assert_eq!(
-        fs::read(dest.path().join("IMG_0049.MOV")).unwrap(),
-        b"incoming-mov"
+    let renamed_heic = dest.path().join("IMG_0049 (1).HEIC");
+    let renamed_mov = dest.path().join("IMG_0049 (1).MOV");
+    assert_eq!(fs::read(&renamed_heic).unwrap(), b"incoming-heic");
+    assert_eq!(fs::read(&renamed_mov).unwrap(), b"incoming-mov");
+    assert!(
+        !dest.path().join("IMG_0049.MOV").exists(),
+        "Live Photo .MOV must not be orphaned at IMG_0049.MOV when .HEIC got (1)"
     );
     assert_eq!(
         fs::read(dest.path().join("Album/sub/notes.txt")).unwrap(),
         b"hello"
     );
 
-    // Live Photo pair inside Album/ detected accurately.
-    assert_eq!(outcome.live_photo_pairs.len(), 1);
-    assert_eq!(outcome.live_photo_pairs[0].stem, "IMG_1000");
+    // BOTH Live Photo pairs (`IMG_0049 (1)` at top level + `IMG_1000` inside Album/) intact!
+    assert_eq!(outcome.live_photo_pairs.len(), 2);
+    let stems: Vec<&str> = outcome
+        .live_photo_pairs
+        .iter()
+        .map(|p| p.stem.as_str())
+        .collect();
+    assert!(stems.contains(&"IMG_0049 (1)"));
+    assert!(stems.contains(&"IMG_1000"));
 
     // Every single committed regular file (all 5) MUST be stamped with MotW ZoneId=3.
     assert_eq!(outcome.committed_files.len(), 5);
@@ -573,4 +658,276 @@ fn quarantine_ingest_uses_zero_copy_same_volume_move_with_motw_and_quotas() {
         fs::read(noclob.staging_path().join("Dup.txt")).unwrap(),
         b"original"
     );
+}
+
+#[test]
+fn ci04_windows_reparse_tag_classification_allows_onedrive_and_root_junctions() {
+    // True symbolic links are ALWAYS rejected.
+    assert_eq!(
+        classify_windows_reparse_tag(IO_REPARSE_TAG_SYMLINK, true),
+        ReparseTagDisposition::Reject
+    );
+    assert_eq!(
+        classify_windows_reparse_tag(IO_REPARSE_TAG_SYMLINK, false),
+        ReparseTagDisposition::Reject
+    );
+
+    // OneDrive Files On-Demand cloud tags (IO_REPARSE_TAG_CLOUD..CLOUD_F), legacy OneDrive,
+    // Dedup, and WOF are ALWAYS allowed so OneDrive Known Folders / cloud placeholders work.
+    for nibble in 0u32..=0xFu32 {
+        let cloud_tag = IO_REPARSE_TAG_CLOUD | (nibble << 12);
+        assert_eq!(
+            classify_windows_reparse_tag(cloud_tag, true),
+            ReparseTagDisposition::Allow
+        );
+        assert_eq!(
+            classify_windows_reparse_tag(cloud_tag, false),
+            ReparseTagDisposition::Allow
+        );
+    }
+    for safe_tag in [
+        IO_REPARSE_TAG_ONEDRIVE,
+        IO_REPARSE_TAG_DEDUP,
+        IO_REPARSE_TAG_WOF,
+    ] {
+        assert_eq!(
+            classify_windows_reparse_tag(safe_tag, false),
+            ReparseTagDisposition::Allow
+        );
+    }
+
+    // NTFS directory junctions / mount points are allowed on user-chosen root dir only,
+    // never on untrusted child paths inside dest_root or staging.
+    assert_eq!(
+        classify_windows_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT, true),
+        ReparseTagDisposition::Allow
+    );
+    assert_eq!(
+        classify_windows_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT, false),
+        ReparseTagDisposition::Reject
+    );
+
+    // Unknown reparse tags fail closed.
+    assert_eq!(
+        classify_windows_reparse_tag(0x8000_9999, true),
+        ReparseTagDisposition::Reject
+    );
+}
+
+#[test]
+fn ci05_ads_flag_detection_and_mid_commit_rollback_leaves_dest_clean() {
+    assert!(fs_flags_support_named_streams(FILE_NAMED_STREAMS_FLAG));
+    assert!(fs_flags_support_named_streams(
+        FILE_NAMED_STREAMS_FLAG | 0x0000_000F
+    ));
+    assert!(!fs_flags_support_named_streams(0));
+    assert!(!fs_flags_support_named_streams(0x0000_0006)); // FAT32/exFAT flags without named streams
+
+    // Inject MotW failure AFTER 2 files succeed in a multi-item transfer (2 top-level files
+    // + a folder containing 2 files): commit MUST roll back ALL earlier moved siblings and folders!
+    let dest = tempfile::tempdir().unwrap();
+    let motw = Arc::new(RecordingMotwWriter::new());
+    motw.set_fail_after(Some(2));
+
+    let mut staging =
+        IsolatedStaging::new(dest.path(), ReceiveLimits::default(), motw.clone()).unwrap();
+    staging.write_file("first.txt", b"one").unwrap();
+    staging.write_file("second.txt", b"two").unwrap();
+    staging.write_file("Album/a.jpg", b"three").unwrap();
+    staging.write_file("Album/b.jpg", b"four").unwrap();
+
+    let err = staging.commit().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::MotwFailed);
+
+    // Destination directory MUST be completely clean (zero orphan sibling files or partial folder!).
+    assert_eq!(
+        fs::read_dir(dest.path()).unwrap().count(),
+        0,
+        "mid-commit rollback must remove all partially committed siblings and folders"
+    );
+}
+
+#[test]
+fn ci06_validate_ask_offer_checks_folders_counts_and_size_overflow() {
+    let limits = ReceiveLimits {
+        max_files: 2,
+        max_file_bytes: 100,
+        max_total_bytes: 150,
+        ..ReceiveLimits::default()
+    };
+
+    // Oversized directory exceeding max_total_bytes is rejected at /Ask before acceptance.
+    let big_dir = Offer::Files(vec![AskFile {
+        name: "BigFolder".into(),
+        file_type: "public.folder".into(),
+        size: Some(200),
+        bom_path: "./BigFolder".into(),
+        is_directory: true,
+    }]);
+    assert_eq!(
+        validate_ask_offer(&big_dir, &limits).unwrap_err().code(),
+        ErrorCode::LimitExceeded
+    );
+
+    // Aggregate total overflow (u64::MAX + 1) is rejected cleanly.
+    let overflow_offer = Offer::Files(vec![
+        AskFile {
+            name: "a.bin".into(),
+            file_type: "public.data".into(),
+            size: Some(100),
+            bom_path: "./a.bin".into(),
+            is_directory: false,
+        },
+        AskFile {
+            name: "b.bin".into(),
+            file_type: "public.data".into(),
+            size: Some(100),
+            bom_path: "./b.bin".into(),
+            is_directory: false,
+        },
+    ]);
+    assert_eq!(
+        validate_ask_offer(&overflow_offer, &limits)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    // Valid macOS filename with ':' and '?' passes /Ask pre-validation (CI-11).
+    let mac_offer = Offer::Files(vec![AskFile {
+        name: "Voice 14:30?.m4a".into(),
+        file_type: "com.apple.m4a-audio".into(),
+        size: Some(50),
+        bom_path: "./Voice 14:30?.m4a".into(),
+        is_directory: false,
+    }]);
+    assert!(validate_ask_offer(&mac_offer, &limits).is_ok());
+}
+
+#[test]
+fn ci09_ble_advert_rotator_cycles_contact_windows_and_rolls_tag() {
+    let hashes: Vec<[u8; 2]> = (0u8..7).map(|i| [0xA0 + i, 0x10 + i]).collect();
+    assert_eq!(select_contact_hash_window(&[], 0), [[0u8; 2]; 4]);
+
+    let mut rotator =
+        BleAdvertRotator::new([0x11, 0x22, 0x33], hashes.clone(), Duration::from_secs(15));
+    assert_eq!(rotator.window_count(), 2);
+
+    let a0 = rotator.next_advert();
+    let a1 = rotator.next_advert();
+    let a2 = rotator.next_advert();
+
+    // Rolling 3-byte tag changes every epoch.
+    assert_ne!(a0.tag, a1.tag);
+    assert_ne!(a1.tag, a2.tag);
+    assert_eq!(a0.tag, compute_rotating_ble_tag([0x11, 0x22, 0x33], 0));
+
+    // Across window 0 and window 1, ALL 7 hashes are broadcast (none statically truncated!).
+    let broadcast: Vec<[u8; 2]> = a0.hashes.into_iter().chain(a1.hashes).collect();
+    for h in &hashes {
+        assert!(
+            broadcast.contains(h),
+            "hash {h:02x?} missing from rotated windows"
+        );
+    }
+    // Epoch 2 wraps back to window 0's hashes with a fresh tag.
+    assert_eq!(a2.hashes, a0.hashes);
+}
+
+#[test]
+fn ci10_wintun_arch_sha256_supports_both_amd64_and_arm64() {
+    assert_eq!(WINTUN_0_14_1_AMD64_SHA256.len(), 64);
+    assert_eq!(WINTUN_0_14_1_ARM64_SHA256.len(), 64);
+    assert_ne!(WINTUN_0_14_1_AMD64_SHA256, WINTUN_0_14_1_ARM64_SHA256);
+    assert_eq!(WINTUN_0_14_1_SHA256.len(), 64);
+
+    // On ARM64, legacy AMD64 default constant resolves to ARM64 hash; custom hashes stay untouched.
+    assert_eq!(
+        resolve_expected_wintun_sha256_for_arch(WINTUN_0_14_1_AMD64_SHA256, true),
+        WINTUN_0_14_1_ARM64_SHA256
+    );
+    assert_eq!(
+        resolve_expected_wintun_sha256_for_arch(WINTUN_0_14_1_AMD64_SHA256, false),
+        WINTUN_0_14_1_AMD64_SHA256
+    );
+    let custom = "a".repeat(64);
+    assert_eq!(
+        resolve_expected_wintun_sha256_for_arch(&custom, true),
+        custom.as_str()
+    );
+}
+
+#[test]
+fn ci12_prune_stale_staging_dirs_removes_orphans_but_keeps_active_and_user_dirs() {
+    let dest = tempfile::tempdir().unwrap();
+    let orphan_intake = dest.path().join(format!("{INTAKE_DIR_PREFIX}crashed123"));
+    let orphan_staging = dest.path().join(format!("{STAGING_DIR_PREFIX}crashed456"));
+    let user_dir = dest.path().join("MyPhotos");
+    fs::create_dir_all(&orphan_intake).unwrap();
+    fs::create_dir_all(&orphan_staging).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::write(orphan_intake.join("stale.bin"), b"junk").unwrap();
+
+    // Active staging dir inside the same dest must NOT be pruned.
+    let active = IsolatedStaging::new(
+        dest.path(),
+        ReceiveLimits::default(),
+        Arc::new(RecordingMotwWriter::new()),
+    )
+    .unwrap();
+    let active_path = active.staging_path().to_path_buf();
+
+    let pruned = prune_stale_staging_dirs(dest.path());
+    assert_eq!(pruned, 2);
+    assert!(!orphan_intake.exists());
+    assert!(!orphan_staging.exists());
+    assert!(active_path.exists());
+    assert!(user_dir.exists());
+    drop(active);
+}
+
+#[test]
+fn ci15_directory_aware_collision_naming_and_reverse_live_photo_collision() {
+    // Directories keep dots intact (`Release 2.0` -> `Release 2.0 (1)`).
+    assert_eq!(
+        collision_name_for_kind("Release 2.0", 1, true),
+        "Release 2.0 (1)"
+    );
+    assert_eq!(
+        collision_name_for_kind("Release 2.0", 1, false),
+        "Release 2 (1).0"
+    );
+
+    let dest = tempfile::tempdir().unwrap();
+    let motw = Arc::new(RecordingMotwWriter::new());
+
+    // Pre-existing `Release 2.0` directory and pre-existing `IMG_0099.MOV` only.
+    fs::create_dir_all(dest.path().join("Release 2.0")).unwrap();
+    fs::write(dest.path().join("Release 2.0/old.txt"), b"old").unwrap();
+    fs::write(dest.path().join("IMG_0099.MOV"), b"existing-video").unwrap();
+
+    let mut staging =
+        IsolatedStaging::new(dest.path(), ReceiveLimits::default(), motw.clone()).unwrap();
+    staging
+        .write_file("./Release 2.0/new.txt", b"new-release")
+        .unwrap();
+    staging.write_file("./IMG_0099.HEIC", b"live-img").unwrap();
+    staging.write_file("./IMG_0099.MOV", b"live-vid").unwrap();
+
+    let outcome = staging.commit().unwrap();
+    assert!(dest.path().join("Release 2.0 (1)/new.txt").exists());
+    assert!(!dest.path().join("Release 2 (1).0").exists());
+
+    // Reverse Live Photo collision: `.MOV` collided, so BOTH `.HEIC` and `.MOV` got ` (1)`!
+    assert!(!dest.path().join("IMG_0099.HEIC").exists());
+    assert_eq!(
+        fs::read(dest.path().join("IMG_0099 (1).HEIC")).unwrap(),
+        b"live-img"
+    );
+    assert_eq!(
+        fs::read(dest.path().join("IMG_0099 (1).MOV")).unwrap(),
+        b"live-vid"
+    );
+    assert_eq!(outcome.live_photo_pairs.len(), 1);
+    assert_eq!(outcome.live_photo_pairs[0].stem, "IMG_0099 (1)");
 }

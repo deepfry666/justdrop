@@ -114,6 +114,15 @@ pub enum Command {
     /// Manage Apple ID Contacts Only trusted contacts via `justdrop-service` (`ListContacts` / `AddContact` / `RemoveContact`).
     Contacts(commands::control::ContactsArgs),
 
+    /// List nearby AirDrop peers discovered by `justdrop-service` (`ListPeers` RPC).
+    Peers(commands::control::PeersArgs),
+
+    /// Enable AirDrop radio in `justdrop-service` (`EnableAirDrop` RPC).
+    Enable(commands::control::EnableArgs),
+
+    /// Disable AirDrop radio and restore OEM Wi-Fi in `justdrop-service` (`DisableAirDrop` RPC).
+    Disable(commands::control::DisableArgs),
+
     /// Restore Wi-Fi by stopping child radio processes, removing `awdl0` firewall rules, and clearing crash markers.
     RestoreWifi(commands::restore_wifi::RestoreWifiArgs),
 
@@ -143,6 +152,9 @@ pub async fn run_cli(cli: Cli) -> Result<String> {
         Command::SendUrl(args) => commands::control::run_send_url(&args).await,
         Command::AutoRelease(args) => commands::control::run_auto_release(&args).await,
         Command::Contacts(args) => commands::control::run_contacts(&args).await,
+        Command::Peers(args) => commands::control::run_peers(&args).await,
+        Command::Enable(args) => commands::control::run_enable(&args).await,
+        Command::Disable(args) => commands::control::run_disable(&args).await,
         Command::RestoreWifi(args) => commands::restore_wifi::run(&args),
         Command::ServiceStatus(args) => commands::service_status::run(&args),
         Command::IdentityStatus(args) => commands::identity_status::run(&args),

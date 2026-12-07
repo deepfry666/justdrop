@@ -1,6 +1,7 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.ComponentModel;
 using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -27,6 +28,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     private bool _disposed;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRestoreWifi))]
     private bool _isRestoringWifi;
 
     [ObservableProperty]
@@ -66,6 +68,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(HasUpdateError))]
     private string? _updateErrorMessage;
 
+    public bool CanRestoreWifi => !IsRestoringWifi;
     public bool IsUpdateBusy => IsCheckingUpdates || IsDownloadingUpdate;
     public bool CanCheckUpdates => !IsUpdateBusy;
     public bool CanInstallUpdate => HasAvailableUpdate && !IsDownloadingUpdate;
@@ -80,12 +83,20 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     public string VersionText => UpdateService.CurrentAppVersion;
     public UserFriendlyError? LastError => _store.LastError;
     public bool HasError => _store.LastError is not null;
+    public string ErrorTitle => LastError?.WhatHappened ?? string.Empty;
+    public string ErrorDetailMessage => LastError is null
+        ? string.Empty
+        : $"{LastError.Why}\n{LastError.HowToFix}";
 
     public AboutViewModel(AppStateStore store)
     {
         _store = store;
         _store.Localization.LanguageChanged += OnLanguageChanged;
+        _store.PropertyChanged += OnStorePropertyChanged;
     }
+
+    public void ClearUpdateError() => UpdateErrorMessage = null;
+    public void ClearActionFeedback() => ActionFeedbackMessage = null;
 
     private void OnLanguageChanged(object? sender, string locale)
     {
@@ -93,11 +104,23 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         OnPropertyChanged(string.Empty);
     }
 
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppStateStore.LastError) or "")
+        {
+            OnPropertyChanged(nameof(LastError));
+            OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorTitle));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         _store.Localization.LanguageChanged -= OnLanguageChanged;
+        _store.PropertyChanged -= OnStorePropertyChanged;
     }
 
     [RelayCommand]
@@ -153,7 +176,8 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
             return;
 
         // Idle-only install guard matching crates/justdrop-service/src/updater.rs
-        if (_store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
+        if (_store.CurrentTrayVisualState == TrayVisualState.ActiveTransfer
+            || _store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
         {
             UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
             return;
@@ -219,8 +243,11 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RestoreWifiAsync()
     {
+        if (IsRestoringWifi) return;
+
         IsRestoringWifi = true;
         ActionFeedbackMessage = null;
+        UpdateErrorMessage = null;
         try
         {
             var report = await _store.RestoreWifiAsync();
@@ -228,8 +255,14 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
             {
                 ActionFeedbackMessage = Loc.IsChinese ? report.SummaryZh : report.SummaryEn;
             }
+            else if (_store.LastError is null)
+            {
+                UpdateErrorMessage = Loc.Get("AboutRestoreWifiFailedFallback");
+            }
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorTitle));
+            OnPropertyChanged(nameof(ErrorDetailMessage));
         }
         finally
         {

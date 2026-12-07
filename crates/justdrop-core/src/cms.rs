@@ -291,6 +291,15 @@ pub struct VerifiedCmsSignedData {
     pub matched_trust_anchor: String,
 }
 
+/// Cryptographically verified peer mTLS client certificate chain result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedTlsPeerCert {
+    /// SHA-256 fingerprint of the verified leaf client certificate DER.
+    pub leaf_cert_sha256: [u8; 32],
+    /// Name of the pinned trust anchor that terminated the verified certificate chain.
+    pub matched_trust_anchor: String,
+}
+
 /// Errors produced during RFC 5652 CMS `SignedData` or RFC 5280 X.509 verification.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CmsVerifyError {
@@ -349,6 +358,138 @@ pub fn verify_apple_cms_signed_data(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     verify_cms_signed_data(raw_der, APPLE_ROOT_CA_ANCHORS, now_unix)
+}
+
+/// Verifies a peer's live mTLS client X.509 certificate chain (`certs_der[0]` = leaf,
+/// `certs_der[1..]` = intermediates) against [`APPLE_ROOT_CA_ANCHORS`] at the current time.
+pub fn verify_apple_tls_client_cert_chain(
+    certs_der: &[&[u8]],
+) -> std::result::Result<VerifiedTlsPeerCert, CmsVerifyError> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    verify_tls_client_cert_chain(certs_der, APPLE_ROOT_CA_ANCHORS, now_unix)
+}
+
+/// Verifies a peer's live mTLS client X.509 certificate chain (`certs_der[0]` = leaf,
+/// `certs_der[1..]` = intermediates) against explicit `trust_anchors` at `now_unix`.
+///
+/// Enforces RFC 5280 validity timestamps, `!is_ca` on the leaf, `is_ca` / `pathLenConstraint` /
+/// `KeyUsage::keyCertSign` on intermediates, and cryptographic signature verification up to a
+/// pinned trust anchor.
+pub fn verify_tls_client_cert_chain(
+    certs_der: &[&[u8]],
+    trust_anchors: &[CmsTrustAnchorRef<'_>],
+    now_unix: i64,
+) -> std::result::Result<VerifiedTlsPeerCert, CmsVerifyError> {
+    if certs_der.is_empty() || certs_der.len() > MAX_CMS_CERTS {
+        return Err(CmsVerifyError::MissingCertificates);
+    }
+    if trust_anchors.is_empty() {
+        return Err(CmsVerifyError::UntrustedChain);
+    }
+
+    let mut parsed = Vec::with_capacity(certs_der.len());
+    for raw in certs_der {
+        parsed.push(parse_x509_cert(raw)?);
+    }
+
+    let leaf = parsed[0];
+    check_validity(leaf.not_before_unix, leaf.not_after_unix, now_unix)?;
+    if leaf.is_ca {
+        return Err(CmsVerifyError::InvalidBasicConstraints(
+            "TLS client leaf certificate must not have BasicConstraints cA=TRUE",
+        ));
+    }
+
+    let mut current = leaf;
+    let mut visited_raw: Vec<&[u8]> = vec![leaf.raw_der];
+
+    for depth in 0..MAX_CHAIN_DEPTH {
+        for anchor in trust_anchors {
+            if anchor.subject_der == current.issuer_der {
+                check_validity(anchor.not_before_unix, anchor.not_after_unix, now_unix)?;
+                if verify_signature_with_ring(
+                    anchor.spki_alg_der,
+                    anchor.spki_key_bytes,
+                    current.sig_alg_der,
+                    current.tbs_der,
+                    current.signature_bytes,
+                )
+                .is_ok()
+                {
+                    return Ok(VerifiedTlsPeerCert {
+                        leaf_cert_sha256: Sha256::digest(leaf.raw_der).into(),
+                        matched_trust_anchor: anchor.name.to_string(),
+                    });
+                }
+            }
+        }
+
+        let mut next_parent: Option<ParsedX509<'_>> = None;
+        let mut saw_invalid_ca = false;
+        let mut saw_expired: Option<CmsVerifyError> = None;
+
+        for &candidate in &parsed {
+            if candidate.subject_der != current.issuer_der
+                || visited_raw.contains(&candidate.raw_der)
+            {
+                continue;
+            }
+            if !candidate.is_ca {
+                saw_invalid_ca = true;
+                continue;
+            }
+            if let Some(max_inter) = candidate.path_len_constraint
+                && depth > max_inter as usize
+            {
+                saw_invalid_ca = true;
+                continue;
+            }
+            if let Some(ku) = candidate.key_usage
+                && (ku & 0x04) == 0
+            {
+                saw_invalid_ca = true;
+                continue;
+            }
+            if let Err(time_err) = check_validity(
+                candidate.not_before_unix,
+                candidate.not_after_unix,
+                now_unix,
+            ) {
+                saw_expired = Some(time_err);
+                continue;
+            }
+            if verify_signature_with_ring(
+                candidate.spki_alg_der,
+                candidate.spki_key_bytes,
+                current.sig_alg_der,
+                current.tbs_der,
+                current.signature_bytes,
+            )
+            .is_ok()
+            {
+                next_parent = Some(candidate);
+                break;
+            }
+        }
+
+        if let Some(parent) = next_parent {
+            visited_raw.push(parent.raw_der);
+            current = parent;
+        } else if let Some(err) = saw_expired {
+            return Err(err);
+        } else if saw_invalid_ca {
+            return Err(CmsVerifyError::InvalidBasicConstraints(
+                "TLS issuer certificate failed CA BasicConstraints/pathLen/KeyUsage checks",
+            ));
+        } else {
+            return Err(CmsVerifyError::UntrustedChain);
+        }
+    }
+
+    Err(CmsVerifyError::UntrustedChain)
 }
 
 /// Verifies a DER-encoded RFC 5652 CMS `SignedData` blob against explicit `trust_anchors`
@@ -2123,5 +2264,25 @@ mod tests {
             &[der_tlv(0x06, OID_SIGNED_DATA), der_tlv(0xA0, &dummy_sd)].concat(),
         );
         assert!(verify_cms_signed_data(&dummy_cms, &anchors, now_2026).is_err());
+
+        // 10. Live mTLS client cert chain verification (`verify_tls_client_cert_chain`) accepts
+        //     valid chain terminating at pinned anchor and rejects forged/expired/untrusted chains.
+        let tls_ok = verify_tls_client_cert_chain(&[&leaf_cert, &inter_cert], &anchors, now_2026)
+            .expect("valid TLS client cert chain must verify");
+        let expected_tls_fp: [u8; 32] = Sha256::digest(&leaf_cert).into();
+        assert_eq!(tls_ok.leaf_cert_sha256, expected_tls_fp);
+        assert_eq!(tls_ok.matched_trust_anchor, "Test Root CA");
+        assert_eq!(
+            verify_tls_client_cert_chain(&[&leaf_cert, &inter_cert], &anchors, 2_200_000_000),
+            Err(CmsVerifyError::CertificateExpired)
+        );
+        assert!(
+            verify_tls_client_cert_chain(
+                &[&forged_sub, &leaf_cert, &inter_cert],
+                &anchors,
+                now_2026
+            )
+            .is_err()
+        );
     }
 }

@@ -140,7 +140,7 @@ fn offline_output(locale: Locale, detail: String) -> ServiceStatusOutput {
             what_happened: format!("未能连接到 JustDrop 后台服务（{CONTROL_PIPE_PATH}）。"),
             why: "justdrop-service 当前未运行，或当前平台不支持 Windows Named Pipe 控制通道。"
                 .to_string(),
-            how_to_fix: "在 Windows 上启动 `JustDropService` 系统服务，或运行 `justdrop-service --console` 启动前台控制台服务；无硬件验证请运行 `justdrop loopback-test`。"
+            how_to_fix: "在 Windows 上启动 `JustDropService` 系统服务；如需前台调试完整无线电，请以管理员身份运行 `justdrop-service --console --enable-radio`（仅控制面测试可加 `--data-dir <可写目录>`）；无硬件验证请运行 `justdrop loopback-test`。"
                 .to_string(),
         },
         Locale::EnUs => OfflineGuidance {
@@ -149,7 +149,7 @@ fn offline_output(locale: Locale, detail: String) -> ServiceStatusOutput {
             ),
             why: "justdrop-service is not currently running, or this host OS does not expose Windows Named Pipes."
                 .to_string(),
-            how_to_fix: "Start the Windows `JustDropService` service or run `justdrop-service --console`; for hardware-free verification run `justdrop loopback-test`."
+            how_to_fix: "Start the Windows `JustDropService` service; for foreground radio debugging run `justdrop-service --console --enable-radio` as Administrator (or `--console --data-dir <dir>` for unprivileged control-plane testing); for hardware-free verification run `justdrop loopback-test`."
                 .to_string(),
         },
     };

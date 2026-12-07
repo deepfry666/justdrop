@@ -6,39 +6,54 @@
     xmlns:controls="using:JustDrop.App.Controls"
     xmlns:models="using:JustDrop.App.Models">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,16,12">
+    <Grid RowSpacing="8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Pinned Action Feedback & 3-Part Error InfoBars (Always visible regardless of scroll position) -->
         <StackPanel
-            x:Name="ContentStack"
-            Spacing="18"
+            Grid.Row="0"
+            Spacing="6"
             MaxWidth="860"
-            HorizontalAlignment="Stretch">
-
-            <!-- Native Page Header -->
-            <StackPanel Spacing="4">
-                <TextBlock
-                    x:Name="PageTitleText"
-                    x:Uid="SettingsTitle"
-                    Style="{StaticResource JustDropPageTitleStyle}" />
-                <TextBlock
-                    x:Name="PageSubtitleText"
-                    x:Uid="SettingsSubtitle"
-                    Style="{StaticResource JustDropTabularCaptionStyle}"
-                    FontSize="13" />
-            </StackPanel>
-
-            <!-- Action Feedback & 3-Part Error InfoBars -->
+            HorizontalAlignment="Stretch"
+            Margin="0,0,16,0">
             <InfoBar
                 Severity="Success"
                 IsClosable="True"
                 IsOpen="{x:Bind ViewModel.HasSuccessFeedback, Mode=OneWay}"
-                Message="{x:Bind ViewModel.SuccessFeedbackMessage, Mode=OneWay}" />
+                Message="{x:Bind ViewModel.SuccessFeedbackMessage, Mode=OneWay}"
+                CloseButtonClick="OnSuccessFeedbackClosed" />
 
             <InfoBar
                 Severity="Error"
                 IsClosable="True"
                 IsOpen="{x:Bind ViewModel.HasErrorFeedback, Mode=OneWay}"
                 Title="{x:Bind ViewModel.ErrorFeedbackTitle, Mode=OneWay}"
-                Message="{x:Bind ViewModel.ErrorFeedbackDetail, Mode=OneWay}" />
+                Message="{x:Bind ViewModel.ErrorFeedbackDetail, Mode=OneWay}"
+                CloseButtonClick="OnErrorFeedbackClosed" />
+        </StackPanel>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,16,12">
+            <StackPanel
+                x:Name="ContentStack"
+                Spacing="18"
+                MaxWidth="860"
+                HorizontalAlignment="Stretch">
+
+                <!-- Native Page Header -->
+                <StackPanel Spacing="4">
+                    <TextBlock
+                        x:Name="PageTitleText"
+                        x:Uid="SettingsTitle"
+                        Style="{StaticResource JustDropPageTitleStyle}" />
+                    <TextBlock
+                        x:Name="PageSubtitleText"
+                        x:Uid="SettingsSubtitle"
+                        Style="{StaticResource JustDropTabularCaptionStyle}"
+                        FontSize="13" />
+                </StackPanel>
 
             <!-- Section 1: General & Storage (Authentic Windows 11 Settings Rows) -->
             <StackPanel Spacing="6">
@@ -58,15 +73,13 @@
                                 MaxLength="63"
                                 CornerRadius="{StaticResource JustDropControlCornerRadius}"
                                 Text="{x:Bind ViewModel.DeviceNameInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                KeyDown="OnDeviceNameKeyDown"
-                                AutomationProperties.Name="Custom AirDrop device name" />
+                                KeyDown="OnDeviceNameKeyDown" />
                             <Button
                                 x:Name="SaveDeviceNameBtn"
                                 x:Uid="SettingsDeviceNameSaveBtn"
                                 Style="{StaticResource JustDropSecondaryButtonStyle}"
                                 IsEnabled="{x:Bind ViewModel.CanSaveDeviceName, Mode=OneWay}"
-                                Command="{x:Bind ViewModel.SaveDeviceNameCommand}"
-                                AutomationProperties.Name="Save custom AirDrop device name" />
+                                Command="{x:Bind ViewModel.SaveDeviceNameCommand}" />
                         </StackPanel>
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
@@ -80,8 +93,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoStart, Mode=TwoWay}"
-                            AutomationProperties.Name="Start JustDrop quietly with Windows" />
+                            IsOn="{x:Bind ViewModel.AutoStart, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -94,8 +106,7 @@
                             x:Name="BrowseDirButton"
                             x:Uid="SettingsBrowseBtn"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Click="OnBrowseSaveDirClicked"
-                            AutomationProperties.Name="Change default save directory" />
+                            Click="OnBrowseSaveDirClicked" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -108,8 +119,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoOpenFolderOnComplete, Mode=TwoWay}"
-                            AutomationProperties.Name="Automatically open folder on transfer completion" />
+                            IsOn="{x:Bind ViewModel.AutoOpenFolderOnComplete, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -122,8 +132,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoCopyImageToClipboard, Mode=TwoWay}"
-                            AutomationProperties.Name="Offer Copy Image button for received photos" />
+                            IsOn="{x:Bind ViewModel.AutoCopyImageToClipboard, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -136,8 +145,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.CompactProgressCapsule, Mode=TwoWay}"
-                            AutomationProperties.Name="Collapse active transfers into compact progress capsule" />
+                            IsOn="{x:Bind ViewModel.CompactProgressCapsule, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
             </StackPanel>
@@ -157,8 +165,7 @@
                             x:Name="ThemeCombo"
                             MinWidth="220"
                             SelectedIndex="{x:Bind ViewModel.ThemeIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select application theme">
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}">
                             <ComboBoxItem x:Name="ThemeSystemItem" />
                             <ComboBoxItem x:Name="ThemeLightItem" />
                             <ComboBoxItem x:Name="ThemeDarkItem" />
@@ -174,8 +181,7 @@
                             x:Name="AccentCombo"
                             MinWidth="220"
                             SelectedIndex="{x:Bind ViewModel.AccentIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select accent color source">
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}">
                             <ComboBoxItem x:Name="AccentBrandItem" />
                             <ComboBoxItem x:Name="AccentSystemItem" />
                         </controls:NoWheelComboBox>
@@ -190,8 +196,7 @@
                             x:Name="LanguageCombo"
                             MinWidth="220"
                             SelectedIndex="{x:Bind ViewModel.LanguageIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select display language">
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}">
                             <ComboBoxItem x:Name="LangSystemItem" />
                             <ComboBoxItem x:Name="LangZhCnItem" />
                             <ComboBoxItem x:Name="LangEnUsItem" />
@@ -207,8 +212,7 @@
                             x:Name="CardCornerCombo"
                             MinWidth="220"
                             SelectedIndex="{x:Bind ViewModel.CardCornerIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select screen corner for ephemeral transfer cards">
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}">
                             <ComboBoxItem x:Name="CornerBottomRightItem" />
                             <ComboBoxItem x:Name="CornerBottomLeftItem" />
                             <ComboBoxItem x:Name="CornerTopRightItem" />
@@ -233,8 +237,7 @@
                             x:Name="DefaultVisCombo"
                             MinWidth="220"
                             SelectedIndex="{x:Bind ViewModel.DefaultVisibilityIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Default AirDrop receiving visibility">
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}">
                             <ComboBoxItem x:Name="DefVisOffItem" />
                             <ComboBoxItem x:Name="DefVisContactsItem" />
                             <ComboBoxItem x:Name="DefVisEveryoneItem" />
@@ -252,8 +255,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.AllowPcieTakeover, Mode=TwoWay}"
-                            AutomationProperties.Name="Allow on-demand built-in PCIe Wi-Fi adapter takeover" />
+                            IsOn="{x:Bind ViewModel.AllowPcieTakeover, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -267,8 +269,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}"
-                            AutomationProperties.Name="Allow experimental Tier 3 built-in PCIe Wi-Fi adapter takeover such as RTL8821AE" />
+                            IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -281,8 +282,7 @@
                             MinWidth="0"
                             OnContent=""
                             OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoReleaseEnabled, Mode=TwoWay}"
-                            AutomationProperties.Name="Automatically release built-in PCIe Wi-Fi back to Windows when idle" />
+                            IsOn="{x:Bind ViewModel.AutoReleaseEnabled, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -295,8 +295,7 @@
                             MinWidth="220"
                             IsEnabled="{x:Bind ViewModel.AutoReleaseEnabled, Mode=OneWay}"
                             SelectedIndex="{x:Bind ViewModel.AutoReleaseIdleIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="PCIe auto-release idle timeout">
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}">
                             <ComboBoxItem x:Name="Idle1MinItem" />
                             <ComboBoxItem x:Name="Idle3MinItem" />
                             <ComboBoxItem x:Name="Idle5MinItem" />
@@ -326,15 +325,13 @@
                                 x:Name="SignInAppleIdBtn"
                                 x:Uid="SettingsAppleIdSignInBtn"
                                 Style="{StaticResource JustDropPrimaryButtonStyle}"
-                                Click="OnSignInAppleIdClicked"
-                                AutomationProperties.Name="Import Apple ID short-lived session and certificate into Windows DPAPI" />
+                                Click="OnSignInAppleIdClicked" />
                             <Button
                                 x:Name="SignOutAppleIdBtn"
                                 x:Uid="SettingsAppleIdSignOutBtn"
                                 IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
                                 Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                Command="{x:Bind ViewModel.SignOutAppleIdCommand}"
-                                AutomationProperties.Name="Sign out of Apple ID and wipe DPAPI credentials" />
+                                Command="{x:Bind ViewModel.SignOutAppleIdCommand}" />
                         </StackPanel>
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
@@ -349,8 +346,7 @@
                             OnContent=""
                             OffContent=""
                             IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
-                            IsOn="{x:Bind ViewModel.AutoAcceptOwnDevices, Mode=TwoWay}"
-                            AutomationProperties.Name="Auto-accept transfers from cryptographically verified own devices" />
+                            IsOn="{x:Bind ViewModel.AutoAcceptOwnDevices, Mode=TwoWay}" />
                     </controls:SettingsRowControl.ActionContent>
                 </controls:SettingsRowControl>
 
@@ -386,9 +382,9 @@
                                 x:Uid="SettingsAddContactBtn"
                                 Grid.Column="2"
                                 VerticalAlignment="Center"
+                                IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
                                 Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                Click="OnAddContactClicked"
-                                AutomationProperties.Name="Add trusted contact email or phone" />
+                                Click="OnAddContactClicked" />
                         </Grid>
 
                         <TextBlock
@@ -435,8 +431,8 @@
                                                 Style="{StaticResource JustDropSubtleButtonStyle}"
                                                 Padding="8,6"
                                                 Tag="{x:Bind HashHex}"
-                                                Click="OnRemoveContactClicked"
-                                                AutomationProperties.Name="Remove trusted contact">
+                                                Loaded="OnRemoveContactButtonLoaded"
+                                                Click="OnRemoveContactClicked">
                                                 <FontIcon
                                                     Glyph="&#xE74D;"
                                                     FontSize="13"
@@ -482,9 +478,9 @@
                                 x:Uid="SettingsRegisterOwnDeviceBtn"
                                 Grid.Column="2"
                                 VerticalAlignment="Center"
+                                IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
                                 Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                Click="OnRegisterOwnDeviceClicked"
-                                AutomationProperties.Name="Register verified own Apple device certificate" />
+                                Click="OnRegisterOwnDeviceClicked" />
                         </Grid>
 
                         <TextBlock
@@ -531,8 +527,8 @@
                                                 Style="{StaticResource JustDropSubtleButtonStyle}"
                                                 Padding="8,6"
                                                 Tag="{x:Bind CertFingerprintSha256}"
-                                                Click="OnRemoveOwnDeviceClicked"
-                                                AutomationProperties.Name="Remove verified own device">
+                                                Loaded="OnRemoveOwnDeviceButtonLoaded"
+                                                Click="OnRemoveOwnDeviceClicked">
                                                 <FontIcon
                                                     Glyph="&#xE74D;"
                                                     FontSize="13"
@@ -547,5 +543,6 @@
                 </Border>
             </StackPanel>
         </StackPanel>
-    </ScrollViewer>
+        </ScrollViewer>
+    </Grid>
 </Page>

@@ -563,12 +563,13 @@ pub(crate) fn receive_usb_frames<T: UsbTransport>(
     if !running.load(Ordering::Acquire) {
         return Ok(Vec::new());
     }
-    let mut buf = vec![0u8; buf_size];
-    let n = transport.bulk_in(transport.endpoints().bulk_in, &mut buf)?;
-    if n == 0 {
+    let Some(raw) = transport.try_recv_bulk_in(transport.endpoints().bulk_in, buf_size)? else {
+        return Ok(Vec::new());
+    };
+    if raw.is_empty() {
         return Ok(Vec::new());
     }
-    driver.decode_rx_frame(&buf[..n])
+    driver.decode_rx_frame(&raw)
 }
 
 pub(crate) struct RxParsedDesc {
