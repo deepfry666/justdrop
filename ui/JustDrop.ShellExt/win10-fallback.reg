@@ -1,14 +1,25 @@
 Windows Registry Editor Version 5.00
 
-; JustDrop File Explorer Context Menu — Windows 10 Per-User Fallback (Zero UAC)
+; JustDrop File Explorer Context Menu — Windows 10 / Classic Per-User Fallback Template (Zero UAC)
 ;
-; Registers the same native Rust IExplorerCommand COM DLL (JustDrop.ShellExt.dll)
+; RECOMMENDED (NO HARDCODED PATH):
+;   Run the automated registration script instead of importing this static .reg file manually:
+;     .\scripts\register-sparse-package.ps1 -ExternalLocation "<Your-JustDrop-Install-Dir>"
+;
+;   register-sparse-package.ps1 automatically registers the Windows 11 Sparse MSIX top-level
+;   menu when available, and gracefully falls back on Windows 10 or Windows 11 without Developer
+;   Mode to writing these exact HKCU\Software\Classes keys with the real resolved path to
+;   JustDrop.ShellExt.dll (zero admin privileges, no hardcoded C:\Program Files\JustDrop path).
+;   Run .\scripts\unregister-sparse-package.ps1 to cleanly remove both Sparse MSIX and HKCU keys.
+;
+; MANUAL TEMPLATE USAGE ONLY:
+;   Because .reg REG_SZ entries cannot expand installation directory variables dynamically,
+;   the InprocServer32 value below is a sample default path only. Before manually importing
+;   this file, edit the path below to match your actual JustDrop installation directory
+;   (escaping each backslash as \\).
+;
+; Registers the native Rust IExplorerCommand COM DLL (JustDrop.ShellExt.dll)
 ; with CLSID {C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41} under HKCU\Software\Classes.
-; On Windows 11, prefer Sparse MSIX registration (scripts\register-sparse-package.ps1)
-; so the command appears directly in the top-level modern context menu.
-;
-; Adjust the InprocServer32 path below if JustDrop is installed outside the default
-; per-user or Program Files location.
 
 [HKEY_CURRENT_USER\Software\Classes\CLSID\{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}]
 @="JustDrop File Explorer Context Menu"
@@ -20,7 +31,9 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\Classes\*\shell\JustDropSend]
 "ExplorerCommandHandler"="{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}"
 "MultiSelectModel"="Player"
+"NeverDefault"=""
 
 [HKEY_CURRENT_USER\Software\Classes\Directory\shell\JustDropSend]
 "ExplorerCommandHandler"="{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}"
 "MultiSelectModel"="Player"
+"NeverDefault"=""
