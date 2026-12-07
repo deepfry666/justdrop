@@ -367,6 +367,9 @@ public sealed class EnableAirDropParams
 {
     [JsonPropertyName("allow_pcie_takeover")]
     public bool AllowPcieTakeover { get; set; }
+
+    [JsonPropertyName("allow_experimental_tier3")]
+    public bool AllowExperimentalTier3 { get; set; }
 }
 
 public sealed class TransferIdParams
@@ -874,6 +877,9 @@ public sealed class EvaluatedAdapter
 
     [JsonPropertyName("milestone")]
     public string Milestone { get; set; } = "none";
+
+    [JsonPropertyName("validation")]
+    public string Validation { get; set; } = "cataloged";
 
     [JsonPropertyName("needs_modeswitch")]
     public bool NeedsModeswitch { get; set; }

@@ -954,7 +954,7 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         needs_modeswitch: false,
     },
     // =========================================================================
-    // Tier 3: Experimental (M3+) — Intel BE200 / BE201 & Wi-Fi 7 variants
+    // Tier 3: Experimental (M3+) — Intel BE200 / BE201, MediaTek MT7927 & Realtek RTL8821AE
     // =========================================================================
     CatalogEntry {
         bus: BusType::Pci,
@@ -1010,6 +1010,20 @@ pub const ADAPTER_CATALOG: &[CatalogEntry] = &[
         recommended_mode: RadioMode::ExperimentalBuiltIn,
         milestone: MilestoneStage::M3Plus,
         validation: ValidationStatus::Cataloged,
+        needs_modeswitch: false,
+    },
+    CatalogEntry {
+        bus: BusType::Pci,
+        vendor: 0x10EC,
+        device: 0x8821,
+        vendor_name: "Realtek",
+        chipset: "Realtek RTL8821AE",
+        product_example: "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        wifi_generation: "Wi-Fi 5",
+        tier: SupportTier::Tier3,
+        recommended_mode: RadioMode::ExperimentalBuiltIn,
+        milestone: MilestoneStage::M3Plus,
+        validation: ValidationStatus::BringupReady,
         needs_modeswitch: false,
     },
 ];

@@ -139,7 +139,7 @@ jobs:
             -OutputDir "dist\stage\bin" `
             -LicenseDir "dist\stage\licenses"
 
-      - name: Fetch & SHA-256 verify upstream Realtek rtw89 firmware (RTL8852CE)
+      - name: Fetch & SHA-256 verify upstream Realtek PCIe firmware (RTL8852CE & RTL8821AE)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"

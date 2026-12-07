@@ -127,6 +127,8 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
         AllowPcieRow.Title = loc.Get("SettingsAllowPcie.Header");
         AllowPcieRow.Description = loc.Get("SettingsAllowPcieWarning.Text");
+        AllowExperimentalTier3Row.Title = loc.Get("SettingsAllowExperimentalTier3.Header");
+        AllowExperimentalTier3Row.Description = loc.Get("SettingsAllowExperimentalTier3Warning.Text");
 
         AutoReleaseToggleRow.Title = loc.Get("SettingsAutoRelease.Header");
         AutoReleaseToggleRow.Description = loc.Get("SettingsAutoReleaseDesc.Text");

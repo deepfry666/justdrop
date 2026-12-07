@@ -145,6 +145,8 @@ def render_markdown(entries: list[Entry]) -> str:
             elif e.validation == "BringupReady":
                 if e.bus == "Usb":
                     note = "Bringup 就绪（内置 BSD-3-Clause WinUSB 后端）"
+                elif e.vendor == 0x10EC and e.device == 0x8821:
+                    note = "Bringup 就绪（实验性 BSD-2-Clause `rtwn` PCIe 后端 · 需手动开启 Tier 3 实验模式）"
                 else:
                     note = "Bringup 就绪（内置 BSD-3-Clause `rtw89` PCIe 后端）"
             elif e.tier == "Tier2":

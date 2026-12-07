@@ -37,8 +37,16 @@ public sealed class AdapterDisplayItem
 /// </summary>
 public sealed partial class CompatibilityViewModel : ObservableObject, IDisposable
 {
+    private enum PrimaryRadioActionKind
+    {
+        None,
+        DedicatedUsb,
+        BuiltInPcie,
+        ExperimentalTier3Pcie,
+    }
+
     private readonly AppStateStore _store;
-    private bool _primaryActionAllowPcie;
+    private PrimaryRadioActionKind _primaryActionKind = PrimaryRadioActionKind.None;
     private bool _disposed;
 
     [ObservableProperty]
@@ -67,6 +75,9 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     private bool _showPrimaryAction;
 
     [ObservableProperty]
+    private bool _hasExperimentalTier3Adapter;
+
+    [ObservableProperty]
     private string _primaryActionLabel = string.Empty;
 
     [ObservableProperty]
@@ -91,6 +102,25 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     public bool HasVerdictNote => !string.IsNullOrWhiteSpace(VerdictNoteText);
     public bool HasExportFeedback => !string.IsNullOrWhiteSpace(ExportFeedbackText);
     public bool HasRecommendedUsbSpecs => RecommendedUsbSpecs.Count > 0;
+
+    public bool AllowExperimentalTier3
+    {
+        get => _store.Settings.AllowExperimentalTier3;
+        set
+        {
+            if (_store.Settings.AllowExperimentalTier3 == value)
+                return;
+            _store.Settings.AllowExperimentalTier3 = value;
+            if (value && !_store.Settings.AllowPcieTakeover)
+            {
+                _store.Settings.AllowPcieTakeover = true;
+            }
+            _store.SaveSettings();
+            _store.NotifyAllowExperimentalTier3Changed();
+            ApplyVerdictAndActionState(_store.LastDiagnostics);
+            OnPropertyChanged();
+        }
+    }
 
     public ObservableCollection<AdapterDisplayItem> Adapters { get; } = new();
     public ObservableCollection<GuidanceItem> GuidanceItems { get; } = new();
@@ -166,16 +196,26 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         IsBusy = true;
         try
         {
-            if (_primaryActionAllowPcie)
+            switch (_primaryActionKind)
             {
-                await _store.AuthorizeAndEnablePcieAsync();
-            }
-            else
-            {
-                await _store.SetAirDropEnabledAsync(true, allowPcieOverride: false);
+                case PrimaryRadioActionKind.ExperimentalTier3Pcie:
+                    await _store.AuthorizeAndEnableExperimentalTier3Async();
+                    break;
+                case PrimaryRadioActionKind.BuiltInPcie:
+                    await _store.AuthorizeAndEnablePcieAsync();
+                    break;
+                case PrimaryRadioActionKind.DedicatedUsb:
+                    await _store.SetAirDropEnabledAsync(
+                        true,
+                        allowPcieOverride: false,
+                        allowExperimentalTier3Override: false);
+                    break;
+                default:
+                    break;
             }
 
             ApplyReport(_store.LastDiagnostics);
+            OnPropertyChanged(nameof(AllowExperimentalTier3));
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
             OnPropertyChanged(nameof(ErrorDetailMessage));
@@ -205,9 +245,11 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             or nameof(AppStateStore.RadioState)
             or nameof(AppStateStore.Settings)
             or nameof(AppStateStore.IsPcieAuthorizationRequired)
+            or nameof(AppStateStore.IsExperimentalTier3AuthorizationRequired)
             or "")
         {
             ApplyVerdictAndActionState(_store.LastDiagnostics);
+            OnPropertyChanged(nameof(AllowExperimentalTier3));
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
             OnPropertyChanged(nameof(ErrorDetailMessage));
@@ -284,17 +326,22 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             IsVerdictWarning = true;
             IsVerdictError = false;
             ShowPrimaryAction = false;
+            HasExperimentalTier3Adapter = false;
             PrimaryActionLabel = string.Empty;
-            _primaryActionAllowPcie = false;
+            _primaryActionKind = PrimaryRadioActionKind.None;
             return;
         }
 
         var report = result.Report;
         var isBuiltInOnDemand = string.Equals(report.RecommendedMode, "built_in_on_demand", StringComparison.OrdinalIgnoreCase);
+        var isExperimentalBuiltIn = string.Equals(report.RecommendedMode, "experimental_built_in", StringComparison.OrdinalIgnoreCase);
         var isDedicatedUsb = string.Equals(report.RecommendedMode, "dedicated_usb", StringComparison.OrdinalIgnoreCase);
+        var isUnsupportedOs = string.Equals(report.Verdict, "unsupported_os", StringComparison.OrdinalIgnoreCase);
         var needsPcieAuth = isBuiltInOnDemand
             && report.Verdict is "ready" or "receive_only"
             && !_store.Settings.AllowPcieTakeover;
+
+        HasExperimentalTier3Adapter = isExperimentalBuiltIn && !isUnsupportedOs;
 
         if (needsPcieAuth)
         {
@@ -303,6 +350,27 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
                 : Loc.Get("CompatVerdictPcieAuthReceiveOnly");
             VerdictGlyph = "\uE7BA";
             VerdictNoteText = Loc.Get("CompatVerdictPcieAuthNote");
+            IsVerdictReady = false;
+            IsVerdictWarning = true;
+            IsVerdictError = false;
+        }
+        else if (isExperimentalBuiltIn && !isUnsupportedOs)
+        {
+            if (_store.Settings.AllowExperimentalTier3)
+            {
+                VerdictBadgeText = report.Ble.CanInitiateSend
+                    ? Loc.Get("CompatVerdictExperimentalTier3Ready")
+                    : Loc.Get("CompatVerdictReceiveOnly");
+                VerdictNoteText = Loc.Get("CompatVerdictExperimentalTier3AuthorizedNote");
+            }
+            else
+            {
+                VerdictBadgeText = report.Ble.CanInitiateSend
+                    ? Loc.Get("CompatVerdictExperimentalTier3AuthRequired")
+                    : Loc.Get("CompatVerdictExperimentalTier3AuthReceiveOnly");
+                VerdictNoteText = Loc.Get("CompatVerdictExperimentalTier3Note");
+            }
+            VerdictGlyph = "\uE7BA";
             IsVerdictReady = false;
             IsVerdictWarning = true;
             IsVerdictError = false;
@@ -332,13 +400,13 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         {
             ShowPrimaryAction = false;
             PrimaryActionLabel = string.Empty;
-            _primaryActionAllowPcie = false;
+            _primaryActionKind = PrimaryRadioActionKind.None;
         }
         else if (isDedicatedUsb && !report.ModeswitchRequired && report.Verdict is "ready" or "receive_only")
         {
             ShowPrimaryAction = true;
             PrimaryActionLabel = Loc.Get("CompatEnableUsbBtn");
-            _primaryActionAllowPcie = false;
+            _primaryActionKind = PrimaryRadioActionKind.DedicatedUsb;
         }
         else if (isBuiltInOnDemand && report.Verdict is "ready" or "receive_only")
         {
@@ -346,13 +414,21 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             PrimaryActionLabel = _store.Settings.AllowPcieTakeover
                 ? Loc.Get("CompatEnablePcieAuthorizedBtn")
                 : Loc.Get("CompatEnablePcieBtn");
-            _primaryActionAllowPcie = true;
+            _primaryActionKind = PrimaryRadioActionKind.BuiltInPcie;
+        }
+        else if (isExperimentalBuiltIn && !isUnsupportedOs)
+        {
+            ShowPrimaryAction = true;
+            PrimaryActionLabel = _store.Settings.AllowExperimentalTier3
+                ? Loc.Get("CompatEnableExperimentalTier3AuthorizedBtn")
+                : Loc.Get("CompatEnableExperimentalTier3Btn");
+            _primaryActionKind = PrimaryRadioActionKind.ExperimentalTier3Pcie;
         }
         else
         {
             ShowPrimaryAction = false;
             PrimaryActionLabel = string.Empty;
-            _primaryActionAllowPcie = false;
+            _primaryActionKind = PrimaryRadioActionKind.None;
         }
     }
 

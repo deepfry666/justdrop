@@ -103,6 +103,7 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         RefreshBtn.Content = loc.Get("CompatRefreshBtn.Content");
         ExportBtn.Content = loc.Get("CompatExportBtn.Content");
         VerdictTitle.Text = loc.Get("CompatVerdictTitle.Text");
+        ExperimentalTier3ToggleLabel.Text = loc.Get("CompatExperimentalTier3ToggleLabel.Text");
         AdaptersTitle.Text = loc.Get("CompatAdaptersTitle.Text");
         BleTitle.Text = loc.Get("CompatBleTitle.Text");
         GuidanceTitle.Text = loc.Get("CompatGuidanceTitle.Text");

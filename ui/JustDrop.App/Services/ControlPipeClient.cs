@@ -81,10 +81,15 @@ public sealed class ControlPipeClient : IDisposable
 
     public Task<RpcCallResult<ServiceStatus>> EnableAirDropAsync(
         bool allowPcieTakeover = false,
+        bool allowExperimentalTier3 = false,
         CancellationToken ct = default) =>
         CallAsync<ServiceStatus>(
             RpcMethods.EnableAirDrop,
-            new EnableAirDropParams { AllowPcieTakeover = allowPcieTakeover },
+            new EnableAirDropParams
+            {
+                AllowPcieTakeover = allowPcieTakeover,
+                AllowExperimentalTier3 = allowExperimentalTier3,
+            },
             ct);
 
     public Task<RpcCallResult<ServiceStatus>> DisableAirDropAsync(CancellationToken ct = default) =>

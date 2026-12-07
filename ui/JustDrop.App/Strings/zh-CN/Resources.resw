@@ -69,6 +69,7 @@
   <data name="RadioStateRestoring" xml:space="preserve"><value>正在安全归还 Windows Wi-Fi…</value></data>
   <data name="RadioStateUnsupported" xml:space="preserve"><value>硬件暂不支持 · 请查看兼容性检测</value></data>
   <data name="RadioStatePcieAuthRequired" xml:space="preserve"><value>内置 PCIe 网卡待授权 · 可一键启用</value></data>
+  <data name="RadioStateExperimentalTier3AuthRequired" xml:space="preserve"><value>Tier 3 实验性网卡待开启 · 需手动授权</value></data>
   <data name="RadioStateOffline" xml:space="preserve"><value>后台服务未连接 · 正在重试</value></data>
   <data name="RadioReceiveOnlyBadge" xml:space="preserve"><value>仅可接收（蓝牙广播不可用）</value></data>
 
@@ -154,6 +155,7 @@
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>打开保存目录</value></data>
   <data name="OverviewEnablePcieNotice.Text" xml:space="preserve"><value>内置 PCIe 网卡模式将在开启期间临时借用 Wi-Fi，关闭或异常时自动秒还 Windows 原厂驱动。</value></data>
   <data name="OverviewAuthorizePcieBtn" xml:space="preserve"><value>授权并开启内置 PCIe 模式</value></data>
+  <data name="OverviewAuthorizeExperimentalTier3Btn" xml:space="preserve"><value>开启实验性 Tier 3 并启用</value></data>
   <data name="OverviewOpenCompatBtn" xml:space="preserve"><value>查看兼容性检测</value></data>
 
   <!-- Compatibility Page -->
@@ -171,6 +173,11 @@
   <data name="CompatVerdictPcieAuthRequired" xml:space="preserve"><value>内置网卡就绪（待授权接管）</value></data>
   <data name="CompatVerdictPcieAuthReceiveOnly" xml:space="preserve"><value>内置网卡仅可接收（待授权接管）</value></data>
   <data name="CompatVerdictPcieAuthNote" xml:space="preserve"><value>已检测到 Tier 2 内置 PCIe 无线网卡。为避免意外中断 Wi-Fi，默认未启用接管；点击下方按钮即可一键授权并开启，也可接入 Tier 1 独立 USB 网卡实现全程不断网。</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthRequired" xml:space="preserve"><value>检测到 Tier 3 实验性内置网卡（需手动开启）</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthReceiveOnly" xml:space="preserve"><value>实验性内置网卡仅可接收（需手动开启）</value></data>
+  <data name="CompatVerdictExperimentalTier3Ready" xml:space="preserve"><value>Tier 3 实验性内置模式已授权（可启用）</value></data>
+  <data name="CompatVerdictExperimentalTier3Note" xml:space="preserve"><value>已检测到 Tier 3 实验性内置 PCIe 无线网卡（如 Realtek RTL8821AE）。实验性后端尚未完成全量双机回归测试，默认关闭；您可在下方手动授权启用，或接入 Tier 1 独立 USB 网卡获得稳定零断网体验。</value></data>
+  <data name="CompatVerdictExperimentalTier3AuthorizedNote" xml:space="preserve"><value>已开启 Tier 3 实验性 PCIe 网卡支持。启用后将临时借用内置 Wi-Fi 并在停止或异常时自动归还原厂驱动；如遇不稳定请一键恢复 Wi-Fi 并导出脱敏诊断包反馈。</value></data>
   <data name="CompatVerdictReceiveOnly" xml:space="preserve"><value>仅可接收（蓝牙未开或不支持 BLE 外设广播）</value></data>
   <data name="CompatVerdictNeedsAdapter" xml:space="preserve"><value>需要兼容无线网卡</value></data>
   <data name="CompatVerdictUnsupportedOs" xml:space="preserve"><value>操作系统版本不支持</value></data>
@@ -194,6 +201,9 @@
   <data name="CompatEnableUsbBtn" xml:space="preserve"><value>启用独立 USB 无线电（零断网）</value></data>
   <data name="CompatEnablePcieBtn" xml:space="preserve"><value>授权并启用内置 PCIe 网卡（按需接管）</value></data>
   <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>启用内置 PCIe 网卡（按需接管）</value></data>
+  <data name="CompatEnableExperimentalTier3Btn" xml:space="preserve"><value>授权并启用实验性 Tier 3 网卡</value></data>
+  <data name="CompatEnableExperimentalTier3AuthorizedBtn" xml:space="preserve"><value>启用实验性 Tier 3 网卡（按需接管）</value></data>
+  <data name="CompatExperimentalTier3ToggleLabel.Text" xml:space="preserve"><value>启用实验性 Tier 3 内置 PCIe 支持（如 Realtek RTL8821AE，需先确认实验风险）</value></data>
 
   <!-- Settings Page -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>设置</value></data>
@@ -236,6 +246,8 @@
   <data name="SettingsDefaultVisibility.Header" xml:space="preserve"><value>默认接收模式</value></data>
   <data name="SettingsAllowPcie.Header" xml:space="preserve"><value>允许按需接管内置 Tier 2 PCIe 网卡（如 RTL8852CE / AX210）</value></data>
   <data name="SettingsAllowPcieWarning.Text" xml:space="preserve"><value>开启后若未接入 USB 独立网卡，将在传输期间临时借用内置 Wi-Fi，结束后自动恢复。</value></data>
+  <data name="SettingsAllowExperimentalTier3.Header" xml:space="preserve"><value>允许实验性接管 Tier 3 内置 PCIe 网卡（如 Realtek RTL8821AE）</value></data>
+  <data name="SettingsAllowExperimentalTier3Warning.Text" xml:space="preserve"><value>实验性警告：适用于 RTL8821AE 等 Tier 3 内置 PCIe 网卡，尚未完成全量实机稳定性验证；开启后同时允许内置 PCIe 接管，异常时可随时通过「恢复 Windows Wi-Fi」还原。</value></data>
   <data name="SettingsAutoRelease.Header" xml:space="preserve"><value>空闲时自动归还内置 PCIe 网卡（单网卡笔记本推荐）</value></data>
   <data name="SettingsAutoReleaseDesc.Text" xml:space="preserve"><value>无传输任务且空闲超时后，自动将内置 PCIe 无线网卡归还给 Windows 原厂 Wi-Fi；再次发起发送或开启隔空投送时无感重新接管。</value></data>
   <data name="SettingsAutoReleaseIdle.Header" xml:space="preserve"><value>空闲自动归还等待时间</value></data>

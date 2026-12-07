@@ -1070,7 +1070,7 @@ fn wifi_direct_virtual_adapters_are_filtered_from_diagnostic_report() {
         report.adapters[0].friendly_name,
         "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC"
     );
-    assert_eq!(report.adapters[0].tier, SupportTier::Tier4);
+    assert_eq!(report.adapters[0].tier, SupportTier::Tier3);
 
     let zh_guidance = report.guidance(Locale::ZhCn);
     assert!(
@@ -1079,4 +1079,64 @@ fn wifi_direct_virtual_adapters_are_filtered_from_diagnostic_report() {
             .all(|g| !g.what_happened.contains("Wi-Fi Direct")),
         "virtual adapters must not appear in guidance"
     );
+}
+
+#[test]
+fn classify_rtl8821ae_as_tier3_experimental_bringup_ready() {
+    let hwid = HardwareId::parse("PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00").unwrap();
+    let class = classify_adapter(
+        Some(&hwid),
+        Some("Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC"),
+    );
+    assert_eq!(class.tier, SupportTier::Tier3);
+    assert_eq!(class.bus, BusType::Pci);
+    assert_eq!(class.vendor_name, "Realtek");
+    assert_eq!(class.chipset, "Realtek RTL8821AE");
+    assert_eq!(class.wifi_generation.as_deref(), Some("Wi-Fi 5"));
+    assert_eq!(class.recommended_mode, RadioMode::ExperimentalBuiltIn);
+    assert_eq!(class.milestone, MilestoneStage::M3Plus);
+    assert_eq!(class.validation, ValidationStatus::BringupReady);
+    assert_eq!(class.match_kind, MatchKind::ExactId);
+    assert!(!class.needs_modeswitch);
+    assert_eq!(class.unsupported_reason, None);
+
+    let rtl8821ae = sample_adapter(
+        "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+        &["PCI\\VEN_10EC&DEV_8821&SUBSYS_882110EC&REV_00"],
+        BusType::Pci,
+        Some("Realtek Semiconductor Corp."),
+        Some("2024.0.10.221"),
+    );
+    let snap = sample_snapshot(
+        "2026-12-07T06:00:00Z",
+        22631,
+        "23H2",
+        vec![rtl8821ae],
+        "Realtek Bluetooth Adapter",
+    );
+
+    // Rejected by default when allow_experimental_tier3 = false.
+    let opts_default = EvalOptions {
+        allow_builtin_tier2: true,
+        allow_experimental_tier3: false,
+    };
+    let report = DiagnosticReport::evaluate_with_options(&snap, opts_default);
+    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report.best_tier, Some(SupportTier::Tier3));
+    assert_eq!(report.recommended_mode, RadioMode::ExperimentalBuiltIn);
+    let actions = &report.next_actions;
+    assert!(actions.contains(&NextAction::EnableExperimentalBuiltIn));
+    assert!(has_guidance(
+        &report,
+        Locale::ZhCn,
+        GuidanceCode::Tier3ExperimentalAdapter
+    ));
+
+    // Allowed once allow_experimental_tier3 = true is explicitly opted in.
+    let opts_exp = EvalOptions::with_experimental();
+    let opt_in = DiagnosticReport::evaluate_with_options(&snap, opts_exp);
+    assert_eq!(opt_in.verdict, OverallVerdict::Ready);
+    assert_eq!(opt_in.best_tier, Some(SupportTier::Tier3));
+    let nic = &opt_in.adapters[0];
+    assert_eq!(nic.validation, ValidationStatus::BringupReady);
 }

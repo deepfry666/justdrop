@@ -56,8 +56,11 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
         ? string.Empty
         : $"{CurrentError.Why}\n{CurrentError.HowToFix}";
     public bool IsPcieAuthorizationRequired => _store.IsPcieAuthorizationRequired;
+    public bool IsExperimentalTier3AuthorizationRequired => _store.IsExperimentalTier3AuthorizationRequired;
     public bool ShowOpenCompatibilityAction =>
-        _store.LastError?.Code == ServiceErrorCode.PreflightRejected || _store.IsPcieAuthorizationRequired;
+        _store.LastError?.Code == ServiceErrorCode.PreflightRejected
+        || _store.IsPcieAuthorizationRequired
+        || _store.IsExperimentalTier3AuthorizationRequired;
 
     public OverviewViewModel(AppStateStore store, WindowLifecycleService windows)
     {
@@ -78,6 +81,12 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     private async Task AuthorizeAndEnablePcieAsync()
     {
         await _store.AuthorizeAndEnablePcieAsync();
+    }
+
+    [RelayCommand]
+    private async Task AuthorizeAndEnableExperimentalTier3Async()
+    {
+        await _store.AuthorizeAndEnableExperimentalTier3Async();
     }
 
     [RelayCommand]

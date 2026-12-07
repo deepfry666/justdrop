@@ -13,7 +13,7 @@
 ;   - {#StageDir}\licenses\THIRD_PARTY_NOTICES.md
 ;   - Optional signed {#StageDir}\msix\JustDrop.ShellExt.msix
 ;   - WDK-built {#StageDir}\driver\regproxy\{justdrop_regproxy.dll,regproxy.cat} (required when /DRequireRegProxy=1)
-;   - SHA-256 verified {#StageDir}\firmware\{rtw89\rtw8852c_fw-1.bin,LICENCE.rtlwifi_firmware.txt} (fetched at build time by verify-firmware.ps1; never in git)
+;   - SHA-256 verified {#StageDir}\firmware\{rtw89\rtw8852c_fw-1.bin,rtlwifi\rtl8821aefw_29.bin,LICENCE.rtlwifi_firmware.txt} (fetched at build time by verify-firmware.ps1; never in git)
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0-alpha.1"
@@ -138,6 +138,7 @@ Name: "{commonappdata}\JustDrop\logs"; Permissions: system-full admins-full user
 Name: "{commonappdata}\JustDrop\diagnostics"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\firmware"; Permissions: system-full admins-full users-readexec
 Name: "{commonappdata}\JustDrop\firmware\rtw89"; Permissions: system-full admins-full users-readexec
+Name: "{commonappdata}\JustDrop\firmware\rtlwifi"; Permissions: system-full admins-full users-readexec
 
 [Files]
 ; --- Core Rust binaries ---
@@ -171,11 +172,13 @@ Source: "{#RepoRoot}\driver\regproxy\scripts\restore-oem-wifi.ps1"; DestDir: "{a
 Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion
 Source: "{#StageDir}\firmware\rtw89\rtw8852c_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion
+Source: "{#StageDir}\firmware\rtlwifi\rtl8821aefw_29.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtlwifi"; Components: regproxy; Flags: ignoreversion
 Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: regproxy; Flags: ignoreversion
 #else
 Source: "{#StageDir}\driver\regproxy\justdrop_regproxy.dll"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion restartreplace skipifsourcedoesntexist
 Source: "{#StageDir}\driver\regproxy\regproxy.cat"; DestDir: "{app}\driver\regproxy"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\firmware\rtw89\rtw8852c_fw-1.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtw89"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\firmware\rtlwifi\rtl8821aefw_29.bin"; DestDir: "{commonappdata}\JustDrop\firmware\rtlwifi"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\firmware\LICENCE.rtlwifi_firmware.txt"; DestDir: "{commonappdata}\JustDrop\firmware"; Components: regproxy; Flags: ignoreversion skipifsourcedoesntexist
 #endif
 

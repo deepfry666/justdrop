@@ -258,6 +258,21 @@
                 </controls:SettingsRowControl>
 
                 <controls:SettingsRowControl
+                    x:Name="AllowExperimentalTier3Row"
+                    Glyph="&#xE7BA;"
+                    DescriptionBrush="{ThemeResource JustDropStatusWarningBrush}">
+                    <controls:SettingsRowControl.ActionContent>
+                        <ToggleSwitch
+                            x:Name="AllowExperimentalTier3Toggle"
+                            MinWidth="0"
+                            OnContent=""
+                            OffContent=""
+                            IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}"
+                            AutomationProperties.Name="Allow experimental Tier 3 built-in PCIe Wi-Fi adapter takeover such as RTL8821AE" />
+                    </controls:SettingsRowControl.ActionContent>
+                </controls:SettingsRowControl>
+
+                <controls:SettingsRowControl
                     x:Name="AutoReleaseToggleRow"
                     Glyph="&#xE916;">
                     <controls:SettingsRowControl.ActionContent>

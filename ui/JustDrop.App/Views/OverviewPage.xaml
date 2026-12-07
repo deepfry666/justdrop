@@ -46,6 +46,12 @@
                             Command="{x:Bind ViewModel.AuthorizeAndEnablePcieCommand}"
                             AutomationProperties.Name="Authorize and enable built-in PCIe Wi-Fi takeover" />
                         <Button
+                            x:Name="AuthorizeExperimentalTier3Btn"
+                            Visibility="{x:Bind ViewModel.IsExperimentalTier3AuthorizationRequired, Mode=OneWay}"
+                            Style="{StaticResource JustDropPrimaryButtonStyle}"
+                            Command="{x:Bind ViewModel.AuthorizeAndEnableExperimentalTier3Command}"
+                            AutomationProperties.Name="Authorize and enable experimental Tier 3 built-in PCIe Wi-Fi takeover" />
+                        <Button
                             x:Name="OpenCompatFromErrorBtn"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
                             Command="{x:Bind ViewModel.OpenCompatibilityCommand}"

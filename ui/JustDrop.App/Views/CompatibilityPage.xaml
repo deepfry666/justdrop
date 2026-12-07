@@ -141,6 +141,35 @@
                             Style="{StaticResource JustDropPrimaryButtonStyle}"
                             Command="{x:Bind ViewModel.EnableRecommendedRadioCommand}"
                             AutomationProperties.Name="Enable recommended JustDrop radio mode" />
+                        <Border
+                            Visibility="{x:Bind ViewModel.HasExperimentalTier3Adapter, Mode=OneWay}"
+                            Margin="0,6,0,0"
+                            Padding="12,8"
+                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                            Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock
+                                    x:Name="ExperimentalTier3ToggleLabel"
+                                    x:Uid="CompatExperimentalTier3ToggleLabel"
+                                    VerticalAlignment="Center"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                    Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                                    TextWrapping="Wrap" />
+                                <ToggleSwitch
+                                    x:Name="CompatExperimentalTier3Toggle"
+                                    Grid.Column="1"
+                                    MinWidth="0"
+                                    OnContent=""
+                                    OffContent=""
+                                    VerticalAlignment="Center"
+                                    IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}"
+                                    AutomationProperties.Name="Opt in to experimental Tier 3 built-in PCIe Wi-Fi adapter support" />
+                            </Grid>
+                        </Border>
                     </StackPanel>
                 </Grid>
             </Border>
