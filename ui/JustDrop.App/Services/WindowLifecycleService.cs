@@ -291,6 +291,8 @@ public sealed class WindowLifecycleService : IDisposable
         NativeWindowChrome.BringWindowToForeground(_sendRadarWindow);
     }
 
+    public void RequestExitApplication() => _exitApplication();
+
     public void BeginExitAndCloseAllWindows()
     {
         _isExiting = true;

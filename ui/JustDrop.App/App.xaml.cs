@@ -98,6 +98,9 @@ public partial class App : Application
         _trayIcon.ContextMenuRequested += (_, anchor) =>
             RunOnUiThread(() => _windowLifecycle.ShowTrayContextMenu(anchor.X, anchor.Y));
 
+        _trayIcon.ExitRequested += (_, _) =>
+            RunOnUiThread(ShutdownGracefully);
+
         _stateStore.UserNotificationRequested += (_, note) =>
             RunOnUiThread(() => _trayIcon.ShowBalloonNotification(note.Title, note.Message, note.IsError));
 
@@ -140,7 +143,24 @@ public partial class App : Application
         }
     }
 
-    private void ShutdownGracefully()
+    /// <summary>
+    /// Requests a clean, UI-thread-marshalled application shutdown from anywhere in the app
+    /// (e.g., after launching a verified silent upgrade installer), ensuring the tray icon is
+    /// removed immediately and main window geometry is saved before exiting.
+    /// </summary>
+    public static void RequestGracefulShutdown()
+    {
+        if (Current is App app)
+        {
+            app.RunOnUiThread(app.ShutdownGracefully);
+        }
+        else
+        {
+            Current?.Exit();
+        }
+    }
+
+    public void ShutdownGracefully()
     {
         if (_isShuttingDown) return;
         _isShuttingDown = true;

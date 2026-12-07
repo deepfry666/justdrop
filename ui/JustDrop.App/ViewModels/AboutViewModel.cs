@@ -9,7 +9,6 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
-using Microsoft.UI.Xaml;
 
 namespace JustDrop.App.ViewModels;
 
@@ -21,6 +20,7 @@ namespace JustDrop.App.ViewModels;
 public sealed partial class AboutViewModel : ObservableObject, IDisposable
 {
     private readonly AppStateStore _store;
+    private readonly Action _requestGracefulShutdown;
     private readonly UpdateService _updater = new();
     private UpdateManifestDto? _availableManifest;
     private string? _availableReleaseUrl;
@@ -90,9 +90,10 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         ? string.Empty
         : $"{LastError.Why}\n{LastError.HowToFix}";
 
-    public AboutViewModel(AppStateStore store)
+    public AboutViewModel(AppStateStore store, Action? requestGracefulShutdown = null)
     {
         _store = store;
+        _requestGracefulShutdown = requestGracefulShutdown ?? App.RequestGracefulShutdown;
         _store.Localization.LanguageChanged += OnLanguageChanged;
         _store.PropertyChanged += OnStorePropertyChanged;
     }
@@ -214,7 +215,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            Application.Current.Exit();
+            _requestGracefulShutdown();
         }
         catch (InvalidDataException)
         {

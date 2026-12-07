@@ -2227,6 +2227,7 @@ impl ServiceRuntime {
                 file_names: o.files.iter().map(|f| f.name.clone()).collect(),
                 urls: o.urls.clone(),
                 total_bytes: o.files.iter().filter_map(|f| f.size).sum(),
+                thumbnail_base64: encode_offer_thumbnail_base64(o.file_icon.as_deref()),
             })
             .collect();
         items.sort_by_key(|i| i.transfer_id);
@@ -3623,11 +3624,8 @@ impl ServiceRuntime {
                     }
                     AccessDecision::AutoAcceptOwnDevice { .. } => {
                         let total_bytes = offer.files.iter().filter_map(|f| f.size).sum();
-                        let thumbnail_base64 = offer
-                            .file_icon
-                            .as_deref()
-                            .filter(|b| !b.is_empty() && b.len() <= MAX_THUMBNAIL_ICON_BYTES)
-                            .map(encode_standard_base64);
+                        let thumbnail_base64 =
+                            encode_offer_thumbnail_base64(offer.file_icon.as_deref());
                         let ev = ServiceEvent::TransferIncoming {
                             transfer_id: offer.id,
                             sender_name: offer.sender_computer_name.clone(),
@@ -3651,11 +3649,8 @@ impl ServiceRuntime {
                     }
                     AccessDecision::RequireUserPrompt { .. } => {
                         let total_bytes = offer.files.iter().filter_map(|f| f.size).sum();
-                        let thumbnail_base64 = offer
-                            .file_icon
-                            .as_deref()
-                            .filter(|b| !b.is_empty() && b.len() <= MAX_THUMBNAIL_ICON_BYTES)
-                            .map(encode_standard_base64);
+                        let thumbnail_base64 =
+                            encode_offer_thumbnail_base64(offer.file_icon.as_deref());
                         let ev = ServiceEvent::TransferIncoming {
                             transfer_id: offer.id,
                             sender_name: offer.sender_computer_name.clone(),
@@ -4277,6 +4272,15 @@ pub fn infer_default_country_code(raw_phone: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Encodes an incoming AirDrop `FileIcon` preview thumbnail into standard Base64,
+/// enforcing the same non-empty and `MAX_THUMBNAIL_ICON_BYTES` guard across
+/// `TransferIncoming` events and `ListPendingTransfers` summaries.
+fn encode_offer_thumbnail_base64(file_icon: Option<&[u8]>) -> Option<String> {
+    file_icon
+        .filter(|b| !b.is_empty() && b.len() <= MAX_THUMBNAIL_ICON_BYTES)
+        .map(encode_standard_base64)
 }
 
 /// Standard RFC 4648 base64 encoder (zero extra dependencies) for incoming `FileIcon` previews.
@@ -5786,5 +5790,175 @@ mod tests {
             RadioLifecycleState::Idle,
             "state machine must never remain deadlocked in Restoring after restore error"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_offer_summary_populates_and_serializes_thumbnail_base64() {
+        use justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
+        use justdrop_core::{AirDropConfig, AirDropEngine, RecordingMotwWriter, SendOutcome};
+        use std::net::{Ipv6Addr, SocketAddrV6};
+
+        // 1. Direct helper bounds & PendingOfferSummary serde compatibility checks.
+        let sample_png = b"\x89PNG\r\n\x1a\n";
+        let expected_b64 = encode_standard_base64(sample_png);
+        assert_eq!(expected_b64, "iVBORw0KGgo=");
+        assert_eq!(
+            encode_offer_thumbnail_base64(Some(sample_png)).as_deref(),
+            Some("iVBORw0KGgo=")
+        );
+        assert_eq!(encode_offer_thumbnail_base64(None), None);
+        assert_eq!(encode_offer_thumbnail_base64(Some(&[])), None);
+        let oversized = vec![0xFFu8; MAX_THUMBNAIL_ICON_BYTES + 1];
+        assert_eq!(encode_offer_thumbnail_base64(Some(&oversized)), None);
+
+        let with_thumb = PendingOfferSummary {
+            transfer_id: 7,
+            sender_name: "Alice's iPhone".into(),
+            sender_model: Some("iPhone17,2".into()),
+            file_names: vec!["IMG_0001.HEIC".into()],
+            urls: vec![],
+            total_bytes: 1234,
+            thumbnail_base64: Some(expected_b64.clone()),
+        };
+        let encoded = serde_json::to_value(&with_thumb).unwrap();
+        assert_eq!(encoded["thumbnail_base64"], "iVBORw0KGgo=");
+        let decoded: PendingOfferSummary = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_thumb);
+
+        // Missing thumbnail_base64 omits field on serialization and deserializes to None.
+        let without_thumb = PendingOfferSummary {
+            thumbnail_base64: None,
+            ..with_thumb.clone()
+        };
+        let encoded_none = serde_json::to_value(&without_thumb).unwrap();
+        assert!(encoded_none.get("thumbnail_base64").is_none());
+        let decoded_none: PendingOfferSummary = serde_json::from_value(encoded_none).unwrap();
+        assert_eq!(decoded_none.thumbnail_base64, None);
+
+        // 2. Live ListPendingTransfers RPC encodes offer.file_icon identically to TransferIncoming.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = true;
+        let rt = ServiceRuntime::new(
+            cfg,
+            Arc::new(MockProbe::tier1_ready()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+        )
+        .unwrap();
+
+        let enable_resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                1,
+                RpcMethod::EnableAirDrop,
+                serde_json::Value::Null,
+            ))
+            .await;
+        assert!(enable_resp.ok);
+        let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
+        let target: SocketAddrV6 = status.airdrop_local_addr.unwrap().parse().unwrap();
+
+        let vis_resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                2,
+                RpcMethod::SetVisibility,
+                serde_json::json!({ "mode": "everyone", "duration_secs": 300 }),
+            ))
+            .await;
+        assert!(vis_resp.ok);
+
+        let sender_dir = TempDir::new().unwrap();
+        let src_dir = TempDir::new().unwrap();
+        let sample = src_dir.path().join("preview.jpg");
+        std::fs::write(&sample, b"fake-jpeg-data").unwrap();
+
+        let (sender, _) = AirDropEngine::start(
+            AirDropConfig::new(
+                "Sender iPhone",
+                sender_dir.path(),
+                SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            ),
+            Arc::new(RecordingMotwWriter::new()),
+        )
+        .await
+        .unwrap();
+
+        let mut ev_rx = rt.subscribe_events();
+        let send_fut = sender.send_files(target, vec![sample], RECEIVER_FLAGS, None);
+        let check_fut = async {
+            let mut saw_pending = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+                else {
+                    break;
+                };
+                if let ServiceEvent::TransferIncoming { transfer_id, .. } = ev {
+                    {
+                        let mut guard = rt.lock_inner().unwrap();
+                        let offer = guard
+                            .pending_offers
+                            .get_mut(&transfer_id)
+                            .expect("offer recorded in pending_offers");
+                        offer.file_icon = Some(sample_png.to_vec());
+                    }
+
+                    let list_resp = rt
+                        .handle_rpc(ControlRpcRequest::new(
+                            3,
+                            RpcMethod::ListPendingTransfers,
+                            serde_json::Value::Null,
+                        ))
+                        .await;
+                    assert!(list_resp.ok);
+                    let list: Vec<PendingOfferSummary> =
+                        serde_json::from_value(list_resp.result.unwrap()).unwrap();
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0].transfer_id, transfer_id);
+                    assert_eq!(list[0].thumbnail_base64.as_deref(), Some("iVBORw0KGgo="));
+
+                    // Oversized icons are omitted rather than sent over IPC.
+                    {
+                        let mut guard = rt.lock_inner().unwrap();
+                        guard
+                            .pending_offers
+                            .get_mut(&transfer_id)
+                            .unwrap()
+                            .file_icon = Some(vec![0xAAu8; MAX_THUMBNAIL_ICON_BYTES + 1]);
+                    }
+                    let list_resp2 = rt
+                        .handle_rpc(ControlRpcRequest::new(
+                            4,
+                            RpcMethod::ListPendingTransfers,
+                            serde_json::Value::Null,
+                        ))
+                        .await;
+                    assert!(list_resp2.ok);
+                    let list2: Vec<PendingOfferSummary> =
+                        serde_json::from_value(list_resp2.result.unwrap()).unwrap();
+                    assert_eq!(list2.len(), 1);
+                    assert_eq!(list2[0].thumbnail_base64, None);
+
+                    let decline_resp = rt
+                        .handle_rpc(ControlRpcRequest::new(
+                            5,
+                            RpcMethod::DeclineTransfer,
+                            serde_json::json!({ "transfer_id": transfer_id }),
+                        ))
+                        .await;
+                    assert!(decline_resp.ok);
+                    saw_pending = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_pending,
+                "expected TransferIncoming to inspect pending offer"
+            );
+        };
+
+        let (send_res, ()) = tokio::join!(send_fut, check_fut);
+        assert_eq!(send_res.unwrap(), SendOutcome::Declined);
+        sender.shutdown();
     }
 }
