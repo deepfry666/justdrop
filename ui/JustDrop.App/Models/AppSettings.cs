@@ -47,7 +47,7 @@ public sealed class AppSettings
     public bool DeviceNameCustomized { get; set; }
 
     [JsonPropertyName("auto_start")]
-    public bool AutoStart { get; set; } = true;
+    public bool AutoStart { get; set; }
 
     [JsonPropertyName("save_directory")]
     public string SaveDirectory { get; set; } = Path.Combine(
@@ -91,6 +91,9 @@ public sealed class AppSettings
 
     [JsonPropertyName("auto_release_idle_secs")]
     public ulong AutoReleaseIdleSecs { get; set; } = 300;
+
+    [JsonPropertyName("auto_release_synced")]
+    public bool AutoReleaseSynced { get; set; }
 
     [JsonPropertyName("compact_progress_capsule")]
     public bool CompactProgressCapsule { get; set; } = true;

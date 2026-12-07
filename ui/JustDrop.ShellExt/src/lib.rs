@@ -114,8 +114,8 @@ mod tests {
     use super::*;
     use crate::dispatch::{
         ACTIVATION_PIPE_PATH, ACTIVATION_PROTOCOL_VERSION, ACTIVATION_SOURCE_EXPLORER,
-        DispatchError, MAX_SELECTED_PATHS, ShellSendRequest, format_cold_start_command_line,
-        validate_selected_paths, write_temp_manifest,
+        DispatchError, MAX_SELECTED_PATHS, ShellSendRequest, activation_pipe_retry_delay_ms,
+        format_cold_start_command_line, validate_selected_paths, write_temp_manifest,
     };
     use crate::i18n::{
         DEFAULT_ICON_RESOURCE, MENU_TITLE_EN, MENU_TITLE_ZH, MENU_TOOLTIP_EN, MENU_TOOLTIP_ZH,
@@ -444,5 +444,25 @@ mod tests {
         assert!(reg.contains("ExplorerCommandHandler"));
         assert!(reg.contains(r"HKEY_CURRENT_USER\Software\Classes\*\shell\JustDropSend"));
         assert!(reg.contains(r"HKEY_CURRENT_USER\Software\Classes\Directory\shell\JustDropSend"));
+        assert!(reg.contains(
+            r"HKEY_CURRENT_USER\Software\Classes\AllFilesystemObjects\shell\JustDropSend"
+        ));
+    }
+
+    #[test]
+    fn activation_pipe_retry_policy_handles_busy_not_found_and_access_denied() {
+        // ERROR_PIPE_BUSY (231) backs off across 4 retries before fallback.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 231), Some(40));
+        assert_eq!(activation_pipe_retry_delay_ms(1, 231), Some(80));
+        assert_eq!(activation_pipe_retry_delay_ms(2, 231), Some(140));
+        assert_eq!(activation_pipe_retry_delay_ms(3, 231), Some(200));
+        assert_eq!(activation_pipe_retry_delay_ms(4, 231), None);
+
+        // ERROR_FILE_NOT_FOUND (2) retries once briefly then falls back fast.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 2), Some(40));
+        assert_eq!(activation_pipe_retry_delay_ms(1, 2), None);
+
+        // ERROR_ACCESS_DENIED (5) falls back immediately without spinning.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 5), None);
     }
 }

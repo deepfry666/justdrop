@@ -22,70 +22,118 @@ public static class FilePickerHelper
 
     public static void HandleFileDragOver(DragEventArgs e)
     {
-        e.AcceptedOperation = e.DataView.Contains(StandardDataFormats.StorageItems)
-            ? DataPackageOperation.Copy
-            : DataPackageOperation.None;
+        try
+        {
+            e.AcceptedOperation = e.DataView.Contains(StandardDataFormats.StorageItems)
+                ? DataPackageOperation.Copy
+                : DataPackageOperation.None;
+        }
+        catch
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
     }
 
     public static async Task<List<string>?> ExtractDroppedPathsAsync(DragEventArgs e)
     {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
-            return null;
-
-        var items = await e.DataView.GetStorageItemsAsync();
-        var paths = new List<string>(items.Count);
-        foreach (var item in items)
+        try
         {
-            if (!string.IsNullOrWhiteSpace(item.Path))
-                paths.Add(item.Path);
+            if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+                return null;
+
+            var items = await e.DataView.GetStorageItemsAsync();
+            if (items is null || items.Count == 0)
+                return null;
+
+            var paths = new List<string>(items.Count);
+            foreach (var item in items)
+            {
+                var path = item?.Path;
+                if (string.IsNullOrWhiteSpace(path))
+                    continue;
+                if (File.Exists(path) || Directory.Exists(path))
+                    paths.Add(path);
+            }
+            return paths.Count > 0 ? paths : null;
         }
-        return paths;
+        catch
+        {
+            // Ignore virtual Shell/archive drop items or WinRT DataView exceptions
+            return null;
+        }
     }
 
     public static async Task<List<string>?> PickMultipleFilesAsync(nint ownerHwnd)
     {
-        var picker = new FileOpenPicker();
-        picker.FileTypeFilter.Add("*");
-        InitializeWithWindow.Initialize(picker, ownerHwnd);
-
-        var files = await picker.PickMultipleFilesAsync();
-        if (files is null || files.Count == 0)
-            return null;
-
-        var paths = new List<string>(files.Count);
-        foreach (var file in files)
-            paths.Add(file.Path);
-        return paths;
-    }
-
-    public static async Task<string?> PickSingleFolderAsync(nint ownerHwnd)
-    {
-        var picker = new FolderPicker();
-        picker.FileTypeFilter.Add("*");
-        InitializeWithWindow.Initialize(picker, ownerHwnd);
-
-        var folder = await picker.PickSingleFolderAsync();
-        return folder is not null && !string.IsNullOrWhiteSpace(folder.Path)
-            ? folder.Path
-            : null;
-    }
-
-    public static async Task<string?> PickPemFileTextAsync(nint ownerHwnd)
-    {
-        var picker = new FileOpenPicker();
-        picker.FileTypeFilter.Add(".pem");
-        picker.FileTypeFilter.Add(".crt");
-        picker.FileTypeFilter.Add(".cer");
-        picker.FileTypeFilter.Add(".key");
-        picker.FileTypeFilter.Add(".txt");
-        InitializeWithWindow.Initialize(picker, ownerHwnd);
-
-        var file = await picker.PickSingleFileAsync();
-        if (file is null || string.IsNullOrWhiteSpace(file.Path))
+        if (ownerHwnd == 0)
             return null;
 
         try
         {
+            var picker = new FileOpenPicker();
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, ownerHwnd);
+
+            var files = await picker.PickMultipleFilesAsync();
+            if (files is null || files.Count == 0)
+                return null;
+
+            var paths = new List<string>(files.Count);
+            foreach (var file in files)
+            {
+                if (!string.IsNullOrWhiteSpace(file?.Path))
+                    paths.Add(file.Path);
+            }
+            return paths.Count > 0 ? paths : null;
+        }
+        catch
+        {
+            // WinRT file pickers can throw COMException (e.g., when elevated or owner window closed)
+            return null;
+        }
+    }
+
+    public static async Task<string?> PickSingleFolderAsync(nint ownerHwnd)
+    {
+        if (ownerHwnd == 0)
+            return null;
+
+        try
+        {
+            var picker = new FolderPicker();
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, ownerHwnd);
+
+            var folder = await picker.PickSingleFolderAsync();
+            return folder is not null && !string.IsNullOrWhiteSpace(folder.Path)
+                ? folder.Path
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static async Task<string?> PickPemFileTextAsync(nint ownerHwnd)
+    {
+        if (ownerHwnd == 0)
+            return null;
+
+        try
+        {
+            var picker = new FileOpenPicker();
+            picker.FileTypeFilter.Add(".pem");
+            picker.FileTypeFilter.Add(".crt");
+            picker.FileTypeFilter.Add(".cer");
+            picker.FileTypeFilter.Add(".key");
+            picker.FileTypeFilter.Add(".txt");
+            InitializeWithWindow.Initialize(picker, ownerHwnd);
+
+            var file = await picker.PickSingleFileAsync();
+            if (file is null || string.IsNullOrWhiteSpace(file.Path))
+                return null;
+
             var info = new FileInfo(file.Path);
             if (!info.Exists || info.Length == 0 || info.Length > MaxPemFileBytes)
                 return null;

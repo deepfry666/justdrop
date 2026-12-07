@@ -24,23 +24,42 @@ public sealed class WindowLifecycleService : IDisposable
     private const uint MonitorDefaultToNearest = 0x00000002;
     private const int MdtEffectiveDpi = 0;
     private const int TaskbarGapDip = 12;
+    private const long FlyoutToggleDebounceMs = 300;
+    private const int SwShowNoActivate = 4;
+    private const int SwRestore = 9;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpShowWindow = 0x0040;
+    private static readonly IntPtr HwndTopmost = new(-1);
 
     private readonly AppStateStore _store;
     private MainWindow? _mainWindow;
     private QuickFlyoutWindow? _quickFlyoutWindow;
     private TransferCardWindow? _transferCardWindow;
     private SendRadarWindow? _sendRadarWindow;
+    private long _lastQuickFlyoutClosedTickMs;
+    private long _lastQuickFlyoutDeactivatedTickMs;
+    private ulong? _transferCardTransferId;
+    private int _transferCardWidthDip;
+    private int _transferCardHeightDip;
+    private TransferCardCorner _transferCardCorner;
+    private IntPtr _transferCardMonitor;
+    private bool _transferCardShown;
     private bool _disposed;
 
     public WindowLifecycleService(AppStateStore store)
     {
         _store = store;
+        _store.IsTransferCardOpen = () => _transferCardWindow is not null && !_transferCardWindow.IsDismissing;
         _store.TransferCardRequested += (_, transfer) => ShowOrUpdateTransferCard(transfer);
+        _store.TransferCardDismissRequested += (_, _) => CloseTransferCard();
     }
 
     /// <summary>
     /// Opens or focuses the on-demand <see cref="MainWindow"/> at the requested page
-    /// (<c>Overview</c>, <c>Compatibility</c>, <c>Settings</c>, or <c>About</c>).
+    /// (<c>Overview</c>, <c>Compatibility</c>, <c>Settings</c>, or <c>About</c>), restoring it
+    /// first if minimized to the taskbar.
     /// </summary>
     public void ShowMainWindow(string pageTag = "Overview")
     {
@@ -53,7 +72,7 @@ public sealed class WindowLifecycleService : IDisposable
         }
 
         _mainWindow.NavigateTo(pageTag);
-        _mainWindow.Activate();
+        RestoreAndActivateWindow(_mainWindow);
     }
 
     public void ToggleQuickFlyout(int anchorX, int anchorY)
@@ -66,10 +85,27 @@ public sealed class WindowLifecycleService : IDisposable
             return;
         }
 
+        // Guard against left-clicking the tray icon while QuickFlyout was open: WM_LBUTTONDOWN
+        // deactivates and closes the flyout, and NIN_SELECT arrives milliseconds later.
+        var now = Environment.TickCount64;
+        if ((now - _lastQuickFlyoutClosedTickMs) < FlyoutToggleDebounceMs
+            || (now - _lastQuickFlyoutDeactivatedTickMs) < FlyoutToggleDebounceMs)
+        {
+            return;
+        }
+
         var flyout = new QuickFlyoutWindow(_store, this);
         _quickFlyoutWindow = flyout;
+        flyout.Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                _lastQuickFlyoutDeactivatedTickMs = Environment.TickCount64;
+            }
+        };
         flyout.Closed += (_, _) =>
         {
+            _lastQuickFlyoutClosedTickMs = Environment.TickCount64;
             if (ReferenceEquals(_quickFlyoutWindow, flyout))
                 _quickFlyoutWindow = null;
             ReclaimWindowMemory();
@@ -82,6 +118,7 @@ public sealed class WindowLifecycleService : IDisposable
     public void CloseQuickFlyout()
     {
         if (_quickFlyoutWindow is null) return;
+        _lastQuickFlyoutClosedTickMs = Environment.TickCount64;
         var win = _quickFlyoutWindow;
         _quickFlyoutWindow = null;
         _ = win.DismissGracefullyAsync();
@@ -91,28 +128,73 @@ public sealed class WindowLifecycleService : IDisposable
     {
         if (_disposed) return;
 
-        if (_transferCardWindow is null || _transferCardWindow.IsDismissing)
+        var isNewWindow = _transferCardWindow is null || _transferCardWindow.IsDismissing;
+        if (isNewWindow)
         {
             var card = new TransferCardWindow(_store, this);
             _transferCardWindow = card;
+            _transferCardShown = false;
+            _transferCardTransferId = null;
+            _transferCardMonitor = IntPtr.Zero;
             card.Closed += (_, _) =>
             {
-                if (ReferenceEquals(_transferCardWindow, card))
+                var wasCurrentCard = ReferenceEquals(_transferCardWindow, card);
+                ulong? closedId = null;
+                if (wasCurrentCard)
+                {
+                    closedId = _transferCardTransferId;
                     _transferCardWindow = null;
+                    _transferCardShown = false;
+                    _transferCardTransferId = null;
+                    _transferCardMonitor = IntPtr.Zero;
+                }
                 ReclaimWindowMemory();
+                if (wasCurrentCard)
+                {
+                    _store.OnTransferCardClosed(closedId);
+                }
             };
         }
 
-        _transferCardWindow.BindTransfer(transfer);
-        var compactHeight = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule
-            ? 88
-            : 146;
-        var width = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule
-            ? 344
-            : 372;
+        _transferCardWindow!.BindTransfer(transfer);
 
-        PositionInCorner(_transferCardWindow, width, compactHeight, _store.Settings.TransferCardCorner);
-        _transferCardWindow.Activate();
+        var isCompact = transfer.Stage == TransferCardStage.InProgress && _store.Settings.CompactProgressCapsule;
+        var heightDip = isCompact
+            ? 88
+            : (transfer.Stage == TransferCardStage.Failed ? 172 : 146);
+        var widthDip = isCompact ? 344 : 372;
+        var corner = _store.Settings.TransferCardCorner;
+
+        var isNewTransfer = _transferCardTransferId != transfer.TransferId;
+        var layoutChanged = isNewWindow
+            || isNewTransfer
+            || _transferCardWidthDip != widthDip
+            || _transferCardHeightDip != heightDip
+            || _transferCardCorner != corner;
+
+        if (layoutChanged || !_transferCardShown)
+        {
+            // Anchor monitor once per card/transfer so stage transitions never jump across monitors,
+            // and 10Hz progress updates NEVER reposition or steal focus.
+            if (isNewWindow || isNewTransfer || _transferCardMonitor == IntPtr.Zero)
+            {
+                GetCursorPos(out var cursor);
+                _transferCardMonitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
+            }
+
+            PositionInCornerOnMonitor(_transferCardWindow, _transferCardMonitor, widthDip, heightDip, corner);
+
+            if (!_transferCardShown)
+            {
+                ShowWindowWithoutActivating(_transferCardWindow);
+                _transferCardShown = true;
+            }
+
+            _transferCardTransferId = transfer.TransferId;
+            _transferCardWidthDip = widthDip;
+            _transferCardHeightDip = heightDip;
+            _transferCardCorner = corner;
+        }
     }
 
     public void CloseTransferCard()
@@ -120,7 +202,30 @@ public sealed class WindowLifecycleService : IDisposable
         if (_transferCardWindow is null) return;
         var win = _transferCardWindow;
         _transferCardWindow = null;
-        _ = win.DismissGracefullyAsync();
+        _transferCardShown = false;
+        var dismissedId = _transferCardTransferId;
+        _transferCardTransferId = null;
+        _transferCardMonitor = IntPtr.Zero;
+        _ = DismissTransferCardAndNotifyAsync(win, dismissedId);
+    }
+
+    private async System.Threading.Tasks.Task DismissTransferCardAndNotifyAsync(TransferCardWindow win, ulong? dismissedId)
+    {
+        try
+        {
+            await win.DismissGracefullyAsync();
+        }
+        catch
+        {
+            // Ignore close races
+        }
+        finally
+        {
+            if (!_disposed)
+            {
+                _store.OnTransferCardClosed(dismissedId);
+            }
+        }
     }
 
     public void ShowSendRadar(IReadOnlyList<string> filePaths, int? anchorX = null, int? anchorY = null)
@@ -182,10 +287,69 @@ public sealed class WindowLifecycleService : IDisposable
 
     public void CloseAllWindows()
     {
-        _quickFlyoutWindow?.Close();
-        _transferCardWindow?.Close();
-        _sendRadarWindow?.Close();
-        _mainWindow?.Close();
+        var flyout = _quickFlyoutWindow;
+        var card = _transferCardWindow;
+        var radar = _sendRadarWindow;
+        var main = _mainWindow;
+
+        _quickFlyoutWindow = null;
+        _transferCardWindow = null;
+        _transferCardShown = false;
+        _transferCardTransferId = null;
+        _transferCardMonitor = IntPtr.Zero;
+        _sendRadarWindow = null;
+        _mainWindow = null;
+
+        TryCloseWindow(flyout);
+        TryCloseWindow(card);
+        TryCloseWindow(radar);
+        TryCloseWindow(main);
+    }
+
+    private static void TryCloseWindow(Window? window)
+    {
+        if (window is null) return;
+        try { window.Close(); } catch { /* ignore already-closed window */ }
+    }
+
+    private static void RestoreAndActivateWindow(Window window)
+    {
+        try
+        {
+            var hwnd = WindowNative.GetWindowHandle(window);
+            var windowId = Win32Interop.GetWindowIdFromWindow(hwnd);
+            var appWindow = AppWindow.GetFromWindowId(windowId);
+            if (appWindow?.Presenter is OverlappedPresenter presenter
+                && presenter.State == OverlappedPresenterState.Minimized)
+            {
+                presenter.Restore();
+            }
+            else if (IsIconic(hwnd))
+            {
+                ShowWindow(hwnd, SwRestore);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        catch
+        {
+            // Fall through to WinUI Activate()
+        }
+
+        window.Activate();
+    }
+
+    private static void ShowWindowWithoutActivating(Window window)
+    {
+        try
+        {
+            var hwnd = WindowNative.GetWindowHandle(window);
+            ShowWindow(hwnd, SwShowNoActivate);
+            SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
+        }
+        catch
+        {
+            // Ignore transient HWND errors if window closed concurrently
+        }
     }
 
     private void OnMainWindowClosed(object sender, WindowEventArgs args)
@@ -212,7 +376,18 @@ public sealed class WindowLifecycleService : IDisposable
     public static void PositionInCorner(Window window, int widthDip, int heightDip, TransferCardCorner corner)
     {
         GetCursorPos(out var cursor);
-        var (workArea, scale) = GetMonitorWorkAreaAndScale(cursor.X, cursor.Y);
+        var hMonitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
+        PositionInCornerOnMonitor(window, hMonitor, widthDip, heightDip, corner);
+    }
+
+    private static void PositionInCornerOnMonitor(
+        Window window,
+        IntPtr hMonitor,
+        int widthDip,
+        int heightDip,
+        TransferCardCorner corner)
+    {
+        var (workArea, scale) = GetMonitorWorkAreaAndScaleForHandle(hMonitor);
 
         var widthPx = (int)Math.Round(widthDip * scale);
         var heightPx = (int)Math.Round(heightDip * scale);
@@ -267,6 +442,11 @@ public sealed class WindowLifecycleService : IDisposable
     private static (RectStruct WorkArea, double Scale) GetMonitorWorkAreaAndScale(int x, int y)
     {
         var hMonitor = MonitorFromPoint(new PointStruct { X = x, Y = y }, MonitorDefaultToNearest);
+        return GetMonitorWorkAreaAndScaleForHandle(hMonitor);
+    }
+
+    private static (RectStruct WorkArea, double Scale) GetMonitorWorkAreaAndScaleForHandle(IntPtr hMonitor)
+    {
         var info = new MonitorInfoStruct { cbSize = (uint)Marshal.SizeOf<MonitorInfoStruct>() };
 
         var workArea = GetMonitorInfoW(hMonitor, ref info)
@@ -329,4 +509,21 @@ public sealed class WindowLifecycleService : IDisposable
 
     [DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(
+        IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
 }

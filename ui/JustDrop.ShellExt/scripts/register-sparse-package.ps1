@@ -64,6 +64,26 @@ if (-not (Test-Path -LiteralPath $TargetDll)) {
     throw "Missing '$TargetDll'. Build with 'cargo build --release --manifest-path ui/JustDrop.ShellExt/Cargo.toml' and stage JustDrop.ShellExt.dll into '$ResolvedExternal'."
 }
 
+# Validate package / loose-manifest prerequisites BEFORE removing any existing registration
+# so a prerequisite failure never leaves the user with a broken context menu.
+$UseSignedMsix = -not [string]::IsNullOrWhiteSpace($MsixPath)
+$ResolvedMsix = ""
+$ResolvedManifest = ""
+
+if ($UseSignedMsix) {
+    $ResolvedMsix = (Resolve-Path -LiteralPath $MsixPath).Path
+} else {
+    $ResolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
+    $devMode = $null
+    $unlockProps = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
+    if ($null -ne $unlockProps -and $null -ne $unlockProps.PSObject.Properties["AllowDevelopmentWithoutDevLicense"]) {
+        $devMode = $unlockProps.AllowDevelopmentWithoutDevLicense
+    }
+    if ($devMode -ne 1) {
+        throw "Unsigned loose-manifest registration requires Windows Developer Mode (Settings -> System -> For developers), or a signed JustDrop.ShellExt.msix package (-MsixPath). See docs/TROUBLESHOOTING.md."
+    }
+}
+
 # Remove any prior registration cleanly before registering the new version.
 $Existing = Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue
 if ($Existing) {
@@ -71,16 +91,10 @@ if ($Existing) {
     $Existing | Remove-AppxPackage
 }
 
-if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
-    $ResolvedMsix = (Resolve-Path -LiteralPath $MsixPath).Path
+if ($UseSignedMsix) {
     Write-Host "[JustDrop.ShellExt] Registering sparse MSIX '$ResolvedMsix' with ExternalLocation '$ResolvedExternal'..."
     Add-AppxPackage -Path $ResolvedMsix -ExternalLocation $ResolvedExternal -ErrorAction Stop
 } else {
-    $ResolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
-    $devMode = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
-    if ($devMode -ne 1) {
-        throw "Unsigned loose-manifest registration requires Windows Developer Mode (Settings -> System -> For developers), or a signed JustDrop.ShellExt.msix package (-MsixPath). See docs/TROUBLESHOOTING.md."
-    }
     Write-Host "[JustDrop.ShellExt] Registering developer sparse manifest '$ResolvedManifest' with ExternalLocation '$ResolvedExternal'..."
     Add-AppxPackage -Register $ResolvedManifest -ExternalLocation $ResolvedExternal -ErrorAction Stop
 }
