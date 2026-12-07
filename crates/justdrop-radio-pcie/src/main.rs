@@ -343,8 +343,8 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
 /// Unified runtime wrapper dispatching between `rtw89` (`RTL8852CE`/`8852BE`/`8922AE`) and
 /// experimental `rtwn` (`RTL8821AE`) PCIe drivers for daemon and `--sniff` modes.
 enum AnyPcieDriver<T: RegProxyTransport> {
-    Rtw89(Rtw89PcieDriver<T>),
-    Rtl8821ae(Rtl8821aePcieDriver<T>),
+    Rtw89(Box<Rtw89PcieDriver<T>>),
+    Rtl8821ae(Box<Rtl8821aePcieDriver<T>>),
 }
 
 impl<T: RegProxyTransport> AnyPcieDriver<T> {
@@ -541,7 +541,7 @@ fn open_mock_driver(
             .map_err(|e| format!("failed to build synthetic RTL8821AE firmware: {e}"))?;
         let driver = Rtl8821aePcieDriver::open(transport)
             .map_err(|e| format!("mock RTL8821AE PCIe driver open failed: {e}"))?;
-        return Ok((AnyPcieDriver::Rtl8821ae(driver), fw));
+        return Ok((AnyPcieDriver::Rtl8821ae(Box::new(driver)), fw));
     }
 
     let transport = match bar_len {
@@ -559,7 +559,7 @@ fn open_mock_driver(
         .map_err(|e| format!("failed to build synthetic mock firmware: {e}"))?;
     let driver = Rtw89PcieDriver::open(transport)
         .map_err(|e| format!("mock PCIe driver open failed: {e}"))?;
-    Ok((AnyPcieDriver::Rtw89(driver), fw))
+    Ok((AnyPcieDriver::Rtw89(Box::new(driver)), fw))
 }
 
 fn run_mock_daemon(cli: &Cli) -> ExitCode {
@@ -696,11 +696,11 @@ fn open_live_driver(
     {
         let drv = Rtl8821aePcieDriver::open(transport)
             .map_err(|e| format!("failed to initialize RTL8821AE PCIe driver: {e}"))?;
-        AnyPcieDriver::Rtl8821ae(drv)
+        AnyPcieDriver::Rtl8821ae(Box::new(drv))
     } else {
         let drv = Rtw89PcieDriver::open(transport)
             .map_err(|e| format!("failed to initialize rtw89 PCIe driver: {e}"))?;
-        AnyPcieDriver::Rtw89(drv)
+        AnyPcieDriver::Rtw89(Box::new(drv))
     };
     let chipset = driver.chipset();
     let fw = fw_store

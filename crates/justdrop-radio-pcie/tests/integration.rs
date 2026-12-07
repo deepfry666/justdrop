@@ -2971,8 +2971,10 @@ fn rtl8821ae_phase3_tx_rx_descriptors_and_ipc_daemon_roundtrip() {
 
     let client = IpcRadioClient::connect(ctrl_client, host_rings).unwrap();
     let caps = client.capabilities().unwrap();
-    assert!(caps.supports_5ghz);
-    assert!(caps.supports_80mhz);
+    assert_eq!(caps.backend_kind, BackendKind::Pcie);
+    assert!(caps.supported_bands.contains(&Band::Band5Ghz));
+    assert!(caps.supported_bandwidths.contains(&ChannelBandwidth::Mhz80));
+    assert!(caps.supports_ht);
     assert!(caps.supports_vht);
     assert!(!caps.supports_he);
     assert!(caps.chip_name.contains("RTL8821AE"));

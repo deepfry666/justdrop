@@ -48,8 +48,9 @@ use crate::rtw89_pci::{
     strip_fcs_if_present, validate_channel_bandwidth,
 };
 use justdrop_radio_proto::{
-    AWDL_BSSID, BlockAckConfig, ChannelBandwidth, FrameFlags, FrameMeta, MAX_FRAME_BYTES,
-    RadioBackendKind, RadioCapabilities, RadioFrame, validate_unicast_mac,
+    AWDL_BSSID, BackendKind, Band, BlockAckConfig, ChannelBandwidth, DEFAULT_RING_CAPACITY,
+    FrameFlags, FrameMeta, MAX_FRAME_PAYLOAD_LEN, RadioCapabilities, RadioFrame,
+    validate_unicast_mac,
 };
 use std::sync::Mutex;
 
@@ -366,13 +367,13 @@ pub fn build_rtl8821ae_tx_desc(
     set_own: bool,
 ) -> Result<(Rtl8821aeTxDesc, bool)> {
     if payload.len() < 10
-        || payload.len() > MAX_FRAME_BYTES
+        || payload.len() > MAX_FRAME_PAYLOAD_LEN
         || payload.len() > RTL8821AE_DMA_SLOT_BYTES
     {
         return Err(PcieRadioError::Descriptor(format!(
             "invalid RTL8821AE TX payload length {} (expected 10..={})",
             payload.len(),
-            MAX_FRAME_BYTES.min(RTL8821AE_DMA_SLOT_BYTES)
+            MAX_FRAME_PAYLOAD_LEN.min(RTL8821AE_DMA_SLOT_BYTES)
         )));
     }
     let fc0 = payload[0];
@@ -833,7 +834,7 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         let payload = strip_fcs_if_present(raw_dot11, true).to_vec();
         let is_awdl = is_awdl_action_frame(&payload);
 
-        let mut flags = FrameFlags::empty();
+        let mut flags = FrameFlags::NONE;
         if is_awdl {
             flags |= FrameFlags::AWDL_ACTION;
         }
@@ -893,21 +894,25 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
     }
 
     fn capabilities(&self) -> RadioCapabilities {
-        let mac = self.station_mac();
         RadioCapabilities {
-            backend_kind: RadioBackendKind::Pcie,
             chip_name: "Realtek RTL8821AE (10EC:8821, Experimental)".to_string(),
-            driver_version: format!("justdrop-radio-pcie {}", env!("CARGO_PKG_VERSION")),
-            mac_address: mac,
-            supports_5ghz: true,
-            supports_80mhz: true,
+            backend_kind: BackendKind::Pcie,
+            driver_version: env!("CARGO_PKG_VERSION").to_string(),
+            supported_bands: vec![Band::Band2_4Ghz, Band::Band5Ghz],
+            supported_channels: all_dual_band_channels(),
+            supported_bandwidths: vec![
+                ChannelBandwidth::Mhz20,
+                ChannelBandwidth::Mhz40,
+                ChannelBandwidth::Mhz80,
+            ],
+            supports_ht: true,
             supports_vht: true,
             supports_he: false,
-            supports_tx_injection: true,
-            supports_monitor_rx: true,
-            supports_block_ack: false,
-            max_tx_power_dbm: 18,
-            supported_channels: all_dual_band_channels(),
+            max_ampdu_len: 65_535,
+            max_frame_size: RTL8821AE_DMA_SLOT_BYTES as u32,
+            tx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
+            rx_ring_capacity: DEFAULT_RING_CAPACITY as u32,
+            mac_address: self.station_mac(),
         }
     }
 
