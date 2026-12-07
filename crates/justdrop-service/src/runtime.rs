@@ -29,28 +29,30 @@ use crate::watchdog::{
     RestoreReport, RestoreTrigger, WifiRestorer, default_pcie_firmware_search_dirs,
     discover_installed_oem_wifi_script, verify_pcie_firmware_present,
 };
-use justdrop_core::upstream::owly_airdrop::{
-    driver::{mdns as ad_mdns_drv, sender as ad_sender},
-    proto::{mdns as ad_mdns, plist as ad_plist, sender as ad_proto},
-};
+#[cfg(windows)]
+use justdrop_core::upstream::owly_airdrop::driver::mdns as ad_mdns_drv;
+use justdrop_core::upstream::owly_airdrop::proto::{mdns as ad_mdns, plist as ad_plist};
 #[cfg(windows)]
 use justdrop_core::upstream::owly_awdl;
 use justdrop_core::{
     APPLE_ROOT_CA_ANCHORS, Advert, AirDropConfig, AirDropEngine, BleAdvertiser, CmsTrustAnchor,
-    CmsTrustAnchorRef, EngineEvent, IncomingOffer, MotwWriter, ReceiveLimits, SendOutcome,
-    build_contact_advert, default_motw_writer, is_bidi_override, sanitize_relative_path,
-    validate_component, verify_cms_signed_data, verify_no_reparse_or_symlink,
+    CmsTrustAnchorRef, EngineEvent, IncomingOffer, MotwWriter, OutboundIdentity, ReceiveLimits,
+    SendOutcome, TransferProgress, build_contact_advert, default_motw_writer, is_bidi_override,
+    sanitize_relative_path, validate_component, verify_cms_signed_data,
+    verify_no_reparse_or_symlink, verify_tls_client_cert_chain,
 };
 use justdrop_diag::{
     DiagnosticReport, EvalOptions, Locale, RedactedDiagnosticReport, SystemProbe, redact_report,
 };
+#[cfg(not(windows))]
+use justdrop_identity::InMemorySecretStore;
 use justdrop_identity::{
-    AccessDecision, CertFingerprint, ContactBook, ContactHash, IdentityError, IdentityManager,
-    IdentityStatus, InMemorySecretStore, PeerIdentityClaim, SecretStore, TrustedContact,
+    AccessDecision, CertFingerprint, ContactBook, ContactHash, DEFAULT_BLE_ROTATION_PERIOD_SECS,
+    IdentityError, IdentityManager, IdentityStatus, PeerIdentityClaim, SecretStore, TrustedContact,
     VerifiedOwnDevice, VerifiedSessionInput, VisibilityMode as IdentityVisibilityMode,
-    cert_sha256_fingerprint, parse_pem_or_der_certificate, session_key_for_user_sid, unix_now,
+    cert_sha256_fingerprint, decode_base64, parse_pem_or_der_certificate, session_key_for_user_sid,
+    unix_now,
 };
-#[cfg(windows)]
 use justdrop_radio_proto as ral;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -125,6 +127,9 @@ pub struct ServiceConfig {
     pub enable_real_radio_dataplane: bool,
     /// Allows `[::1]` loopback target in `SendFiles` (for hardware-free CI tests only; `false` in production, Issue #1).
     pub allow_loopback_send_target: bool,
+    /// When `true`, inbound `/Discover` requests while visibility is `Off` omit
+    /// `ReceiverComputerName` (`STATUS_NOT_A_CONTACT`) so direct probes also hide this PC (`CI-07`).
+    pub hide_discover_when_off: bool,
 }
 
 impl ServiceConfig {
@@ -157,6 +162,7 @@ impl ServiceConfig {
             firmware_search_dirs,
             enable_real_radio_dataplane: false,
             allow_loopback_send_target: false,
+            hide_discover_when_off: true,
         }
     }
 }
@@ -411,8 +417,17 @@ impl Drop for HighResTimerGuard {
     }
 }
 
-/// Fixed 3-byte JustDrop BLE continuity rolling tag prefix.
-const DEFAULT_BLE_TAG: [u8; 3] = [0x4A, 0x44, 0x01];
+/// Type-erased non-blocking poller for unsolicited RAL [`ral::ControlEvent`] notifications
+/// (such as [`ral::ControlEvent::DeviceDisconnected`] on USB unplug or PCIe hardware fault).
+trait RalEventPoller: Send + Sync {
+    fn poll_ral_event(&self) -> ral::Result<Option<ral::ControlEvent>>;
+}
+
+impl<C: ral::ControlClient> RalEventPoller for ral::IpcRadioClient<C> {
+    fn poll_ral_event(&self) -> ral::Result<Option<ral::ControlEvent>> {
+        self.try_recv_event()
+    }
+}
 
 struct RuntimeInner {
     state_machine: RadioStateMachine,
@@ -424,11 +439,12 @@ struct RuntimeInner {
     airdrop_event_task: Option<JoinHandle<()>>,
     mdns_browse_task: Option<JoinHandle<()>>,
     awdl_peer_probe_task: Option<JoinHandle<()>>,
-    mdns_registration: Option<ad_mdns_drv::Registration>,
     #[cfg(windows)]
     active_scope_id: Option<u32>,
     awdl_node: Option<justdrop_core::AwdlNodeHandle>,
+    ral_event_poller: Option<Arc<dyn RalEventPoller>>,
     ble_advertiser: Option<Arc<dyn BleAdvertiser>>,
+    last_ble_advert: Option<Advert>,
     #[cfg(windows)]
     high_res_timer: Option<HighResTimerGuard>,
     pending_offers: HashMap<u64, IncomingOffer>,
@@ -487,7 +503,7 @@ impl RuntimeInner {
         if let Some(task) = self.awdl_peer_probe_task.take() {
             task.abort();
         }
-        self.mdns_registration = None;
+        self.ral_event_poller = None;
         #[cfg(windows)]
         {
             self.active_scope_id = None;
@@ -495,6 +511,7 @@ impl RuntimeInner {
         if let Some(node) = self.awdl_node.take() {
             node.stop();
         }
+        self.last_ble_advert = None;
         if let Some(ble) = self.ble_advertiser.as_ref() {
             let _ = ble.stop();
         }
@@ -527,34 +544,79 @@ impl RuntimeInner {
         }
     }
 
-    fn build_ble_advert(&self) -> Advert {
-        let slots = self.identity.generate_active_ble_advert_slots();
-        build_contact_advert(DEFAULT_BLE_TAG, &slots)
+    fn sync_outbound_identity_to_engine(&self) {
+        let Some(engine) = self.airdrop_engine.as_ref() else {
+            return;
+        };
+        let outbound = build_outbound_identity(&self.identity);
+        if let Err(err) = engine.set_outbound_identity(outbound) {
+            tracing::warn!(
+                error = %err,
+                "could not apply active Apple ID outbound TLS identity to AirDropEngine; falling back to anonymous outbound TLS"
+            );
+            let _ = engine.set_outbound_identity(None);
+        }
     }
 
-    fn refresh_ble_advert(&self) {
+    fn build_ble_advert_at(&self, now_unix: u64) -> Advert {
+        let period = DEFAULT_BLE_ROTATION_PERIOD_SECS;
+        let slots = self
+            .identity
+            .generate_time_rotated_ble_advert_slots_at(now_unix, period);
+        let tag = self.identity.generate_rotating_ble_tag_at(now_unix, period);
+        build_contact_advert(tag, &slots)
+    }
+
+    fn build_ble_advert(&self) -> Advert {
+        self.build_ble_advert_at(unix_now())
+    }
+
+    /// Synchronizes the BLE wake advertiser with current visibility, radio state, and
+    /// time-rotated contact short-hash window + rotating 3-byte BLE tag (`CI-09`).
+    ///
+    /// Returns `true` when an actual BLE `start`, `update`, or `stop` call was issued.
+    fn refresh_ble_advert_at(&mut self, now_unix: u64) -> bool {
         let Some(ble) = self.ble_advertiser.as_ref() else {
-            return;
+            self.last_ble_advert = None;
+            return false;
         };
         // Never advertise Apple Continuity AirDrop wake packets when receiving is Off or stopped.
         if self.visibility.mode() == ServiceVisibilityMode::Off
             || !self.state_machine.state().is_running()
         {
-            if ble.is_advertising()
-                && let Err(err) = ble.stop()
-            {
-                tracing::warn!("failed to stop BLE wake advertisement payload: {err}");
+            self.last_ble_advert = None;
+            if ble.is_advertising() {
+                if let Err(err) = ble.stop() {
+                    tracing::warn!("failed to stop BLE wake advertisement payload: {err}");
+                    return false;
+                }
+                return true;
             }
-            return;
+            return false;
         }
-        let advert = self.build_ble_advert();
+        let advert = self.build_ble_advert_at(now_unix);
         if ble.is_advertising() {
+            if self.last_ble_advert == Some(advert) {
+                return false;
+            }
             if let Err(err) = ble.update(advert) {
                 tracing::warn!("failed to update BLE wake advertisement payload: {err}");
+                return false;
             }
-        } else if let Err(err) = ble.start(advert) {
-            tracing::warn!("failed to start BLE wake advertisement payload: {err}");
+            self.last_ble_advert = Some(advert);
+            true
+        } else {
+            if let Err(err) = ble.start(advert) {
+                tracing::warn!("failed to start BLE wake advertisement payload: {err}");
+                return false;
+            }
+            self.last_ble_advert = Some(advert);
+            true
         }
+    }
+
+    fn refresh_ble_advert(&mut self) {
+        let _ = self.refresh_ble_advert_at(unix_now());
     }
 
     fn persisted_settings(&self) -> PersistedServiceSettings {
@@ -618,13 +680,14 @@ impl ServiceRuntime {
         process_controller: Arc<dyn RadioProcessController>,
         motw: Arc<dyn MotwWriter>,
     ) -> Result<Arc<Self>> {
+        let identity_store = default_identity_store_for_config(&config);
         Self::with_motw_and_identity(
             config,
             probe,
             firewall,
             process_controller,
             motw,
-            default_identity_store(),
+            identity_store,
         )
     }
 
@@ -638,13 +701,14 @@ impl ServiceRuntime {
         oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>>,
         pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
     ) -> Result<Arc<Self>> {
+        let identity_store = default_identity_store_for_config(&config);
         Self::with_backends(
             config,
             probe,
             firewall,
             process_controller,
             default_motw_writer(),
-            default_identity_store(),
+            identity_store,
             oem_restorer,
             pcie_binder,
         )
@@ -737,7 +801,7 @@ impl ServiceRuntime {
                     "failed to load persisted Apple ID identity session for last SID at startup: {err}"
                 );
             }
-        } else if let Err(err) = identity.load_session() {
+        } else if let Err(err) = identity.load_session_recovering() {
             tracing::warn!("failed to load persisted Apple ID identity session at startup: {err}");
         }
 
@@ -767,7 +831,14 @@ impl ServiceRuntime {
         let initial_receive_dir = persisted_receive_dir
             .clone()
             .unwrap_or_else(|| config.receive_dir.clone());
-        let initial_auto_accept_own_devices = persisted.auto_accept_own_devices.unwrap_or(false);
+        let initial_auto_accept_own_devices = persisted
+            .auto_accept_own_devices
+            .unwrap_or_else(|| identity.auto_accept_own_devices());
+        if identity.account_dsid().is_some()
+            && identity.auto_accept_own_devices() != initial_auto_accept_own_devices
+        {
+            let _ = identity.set_auto_accept_own_devices(initial_auto_accept_own_devices);
+        }
 
         let mut need_persist_machine_ids = false;
         let initial_sender_id = match persisted
@@ -815,11 +886,12 @@ impl ServiceRuntime {
             airdrop_event_task: None,
             mdns_browse_task: None,
             awdl_peer_probe_task: None,
-            mdns_registration: None,
             #[cfg(windows)]
             active_scope_id: None,
             awdl_node: None,
+            ral_event_poller: None,
             ble_advertiser: None,
+            last_ble_advert: None,
             #[cfg(windows)]
             high_res_timer: None,
             pending_offers: HashMap::new(),
@@ -989,21 +1061,6 @@ impl ServiceRuntime {
                     is_verified_own_device: true,
                 }
             }
-            AccessDecision::RequireUserPrompt {
-                is_verified_own_device: true,
-                ..
-            } if guard.auto_accept_own_devices => {
-                if let (Some(cert_fp), Some(dsid)) =
-                    (claim.tls_cert_fingerprint, guard.identity.account_dsid())
-                {
-                    AccessDecision::AutoAcceptOwnDevice {
-                        apple_dsid: dsid.to_string(),
-                        cert_fingerprint_sha256: cert_fp.to_hex(),
-                    }
-                } else {
-                    decision
-                }
-            }
             other => other,
         }
     }
@@ -1035,6 +1092,16 @@ impl ServiceRuntime {
             .unwrap_or_else(|| generate_unique_awdl_mac(&self.config.settings_path))
     }
 
+    /// Returns `true` if the live [`AirDropEngine`] currently attaches an authenticated
+    /// outbound Apple ID mTLS identity to outbound `/Discover` and `/Ask` requests (`CI-03`).
+    pub fn has_outbound_identity(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.airdrop_engine.as_ref().map(|e| e.has_outbound_identity()))
+            .unwrap_or(false)
+    }
+
     /// Attaches a custom [`BleAdvertiser`] implementation (used for hardware-free BLE
     /// continuity advert verification tests across all platforms).
     pub fn set_ble_advertiser(&self, advertiser: Option<Arc<dyn BleAdvertiser>>) -> Result<()> {
@@ -1042,16 +1109,25 @@ impl ServiceRuntime {
         if let Some(prev) = guard.ble_advertiser.take() {
             let _ = prev.stop();
         }
+        guard.last_ble_advert = None;
         guard.ble_advertiser = advertiser;
         guard.refresh_ble_advert();
         Ok(())
     }
 
     /// Builds the current Apple Continuity AirDrop BLE wake [`Advert`] populated with
-    /// active 2-byte contact short hashes from `justdrop-identity` (or anonymous zeros).
+    /// active time-rotated 2-byte contact short hashes and rotating 3-byte BLE tag (`CI-09`).
     pub fn current_ble_advert(&self) -> Result<Advert> {
         let guard = self.lock_inner()?;
         Ok(guard.build_ble_advert())
+    }
+
+    /// Evaluates periodic BLE contact-hash window and 3-byte tag rotation at `now_unix` (`CI-09`).
+    ///
+    /// Returns `Ok(true)` if the live [`BleAdvertiser`] payload was updated/started/stopped.
+    pub fn poll_ble_rotation_at(&self, now_unix: u64) -> Result<bool> {
+        let mut guard = self.lock_inner()?;
+        Ok(guard.refresh_ble_advert_at(now_unix))
     }
 
     /// Overrides the CMS `SignedData` X.509 trust anchor set for unit/integration tests.
@@ -1066,11 +1142,25 @@ impl ServiceRuntime {
         Ok(())
     }
 
-    /// Polls live radio subprocess and AWDL node health while in `RunningUsb` / `RunningPcie`.
+    /// Attaches a RAL [`ral::IpcRadioClient`] event poller for cross-platform disconnect
+    /// recovery integration tests (`ID-13` / `SC-02`).
+    #[doc(hidden)]
+    pub fn set_ral_event_client_for_test<C: ral::ControlClient + 'static>(
+        &self,
+        client: Option<Arc<ral::IpcRadioClient<C>>>,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.ral_event_poller = client.map(|c| c as Arc<dyn RalEventPoller>);
+        Ok(())
+    }
+
+    /// Polls live radio subprocess, RAL unsolicited disconnect events, and AWDL node health
+    /// while in `RunningUsb` / `RunningPcie`.
     ///
-    /// If the child radio daemon exited or `awdl_node` reported a fatal driver failure, atomically
-    /// stops the dataplane, transitions `Running* -> Restoring`, invokes `WifiRestorer` (including
-    /// OEM Wi-Fi PnP rollback for PCIe), transitions back to `Idle`, and emits status/recovery events.
+    /// If the radio backend emitted `ControlEvent::DeviceDisconnected`, entered `Faulted`,
+    /// exited unexpectedly, or `awdl_node` reported a fatal driver failure, atomically stops the
+    /// dataplane, transitions `Running* -> Restoring`, invokes `WifiRestorer` (including OEM
+    /// Wi-Fi PnP rollback for PCIe), transitions back to `Idle`, and emits status/recovery events.
     ///
     /// Returns `Ok(true)` if a radio fault was detected and recovered.
     pub fn poll_radio_liveness(&self) -> Result<bool> {
@@ -1080,13 +1170,54 @@ impl ServiceRuntime {
             if !state.is_running() {
                 None
             } else {
+                let mut ral_fault: Option<String> = None;
+                if let Some(poller) = guard.ral_event_poller.as_ref() {
+                    for _ in 0..16 {
+                        match poller.poll_ral_event() {
+                            Ok(Some(ral::ControlEvent::DeviceDisconnected { reason })) => {
+                                ral_fault = Some(format!(
+                                    "radio hardware disconnected while in {state}: {reason}"
+                                ));
+                                break;
+                            }
+                            Ok(Some(ral::ControlEvent::StateChanged {
+                                state: ral::RadioState::Faulted,
+                                reason,
+                            })) => {
+                                let detail =
+                                    reason.unwrap_or_else(|| "radio backend faulted".to_string());
+                                ral_fault = Some(format!(
+                                    "radio hardware disconnected while in {state}: {detail}"
+                                ));
+                                break;
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(ral::RadioError::Disconnected) => {
+                                ral_fault = Some(format!(
+                                    "radio hardware disconnected while in {state}: RAL control channel closed"
+                                ));
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "transient RAL event poll error while checking radio liveness"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
                 let awdl_err = guard
                     .awdl_node
                     .as_ref()
                     .and_then(|node| node.failed().borrow().clone());
                 let radio_dead = !self.restorer.process_controller().is_radio_alive();
-                if awdl_err.is_some() || radio_dead {
-                    let detail = if let Some(err) = awdl_err {
+                if ral_fault.is_some() || awdl_err.is_some() || radio_dead {
+                    let detail = if let Some(err) = ral_fault {
+                        err
+                    } else if let Some(err) = awdl_err {
                         format!("AWDL driver fault while in {state}: {err}")
                     } else if let Some(stderr) =
                         self.restorer.process_controller().last_exit_diagnostic()
@@ -1124,7 +1255,8 @@ impl ServiceRuntime {
     }
 
     /// Spawns the background 10-minute "Everyone" visibility auto-fallback, continuous radio
-    /// liveness monitor (`SC-02`), AND single-card PCIe on-demand auto-release watchdog task.
+    /// liveness monitor (`SC-02`), periodic BLE contact-hash & tag rotation (`CI-09`), AND
+    /// single-card PCIe on-demand auto-release watchdog task.
     pub fn spawn_visibility_watchdog(self: &Arc<Self>) -> JoinHandle<()> {
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
@@ -1135,6 +1267,7 @@ impl ServiceRuntime {
                         tracing::error!(error = %err, "radio liveness recovery failed");
                     }
                     let _ = rt_poll.poll_auto_release_at(Instant::now());
+                    let _ = rt_poll.poll_ble_rotation_at(unix_now());
                 })
                 .await;
                 let (next_deadline, is_shutdown, mut awdl_failed_rx) = {
@@ -1695,6 +1828,7 @@ impl ServiceRuntime {
                     .visibility
                     .set_fallback_mode(FallbackVisibility::ContactsOnly);
             }
+            guard.sync_outbound_identity_to_engine();
             guard.refresh_ble_advert();
             (status, guard.persisted_settings())
         };
@@ -1877,6 +2011,14 @@ impl ServiceRuntime {
             let target_key = session_key_for_user_sid(sid)?;
             if guard.identity.secret_key() != target_key {
                 let _ = guard.identity.switch_user_sid(sid)?;
+                if guard.identity.account_dsid().is_some()
+                    && guard.identity.auto_accept_own_devices() != guard.auto_accept_own_devices
+                {
+                    let _ = guard
+                        .identity
+                        .set_auto_accept_own_devices(guard.auto_accept_own_devices);
+                }
+                guard.sync_outbound_identity_to_engine();
             }
         }
         Ok(())
@@ -1895,19 +2037,26 @@ impl ServiceRuntime {
                     // interactive user's in-memory session or BLE contact hashes (`SC-09`).
                     let mut probe =
                         IdentityManager::for_user_sid(guard.identity.secret_store().clone(), sid)?;
-                    let status = probe.load_session()?;
+                    let status = probe.load_session_recovering()?;
                     if guard.identity.status(unix_now()) == IdentityStatus::SignedOut
                         && guard.last_identity_sid.is_none()
                         && status != IdentityStatus::SignedOut
                     {
                         // Migrate/adopt the first active user session when no user is currently active.
+                        let auto_accept = guard.auto_accept_own_devices;
                         guard.identity = probe;
+                        if guard.identity.account_dsid().is_some()
+                            && guard.identity.auto_accept_own_devices() != auto_accept
+                        {
+                            let _ = guard.identity.set_auto_accept_own_devices(auto_accept);
+                        }
                         guard.last_identity_sid = Some(sid.to_string());
                         if identity_is_active(&guard.identity) {
                             guard
                                 .visibility
                                 .set_fallback_mode(FallbackVisibility::ContactsOnly);
                         }
+                        guard.sync_outbound_identity_to_engine();
                         guard.refresh_ble_advert();
                         persist_after = Some(guard.persisted_settings());
                     }
@@ -1989,6 +2138,7 @@ impl ServiceRuntime {
                         },
                     );
                 }
+                guard.sync_outbound_identity_to_engine();
                 guard.refresh_ble_advert();
                 SignOutIdentityResult {
                     signed_out: true,
@@ -2011,7 +2161,7 @@ impl ServiceRuntime {
         let persisted_settings = {
             let mut guard = self.lock_inner()?;
             guard.auto_accept_own_devices = parsed.enabled;
-            if identity_is_active(&guard.identity) {
+            if guard.identity.account_dsid().is_some() {
                 let _ = guard.identity.set_auto_accept_own_devices(parsed.enabled);
             }
             guard.persisted_settings()
@@ -2037,6 +2187,12 @@ impl ServiceRuntime {
             }
         }
         let parsed: SignInIdentityParams = parse_params(params, "SignInIdentity")?;
+        let sender_record_cms = match parsed.sender_record_b64.as_deref().map(str::trim) {
+            Some(b64) if !b64.is_empty() => Some(decode_base64(b64).map_err(|e| {
+                invalid_params(format!("invalid sender_record_b64 base64 payload: {e}"))
+            })?),
+            _ => None,
+        };
         let token_bytes = Zeroizing::new(parsed.session_token.into_bytes());
         let key_bytes = Zeroizing::new(parsed.private_key_pem.into_bytes());
         let cert_bytes = parsed.cert_pem.into_bytes();
@@ -2078,20 +2234,27 @@ impl ServiceRuntime {
             let mut guard = self.lock_inner()?;
             if let Some(sid) = caller.sid.as_deref() {
                 // Validate SID syntax first; tolerate unreadable/corrupt prior `.dpapi` blobs
-                // during SignInIdentity so users can always recover by signing in again (`SC-09`).
-                let _ = session_key_for_user_sid(sid)?;
+                // during SignInIdentity so users can always recover by signing in again (`SC-09` / `CI-13`).
                 if let Err(err) = guard.identity.switch_user_sid(sid) {
                     tracing::warn!(
                         sid = %sid,
-                        "prior persisted identity session could not be loaded during SignInIdentity; overwriting with fresh session: {err}"
+                        "prior persisted identity session could not be loaded during SignInIdentity; selecting SID cleanly for fresh overwrite: {err}"
                     );
+                    guard.identity.select_user_sid_for_sign_in(sid)?;
                 }
             }
-            let existing_book = if guard.identity.account_dsid() == Some(account_dsid.as_str()) {
-                guard.identity.contact_book().cloned().unwrap_or_default()
-            } else {
-                ContactBook::new()
-            };
+            let (existing_book, existing_sender_record) =
+                if guard.identity.account_dsid() == Some(account_dsid.as_str()) {
+                    (
+                        guard.identity.contact_book().cloned().unwrap_or_default(),
+                        guard
+                            .identity
+                            .identity_sender_record()
+                            .map(ToOwned::to_owned),
+                    )
+                } else {
+                    (ContactBook::new(), None)
+                };
 
             let effective_auto_accept =
                 parsed.auto_accept_own_devices || guard.auto_accept_own_devices;
@@ -2108,6 +2271,9 @@ impl ServiceRuntime {
                 auto_accept_own_devices: effective_auto_accept,
             };
             let status = guard.identity.sign_in_with_session(input)?;
+            if let Some(record) = sender_record_cms.or(existing_sender_record) {
+                guard.identity.set_identity_sender_record(Some(record))?;
+            }
             guard.auto_accept_own_devices = effective_auto_accept;
             if let Some(sid) = caller.sid.as_deref() {
                 guard.last_identity_sid = Some(sid.to_string());
@@ -2117,6 +2283,7 @@ impl ServiceRuntime {
                     .visibility
                     .set_fallback_mode(FallbackVisibility::ContactsOnly);
             }
+            guard.sync_outbound_identity_to_engine();
             guard.refresh_ble_advert();
             (status, guard.persisted_settings())
         };
@@ -2133,7 +2300,7 @@ impl ServiceRuntime {
                 // user's session (`SC-09`).
                 let mut probe =
                     IdentityManager::for_user_sid(guard.identity.secret_store().clone(), sid)?;
-                let _ = probe.load_session()?;
+                let _ = probe.load_session_recovering()?;
                 return Ok(contact_book_to_result(probe.contact_book()));
             }
         }
@@ -2328,16 +2495,12 @@ impl ServiceRuntime {
                         interval: Duration::from_millis(500),
                         pause: Duration::from_secs(3),
                     };
-                    match engine.register_mdns(scope_id, Some(burst)).await {
-                        Ok(reg) => {
-                            if let Ok(mut guard) = self.lock_inner() {
-                                guard.mdns_registration = Some(reg);
-                            }
-                        }
+                    match engine.start_mdns_advertising(scope_id, Some(burst)).await {
+                        Ok(()) => {}
                         Err(err) => {
                             tracing::warn!(
                                 scope_id,
-                                "failed to refresh mDNS registration after SetDeviceName: {err}"
+                                "failed to refresh managed mDNS registration after SetDeviceName: {err}"
                             );
                         }
                     }
@@ -2767,11 +2930,7 @@ impl ServiceRuntime {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("wintun.dll"));
             live_mac = owly_awdl::MacAddr(self.awdl_mac());
-            let wintun_cfg = justdrop_core::WintunConfig::new(
-                dll_path,
-                justdrop_core::WINTUN_0_14_1_AMD64_SHA256,
-                live_mac,
-            );
+            let wintun_cfg = justdrop_core::WintunConfig::for_current_arch(dll_path, live_mac);
             let netif = justdrop_core::WintunNetif::open(wintun_cfg).map_err(|e| {
                 self.fail_enable_airdrop(true, "failed to open Wintun awdl0 adapter", e)
             })?;
@@ -2803,7 +2962,7 @@ impl ServiceRuntime {
             let _ = self.restorer.marker_store().write(&marker);
         }
 
-        // 7. Start justdrop-core AirDropEngine (+ mDNS register/browse & AWDL bridge on live awdl0).
+        // 7. Start justdrop-core AirDropEngine (+ visibility-aware mDNS & AWDL bridge on live awdl0).
         let started_engine = if self.config.bind_airdrop_engine {
             let (
                 core_vis,
@@ -2811,6 +2970,7 @@ impl ServiceRuntime {
                 active_device_name,
                 active_sender_id,
                 is_default_dir,
+                active_outbound_identity,
             ) = {
                 let guard = self.lock_inner()?;
                 (
@@ -2819,35 +2979,50 @@ impl ServiceRuntime {
                     guard.device_name.clone(),
                     guard.sender_id.clone(),
                     guard.persisted_receive_dir.is_none(),
+                    build_outbound_identity(&guard.identity),
                 )
             };
             if is_default_dir && is_shared_windows_fallback_dir(&active_receive_dir) {
                 let _ = ensure_user_writable_receive_dir(&active_receive_dir);
             }
             let mut engine_cfg =
-                AirDropConfig::new(active_device_name, active_receive_dir, effective_bind_addr);
+                AirDropConfig::new(active_device_name, active_receive_dir, effective_bind_addr)
+                    .with_hide_discover_when_off(self.config.hide_discover_when_off);
             engine_cfg.sender_id = active_sender_id;
             engine_cfg.visibility = core_vis;
             engine_cfg.delegate_contacts_only = true;
-            Some(
-                AirDropEngine::start(engine_cfg, Arc::clone(&self.motw))
-                    .await
-                    .map_err(|e| {
-                        self.fail_enable_airdrop(true, "failed to start AirDropEngine", e)
-                    })?,
-            )
+            let has_outbound = active_outbound_identity.is_some();
+            if let Some(outbound) = active_outbound_identity {
+                engine_cfg = engine_cfg.with_outbound_identity(outbound);
+            }
+            let started_res = match AirDropEngine::start(engine_cfg.clone(), Arc::clone(&self.motw))
+                .await
+            {
+                Ok(started) => Ok(started),
+                Err(justdrop_core::CoreError::TlsError { ref reason }) if has_outbound => {
+                    tracing::warn!(
+                        reason = %reason,
+                        "could not start AirDropEngine with persisted Apple ID outbound TLS identity; retrying with anonymous outbound TLS"
+                    );
+                    let mut fallback_cfg = engine_cfg;
+                    fallback_cfg.outbound_identity = None;
+                    AirDropEngine::start(fallback_cfg, Arc::clone(&self.motw)).await
+                }
+                Err(err) => Err(err),
+            };
+            let (engine, engine_rx) = started_res
+                .map_err(|e| self.fail_enable_airdrop(true, "failed to start AirDropEngine", e))?;
+            Some((Arc::new(engine), engine_rx))
         } else {
             None
         };
 
         #[cfg(windows)]
-        let mut live_mdns_reg = None;
-        #[cfg(windows)]
-        let mut live_mdns_browse_task: Option<JoinHandle<()>> = None;
-        #[cfg(windows)]
-        let mut live_awdl_peer_probe_task: Option<JoinHandle<()>> = None;
+        let mut live_mdns_browse: Option<ad_mdns_drv::Browse> = None;
         #[cfg(windows)]
         let mut live_awdl_node: Option<justdrop_core::AwdlNodeHandle> = None;
+        #[cfg(windows)]
+        let mut live_ral_event_poller: Option<Arc<dyn RalEventPoller>> = None;
         #[cfg(windows)]
         if self.config.enable_real_radio_dataplane {
             if let Some(netif) = live_wintun_netif.take() {
@@ -2875,10 +3050,13 @@ impl ServiceRuntime {
                 })
                 .and_then(|r| r);
                 match awdl_res {
-                    Ok(handle) => live_awdl_node = Some(handle),
+                    Ok((handle, poller)) => {
+                        live_awdl_node = Some(handle);
+                        live_ral_event_poller = Some(poller);
+                    }
                     Err(e) => {
                         if let Some((engine, _)) = started_engine {
-                            engine.shutdown();
+                            engine.stop();
                         }
                         return Err(self.fail_enable_airdrop(
                             true,
@@ -2894,39 +3072,28 @@ impl ServiceRuntime {
                     interval: Duration::from_millis(500),
                     pause: Duration::from_secs(3),
                 };
-                match engine.register_mdns(scope_id, Some(burst)).await {
-                    Ok(reg) => {
+                match engine.start_mdns_advertising(scope_id, Some(burst)).await {
+                    Ok(()) => {
                         tracing::info!(
                             scope_id,
-                            "mDNS _airdrop._tcp responder registered on awdl0"
+                            "visibility-aware mDNS _airdrop._tcp advertising configured on awdl0"
                         );
-                        live_mdns_reg = Some(reg);
                     }
                     Err(err) => {
-                        tracing::warn!("mDNS registration on awdl0 scope {scope_id} failed: {err}");
+                        tracing::warn!(
+                            "mDNS advertising setup on awdl0 scope {scope_id} failed: {err}"
+                        );
                     }
                 }
                 match engine.browse_mdns(scope_id).await {
                     Ok(browse) => {
                         tracing::info!(scope_id, "mDNS _airdrop._tcp browser started on awdl0");
-                        let rt_browse = Arc::clone(self);
-                        live_mdns_browse_task = Some(tokio::spawn(run_mdns_browse_loop(
-                            rt_browse, browse, scope_id,
-                        )));
+                        live_mdns_browse = Some(browse);
                     }
                     Err(err) => {
                         tracing::warn!("mDNS browse on awdl0 scope {scope_id} failed: {err}");
                     }
                 }
-            }
-            if let (Some(scope_id), Some(awdl_node)) = (live_scope_id, live_awdl_node.as_ref()) {
-                // DISC-5: Also probe active AWDL L2 peers directly on Apple AirDrop port 8770
-                // via `/Discover` (iOS often opens :8770 after BLE wake without keeping mDNS alive).
-                let awdl_peers_rx = awdl_node.peers();
-                let rt_probe = Arc::clone(self);
-                live_awdl_peer_probe_task = Some(tokio::spawn(async move {
-                    run_awdl_peer_discover_loop(rt_probe, awdl_peers_rx, scope_id).await;
-                }));
             }
         }
 
@@ -2934,7 +3101,7 @@ impl ServiceRuntime {
         {
             let mut guard = self.lock_inner()?;
             if let Some((engine, mut engine_rx)) = started_engine {
-                guard.airdrop_engine = Some(Arc::new(engine));
+                guard.airdrop_engine = Some(engine);
                 let rt = Arc::clone(self);
                 guard.airdrop_event_task = Some(tokio::spawn(async move {
                     while let Some(ev) = engine_rx.recv().await {
@@ -2944,11 +3111,25 @@ impl ServiceRuntime {
             }
             #[cfg(windows)]
             {
-                guard.mdns_registration = live_mdns_reg;
                 guard.active_scope_id = live_scope_id;
-                guard.mdns_browse_task = live_mdns_browse_task;
-                guard.awdl_peer_probe_task = live_awdl_peer_probe_task;
+                if let (Some(scope_id), Some(browse)) = (live_scope_id, live_mdns_browse.take()) {
+                    let rt_browse = Arc::clone(self);
+                    guard.mdns_browse_task = Some(tokio::spawn(run_mdns_browse_loop(
+                        rt_browse, browse, scope_id,
+                    )));
+                }
+                if let (Some(scope_id), Some(awdl_node)) = (live_scope_id, live_awdl_node.as_ref())
+                {
+                    // DISC-5: Also probe active AWDL L2 peers directly on Apple AirDrop port 8770
+                    // via `/Discover` (iOS often opens :8770 after BLE wake without keeping mDNS alive).
+                    let awdl_peers_rx = awdl_node.peers();
+                    let rt_probe = Arc::clone(self);
+                    guard.awdl_peer_probe_task = Some(tokio::spawn(async move {
+                        run_awdl_peer_discover_loop(rt_probe, awdl_peers_rx, scope_id).await;
+                    }));
+                }
                 guard.awdl_node = live_awdl_node;
+                guard.ral_event_poller = live_ral_event_poller;
                 if self.config.enable_real_radio_dataplane {
                     guard.high_res_timer = Some(HighResTimerGuard::acquire_1ms());
                     if guard.ble_advertiser.is_none() {
@@ -3415,20 +3596,16 @@ impl ServiceRuntime {
             self.wait_for_awdl_peer_up(ip, Duration::from_secs(5)).await;
         }
 
-        let (engine_running, device_name, sender_id) = {
+        let engine = {
             let mut guard = self.lock_inner()?;
             guard.last_activity_at = Instant::now();
-            (
-                guard.airdrop_engine.is_some(),
-                guard.device_name.clone(),
-                guard.sender_id.clone(),
-            )
+            guard
+                .airdrop_engine
+                .clone()
+                .ok_or_else(|| ServiceError::NotRunning {
+                    state: "airdrop_engine_disabled".into(),
+                })?
         };
-        if !engine_running {
-            return Err(ServiceError::NotRunning {
-                state: "airdrop_engine_disabled".into(),
-            });
-        }
 
         let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -3511,49 +3688,30 @@ impl ServiceRuntime {
                 return;
             }
 
-            justdrop_core::ensure_crypto_provider();
-            let mut sender_cfg = ad_proto::Config::new(&device_name, &sender_id);
-            sender_cfg.model_name = "Windows".to_string();
-            sender_cfg.ask_timeout = Duration::from_secs(60);
-            let sender = match ad_sender::Sender::new(sender_cfg) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(transfer_id, target = %target_addr, "failed to initialize AirDrop sender: {e}");
-                    finish(ServiceEvent::TransferFailed {
-                        transfer_id,
-                        reason: format!("failed to initialize AirDrop sender: {e}"),
-                    });
-                    return;
-                }
-            };
-
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TransferProgress>();
             let prog_rt = Arc::clone(&runtime);
             let prog_task = tokio::spawn(async move {
                 // P1.1: Throttle outbound TransferProgress to at most 10 Hz (100 ms) while
-                // always forwarding the first update and the final `sent >= total` update so
-                // 40+ MB/s uploads do not lock `inner` / flood `event_history` at 640 Hz.
+                // always forwarding the first update and the final `bytes_transferred >= total_bytes`
+                // update so 40+ MB/s uploads do not lock `inner` / flood `event_history` at 640 Hz.
                 let mut last_emit: Option<Instant> = None;
-                while let Some(ev) = rx.recv().await {
-                    if let ad_sender::Event::Progress(p) = ev {
-                        let now = Instant::now();
-                        let due = p.sent >= p.total
-                            || last_emit.is_none_or(|prev| {
-                                now.saturating_duration_since(prev) >= OUTBOUND_PROGRESS_INTERVAL
-                            });
-                        if due {
-                            last_emit = Some(now);
-                            prog_rt.emit_event(ServiceEvent::TransferProgress {
-                                transfer_id,
-                                bytes_transferred: p.sent,
-                                total_bytes: p.total,
-                            });
-                        }
+                while let Some(p) = rx.recv().await {
+                    let now = Instant::now();
+                    let due = p.bytes_transferred >= p.total_bytes
+                        || last_emit.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= OUTBOUND_PROGRESS_INTERVAL
+                        });
+                    if due {
+                        last_emit = Some(now);
+                        prog_rt.emit_event(ServiceEvent::TransferProgress {
+                            transfer_id,
+                            bytes_transferred: p.bytes_transferred,
+                            total_bytes: p.total_bytes,
+                        });
                     }
                 }
             });
 
-            let payload = ad_sender::Payload::Files(staged_paths);
             // Use the receiver's real mDNS TXT flags when available; otherwise default to
             // `RECEIVER_FLAGS | SUPPORTS_DVZIP` (matching upstream `owly-cli` UP-1b for Apple devices).
             let receiver_flags =
@@ -3563,10 +3721,12 @@ impl ServiceRuntime {
                 target = %target_addr,
                 bytes = total_staged_bytes,
                 flags = format_args!("0x{:x}", receiver_flags),
+                authenticated_outbound = engine.has_outbound_identity(),
                 "starting outbound AirDrop file transfer"
             );
             let res_opt = {
-                let send_fut = sender.send(target_addr, &payload, receiver_flags, Some(tx));
+                let send_fut =
+                    engine.send_files(target_addr, staged_paths, receiver_flags, Some(tx));
                 let cancel_poll = async {
                     while !cancel_flag.load(Ordering::Acquire) {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3577,7 +3737,6 @@ impl ServiceRuntime {
                     _ = cancel_poll => None,
                 }
             };
-            drop(sender);
             if res_opt.is_some() {
                 let _ = prog_task.await;
             } else {
@@ -3592,7 +3751,7 @@ impl ServiceRuntime {
                         reason: "transfer cancelled by user".to_string(),
                     }
                 }
-                Some(Ok(ad_proto::Outcome::Delivered)) => {
+                Some(Ok(SendOutcome::Delivered)) | Some(Ok(SendOutcome::Queued)) => {
                     tracing::info!(
                         transfer_id,
                         target = %target_addr,
@@ -3605,14 +3764,14 @@ impl ServiceRuntime {
                         total_bytes: total_staged_bytes,
                     }
                 }
-                Some(Ok(ad_proto::Outcome::Declined)) => {
+                Some(Ok(SendOutcome::Declined)) => {
                     tracing::info!(transfer_id, target = %target_addr, "outbound AirDrop transfer declined by receiver");
                     ServiceEvent::TransferFailed {
                         transfer_id,
                         reason: "receiver declined the AirDrop offer".to_string(),
                     }
                 }
-                Some(Ok(ad_proto::Outcome::Failed(reason))) => {
+                Some(Ok(SendOutcome::Failed(reason))) => {
                     tracing::warn!(transfer_id, target = %target_addr, reason = %reason, "outbound AirDrop transfer failed");
                     ServiceEvent::TransferFailed {
                         transfer_id,
@@ -3759,27 +3918,12 @@ impl ServiceRuntime {
             }
             EngineEvent::IncomingOffer(offer) => {
                 // Enforce ContactsOnly / verified own-device cryptographic identity policy using
-                // real cryptographically verified SenderRecordData CMS claims when present;
-                // unauthenticated/unsigned/untrusted blobs and spoofed names are NEVER trusted.
+                // real cryptographically verified SenderRecordData CMS claims AND live mTLS peer
+                // certificate proof-of-possession when present (`CI-02`); unauthenticated,
+                // unsigned, untrusted blobs and spoofed names are NEVER trusted.
                 let decision = if let Ok(mut guard) = self.inner.lock() {
                     let claim =
-                        if let Some(override_anchors) = guard.cms_trust_anchors_override.as_ref() {
-                            let refs: Vec<CmsTrustAnchorRef<'_>> = override_anchors
-                                .iter()
-                                .map(CmsTrustAnchor::as_ref)
-                                .collect();
-                            build_peer_identity_claim_with_anchors(
-                                &offer.sender_computer_name,
-                                offer.sender_record.as_deref(),
-                                &refs,
-                                unix_now() as i64,
-                            )
-                        } else {
-                            build_peer_identity_claim(
-                                &offer.sender_computer_name,
-                                offer.sender_record.as_deref(),
-                            )
-                        };
+                        build_peer_identity_claim_from_offer(&guard, &offer, unix_now() as i64);
                     self.evaluate_incoming_peer_locked(&mut guard, &claim)
                 } else {
                     AccessDecision::RequireUserPrompt {
@@ -4219,14 +4363,51 @@ fn generate_unique_awdl_mac(settings_path: &Path) -> [u8; 6] {
     }
 }
 
-fn default_identity_store() -> Arc<dyn SecretStore> {
+/// Resolves the directory used to persist DPAPI-encrypted Apple ID identity blobs for `config`.
+///
+/// Uses `<data_dir>/identity` derived from `config.settings_path` (falling back to
+/// [`justdrop_identity::default_service_dpapi_identity_dir`] when `settings_path` has no parent).
+pub fn resolve_service_identity_dir(config: &ServiceConfig) -> PathBuf {
+    config
+        .settings_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.join("identity"))
+        .unwrap_or_else(justdrop_identity::default_service_dpapi_identity_dir)
+}
+
+fn default_identity_store_for_config(config: &ServiceConfig) -> Arc<dyn SecretStore> {
     #[cfg(windows)]
     {
-        if let Ok(store) = justdrop_identity::DpapiSecretStore::new() {
-            return Arc::new(store);
+        let dir = resolve_service_identity_dir(config);
+        let (_, default_scope) = justdrop_identity::resolve_default_dpapi_location();
+        if config.enable_real_radio_dataplane
+            || default_scope == justdrop_identity::DpapiScope::LocalMachine
+        {
+            return Arc::new(justdrop_identity::DpapiSecretStore::for_service_dir(dir));
         }
+        Arc::new(justdrop_identity::DpapiSecretStore::with_dir(dir))
     }
-    Arc::new(InMemorySecretStore::new())
+    #[cfg(not(windows))]
+    {
+        let _ = config;
+        Arc::new(InMemorySecretStore::new())
+    }
+}
+
+fn build_outbound_identity(
+    identity: &IdentityManager<SharedSecretStore>,
+) -> Option<OutboundIdentity> {
+    if !identity_is_active(identity) {
+        return None;
+    }
+    let cert_der = identity.identity_certificate_der()?.to_vec();
+    let key_der = identity.identity_private_key_der()?.to_vec();
+    let mut outbound = OutboundIdentity::new(cert_der, key_der);
+    if let Some(record) = identity.identity_sender_record() {
+        outbound = outbound.with_sender_record(record.to_vec());
+    }
+    Some(outbound)
 }
 
 fn parse_locale(input: Option<&str>, fallback: Locale) -> Locale {
@@ -4798,21 +4979,134 @@ pub fn build_peer_identity_claim_with_anchors(
     trust_anchors: &[CmsTrustAnchorRef<'_>],
     now_unix: i64,
 ) -> PeerIdentityClaim {
-    let Some(raw) = sender_record.filter(|b| !b.is_empty()) else {
-        return PeerIdentityClaim::unauthenticated(sender_computer_name);
+    build_peer_identity_claim_with_tls_and_anchors(
+        sender_computer_name,
+        sender_record,
+        &[],
+        trust_anchors,
+        now_unix,
+    )
+}
+
+/// Cryptographically verifies an incoming AirDrop peer's optional CMS `SenderRecordData` AND
+/// optional live mTLS client certificate chain against `trust_anchors` at `now_unix` (`CI-02`).
+///
+/// Security invariants:
+/// - Fails closed to [`PeerIdentityClaim::unauthenticated`] when neither a valid Apple-chained
+///   CMS record nor a valid Apple-chained mTLS client certificate chain is verified.
+/// - Attaches `tls_cert_fingerprint` ONLY when `peer_tls_cert_chain` cryptographically chains
+///   to `trust_anchors` at `now_unix` (live mTLS proof-of-possession verified by `rustls`).
+/// - Preserves verified CMS contact hashes even when no mTLS client cert was presented (returning
+///   [`PeerIdentityClaim::verified_cms`], which can match `ContactsOnly` contacts but never
+///   authorize silent `AutoAcceptOwnDevice`).
+pub fn build_peer_identity_claim_with_tls_and_anchors(
+    sender_computer_name: &str,
+    sender_record: Option<&[u8]>,
+    peer_tls_cert_chain: &[Vec<u8>],
+    trust_anchors: &[CmsTrustAnchorRef<'_>],
+    now_unix: i64,
+) -> PeerIdentityClaim {
+    let parsed_cms = sender_record
+        .filter(|b| !b.is_empty())
+        .and_then(|raw| verify_and_extract_cms_sender_record(raw, trust_anchors, now_unix));
+
+    let verified_tls_fp = if !peer_tls_cert_chain.is_empty() {
+        let refs: Vec<&[u8]> = peer_tls_cert_chain.iter().map(Vec::as_slice).collect();
+        match verify_tls_client_cert_chain(&refs, trust_anchors, now_unix) {
+            Ok(verified) => Some(CertFingerprint::from_bytes(verified.leaf_cert_sha256)),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "incoming AirDrop peer mTLS client certificate chain did not verify against trust anchors"
+                );
+                None
+            }
+        }
+    } else {
+        None
     };
-    match verify_and_extract_cms_sender_record(raw, trust_anchors, now_unix) {
-        Some(parsed) => {
-            let mut claim =
-                PeerIdentityClaim::verified_cms(parsed.contact_hashes, parsed.record_hash)
-                    .with_device_name(sender_computer_name);
-            if let Some(dsid) = parsed.verified_dsid {
+
+    match (verified_tls_fp, parsed_cms) {
+        (Some(tls_fp), Some(cms)) => {
+            let mut claim = PeerIdentityClaim::verified_with_tls_and_cms(
+                tls_fp,
+                cms.contact_hashes,
+                cms.record_hash,
+            )
+            .with_device_name(sender_computer_name);
+            if let Some(dsid) = cms.verified_dsid {
                 claim = claim.with_verified_dsid(dsid);
             }
             claim
         }
-        None => PeerIdentityClaim::unauthenticated(sender_computer_name),
+        (Some(tls_fp), None) => {
+            PeerIdentityClaim::verified(tls_fp, Vec::new()).with_device_name(sender_computer_name)
+        }
+        (None, Some(cms)) => {
+            let mut claim = PeerIdentityClaim::verified_cms(cms.contact_hashes, cms.record_hash)
+                .with_device_name(sender_computer_name);
+            if let Some(dsid) = cms.verified_dsid {
+                claim = claim.with_verified_dsid(dsid);
+            }
+            claim
+        }
+        (None, None) => PeerIdentityClaim::unauthenticated(sender_computer_name),
     }
+}
+
+fn build_peer_identity_claim_from_offer(
+    guard: &RuntimeInner,
+    offer: &IncomingOffer,
+    now_unix: i64,
+) -> PeerIdentityClaim {
+    let mut claim = if let Some(override_anchors) = guard.cms_trust_anchors_override.as_ref() {
+        let refs: Vec<CmsTrustAnchorRef<'_>> = override_anchors
+            .iter()
+            .map(CmsTrustAnchor::as_ref)
+            .collect();
+        build_peer_identity_claim_with_tls_and_anchors(
+            &offer.sender_computer_name,
+            offer.sender_record.as_deref(),
+            offer.peer_tls_cert_chain(),
+            &refs,
+            now_unix,
+        )
+    } else {
+        build_peer_identity_claim_with_tls_and_anchors(
+            &offer.sender_computer_name,
+            offer.sender_record.as_deref(),
+            offer.peer_tls_cert_chain(),
+            APPLE_ROOT_CA_ANCHORS,
+            now_unix,
+        )
+    };
+
+    // Also allow explicitly pinned own-device TLS certificates (registered via `RegisterOwnDevice`,
+    // e.g. another JustDrop PC with a self-signed certificate) when `rustls` verified live
+    // private-key possession (`peer_tls_cert_sha256`) during the TLS handshake AND the local
+    // identity session is active (non-expired). Unregistered/unpinned certs always fail closed.
+    if !claim.has_tls_proof()
+        && let Some(raw_fp) = offer.peer_tls_cert_sha256
+        && identity_is_active(&guard.identity)
+        && let (Some(dsid), Some(book)) =
+            (guard.identity.account_dsid(), guard.identity.contact_book())
+    {
+        let tls_fp = CertFingerprint::from_bytes(raw_fp);
+        if book
+            .find_verified_own_device(
+                dsid,
+                &tls_fp,
+                claim.verified_dsid.as_deref(),
+                claim.verified_record_hash.as_ref(),
+            )
+            .is_some()
+        {
+            claim.tls_cert_fingerprint = Some(tls_fp);
+            claim.apple_cert_chain_verified = true;
+        }
+    }
+
+    claim
 }
 
 struct ParsedCmsSenderRecord {
@@ -5266,11 +5560,47 @@ impl ral::ControlClient for NamedPipeRalClient {
     }
 
     fn try_recv_event(&self) -> ral::Result<Option<ral::ControlEvent>> {
-        let mut q = self
+        if let Some(ev) = self
             .events
             .lock()
+            .map_err(|_| ral::RadioError::Disconnected)?
+            .pop_front()
+        {
+            return Ok(Some(ev));
+        }
+
+        // Non-blocking peek on the Named Pipe so unsolicited daemon events
+        // (e.g. `ControlEvent::DeviceDisconnected` when USB is unplugged or PCIe faults)
+        // are observed immediately by `poll_radio_liveness()` without blocking on I/O.
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Pipes::PeekNamedPipe;
+
+        let mut stream = self
+            .stream
+            .lock()
             .map_err(|_| ral::RadioError::Disconnected)?;
-        Ok(q.pop_front())
+        let raw_handle = HANDLE(stream.get_ref().as_raw_handle());
+        let mut avail: u32 = 0;
+        if let Err(err) =
+            unsafe { PeekNamedPipe(raw_handle, None, 0, None, Some(&mut avail), None) }
+        {
+            tracing::debug!(error = %err, "RAL control pipe PeekNamedPipe indicated disconnect");
+            return Err(ral::RadioError::Disconnected);
+        }
+        if avail == 0 {
+            return Ok(None);
+        }
+        let pkt = stream.recv_packet()?;
+        match pkt.message {
+            ral::ControlWireMessage::Event(ev) => Ok(Some(ev)),
+            other => {
+                tracing::debug!(
+                    "ignoring unexpected non-event packet during RAL event poll: {other:?}"
+                );
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -5284,7 +5614,7 @@ fn connect_ral_and_spawn_awdl(
     expected_radio_pid: Option<u32>,
     process_ctrl: Arc<dyn RadioProcessController>,
     netif: justdrop_core::WintunNetif,
-) -> Result<justdrop_core::AwdlNodeHandle> {
+) -> Result<(justdrop_core::AwdlNodeHandle, Arc<dyn RalEventPoller>)> {
     use ral::RadioBackend;
 
     let ipc_err = |ctx: String| {
@@ -5326,8 +5656,11 @@ fn connect_ral_and_spawn_awdl(
         .start()
         .map_err(ipc_err("RAL StartRadio failed".into()))?;
 
+    let event_poller: Arc<dyn RalEventPoller> =
+        Arc::clone(&radio_client) as Arc<dyn RalEventPoller>;
     let awdl_cfg = justdrop_core::AwdlNodeConfig::fixed(mac, device_name, 149).with_env_overrides();
-    justdrop_core::AwdlNodeHandle::spawn(awdl_cfg, radio_client, netif).map_err(Into::into)
+    let awdl_handle = justdrop_core::AwdlNodeHandle::spawn(awdl_cfg, radio_client, netif)?;
+    Ok((awdl_handle, event_poller))
 }
 
 /// Standard Apple iOS / macOS AirDrop HTTPS listening port over `awdl0`.
@@ -5357,20 +5690,13 @@ async fn run_mdns_browse_loop(
                 }
                 let addr = SocketAddrV6::new(svc.addr, svc.port, 0, scope_id);
                 tracing::debug!(peer_id = %svc.instance, host = %svc.host, addr = %addr, flags = format_args!("0x{:x}", svc.flags), "probing mDNS AirDrop peer via /Discover");
-                let (rt_probe, dev_name, sender_id, peer_id, flags) = (
-                    Arc::clone(&runtime),
-                    runtime.device_name(),
-                    runtime.sender_id(),
-                    svc.instance,
-                    svc.flags,
-                );
+                let (rt_probe, peer_id, flags) = (Arc::clone(&runtime), svc.instance, svc.flags);
                 tokio::spawn(async move {
                     if rt_probe.is_outbound_transfer_active(*addr.ip()) {
                         return;
                     }
                     if let Some(receiver) =
-                        probe_airdrop_discover(&dev_name, &sender_id, addr, Duration::from_secs(4))
-                            .await
+                        probe_airdrop_discover(&rt_probe, addr, Duration::from_secs(4)).await
                     {
                         tracing::info!(peer_id = %peer_id, computer_name = %receiver.computer_name, model = ?receiver.model_name, addr = %addr, flags = format_args!("0x{:x}", flags), "verified AirDrop peer via mDNS + /Discover");
                         let _ = rt_probe.upsert_discovered_peer(
@@ -5398,16 +5724,12 @@ async fn run_mdns_browse_loop(
                     tracing::debug!(peer_id = %instance, addr = %addr, "skipping mDNS BrowseEvent::Lost probe/delist while outbound transfer is active");
                     continue;
                 }
-                let (rt_lost, dev_name, sender_id) = (
-                    Arc::clone(&runtime),
-                    runtime.device_name(),
-                    runtime.sender_id(),
-                );
+                let rt_lost = Arc::clone(&runtime);
                 tokio::spawn(async move {
                     if rt_lost.is_outbound_transfer_active(peer_ip) {
                         return;
                     }
-                    if probe_airdrop_discover(&dev_name, &sender_id, addr, Duration::from_secs(2))
+                    if probe_airdrop_discover(&rt_lost, addr, Duration::from_secs(2))
                         .await
                         .is_none()
                     {
@@ -5425,22 +5747,23 @@ async fn run_mdns_browse_loop(
     drop(browse);
 }
 
-/// Probes a link-local AirDrop peer via `POST /Discover` with a bounded timeout (`DISC-1`).
+/// Probes a link-local AirDrop peer via `POST /Discover` through the live [`AirDropEngine`]
+/// with a bounded timeout (`DISC-1` + `CI-03` authenticated outbound identity).
 ///
-/// Returns `Some(Receiver)` only if the peer's AirDrop HTTPS server is actively accepting
+/// Returns `Some(DiscoveredPeer)` only if the peer's AirDrop HTTPS server is actively accepting
 /// requests and answered `200 OK` with a `ReceiverComputerName`.
 #[cfg(windows)]
 async fn probe_airdrop_discover(
-    device_name: &str,
-    sender_id: &str,
+    runtime: &ServiceRuntime,
     addr: SocketAddrV6,
     limit: Duration,
-) -> Option<ad_proto::Receiver> {
-    justdrop_core::ensure_crypto_provider();
-    let mut cfg = ad_proto::Config::new(device_name, sender_id);
-    cfg.model_name = "Windows".to_string();
-    let sender = ad_sender::Sender::new(cfg).ok()?;
-    match tokio::time::timeout(limit, sender.discover(addr)).await {
+) -> Option<justdrop_core::DiscoveredPeer> {
+    let engine = runtime
+        .inner
+        .lock()
+        .ok()
+        .and_then(|g| g.airdrop_engine.clone())?;
+    match tokio::time::timeout(limit, engine.discover(addr)).await {
         Ok(Ok(Some(receiver))) => Some(receiver),
         Ok(Ok(None)) => {
             tracing::debug!(addr = %addr, "/Discover answered without ReceiverComputerName (not discoverable)");
@@ -5542,11 +5865,7 @@ async fn run_awdl_peer_discover_loop(
             }
 
             let addr = SocketAddrV6::new(peer_ip, APPLE_AIRDROP_PORT, 0, scope_id);
-            let live_device_name = runtime.device_name();
-            let live_sender_id = runtime.sender_id();
-            let answered =
-                probe_airdrop_discover(&live_device_name, &live_sender_id, addr, PROBE_TIMEOUT)
-                    .await;
+            let answered = probe_airdrop_discover(&runtime, addr, PROBE_TIMEOUT).await;
             let entry = states.entry(mac).or_insert(ProbeState {
                 last_probed: Instant::now(),
                 listed: false,

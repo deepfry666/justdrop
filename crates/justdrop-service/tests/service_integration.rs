@@ -11,30 +11,33 @@ use justdrop_diag::{
 };
 use justdrop_identity::{
     AccessDecision, ContactBook, ContactHash, IdentityStatus, InMemorySecretStore,
-    PeerIdentityClaim, RejectReason, TrustedContact, VerifiedOwnDevice, VerifiedSessionInput,
-    cert_sha256_fingerprint, encode_pem_block, unix_now,
+    PeerIdentityClaim, RejectReason, SESSION_SECRET_KEY, SecretStore, TrustedContact,
+    VerifiedOwnDevice, VerifiedSessionInput, cert_sha256_fingerprint, encode_base64,
+    encode_pem_block, session_key_for_user_sid, unix_now,
 };
 use justdrop_service::{
     ALLOWED_RPC_METHODS, AutoReleasePolicyResult, CONTROL_PIPE_PATH, CONTROL_PIPE_SDDL,
-    ContactIdentifierKind, ContactSummary, ControlRpcClient, ControlRpcRequest, ControlRpcResponse,
-    CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult, DuplexRpcTransport,
-    ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection, FirewallManager,
-    FirewallProtocol, FirewallRuleSpec, ListContactsResult, MockFirewallManager,
+    CallerIdentity, ContactIdentifierKind, ContactSummary, ControlRpcClient, ControlRpcRequest,
+    ControlRpcResponse, CrashMarker, CrashMarkerStore, DEFAULT_PCIE_RADIO_ID, DiagnosticsRpcResult,
+    DuplexRpcTransport, ExportedDiagnosticsResult, FallbackVisibility, FirewallDirection,
+    FirewallManager, FirewallProtocol, FirewallRuleSpec, ListContactsResult, MockFirewallManager,
     MockOemWifiDriverRestorer, MockPcieRegproxyBinder, MockRadioProcessController,
     OemWifiDriverRestorer, OsOemWifiDriverRestorer, OsPcieRegproxyBinder, OsRadioProcessController,
     OwnDeviceSummary, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    PcieRegproxyBinder, PeerInfo, PowerEvent, PreflightPolicy, RTLWIFI_8821AE_FIRMWARE_REL_PATH,
-    RTW89_8852B_FIRMWARE_REL_PATH, RTW89_8852C_FIRMWARE_REL_PATH, RTW89_8922A_FIRMWARE_REL_PATH,
-    RadioLifecycleState, RadioProcessController, RadioStateMachine, RadioTakeoverKind,
-    RemoveContactResult, RemoveOwnDeviceResult, RestoreReport, RestoreTrigger, RpcError, RpcMethod,
-    SendFilesResult, ServiceConfig, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRuntime,
-    ServiceStartType, ServiceStatus, ServiceVisibilityMode, SetDeviceNameResult,
-    SignOutIdentityResult, VisibilityConfig, VisibilityController, VisibilityStatusResult,
-    WifiRestorer, WindowsServiceConfig, build_peer_identity_claim,
-    build_peer_identity_claim_with_anchors, expected_pcie_firmware_rel_path, map_win32_power_event,
-    normalize_pci_bind_hardware_id, rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown,
-    validate_airdrop_url, validate_control_pipe_sddl, validate_device_name,
-    validate_pci_hardware_id, validate_user_owned_path, verify_pcie_firmware_present,
+    PcieRegproxyBinder, PeerInfo, PendingOfferSummary, PowerEvent, PreflightPolicy,
+    RTLWIFI_8821AE_FIRMWARE_REL_PATH, RTW89_8852B_FIRMWARE_REL_PATH, RTW89_8852C_FIRMWARE_REL_PATH,
+    RTW89_8922A_FIRMWARE_REL_PATH, RadioLifecycleState, RadioProcessController, RadioStateMachine,
+    RadioTakeoverKind, RemoveContactResult, RemoveOwnDeviceResult, RestoreReport, RestoreTrigger,
+    RpcError, RpcMethod, SendFilesResult, ServiceConfig, ServiceError, ServiceErrorCode,
+    ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus, ServiceVisibilityMode,
+    SetAutoAcceptOwnDevicesResult, SetDeviceNameResult, SignOutIdentityResult, VisibilityConfig,
+    VisibilityController, VisibilityStatusResult, WifiRestorer, WindowsServiceConfig,
+    build_peer_identity_claim, build_peer_identity_claim_with_anchors,
+    build_peer_identity_claim_with_tls_and_anchors, expected_pcie_firmware_rel_path,
+    map_win32_power_event, normalize_pci_bind_hardware_id, resolve_service_identity_dir,
+    rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown, validate_airdrop_url,
+    validate_control_pipe_sddl, validate_device_name, validate_pci_hardware_id,
+    validate_user_owned_path, verify_pcie_firmware_present,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -863,7 +866,7 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
 #[tokio::test]
 async fn pcie_takeover_requires_authorization_and_always_exits_via_restoring() {
     let tmp = TempDir::new().unwrap();
-    let (rt, _, _) = make_runtime(&tmp, tier2_pcie_snapshot(), |cfg| {
+    let (rt, _, _) = make_runtime(&tmp, realtek_8852ce_snapshot(), |cfg| {
         cfg.preflight_policy = PreflightPolicy::default(); // allow_pcie_takeover = false
         cfg.bind_airdrop_engine = false;
     });
@@ -2064,7 +2067,7 @@ async fn set_device_name_validates_persists_and_updates_live_airdrop_discover() 
     assert!(!legacy_status.auto_release_enabled);
     assert_eq!(legacy_status.auto_release_idle_secs, 300);
 
-    // Live AirDrop /Discover returns initial name, then updated name after SetDeviceName.
+    // CI-07: While visibility is Off, /Discover hides this PC's computer name (returns None).
     let target: std::net::SocketAddrV6 = status.airdrop_local_addr.unwrap().parse().unwrap();
     let probe_dir = TempDir::new().unwrap();
     let (probe_engine, _) = justdrop_core::AirDropEngine::start(
@@ -2077,6 +2080,14 @@ async fn set_device_name_validates_persists_and_updates_live_airdrop_discover() 
     )
     .await
     .unwrap();
+    assert!(
+        probe_engine.discover(target).await.unwrap().is_none(),
+        "CI-07: /Discover MUST hide ReceiverComputerName while visibility is Off"
+    );
+
+    // Switching visibility to Everyone exposes the initial name, then updated name after SetDeviceName.
+    let _: VisibilityStatusResult =
+        rpc_ok(&rt, RpcMethod::SetVisibility, json!({ "mode": "everyone" })).await;
     assert_eq!(
         probe_engine
             .discover(target)
@@ -2114,6 +2125,14 @@ async fn set_device_name_validates_persists_and_updates_live_airdrop_discover() 
             .unwrap()
             .computer_name,
         "Alice's Workstation"
+    );
+
+    // CI-07: Switching visibility back to Off hides /Discover again immediately.
+    let _: VisibilityStatusResult =
+        rpc_ok(&rt, RpcMethod::SetVisibility, json!({ "mode": "off" })).await;
+    assert!(
+        probe_engine.discover(target).await.unwrap().is_none(),
+        "CI-07: /Discover MUST hide ReceiverComputerName again once visibility returns to Off"
     );
     probe_engine.shutdown();
     let _ = rpc_call(&rt, RpcMethod::DisableAirDrop, Value::Null).await;
@@ -3520,7 +3539,7 @@ async fn security_send_files_rejects_relative_paths_does_not_reacquire_and_valid
 
     // Invalid SendFiles paths must fail BEFORE re-acquiring an auto-released PCIe adapter!
     let pcie = make_pcie_runtime(
-        tier2_pcie_snapshot(),
+        realtek_8852ce_snapshot(),
         Arc::new(MockRadioProcessController::new()),
         |_, cfg, _| {
             cfg.bind_airdrop_engine = true;
@@ -3601,7 +3620,7 @@ async fn pcie_auto_release_respects_contacts_only_fallback_active_receive_scope_
     }
 
     let probe = Arc::new(SwappableProbe {
-        snapshot: std::sync::Mutex::new(tier2_pcie_snapshot()),
+        snapshot: std::sync::Mutex::new(realtek_8852ce_snapshot()),
     });
     let oem = Arc::new(MockOemWifiDriverRestorer::new());
     let binder = Arc::new(MockPcieRegproxyBinder::new());
@@ -3746,7 +3765,7 @@ async fn pcie_auto_release_respects_contacts_only_fallback_active_receive_scope_
 
     // 4a. Simulate missing PCIe NIC during early PBT_APMRESUMEAUTOMATIC (apply_preflight -> Unsupported).
     {
-        let mut missing_pcie = tier2_pcie_snapshot();
+        let mut missing_pcie = realtek_8852ce_snapshot();
         missing_pcie.adapters.clear();
         *probe.snapshot.lock().unwrap() = missing_pcie;
     }
@@ -3758,7 +3777,7 @@ async fn pcie_auto_release_respects_contacts_only_fallback_active_receive_scope_
     );
 
     // 4b. Also verify transient regproxy bind failure preserves resume_after_wake.
-    *probe.snapshot.lock().unwrap() = tier2_pcie_snapshot();
+    *probe.snapshot.lock().unwrap() = realtek_8852ce_snapshot();
     binder.set_failure(Some("transient PnP settle failure".into()));
     assert!(rt.handle_power_event(PowerEvent::Resume).await.is_err());
     assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
@@ -4647,4 +4666,753 @@ async fn up05_ci08_sc15_auto_accept_toggle_unique_sender_identity_and_contact_pr
         cfg.bind_airdrop_engine = false;
     });
     assert_ne!(rt_other.sender_id(), sender_id_1);
+}
+
+#[tokio::test]
+async fn ci01_ci13_service_identity_dir_and_corrupt_session_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ServiceConfig::with_data_dir(tmp.path());
+    assert_eq!(
+        resolve_service_identity_dir(&cfg),
+        tmp.path().join("identity"),
+        "CI-01: service identity DPAPI directory must resolve to <data_dir>/identity"
+    );
+
+    // Plant a corrupted default session blob; startup must recover cleanly to SignedOut and wipe it.
+    let store = Arc::new(InMemorySecretStore::new());
+    store
+        .store(SESSION_SECRET_KEY, b"{not-valid-session-json")
+        .unwrap();
+
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+    let rt = ServiceRuntime::with_motw_and_identity(
+        cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+        Arc::clone(&store) as Arc<dyn SecretStore>,
+    )
+    .unwrap();
+    assert_eq!(rt.identity_status().unwrap(), IdentityStatus::SignedOut);
+    assert!(
+        store.load(SESSION_SECRET_KEY).unwrap().is_none(),
+        "CI-13: corrupt default session blob must be cleared on startup recovery"
+    );
+
+    // Sign in user SID 1001, then plant a corrupt blob for user SID 1002 and verify read-only
+    // GetIdentityStatus / ListContacts recover SID 1002 cleanly without disturbing SID 1001,
+    // and SID 1002 can subsequently sign in cleanly via select_user_sid_for_sign_in fallback.
+    let sid1 = "S-1-5-21-1000-2000-3000-1001";
+    let sid2 = "S-1-5-21-1000-2000-3000-1002";
+    let caller1 = CallerIdentity {
+        sid: Some(sid1.to_string()),
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+    let caller2 = CallerIdentity {
+        sid: Some(sid2.to_string()),
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+
+    let cert_der = build_signed_x509_cert(
+        70,
+        "Test Apple Root CA",
+        "User1 Cert",
+        TEST_CMS_LEAF_PKCS8,
+        TEST_CMS_ROOT_PKCS8,
+        false,
+        0x80,
+        &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
+    );
+    let cert_pem = encode_pem_block("CERTIFICATE", &cert_der);
+    let key_pem = encode_pem_block("PRIVATE KEY", TEST_CMS_LEAF_PKCS8);
+
+    let r1 = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(
+                1,
+                RpcMethod::SignInIdentity,
+                json!({
+                    "account_hint": "user1@icloud.com",
+                    "session_token": "tok-user1",
+                    "cert_pem": cert_pem,
+                    "private_key_pem": key_pem,
+                    "expires_at_unix": unix_now() + 30 * 86_400,
+                }),
+            ),
+            caller1.clone(),
+        )
+        .await;
+    assert!(r1.ok, "user1 sign-in failed: {:?}", r1.error);
+
+    let sid2_key = session_key_for_user_sid(sid2).unwrap();
+    store.store(&sid2_key, b"corrupt-dpapi-payload").unwrap();
+
+    let st2 = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(2, RpcMethod::GetIdentityStatus, Value::Null),
+            caller2.clone(),
+        )
+        .await;
+    assert!(
+        st2.ok,
+        "corrupt SID2 GetIdentityStatus must recover cleanly"
+    );
+    let st2_val: IdentityStatus = serde_json::from_value(st2.result.unwrap()).unwrap();
+    assert_eq!(st2_val, IdentityStatus::SignedOut);
+
+    // Plant corrupt blob again to verify ListContacts also recovers cleanly.
+    store.store(&sid2_key, b"corrupt-again").unwrap();
+    let lc2 = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(3, RpcMethod::ListContacts, Value::Null),
+            caller2.clone(),
+        )
+        .await;
+    assert!(lc2.ok, "corrupt SID2 ListContacts must recover cleanly");
+    let lc2_val: ListContactsResult = serde_json::from_value(lc2.result.unwrap()).unwrap();
+    assert!(lc2_val.contacts.is_empty());
+
+    // SID 1001 session MUST remain intact!
+    let st1 = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(4, RpcMethod::GetIdentityStatus, Value::Null),
+            caller1,
+        )
+        .await;
+    assert!(st1.ok);
+    let st1_val: IdentityStatus = serde_json::from_value(st1.result.unwrap()).unwrap();
+    assert!(matches!(st1_val, IdentityStatus::Active { .. }));
+
+    // Plant corrupt blob once more and verify SID 1002 SignInIdentity succeeds cleanly.
+    store.store(&sid2_key, b"corrupt-before-signin").unwrap();
+    let r2 = rt
+        .handle_rpc_with_caller(
+            ControlRpcRequest::new(
+                5,
+                RpcMethod::SignInIdentity,
+                json!({
+                    "account_hint": "user2@icloud.com",
+                    "session_token": "tok-user2",
+                    "cert_pem": cert_pem,
+                    "private_key_pem": key_pem,
+                    "expires_at_unix": unix_now() + 86_400,
+                }),
+            ),
+            caller2,
+        )
+        .await;
+    assert!(
+        r2.ok,
+        "corrupt SID2 SignInIdentity must recover cleanly: {:?}",
+        r2.error
+    );
+}
+
+#[tokio::test]
+async fn ci02_ci03_end_to_end_mtls_outbound_identity_auto_accept_and_fail_closed() {
+    let root_cert_der = build_signed_x509_cert(
+        101,
+        "Test Apple Root CA",
+        "Test Apple Root CA",
+        TEST_CMS_ROOT_PKCS8,
+        TEST_CMS_ROOT_PKCS8,
+        true,
+        0x04,
+        &[],
+    );
+    let inter_cert_der = build_signed_x509_cert(
+        102,
+        "Test Apple Root CA",
+        "Test Apple ID CA",
+        TEST_CMS_INTER_PKCS8,
+        TEST_CMS_ROOT_PKCS8,
+        true,
+        0x04,
+        &[OID_APPLE_APP_INTEGRATION_CA],
+    );
+    let sender_leaf_der = build_signed_x509_cert(
+        103,
+        "Test Apple ID CA",
+        "Owner Sender Laptop",
+        TEST_CMS_LEAF_PKCS8,
+        TEST_CMS_INTER_PKCS8,
+        false,
+        0x80,
+        &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
+    );
+    let receiver_leaf_der = build_signed_x509_cert(
+        104,
+        "Test Apple ID CA",
+        "Owner Receiver Desktop",
+        TEST_CMS_LEAF_PKCS8,
+        TEST_CMS_INTER_PKCS8,
+        false,
+        0x80,
+        &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
+    );
+    let untrusted_leaf_der = build_signed_x509_cert(
+        105,
+        "Evil Self CA",
+        "Evil Self CA",
+        TEST_CMS_ATTACKER_PKCS8,
+        TEST_CMS_ATTACKER_PKCS8,
+        false,
+        0x80,
+        &[],
+    );
+
+    let test_anchor = CmsTrustAnchor::from_cert_der("Test Apple Root CA", &root_cert_der).unwrap();
+    let owner_email = ContactHash::from_email("owner@icloud.com").unwrap();
+    let owner_dsid = "1122334455";
+    let sender_cms = build_signed_cms_sender_record(
+        &[&sender_leaf_der, &inter_cert_der],
+        TEST_CMS_LEAF_PKCS8,
+        "Test Apple ID CA",
+        103,
+        &[owner_email],
+        &[],
+        Some(owner_dsid),
+    );
+
+    // Unit-check build_peer_identity_claim_with_tls_and_anchors directly with valid chain vs untrusted self-signed.
+    let verified_claim = build_peer_identity_claim_with_tls_and_anchors(
+        "Owner Laptop",
+        Some(&sender_cms),
+        &[sender_leaf_der.clone(), inter_cert_der.clone()],
+        &[test_anchor.as_ref()],
+        unix_now() as i64,
+    );
+    assert!(verified_claim.has_tls_proof());
+    assert!(verified_claim.has_cms_contact_proof());
+    assert_eq!(
+        verified_claim.tls_cert_fingerprint,
+        Some(cert_sha256_fingerprint(&sender_leaf_der))
+    );
+    let untrusted_claim = build_peer_identity_claim_with_tls_and_anchors(
+        "Spoofed Laptop",
+        None,
+        &[untrusted_leaf_der],
+        &[test_anchor.as_ref()],
+        unix_now() as i64,
+    );
+    assert!(!untrusted_claim.has_cryptographic_proof());
+
+    let sender_tmp = TempDir::new().unwrap();
+    let receiver_tmp = TempDir::new().unwrap();
+    let sender_motw = Arc::new(RecordingMotwWriter::new());
+    let receiver_motw = Arc::new(RecordingMotwWriter::new());
+
+    let mut sender_cfg = ServiceConfig::with_data_dir(sender_tmp.path());
+    sender_cfg.device_name = "Owner Laptop".into();
+    sender_cfg.bind_airdrop_engine = true;
+    sender_cfg.allow_loopback_send_target = true;
+    let sender_rt = ServiceRuntime::with_motw(
+        sender_cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        sender_motw,
+    )
+    .unwrap();
+
+    let mut receiver_cfg = ServiceConfig::with_data_dir(receiver_tmp.path());
+    receiver_cfg.device_name = "Owner Desktop".into();
+    receiver_cfg.bind_airdrop_engine = true;
+    let receiver_rt = ServiceRuntime::with_motw(
+        receiver_cfg,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::clone(&receiver_motw) as Arc<dyn justdrop_core::MotwWriter>,
+    )
+    .unwrap();
+    receiver_rt
+        .set_cms_trust_anchors_for_test(Some(vec![test_anchor]))
+        .unwrap();
+
+    // Start both runtimes.
+    let _: ServiceStatus = rpc_ok(&sender_rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    let rx_status: ServiceStatus =
+        rpc_ok(&receiver_rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    let rx_addr = rx_status.airdrop_local_addr.unwrap();
+
+    // Initially signed out -> sender has no outbound identity.
+    assert!(!sender_rt.has_outbound_identity());
+
+    // Sign in sender with real ECDSA cert, PKCS#8 key, and signed CMS SenderRecordData (`CI-03`).
+    let expires = unix_now() + 86_400;
+    let _: IdentityStatus = rpc_ok(
+        &sender_rt,
+        RpcMethod::SignInIdentity,
+        json!({
+            "account_dsid": owner_dsid,
+            "account_hint": "owner@icloud.com",
+            "session_token": "tok-sender",
+            "cert_pem": encode_pem_block("CERTIFICATE", &sender_leaf_der),
+            "private_key_pem": encode_pem_block("PRIVATE KEY", TEST_CMS_LEAF_PKCS8),
+            "sender_record_b64": encode_base64(&sender_cms),
+            "expires_at_unix": expires,
+        }),
+    )
+    .await;
+    assert!(
+        sender_rt.has_outbound_identity(),
+        "CI-03: SignInIdentity must immediately wire OutboundIdentity into live AirDropEngine"
+    );
+
+    // Sign in receiver with same Apple ID DSID, register sender's leaf cert as own device,
+    // switch to ContactsOnly, and enable SetAutoAcceptOwnDevices(true).
+    let _: IdentityStatus = rpc_ok(
+        &receiver_rt,
+        RpcMethod::SignInIdentity,
+        json!({
+            "account_dsid": owner_dsid,
+            "account_hint": "owner@icloud.com",
+            "session_token": "tok-receiver",
+            "cert_pem": encode_pem_block("CERTIFICATE", &receiver_leaf_der),
+            "private_key_pem": encode_pem_block("PRIVATE KEY", TEST_CMS_LEAF_PKCS8),
+            "expires_at_unix": expires,
+        }),
+    )
+    .await;
+    let _: OwnDeviceSummary = rpc_ok(
+        &receiver_rt,
+        RpcMethod::RegisterOwnDevice,
+        json!({
+            "device_name": "Owner Laptop",
+            "cert_pem": encode_pem_block("CERTIFICATE", &sender_leaf_der),
+        }),
+    )
+    .await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &receiver_rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "contacts_only" }),
+    )
+    .await;
+    let auto_on: SetAutoAcceptOwnDevicesResult = rpc_ok(
+        &receiver_rt,
+        RpcMethod::SetAutoAcceptOwnDevices,
+        json!({ "enabled": true }),
+    )
+    .await;
+    assert!(auto_on.auto_accept_own_devices);
+
+    // 1. Auto-accept end-to-end: SendFiles from sender_rt -> receiver_rt completes WITHOUT AcceptTransfer!
+    let mut rx_events = receiver_rt.subscribe_events();
+    let payload1 = b"auto-accepted-via-live-mtls-and-cms!";
+    let src1 = sender_tmp.path().join("own_auto.txt");
+    std::fs::write(&src1, payload1).unwrap();
+    let send1: SendFilesResult = rpc_ok(
+        &sender_rt,
+        RpcMethod::SendFiles,
+        json!({ "target": rx_addr, "paths": [src1] }),
+    )
+    .await;
+    assert!(send1.transfer_id.is_some());
+
+    let committed1 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx_events.recv().await {
+                Ok(ServiceEvent::TransferCompleted {
+                    committed_paths, ..
+                }) => break committed_paths,
+                Ok(ServiceEvent::TransferFailed { reason, .. }) => {
+                    panic!("expected AutoAcceptOwnDevice completion, got failure: {reason}");
+                }
+                Ok(_) => {}
+                Err(e) => panic!("receiver event stream failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("auto-accepted own-device transfer timed out");
+    assert_eq!(committed1.len(), 1);
+    assert_eq!(std::fs::read(&committed1[0]).unwrap(), payload1);
+    let pending_after_auto: Vec<PendingOfferSummary> =
+        rpc_ok(&receiver_rt, RpcMethod::ListPendingTransfers, Value::Null).await;
+    assert!(pending_after_auto.is_empty());
+    assert!(!receiver_motw.records().is_empty());
+
+    // 2. Toggle SetAutoAcceptOwnDevices(false) -> same authenticated own device now prompts!
+    let auto_off: SetAutoAcceptOwnDevicesResult = rpc_ok(
+        &receiver_rt,
+        RpcMethod::SetAutoAcceptOwnDevices,
+        json!({ "enabled": false }),
+    )
+    .await;
+    assert!(!auto_off.auto_accept_own_devices);
+
+    let payload2 = b"prompted-when-auto-accept-disabled";
+    let src2 = sender_tmp.path().join("own_prompt.txt");
+    std::fs::write(&src2, payload2).unwrap();
+    let _: SendFilesResult = rpc_ok(
+        &sender_rt,
+        RpcMethod::SendFiles,
+        json!({ "target": rx_addr, "paths": [src2] }),
+    )
+    .await;
+
+    let incoming_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(ServiceEvent::TransferIncoming { transfer_id, .. }) = rx_events.recv().await {
+                break transfer_id;
+            }
+        }
+    })
+    .await
+    .expect("expected TransferIncoming prompt");
+    let pending_list: Vec<PendingOfferSummary> =
+        rpc_ok(&receiver_rt, RpcMethod::ListPendingTransfers, Value::Null).await;
+    assert_eq!(
+        pending_list.len(),
+        1,
+        "when auto_accept_own_devices is false, transfer must wait in pending_offers"
+    );
+    assert_eq!(pending_list[0].transfer_id, incoming_id);
+
+    let _: Value = rpc_ok(
+        &receiver_rt,
+        RpcMethod::AcceptTransfer,
+        json!({ "transfer_id": incoming_id }),
+    )
+    .await;
+    let committed2 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(ServiceEvent::TransferCompleted {
+                committed_paths, ..
+            }) = rx_events.recv().await
+            {
+                break committed_paths;
+            }
+        }
+    })
+    .await
+    .expect("accepted transfer timed out");
+    assert_eq!(std::fs::read(&committed2[0]).unwrap(), payload2);
+
+    // 3. Sign out sender -> clears OutboundIdentity; subsequent send fails closed in ContactsOnly!
+    let _: SignOutIdentityResult =
+        rpc_ok(&sender_rt, RpcMethod::SignOutIdentity, Value::Null).await;
+    assert!(
+        !sender_rt.has_outbound_identity(),
+        "CI-03: SignOutIdentity must clear OutboundIdentity from live AirDropEngine"
+    );
+
+    let src3 = sender_tmp.path().join("unauth_blocked.txt");
+    std::fs::write(&src3, b"must-not-be-delivered").unwrap();
+    let _: SendFilesResult = rpc_ok(
+        &sender_rt,
+        RpcMethod::SendFiles,
+        json!({ "target": rx_addr, "paths": [src3] }),
+    )
+    .await;
+    let rejected_reason = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx_events.recv().await {
+                Ok(ServiceEvent::TransferFailed { reason, .. }) => break reason,
+                Ok(ServiceEvent::TransferCompleted { .. }) => {
+                    panic!("unauthenticated signed-out sender must NEVER complete in ContactsOnly")
+                }
+                Ok(_) => {}
+                Err(e) => panic!("receiver event stream failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("expected UnverifiedPeerIdentity rejection event");
+    assert!(
+        rejected_reason.contains("UnverifiedPeerIdentity"),
+        "expected UnverifiedPeerIdentity rejection, got: {rejected_reason}"
+    );
+
+    let _ = rpc_call(&sender_rt, RpcMethod::DisableAirDrop, Value::Null).await;
+    let _ = rpc_call(&receiver_rt, RpcMethod::DisableAirDrop, Value::Null).await;
+}
+
+#[tokio::test]
+async fn ci09_ble_rotates_over_four_contact_hashes_and_tag_across_epochs() {
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+
+    let ble = Arc::new(MockBleAdvertiser::new());
+    rt.set_ble_advertiser(Some(Arc::clone(&ble) as Arc<dyn BleAdvertiser>))
+        .unwrap();
+    let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+
+    let cert_der = build_signed_x509_cert(
+        201,
+        "Test Apple Root CA",
+        "BLE Rotator Cert",
+        TEST_CMS_LEAF_PKCS8,
+        TEST_CMS_ROOT_PKCS8,
+        false,
+        0x80,
+        &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
+    );
+    let _: IdentityStatus = rpc_ok(
+        &rt,
+        RpcMethod::SignInIdentity,
+        json!({
+            "account_hint": "owner@icloud.com",
+            "session_token": "tok-ble-rot",
+            "cert_pem": encode_pem_block("CERTIFICATE", &cert_der),
+            "private_key_pem": encode_pem_block("PRIVATE KEY", TEST_CMS_LEAF_PKCS8),
+            "expires_at_unix": unix_now() + 86_400,
+        }),
+    )
+    .await;
+
+    let mut expected_hashes = std::collections::BTreeSet::new();
+    expected_hashes.insert(
+        ContactHash::from_email("owner@icloud.com")
+            .unwrap()
+            .ble_short_hash()
+            .into_bytes(),
+    );
+    for idx in 1..=6 {
+        let email = format!("contact{idx}@example.com");
+        let _: ContactSummary = rpc_ok(
+            &rt,
+            RpcMethod::AddContact,
+            json!({
+                "label": format!("Contact {idx}"),
+                "kind": "email",
+                "identifier": email,
+            }),
+        )
+        .await;
+        expected_hashes.insert(
+            ContactHash::from_email(&email)
+                .unwrap()
+                .ble_short_hash()
+                .into_bytes(),
+        );
+    }
+    assert_eq!(
+        expected_hashes.len(),
+        7,
+        "expected 7 unique BLE short hashes"
+    );
+
+    let _: VisibilityStatusResult =
+        rpc_ok(&rt, RpcMethod::SetVisibility, json!({ "mode": "everyone" })).await;
+
+    // Epoch 0 (t0 = 15 * 100_000_000) -> window 0.
+    let t0 = 1_500_000_000u64;
+    let _ = rt.poll_ble_rotation_at(t0).unwrap();
+    let adv0 = ble.current_advert().unwrap();
+
+    // Polling again within the SAME 15s epoch must be a no-op (no WinRT start/stop churn).
+    assert!(
+        !rt.poll_ble_rotation_at(t0 + 5).unwrap(),
+        "CI-09: polling within the same 15s epoch must not trigger redundant BLE updates"
+    );
+
+    // Next 15s epoch -> window 1 + rotated 3-byte BLE tag!
+    assert!(
+        rt.poll_ble_rotation_at(t0 + 15).unwrap(),
+        "CI-09: advancing to next rotation epoch must update BLE advert"
+    );
+    let adv1 = ble.current_advert().unwrap();
+    assert_ne!(
+        adv0.tag, adv1.tag,
+        "CI-09: 3-byte BLE continuity tag must rotate across epochs"
+    );
+    assert_ne!(
+        adv0.hashes, adv1.hashes,
+        "CI-09: >4 contact hashes must rotate across 4-slot BLE advert windows"
+    );
+
+    let mut observed = std::collections::BTreeSet::new();
+    for h in adv0.hashes.into_iter().chain(adv1.hashes) {
+        observed.insert(h);
+    }
+    assert_eq!(
+        observed, expected_hashes,
+        "CI-09: rotating 4-slot windows must cover ALL 7 self+contact hashes without truncation"
+    );
+}
+
+#[tokio::test]
+async fn id03_id08_id13_id14_sc02_preflight_cataloged_disabled_and_ral_device_disconnect_recovery()
+{
+    // 1. Intel AX210 (Cataloged Tier 2) MUST be rejected even with allow_pcie_takeover = true.
+    let ax210_tmp = TempDir::new().unwrap();
+    let (ax210_rt, _, _) = make_runtime(&ax210_tmp, tier2_pcie_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let ax210_err = rpc_err(
+        &ax210_rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true, "allow_experimental_tier3": true }),
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
+    assert!(
+        ax210_err.message.contains("cataloged"),
+        "expected cataloged reason for Intel AX210, got: {}",
+        ax210_err.message
+    );
+    assert!(ax210_err.what_happened_zh.contains("尚在适配中"));
+
+    // 2. RTL8912AU USB (Cataloged Tier 1) MUST also be rejected as cataloged.
+    let mut rtl8912_snap = tier1_usb_snapshot();
+    rtl8912_snap.adapters[0].friendly_name = "Realtek 8912AU Wi-Fi 7 USB".into();
+    rtl8912_snap.adapters[0].hardware_ids = vec![r"USB\VID_0BDA&PID_8912&REV_0001".into()];
+    let rtl8912_tmp = TempDir::new().unwrap();
+    let (rtl8912_rt, _, _) = make_runtime(&rtl8912_tmp, rtl8912_snap, |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let rtl8912_err = rpc_err(
+        &rtl8912_rt,
+        RpcMethod::EnableAirDrop,
+        Value::Null,
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
+    assert!(
+        rtl8912_err.message.contains("cataloged"),
+        "expected cataloged reason for RTL8912AU, got: {}",
+        rtl8912_err.message
+    );
+
+    // 3. Disabled RTL8852CE (`is_enabled = false`) MUST be rejected with disabled-adapter guidance.
+    let mut disabled_snap = realtek_8852ce_snapshot();
+    disabled_snap.adapters[0].is_enabled = false;
+    let disabled_tmp = TempDir::new().unwrap();
+    let (disabled_rt, _, _) = make_runtime(&disabled_tmp, disabled_snap, |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let disabled_err = rpc_err(
+        &disabled_rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+        ServiceErrorCode::PreflightRejected,
+    )
+    .await;
+    assert!(
+        disabled_err.message.contains("currently disabled"),
+        "expected disabled adapter reason, got: {}",
+        disabled_err.message
+    );
+    assert!(disabled_err.what_happened_zh.contains("禁用"));
+
+    // 4. ID-13 / SC-02: Unsolicited RAL ControlEvent::DeviceDisconnected triggers immediate
+    //    recovery even before child process termination completes!
+    use justdrop_radio_proto::{
+        BackendKind, Band, ChannelBandwidth, ControlEvent, ControlResponse, ControlServer,
+        DuplexRingEndpoint, InMemoryControlChannel, IpcRadioClient, RadioCapabilities, ShmRegion,
+    };
+
+    let usb_tmp = TempDir::new().unwrap();
+    let (usb_rt, _, _) = make_runtime(&usb_tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let _: ServiceStatus = rpc_ok(&usb_rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    assert_eq!(
+        usb_rt.status().unwrap().state,
+        RadioLifecycleState::RunningUsb
+    );
+
+    let (ctrl_client, ctrl_server) = InMemoryControlChannel::pair();
+    let tx_shm = ShmRegion::create_in_memory(64 * 1024).unwrap();
+    let rx_shm = ShmRegion::create_in_memory(64 * 1024).unwrap();
+    let (host_tx, _daemon_rx) = tx_shm.split();
+    let (_daemon_tx, host_rx) = rx_shm.split();
+
+    let server_thread = std::thread::spawn(move || {
+        let (req_id, _req) = ctrl_server.recv_request().unwrap();
+        let caps = RadioCapabilities {
+            chip_name: "RTL8812BU-Test".into(),
+            backend_kind: BackendKind::Usb,
+            driver_version: "0.1.0".into(),
+            supported_bands: vec![Band::Band5Ghz],
+            supported_channels: vec![6, 44, 149],
+            supported_bandwidths: vec![
+                ChannelBandwidth::Mhz20,
+                ChannelBandwidth::Mhz40,
+                ChannelBandwidth::Mhz80,
+            ],
+            supports_ht: true,
+            supports_vht: true,
+            supports_he: false,
+            max_ampdu_len: 65535,
+            max_frame_size: 4096,
+            tx_ring_capacity: 64 * 1024,
+            rx_ring_capacity: 64 * 1024,
+            mac_address: [0x02, 0x4A, 0x44, 0x00, 0x00, 0x11],
+        };
+        ctrl_server
+            .send_response(req_id, ControlResponse::Capabilities(caps))
+            .unwrap();
+        ctrl_server
+    });
+    let ipc_client = Arc::new(
+        IpcRadioClient::connect(
+            ctrl_client,
+            DuplexRingEndpoint {
+                tx: host_tx,
+                rx: host_rx,
+            },
+        )
+        .unwrap(),
+    );
+    let ctrl_server = server_thread.join().unwrap();
+
+    usb_rt
+        .set_ral_event_client_for_test(Some(ipc_client))
+        .unwrap();
+    // Healthy poll returns Ok(false).
+    assert!(!usb_rt.poll_radio_liveness().unwrap());
+    assert_eq!(
+        usb_rt.status().unwrap().state,
+        RadioLifecycleState::RunningUsb
+    );
+
+    let mut events = usb_rt.subscribe_events();
+    // Radio daemon pushes unsolicited USB hot-unplug disconnect event!
+    ctrl_server
+        .send_event(ControlEvent::DeviceDisconnected {
+            reason: "USB dongle physically unplugged (STATUS_DEVICE_NOT_CONNECTED)".into(),
+        })
+        .unwrap();
+
+    assert!(
+        usb_rt.poll_radio_liveness().unwrap(),
+        "poll_radio_liveness must immediately detect ControlEvent::DeviceDisconnected"
+    );
+    assert_eq!(usb_rt.status().unwrap().state, RadioLifecycleState::Idle);
+
+    let mut saw_disconnect_reason = false;
+    let mut saw_wifi_restored = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            ServiceEvent::StateChanged {
+                from: RadioLifecycleState::RunningUsb,
+                to: RadioLifecycleState::Restoring,
+                reason,
+            } => {
+                if reason.contains("USB dongle physically unplugged") {
+                    saw_disconnect_reason = true;
+                }
+            }
+            ServiceEvent::WifiRestored { .. } => saw_wifi_restored = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_disconnect_reason,
+        "StateChanged RunningUsb -> Restoring must carry exact DeviceDisconnected reason"
+    );
+    assert!(
+        saw_wifi_restored,
+        "disconnect recovery must emit WifiRestored"
+    );
 }

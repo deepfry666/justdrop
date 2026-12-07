@@ -512,6 +512,10 @@ pub struct SignInIdentityParams {
     /// Whether cryptographically verified own devices may auto-accept incoming transfers.
     #[serde(default)]
     pub auto_accept_own_devices: bool,
+    /// Optional base64-encoded Apple-signed CMS `SenderRecordData` blob attached to outbound
+    /// AirDrop `/Discover` and `/Ask` requests so "Contacts Only" Apple devices recognize this PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_record_b64: Option<String>,
 }
 
 /// Kind of trusted contact identifier accepted by `AddContact` / returned by `ListContacts`.

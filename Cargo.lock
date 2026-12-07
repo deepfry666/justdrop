@@ -458,6 +458,7 @@ name = "justdrop-core"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
+ "justdrop-radio-pcie",
  "justdrop-radio-proto",
  "owly-airdrop",
  "owly-awdl",

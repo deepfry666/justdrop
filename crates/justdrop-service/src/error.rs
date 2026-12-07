@@ -555,6 +555,60 @@ fn build_preflight_rejected_rpc_error(
         };
     }
 
+    if reason.contains("cataloged; userspace radio driver bring-up") {
+        let adapter_name = extract_between(reason, "adapter '", "'");
+        let (why_en, why_zh) = match adapter_name {
+            Some(name) => (
+                format!(
+                    "Adapter '{name}' is recognized in the compatibility catalog, but its userspace AWDL radio driver bring-up is not yet complete."
+                ),
+                format!(
+                    "已识别无线网卡「{name}」，但该型号的用户态 AWDL 无线电驱动尚在适配中，暂未开放正式接管。"
+                ),
+            ),
+            None => (
+                "The detected wireless adapter is cataloged, but its userspace AWDL driver bring-up is not yet complete.".into(),
+                "当前检测到的无线网卡尚在驱动适配中，暂未开放正式接管。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "This wireless adapter's userspace driver is not yet ready for AWDL."
+                .into(),
+            why_en,
+            how_to_fix_en: "Plug in a supported Tier 1 USB Wi-Fi adapter (RTL8812BU) for zero Wi-Fi interruption, or open Hardware Compatibility for details.".into(),
+            what_happened_zh: "当前无线网卡驱动尚在适配中，暂无法开启 AirDrop。".into(),
+            why_zh,
+            how_to_fix_zh: "建议接入已就绪的 Tier 1 独立 USB 无线网卡（RTL8812BU）获得全程不断网体验，或打开「兼容性检测」查看详情。".into(),
+        };
+    }
+
+    if reason.contains("currently disabled in Windows Device Manager") {
+        let adapter_name = extract_between(reason, "adapter '", "'");
+        let (why_en, why_zh) = match adapter_name {
+            Some(name) => (
+                format!("Compatible wireless adapter '{name}' is currently disabled in Windows."),
+                format!("兼容无线网卡「{name}」当前在 Windows 设备管理器中处于已禁用状态。"),
+            ),
+            None => (
+                "A compatible wireless adapter is present, but it is currently disabled in Windows."
+                    .into(),
+                "已检测到兼容无线网卡，但当前在 Windows 中处于已禁用状态。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "Compatible wireless adapter is disabled.".into(),
+            why_en,
+            how_to_fix_en: "Enable the wireless adapter in Windows Device Manager or Network Connections, then retry.".into(),
+            what_happened_zh: "兼容无线网卡当前已被禁用。".into(),
+            why_zh,
+            how_to_fix_zh: "请在 Windows「设备管理器」或「网络连接」中启用该无线网卡后重试。".into(),
+        };
+    }
+
     if reason.contains(" is Tier3 ") {
         const WHAT_EN: &str = "Experimental Tier 3 PCIe Wi-Fi mode is not enabled yet.";
         const WHAT_ZH: &str = "尚未开启 Tier 3 实验性 PCIe 网卡支持，暂未开启 AirDrop。";
@@ -772,6 +826,21 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
             what_happened_zh: "安装目录中缺少无线电后端可执行文件。".into(),
             why_zh: "未在服务同级目录找到 justdrop-radio-usb.exe 或 justdrop-radio-pcie.exe，可能是文件被杀毒软件误删或安装不完整。".into(),
             how_to_fix_zh: "请重新运行 JustDrop 官方安装包修复安装，并确认安全软件未拦截相关组件。".into(),
+        };
+    }
+
+    if lower.contains("radio hardware disconnected") {
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "The AirDrop wireless adapter was disconnected.".into(),
+            why_en: reason.to_string(),
+            how_to_fix_en:
+                "Reconnect the wireless adapter (or check Device Manager) and re-enable AirDrop."
+                    .into(),
+            what_happened_zh: "AirDrop 无线网卡连接已断开。".into(),
+            why_zh: "底层无线电设备已拔出或断开，系统已自动停止 AirDrop 并恢复网络状态。".into(),
+            how_to_fix_zh: "请重新插稳无线网卡（或检查设备管理器），然后重新开启 AirDrop。".into(),
         };
     }
 

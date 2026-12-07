@@ -69,7 +69,8 @@ pub use runtime::{
     PowerEventOutcome, SendFilesResult, ServiceConfig, ServiceRuntime, ServiceStatus,
     SetReceiveDirectoryResult, SharedSecretStore, SignOutIdentityResult, TransferActionResult,
     VisibilityStatusResult, build_peer_identity_claim, build_peer_identity_claim_with_anchors,
-    resolve_confined_export_dir, rewrite_link_local_scope_id, validate_airdrop_url,
+    build_peer_identity_claim_with_tls_and_anchors, resolve_confined_export_dir,
+    resolve_service_identity_dir, rewrite_link_local_scope_id, validate_airdrop_url,
     validate_device_name, validate_user_owned_path,
 };
 pub use state_machine::{

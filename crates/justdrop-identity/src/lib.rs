@@ -23,8 +23,8 @@ pub mod secret_store;
 pub mod session;
 
 pub use cert::{
-    cert_sha256_fingerprint, encode_pem_block, parse_pem_or_der_certificate,
-    parse_pem_or_der_private_key, validate_asn1_der_sequence,
+    cert_sha256_fingerprint, decode_base64, encode_base64, encode_pem_block,
+    parse_pem_or_der_certificate, parse_pem_or_der_private_key, validate_asn1_der_sequence,
 };
 pub use contacts::{
     BleShortHash, CertFingerprint, ContactBook, ContactHash, TrustedContact, VerifiedOwnDevice,

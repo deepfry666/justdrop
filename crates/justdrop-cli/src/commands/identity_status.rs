@@ -115,11 +115,11 @@ fn load_identity_status(
                                     .to_string()
                             }
                         };
-                        return (
+                        (
                             "service_rpc".to_string(),
                             IdentityStatus::SignedOut,
                             Some(msg),
-                        );
+                        )
                     }
                     Ok(resp) => {
                         let detail = resp
@@ -134,21 +134,21 @@ fn load_identity_status(
                                 format!("GetIdentityStatus RPC failed: {detail}")
                             }
                         };
-                        return (
+                        (
                             "service_rpc".to_string(),
                             IdentityStatus::SignedOut,
                             Some(msg),
-                        );
+                        )
                     }
                     Err(err) => {
                         let offline_note = offline_fallback_note(locale, &err.to_string());
-                        return load_windows_dpapi_fallback(offline_note);
+                        load_windows_dpapi_fallback(offline_note)
                     }
                 }
             }
             Err(err) => {
                 let offline_note = offline_fallback_note(locale, &err.to_string());
-                return load_windows_dpapi_fallback(offline_note);
+                load_windows_dpapi_fallback(offline_note)
             }
         }
     }

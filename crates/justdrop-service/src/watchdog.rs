@@ -1591,7 +1591,7 @@ impl RadioProcessController for OsRadioProcessController {
                 )));
             }
             let os_torn_down = stdout.lines().any(|line| line.trim() == "TORN_DOWN");
-            return Ok(os_torn_down || was_local_open);
+            Ok(os_torn_down || was_local_open)
         }
 
         #[cfg(not(windows))]
