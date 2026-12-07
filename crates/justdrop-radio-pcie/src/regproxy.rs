@@ -9,8 +9,10 @@ use crate::abi::{
     REGPROXY_MAX_BATCH_TOTAL_DELAY_US, REGPROXY_MAX_DMA_BUFFERS, REGPROXY_MAX_DMA_SIZE,
     RegProxyBatchOp, RegProxyDeviceInfo,
 };
-use crate::device::{PcieChipset, PcieDeviceInfo};
+use crate::device::{PcieChipset, PcieDeviceInfo, RTL8821AE_PCI_DEVICE_ID};
 use crate::error::{PcieRadioError, Result};
+use crate::rtl8821ae_efuse::build_synthetic_efuse_stream;
+use crate::rtl8821ae_regs;
 use crate::rtw8852c_regs;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +73,28 @@ pub trait RegProxyTransport: Send + Sync {
 
     /// Allocates a contiguous DMA common buffer of `size` bytes with `alignment` bytes.
     fn alloc_dma(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation>;
+
+    /// Allocates a contiguous DMA common buffer strictly within the 32-bit (`< 4 GiB`)
+    /// physical address range required by legacy 32-bit DMA PCIe controllers (e.g., RTL8821AE).
+    ///
+    /// Fails closed by immediately releasing the buffer and returning an error if the returned
+    /// physical span `[device_addr .. device_addr + size)` crosses `0x1_0000_0000`.
+    fn alloc_dma_32bit(&self, size: u32, alignment: u32, flags: u32) -> Result<DmaAllocation> {
+        const LIMIT_4GIB: u64 = 1u64 << 32;
+        let alloc = self.alloc_dma(size, alignment, flags)?;
+        let fits_32bit = alloc
+            .device_addr
+            .checked_add(alloc.size as u64)
+            .is_some_and(|end| end <= LIMIT_4GIB);
+        if !fits_32bit {
+            let _ = self.free_dma(alloc.handle);
+            return Err(PcieRadioError::Dma(format!(
+                "32-bit DMA constraint violated: buffer [{:#x}..+{}) exceeds 4 GiB ceiling",
+                alloc.device_addr, alloc.size
+            )));
+        }
+        Ok(alloc)
+    }
 
     /// Releases a previously allocated DMA common buffer by `handle`.
     fn free_dma(&self, handle: u32) -> Result<()>;
@@ -355,7 +379,9 @@ struct MockDmaBuffer {
 
 #[derive(Debug)]
 struct MockState {
+    device_id: u16,
     bar: Vec<u8>,
+    rtl8821ae_efuse_rom: Vec<u8>,
     dma_buffers: BTreeMap<u32, MockDmaBuffer>,
     next_handle: u32,
     next_dma_addr: u64,
@@ -384,15 +410,28 @@ pub struct MockRegProxyTransport {
 
 impl MockRegProxyTransport {
     /// Creates a new [`MockRegProxyTransport`] simulating the given [`PcieChipset`] with
-    /// the default 64 KiB BAR length ([`DEFAULT_MOCK_BAR_LENGTH`]).
+    /// its default BAR length (64 KiB for `rtw89`, 16 KiB for `RTL8821AE`).
     pub fn new_for_chipset(chipset: PcieChipset) -> Self {
-        Self::new_for_chipset_with_bar_len(chipset, DEFAULT_MOCK_BAR_LENGTH)
+        let default_len = if chipset == PcieChipset::Rtl8821ae {
+            rtl8821ae_regs::RTL8821AE_BAR2_LEN
+        } else {
+            DEFAULT_MOCK_BAR_LENGTH
+        };
+        Self::new_for_chipset_with_bar_len(chipset, default_len)
     }
 
     /// Creates a new [`MockRegProxyTransport`] simulating `chipset` with an explicit BAR length
     /// (e.g., `0x40000` = 256 KiB to exercise RTL8852CE BB/RF registers above `0x10000`).
     pub fn new_for_chipset_with_bar_len(chipset: PcieChipset, bar_length: usize) -> Self {
         let (vendor_id, device_id) = chipset.default_pci_id();
+        let mut flags = REGPROXY_FLAG_BAR_MAPPED
+            | REGPROXY_FLAG_DMA_CAPABLE
+            | REGPROXY_FLAG_IRQ_SUPPORTED
+            | REGPROXY_FLAG_DMA_KILLSWITCH
+            | REGPROXY_FLAG_BATCH_IOCTL;
+        if !chipset.requires_32bit_dma() {
+            flags |= REGPROXY_FLAG_DMA_64BIT;
+        }
         let info = RegProxyDeviceInfo {
             abi_version: REGPROXY_ABI_VERSION,
             vendor_id,
@@ -403,12 +442,7 @@ impl MockRegProxyTransport {
             bar_index: 2,
             reserved: 0,
             bar_length: bar_length as u64,
-            flags: REGPROXY_FLAG_BAR_MAPPED
-                | REGPROXY_FLAG_DMA_CAPABLE
-                | REGPROXY_FLAG_IRQ_SUPPORTED
-                | REGPROXY_FLAG_DMA_KILLSWITCH
-                | REGPROXY_FLAG_DMA_64BIT
-                | REGPROXY_FLAG_BATCH_IOCTL,
+            flags,
             max_dma_buffers: REGPROXY_MAX_DMA_BUFFERS as u32,
         };
         let device_path = format!(
@@ -420,14 +454,32 @@ impl MockRegProxyTransport {
     /// Creates a [`MockRegProxyTransport`] with custom [`RegProxyDeviceInfo`] and device path.
     pub fn with_device_info(info: RegProxyDeviceInfo, device_path: String) -> Self {
         let bar_len = (info.bar_length as usize).max(4096);
+        let mut bar = vec![0u8; bar_len];
+        let is_8821ae = info.device_id == RTL8821AE_PCI_DEVICE_ID;
+        let (next_dma_addr, rtl8821ae_efuse_rom) = if is_8821ae {
+            // Seed realistic RTL8821AE SYS_CFG (UMC foundry, chip cut 1, clocks valid)
+            // and synthetic eFuse stream encoding MAC 02:00:88:21:AE:01.
+            let sys_cfg_off = rtl8821ae_regs::REG_SYS_CFG as usize;
+            if sys_cfg_off + 4 <= bar.len() {
+                write_bar_width(&mut bar, sys_cfg_off, 4, 0x0008_1035);
+            }
+            (
+                0x0000_0000_2000_0000u64,
+                build_synthetic_efuse_stream([0x02, 0x00, 0x88, 0x21, 0xAE, 0x01]),
+            )
+        } else {
+            (0x0000_0001_0000_0000u64, Vec::new())
+        };
         Self {
             info,
             device_path,
             state: Mutex::new(MockState {
-                bar: vec![0u8; bar_len],
+                device_id: info.device_id,
+                bar,
+                rtl8821ae_efuse_rom,
                 dma_buffers: BTreeMap::new(),
                 next_handle: 1,
-                next_dma_addr: 0x0000_0001_0000_0000,
+                next_dma_addr,
                 write_log: Vec::new(),
                 pending_isr: 0,
                 irq_timestamp_us: 1_000,
@@ -671,6 +723,22 @@ impl MockRegProxyTransport {
                 0
             }
         };
+
+        if guard.device_id == RTL8821AE_PCI_DEVICE_ID {
+            if offset == rtl8821ae_regs::REG_EFUSE_CTRL
+                && width == 4
+                && (value & rtl8821ae_regs::EFUSE_CTRL_VALID) == 0
+            {
+                let addr = ((value & rtl8821ae_regs::EFUSE_CTRL_ADDR_MASK)
+                    >> rtl8821ae_regs::EFUSE_CTRL_ADDR_SHIFT) as usize;
+                let byte = guard.rtl8821ae_efuse_rom.get(addr).copied().unwrap_or(0xFF);
+                let resp = (value & !rtl8821ae_regs::EFUSE_CTRL_DATA_MASK)
+                    | rtl8821ae_regs::EFUSE_CTRL_VALID
+                    | (byte as u32);
+                write_bar32(&mut guard.bar, rtl8821ae_regs::REG_EFUSE_CTRL, resp);
+            }
+            return;
+        }
 
         match offset {
             R_AX_SYS_PW_CTRL if width == 4 => {

@@ -5,8 +5,8 @@ use clap::{Parser, ValueEnum};
 use justdrop_radio_pcie::{
     FirmwareManifest, FirmwareProbeStatus, MockRegProxyTransport, PcieChipset, PcieDeviceInfo,
     PcieFirmwareStore, PcieRadioCounters, PcieRadioDaemon, PcieRadioDriver, RegProxyEnumerator,
-    RegProxyTransport, Rtw89PcieDriver, VerifiedPcieFirmware, WinRegProxyEnumerator,
-    build_synthetic_mfw_image,
+    RegProxyTransport, Rtl8821aeHardwareProbe, Rtw89PcieDriver, VerifiedPcieFirmware,
+    WinRegProxyEnumerator, build_synthetic_mfw_image, probe_rtl8821ae_hardware,
 };
 use justdrop_radio_proto::{
     AWDL_BSSID, ChannelBandwidth, FrameFlags, FrameMeta, InMemoryControlChannel, IpcRadioClient,
@@ -24,6 +24,7 @@ enum MockChipsetArg {
     Rtl8852ce,
     Rtl8852be,
     Rtl8922ae,
+    Rtl8821ae,
 }
 
 impl From<MockChipsetArg> for PcieChipset {
@@ -32,6 +33,7 @@ impl From<MockChipsetArg> for PcieChipset {
             MockChipsetArg::Rtl8852ce => PcieChipset::Rtl8852ce,
             MockChipsetArg::Rtl8852be => PcieChipset::Rtl8852be,
             MockChipsetArg::Rtl8922ae => PcieChipset::Rtl8922ae,
+            MockChipsetArg::Rtl8821ae => PcieChipset::Rtl8821ae,
         }
     }
 }
@@ -98,6 +100,8 @@ struct ProbeReport {
     mock_mode: bool,
     devices: Vec<PcieDeviceInfo>,
     firmware: Vec<FirmwareProbeStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtl8821ae_probe: Option<Rtl8821aeHardwareProbe>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,12 +212,39 @@ fn build_firmware_store(cli: &Cli) -> justdrop_radio_pcie::Result<PcieFirmwareSt
 }
 
 fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
+    let mut rtl8821ae_probe = None;
     let devices = if cli.mock {
-        let transport = MockRegProxyTransport::new_for_chipset(cli.mock_chipset.into());
-        transport.pcie_device_info().into_iter().collect()
+        let chip: PcieChipset = cli.mock_chipset.into();
+        let transport = MockRegProxyTransport::new_for_chipset(chip);
+        let devs: Vec<PcieDeviceInfo> = transport.pcie_device_info().into_iter().collect();
+        if chip == PcieChipset::Rtl8821ae {
+            match probe_rtl8821ae_hardware(&transport) {
+                Ok(p) => rtl8821ae_probe = Some(p),
+                Err(err) => tracing::warn!("mock RTL8821AE read-only probe failed: {err}"),
+            }
+        }
+        devs
     } else {
         match WinRegProxyEnumerator::new().enumerate() {
-            Ok(list) => list,
+            Ok(list) => {
+                if let Some(dev) = list.iter().find(|d| d.chipset == PcieChipset::Rtl8821ae) {
+                    match WinRegProxyEnumerator::new().open_path(&dev.device_path) {
+                        Ok(transport) => match probe_rtl8821ae_hardware(transport.as_ref()) {
+                            Ok(p) => rtl8821ae_probe = Some(p),
+                            Err(err) => {
+                                tracing::warn!("live RTL8821AE read-only probe failed: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %dev.device_path,
+                                "failed to open RTL8821AE regproxy for read-only probe: {err}"
+                            );
+                        }
+                    }
+                }
+                list
+            }
             Err(err) => {
                 tracing::error!("regproxy PCIe enumeration failed: {err}");
                 return ExitCode::FAILURE;
@@ -221,11 +252,14 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
         }
     };
 
-    let firmware = vec![
+    let mut firmware = vec![
         fw_store.probe(PcieChipset::Rtl8852ce),
         fw_store.probe(PcieChipset::Rtl8852be),
         fw_store.probe(PcieChipset::Rtl8922ae),
     ];
+    if rtl8821ae_probe.is_some() || devices.iter().any(|d| d.chipset == PcieChipset::Rtl8821ae) {
+        firmware.push(fw_store.probe(PcieChipset::Rtl8821ae));
+    }
 
     let report = ProbeReport {
         radio_id: cli.radio_id.clone(),
@@ -235,6 +269,7 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
         mock_mode: cli.mock,
         devices,
         firmware,
+        rtl8821ae_probe,
     };
 
     if cli.json {
@@ -267,6 +302,32 @@ fn run_probe(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
                     dev.device_path
                 );
             }
+        }
+        if let Some(ref p) = report.rtl8821ae_probe {
+            println!(
+                "  RTL8821AE HW: SYS_CFG={:#010X} (cut={}, foundry={}, bt_combo={}) BAR{}={:#X} CR={:#06X} PCIE_CTRL={:#010X}",
+                p.sys_cfg,
+                p.chip_cut,
+                if p.vendor_umc { "UMC" } else { "TSMC" },
+                p.bt_combo,
+                p.bar_index,
+                p.bar_length,
+                p.cr,
+                p.pcie_ctrl,
+            );
+            println!(
+                "  RTL8821AE eFuse: MAC={} (MACID0={}) VID:DID={:04X}:{:04X} crystal={:#04X} rfe={:#04X} ({} phys bytes)",
+                p.efuse
+                    .mac_address_display
+                    .as_deref()
+                    .unwrap_or("<unprogrammed>"),
+                p.macid0_register.as_deref().unwrap_or("<unset>"),
+                p.efuse.pci_vid,
+                p.efuse.pci_did,
+                p.efuse.crystal_cap,
+                p.efuse.rfe_option,
+                p.efuse.physical_bytes_read,
+            );
         }
         for fw in &report.firmware {
             println!(

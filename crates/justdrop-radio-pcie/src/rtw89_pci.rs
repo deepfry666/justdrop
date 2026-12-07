@@ -1144,6 +1144,12 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
                 device_id: info.device_id,
             },
         )?;
+        if entry.chipset == PcieChipset::Rtl8821ae {
+            return Err(PcieRadioError::Protocol(
+                "RTL8821AE (10EC:8821) uses the experimental rtlwifi backend, not Rtw89PcieDriver"
+                    .to_string(),
+            ));
+        }
         let profile = chip_profile(entry.chipset);
 
         let rate_mode = PcieRateMode::from_env();
@@ -1167,6 +1173,12 @@ impl<T: RegProxyTransport> Rtw89PcieDriver<T> {
             PcieChipset::Rtl8852ce => [0x02, 0x00, 0x88, 0x52, 0xCE, 0x01],
             PcieChipset::Rtl8852be => [0x02, 0x00, 0x88, 0x52, 0xBE, 0x01],
             PcieChipset::Rtl8922ae => [0x02, 0x00, 0x89, 0x22, 0xAE, 0x01],
+            PcieChipset::Rtl8821ae => {
+                return Err(PcieRadioError::Protocol(
+                    "RTL8821AE (10EC:8821) uses the experimental rtlwifi backend, not Rtw89PcieDriver"
+                        .to_string(),
+                ));
+            }
         };
         let counters = AtomicRadioCounters::default();
         counters.last_rssi_dbm.store(-52, Ordering::Relaxed);

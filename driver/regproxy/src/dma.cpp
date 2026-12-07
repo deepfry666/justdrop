@@ -178,6 +178,11 @@ RegProxyExecuteDmaKillSwitchLocked(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
             case regproxy::KillSwitchOpKind::FlushRead32:
                 (void)read32(op.offset);
                 break;
+            case regproxy::KillSwitchOpKind::ReadModifySet32: {
+                const UINT32 current = read32(op.offset);
+                write32(op.offset, current | op.value);
+                break;
+            }
             }
         }
 

@@ -28,6 +28,9 @@ pub const RTW89_8852B_FW_PATH: &str = "rtw89/rtw8852b_fw-1.bin";
 /// Relative firmware path for Realtek RTL8922AE (`rtw89`, Wi-Fi 7).
 pub const RTW89_8922A_FW_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 
+/// Relative firmware path for Realtek RTL8821AE (`rtlwifi`, Wi-Fi 5, experimental).
+pub const RTLWIFI_8821AE_FW_PATH: &str = "rtlwifi/rtl8821aefw_29.bin";
+
 /// Verified upstream `linux-firmware` SHA-256 digest for `rtw89/rtw8852c_fw-1.bin`
 /// (v0.27.122.0, 2,375,560 bytes).
 pub const RTW89_8852C_FW_SHA256: &str =
@@ -43,6 +46,16 @@ pub const RTW89_8852B_FW_SHA256: &str =
 pub const RTW89_8922A_FW_SHA256: &str =
     "d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea";
 
+/// Verified upstream `linux-firmware` SHA-256 digest for `rtlwifi/rtl8821aefw_29.bin`
+/// (28,348 bytes).
+pub const RTLWIFI_8821AE_FW_SHA256: &str =
+    "11e7ea00504fa2fa6f5216bb59403c4f2f20eec5b676c0add0695db3b0c4a335";
+
+/// Verified upstream `linux-firmware` SHA-256 digest for legacy `rtlwifi/rtl8821aefw.bin`
+/// (28,984 bytes).
+pub const RTLWIFI_8821AE_LEGACY_FW_SHA256: &str =
+    "025c13f2e7f7526e1f932049bed2146467318f547ffa8481804ecfd911cda695";
+
 /// Official upstream `linux-firmware` URL for `rtw89/rtw8852c_fw-1.bin`.
 pub const RTW89_8852C_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852c_fw-1.bin";
 
@@ -51,6 +64,9 @@ pub const RTW89_8852B_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/li
 
 /// Official upstream `linux-firmware` URL for `rtw89/rtw8922a_fw-4.bin`.
 pub const RTW89_8922A_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8922a_fw-4.bin";
+
+/// Official upstream `linux-firmware` URL for `rtlwifi/rtl8821aefw_29.bin`.
+pub const RTLWIFI_8821AE_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtlwifi/rtl8821aefw_29.bin";
 
 /// Expected Realtek redistributable firmware license filename from `linux-firmware`.
 pub const REALTEK_FIRMWARE_LICENSE_FILE: &str = "LICENCE.rtlwifi_firmware.txt";
@@ -114,6 +130,18 @@ impl FirmwareSpec {
                     RTW89_8922A_FW_SHA256.to_string(),
                 ],
             },
+            PcieChipset::Rtl8821ae => Self {
+                relative_path: RTLWIFI_8821AE_FW_PATH.to_string(),
+                min_bytes: MIN_FIRMWARE_BYTES,
+                max_bytes: 256 * 1024,
+                exact_bytes: None,
+                allowed_sha256: vec![
+                    // Official upstream linux-firmware rtlwifi/rtl8821aefw_29.bin (28,348 B)
+                    RTLWIFI_8821AE_FW_SHA256.to_string(),
+                    // Legacy upstream linux-firmware rtlwifi/rtl8821aefw.bin (28,984 B)
+                    RTLWIFI_8821AE_LEGACY_FW_SHA256.to_string(),
+                ],
+            },
         }
     }
 
@@ -147,6 +175,7 @@ impl FirmwareManifest {
             PcieChipset::Rtl8852ce,
             PcieChipset::Rtl8852be,
             PcieChipset::Rtl8922ae,
+            PcieChipset::Rtl8821ae,
         ] {
             entries.insert(
                 chip.name().to_string(),

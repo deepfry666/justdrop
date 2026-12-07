@@ -303,16 +303,31 @@ fn enrich_pcie_device(
         .map(|c| c.wifi_generation.to_string())
         .unwrap_or_else(|| "Wi-Fi 6E".to_string());
 
-    let driver = Rtw89PcieDriver::open(MockRegProxyTransport::new_for_chipset(dev.chipset))?;
-    let info = driver.chip_info();
-    let capabilities = build_caps(
-        info.family,
-        info.tx_desc_size,
-        info.rx_desc_size,
-        &driver.capabilities(),
-        ChannelBandwidth::Mhz80,
-        Some(dev.chipset.firmware_rel_path()),
-    );
+    let capabilities = if dev.chipset == PcieChipset::Rtl8821ae {
+        ProbedChipCapabilities {
+            family: dev.chipset.family().to_string(),
+            tx_desc_size: 40,
+            rx_desc_size: 24,
+            supports_ht: true,
+            supports_vht: true,
+            supports_he: false,
+            max_bandwidth: ChannelBandwidth::Mhz80,
+            supported_channel_count: 35,
+            awdl_channels: vec![6, 44, 149],
+            firmware_rel_path: Some(dev.chipset.firmware_rel_path().to_string()),
+        }
+    } else {
+        let driver = Rtw89PcieDriver::open(MockRegProxyTransport::new_for_chipset(dev.chipset))?;
+        let info = driver.chip_info();
+        build_caps(
+            info.family,
+            info.tx_desc_size,
+            info.rx_desc_size,
+            &driver.capabilities(),
+            ChannelBandwidth::Mhz80,
+            Some(dev.chipset.firmware_rel_path()),
+        )
+    };
 
     Ok(ProbedPcieAdapter {
         pci_id: dev.pci_id_string(),

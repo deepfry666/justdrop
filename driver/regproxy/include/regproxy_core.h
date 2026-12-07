@@ -30,6 +30,7 @@ constexpr uint16_t PCI_VENDOR_MEDIATEK = 0x14C3u;
 constexpr uint16_t PCI_DEVICE_RTL8852CE = 0xC852u;
 constexpr uint16_t PCI_DEVICE_RTL8852BE = 0xB852u;
 constexpr uint16_t PCI_DEVICE_RTL8922AE = 0x8922u;
+constexpr uint16_t PCI_DEVICE_RTL8821AE = 0x8821u;
 
 enum class PciChipFamily : uint8_t {
     Unknown          = 0,
@@ -38,6 +39,7 @@ enum class PciChipFamily : uint8_t {
     IntelIwl         = 3, /* AX200 / AX201 / AX210 / AX211 */
     MediaTekMt79     = 4, /* MT7902 / MT7922 / MT7925 */
     RealtekRtw8852be = 5, /* Bringup-ready AX-MAC V0 Wi-Fi 6:      PCI\VEN_10EC&DEV_B852 */
+    RealtekRtl8821ae = 6, /* Experimental legacy PCIe:             PCI\VEN_10EC&DEV_8821 */
 };
 
 struct PciIdentity {
@@ -59,6 +61,9 @@ inline PciChipFamily classify_pci_chip(uint16_t vendor_id, uint16_t device_id) n
         }
         if (device_id == PCI_DEVICE_RTL8922AE) {
             return PciChipFamily::RealtekRtw8922ae;
+        }
+        if (device_id == PCI_DEVICE_RTL8821AE) {
+            return PciChipFamily::RealtekRtl8821ae;
         }
         return PciChipFamily::Unknown;
     }
@@ -312,6 +317,7 @@ enum class KillSwitchOpKind : uint8_t {
     Write32 = 0,          /* Direct 32-bit MMIO write: reg = value */
     ReadModifyClear32 = 1,/* 32-bit RMW: reg = read(reg) & ~value */
     FlushRead32 = 2,      /* Posting read to flush PCIe posted writes */
+    ReadModifySet32 = 3,  /* 32-bit RMW: reg = read(reg) | value */
 };
 
 struct DmaKillSwitchOp {
@@ -406,6 +412,23 @@ constexpr uint32_t R_BE_PCIE_HIMR10       = R_BE_PCIE_DMA_IMR_0_V1;
 constexpr uint32_t R_BE_PCIE_HISR10       = R_BE_PCIE_DMA_ISR_0_V1;
 } /* namespace rtw8922ae_regs */
 
+/* Realtek RTL8821AE (rtlwifi / FreeBSD rtwn BSD-2-Clause) PCIe DMA & interrupt registers:
+ *   - 0x00B0 / 0x00B4: HIMR0 / HISR0 (primary 32-bit host interrupt mask & W1C status)
+ *   - 0x00B8 / 0x00BC: HIMR1 / HISR1 (extended 32-bit host interrupt mask & W1C status)
+ *   - 0x0100:          CR (16-bit MAC/HCI TX & RX DMA enable bits [9:0])
+ *   - 0x0300:          PCIE_CTRL_REG (bits [15:8] = stop all PCIe TX & RX DMA queues)
+ */
+namespace rtl8821ae_regs {
+constexpr uint32_t R_8821AE_HIMR0          = 0x00B0u;
+constexpr uint32_t R_8821AE_HISR0          = 0x00B4u;
+constexpr uint32_t R_8821AE_HIMR1          = 0x00B8u;
+constexpr uint32_t R_8821AE_HISR1          = 0x00BCu;
+constexpr uint32_t R_8821AE_CR             = 0x0100u;
+constexpr uint32_t B_8821AE_CR_DMA_MAC_ALL = 0x000003FFu;
+constexpr uint32_t R_8821AE_PCIE_CTRL_REG  = 0x0300u;
+constexpr uint32_t B_8821AE_PCIE_STOP_ALL  = 0x0000FF00u;
+} /* namespace rtl8821ae_regs */
+
 /* Intel AX200-AX211 CSR interrupt & software reset registers */
 namespace intel_iwl_regs {
 constexpr uint32_t CSR_INT                 = 0x0008u;
@@ -455,16 +478,17 @@ inline bool is_usermode_write_denied(
     case PciChipFamily::RealtekRtw8852ce:
     case PciChipFamily::RealtekRtw8852be:
     case PciChipFamily::RealtekRtw8922ae:
+    case PciChipFamily::RealtekRtl8821ae:
         /* Approved architecture for supported Realtek rtw89 chipsets (RTL8852CE V1,
-         * RTL8852BE V0, RTL8922AE BE): the exclusive SYSTEM/Administrator radio client
-         * (`D:P(A;;GA;;;SY)(A;;GA;;;BA)` + Exclusive=1) requires MMIO write access to
-         * the adapter's DMA ring/config windows for FWDL and 802.11 TX/RX over user-mode
-         * AWE DMA. BAR bounds/alignment validation and the mandatory EvtFileCleanup /
+         * RTL8852BE V0, RTL8922AE BE) and experimental RTL8821AE (10EC:8821): the
+         * exclusive SYSTEM/Administrator radio client (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`
+         * + Exclusive=1) requires MMIO write access to the adapter's DMA ring/config
+         * windows for FWDL and 802.11 TX/RX over user-mode AWE DMA. BAR
+         * bounds/alignment validation and the mandatory EvtFileCleanup /
          * EvtFileClose / EvtDeviceD0Exit hardware DMA kill-switch remain strictly enforced. */
         (void)off;
         (void)len;
         return false;
-
     case PciChipFamily::IntelIwl:
         /* Block Intel FH/TFD/RFH DMA base address & control windows. */
         return ranges_overlap(off, len, 0x1800u, 0x0800u);
@@ -710,6 +734,21 @@ inline size_t build_dma_kill_switch_ops(
         push(mtk_mt79_regs::MT_WFDMA0_GLO_CFG, 0u, KillSwitchOpKind::FlushRead32);
         break;
 
+    case PciChipFamily::RealtekRtl8821ae:
+        /* 1. Mask primary & extended host interrupts */
+        push(rtl8821ae_regs::R_8821AE_HIMR0, 0x00000000u, KillSwitchOpKind::Write32);
+        push(rtl8821ae_regs::R_8821AE_HIMR1, 0x00000000u, KillSwitchOpKind::Write32);
+        /* 2. Assert PCIe TX/RX DMA queue stop bits [15:8] without disturbing upper PCIe config */
+        push(rtl8821ae_regs::R_8821AE_PCIE_CTRL_REG, rtl8821ae_regs::B_8821AE_PCIE_STOP_ALL, KillSwitchOpKind::ReadModifySet32);
+        /* 3. Clear MAC HCI TX/RX DMA & MAC TX/RX enable bits [9:0] in CR (0x0100) */
+        push(rtl8821ae_regs::R_8821AE_CR, rtl8821ae_regs::B_8821AE_CR_DMA_MAC_ALL, KillSwitchOpKind::ReadModifyClear32);
+        /* 4. Acknowledge & clear latched W1C interrupt status registers */
+        push(rtl8821ae_regs::R_8821AE_HISR0, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        push(rtl8821ae_regs::R_8821AE_HISR1, 0xFFFFFFFFu, KillSwitchOpKind::Write32);
+        /* 5. Posting read to flush PCIe posted writes before freeing host DMA RAM */
+        push(rtl8821ae_regs::R_8821AE_CR, 0u, KillSwitchOpKind::FlushRead32);
+        break;
+
     case PciChipFamily::Unknown:
     default:
         break;
@@ -861,6 +900,11 @@ public:
             case KillSwitchOpKind::FlushRead32:
                 (void)mmio_read32(op.offset);
                 break;
+            case KillSwitchOpKind::ReadModifySet32: {
+                const uint32_t cur = mmio_read32(op.offset);
+                mmio_write32(op.offset, cur | op.value);
+                break;
+            }
             }
         }
 

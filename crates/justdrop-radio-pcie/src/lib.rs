@@ -47,6 +47,8 @@ pub mod device;
 pub mod error;
 pub mod firmware;
 pub mod regproxy;
+pub mod rtl8821ae_efuse;
+pub mod rtl8821ae_regs;
 pub mod rtw8852c_efuse;
 pub mod rtw8852c_regs;
 pub mod rtw8852c_rfk;
@@ -77,16 +79,19 @@ pub use abi::{
 };
 pub use daemon::{DaemonSummary, DaemonTick, PcieRadioAdapter, PcieRadioDaemon};
 pub use device::{
-    ChipSupportTier, PcieCatalogEntry, PcieChipset, PcieDeviceInfo, REALTEK_PCI_VENDOR_ID,
-    RTL8852BE_PCI_DEVICE_ID, RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, TIER2_PCIE_CATALOG,
-    lookup_pcie_device, parse_pci_ven_dev_from_path,
+    ChipSupportTier, EXPERIMENTAL_PCIE_CATALOG, PcieCatalogEntry, PcieChipset, PcieDeviceInfo,
+    REALTEK_PCI_VENDOR_ID, RTL8821AE_PCI_DEVICE_ID, RTL8852BE_PCI_DEVICE_ID,
+    RTL8852CE_PCI_DEVICE_ID, RTL8922AE_PCI_DEVICE_ID, TIER2_PCIE_CATALOG, lookup_pcie_device,
+    parse_pci_ven_dev_from_path,
 };
 pub use error::{PcieRadioError, Result};
 pub use firmware::{
     FirmwareManifest, FirmwareProbeStatus, FirmwareSpec, MAX_FIRMWARE_BYTES, MIN_FIRMWARE_BYTES,
     PcieFirmwareStore, REALTEK_FIRMWARE_LICENSE_FILE, REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL,
-    RTW89_8852B_FW_PATH, RTW89_8852B_FW_SHA256, RTW89_8852B_FW_UPSTREAM_URL, RTW89_8852C_FW_PATH,
-    RTW89_8852C_FW_SHA256, RTW89_8852C_FW_UPSTREAM_URL, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
+    RTLWIFI_8821AE_FW_PATH, RTLWIFI_8821AE_FW_SHA256, RTLWIFI_8821AE_FW_UPSTREAM_URL,
+    RTLWIFI_8821AE_LEGACY_FW_SHA256, RTW89_8852B_FW_PATH, RTW89_8852B_FW_SHA256,
+    RTW89_8852B_FW_UPSTREAM_URL, RTW89_8852C_FW_PATH, RTW89_8852C_FW_SHA256,
+    RTW89_8852C_FW_UPSTREAM_URL, RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256,
     RTW89_8922A_FW_UPSTREAM_URL, VerifiedPcieFirmware, compute_sha256_hex,
     validate_relative_firmware_path,
 };
@@ -94,6 +99,11 @@ pub use regproxy::{
     DEFAULT_MOCK_BAR_LENGTH, DmaAllocation, IrqStatus, MockRegProxyTransport, RegProxyEnumerator,
     RegProxyTransport, RegisterWriteEvent, execute_batch_fallback, validate_bar_access,
     validate_batch_ops,
+};
+pub use rtl8821ae_efuse::{
+    Rtl8821aeEfuse, Rtl8821aeHardwareProbe, build_synthetic_efuse_stream, decode_logical_efuse_map,
+    encode_efuse_read_cmd, format_mac, is_valid_unicast_mac, parse_logical_efuse_map,
+    probe_rtl8821ae_hardware, read_efuse_physical_byte, read_rtl8821ae_efuse,
 };
 pub use rtw89_chip::{
     ChipProfile, EfuseProfile, MacGen, PROFILE_RTL8852BE, PROFILE_RTL8852CE, PROFILE_RTL8922AE,

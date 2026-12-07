@@ -596,6 +596,19 @@ RegProxyReadAndAckHardwareIsr(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
         }
         return isr;
     }
+    case regproxy::PciChipFamily::RealtekRtl8821ae: {
+        const UINT32 isr0 = read32(regproxy::rtl8821ae_regs::R_8821AE_HISR0);
+        const UINT32 valid0 = (isr0 == 0xFFFFFFFFu) ? 0u : isr0;
+        if (valid0 != 0u) {
+            write32(regproxy::rtl8821ae_regs::R_8821AE_HISR0, valid0);
+        }
+        const UINT32 isr1 = read32(regproxy::rtl8821ae_regs::R_8821AE_HISR1);
+        const UINT32 valid1 = (isr1 == 0xFFFFFFFFu) ? 0u : isr1;
+        if (valid1 != 0u) {
+            write32(regproxy::rtl8821ae_regs::R_8821AE_HISR1, valid1);
+        }
+        return valid0 | valid1;
+    }
     default:
         return 1u;
     }

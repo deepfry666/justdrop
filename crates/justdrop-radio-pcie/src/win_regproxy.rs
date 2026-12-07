@@ -215,6 +215,7 @@ mod awe_slab {
         allocs: [Option<SlabAlloc>; AWE_HANDLE_TABLE_LEN],
         active_allocs: usize,
         next_handle: usize,
+        strict_below_4gib: bool,
     }
 
     impl<B: AweBlockBackend> AweSlabPool<B> {
@@ -225,7 +226,16 @@ mod awe_slab {
                 allocs: [None; AWE_HANDLE_TABLE_LEN],
                 active_allocs: 0,
                 next_handle: 1,
+                strict_below_4gib: false,
             }
+        }
+
+        /// Creates a slab pool enforcing strict `< 4 GiB` physical addresses for 32-bit DMA
+        /// PCIe controllers such as Realtek RTL8821AE (`10EC:8821`).
+        pub fn new_strict_32bit(backend: B) -> Self {
+            let mut pool = Self::new(backend);
+            pool.strict_below_4gib = true;
+            pool
         }
 
         fn ensure_initial_blocks(&mut self) -> Result<()> {
@@ -239,6 +249,31 @@ mod awe_slab {
                 ));
             }
             initial.sort_by_key(|b| (!b.is_below_4gib(), b.phys_base));
+            if self.strict_below_4gib {
+                let mut kept = Vec::new();
+                for block in initial {
+                    if block.is_below_4gib() {
+                        kept.push(block);
+                    } else {
+                        // SAFETY: Newly allocated 2 MiB block has exclusive access.
+                        unsafe { zero_volatile(block.va_ptr, block.len) };
+                        self.backend.release_block(block);
+                    }
+                }
+                if kept.is_empty() {
+                    return Err(PcieRadioError::Dma(
+                        "32-bit DMA requires < 4 GiB physical memory, but Win32 AWE returned no 2 MiB blocks below 4 GiB"
+                            .to_string(),
+                    ));
+                }
+                tracing::info!(
+                    below_4gib = kept.len(),
+                    lowest_phys = format_args!("{:#x}", kept[0].phys_base),
+                    "Win32 AWE strict 32-bit (< 4 GiB) DMA slab initialized"
+                );
+                self.blocks.extend(kept);
+                return Ok(());
+            }
             let low_count = initial.iter().filter(|b| b.is_below_4gib()).count();
             if low_count == 0 {
                 tracing::warn!(
@@ -345,6 +380,9 @@ mod awe_slab {
             // buffers always land in low memory without straddling a 2 MiB block boundary.
             let mut chosen: Option<(usize, usize)> = None;
             for (idx, block) in self.blocks.iter().enumerate() {
+                if self.strict_below_4gib && !block.is_below_4gib() {
+                    continue;
+                }
                 if let Some(aligned_off) = align_up(block.next_offset, eff_align)
                     && aligned_off
                         .checked_add(size_usize)
@@ -370,6 +408,15 @@ mod awe_slab {
                             "AWE backend failed to grow slab by 1 x 2 MiB block".to_string(),
                         ));
                     };
+                    if self.strict_below_4gib && !new_block.is_below_4gib() {
+                        // SAFETY: Newly allocated 2 MiB block has exclusive access.
+                        unsafe { zero_volatile(new_block.va_ptr, new_block.len) };
+                        self.backend.release_block(new_block);
+                        return Err(PcieRadioError::Dma(
+                            "32-bit DMA growth rejected: newly allocated AWE 2 MiB block lies >= 4 GiB"
+                                .to_string(),
+                        ));
+                    }
                     if size_usize > new_block.len {
                         self.backend.release_block(new_block);
                         return Err(PcieRadioError::Dma(
@@ -1380,7 +1427,15 @@ mod platform {
             if self.use_awe_dma() {
                 let mut guard = self.lock_awe()?;
                 if guard.is_none() {
-                    *guard = Some(AweSlabPool::new(WinAweBackend::new()?));
+                    let backend = WinAweBackend::new()?;
+                    let requires_32bit = self.info.vendor_id
+                        == crate::device::REALTEK_PCI_VENDOR_ID
+                        && self.info.device_id == crate::device::RTL8821AE_PCI_DEVICE_ID;
+                    *guard = Some(if requires_32bit {
+                        AweSlabPool::new_strict_32bit(backend)
+                    } else {
+                        AweSlabPool::new(backend)
+                    });
                 }
                 return guard
                     .as_mut()
@@ -1419,6 +1474,20 @@ mod platform {
                 return Err(PcieRadioError::Dma(
                     "IOCTL_REGPROXY_ALLOC_DMA returned null handle (0)".to_string(),
                 ));
+            }
+            let requires_32bit = self.info.vendor_id == crate::device::REALTEK_PCI_VENDOR_ID
+                && self.info.device_id == crate::device::RTL8821AE_PCI_DEVICE_ID;
+            if requires_32bit
+                && !resp
+                    .device_addr
+                    .checked_add(resp.size as u64)
+                    .is_some_and(|end| end <= (1u64 << 32))
+            {
+                let _ = self.free_dma(resp.handle);
+                return Err(PcieRadioError::Dma(format!(
+                    "RTL8821AE requires <4 GiB DMA, but regproxy returned [{:#x}..+{})",
+                    resp.device_addr, resp.size
+                )));
             }
 
             Ok(DmaAllocation {
@@ -1920,5 +1989,37 @@ mod tests {
             st.released_events.iter().all(|&(_, zeroed)| zeroed),
             "every released AWE 2 MiB block must be volatile-zeroed before OS release"
         );
+    }
+
+    #[test]
+    fn awe_slab_strict_32bit_rejects_above_4gib_and_accepts_below_4gib() {
+        let pfn_high1 = (16usize << 30) / AWE_PAGE_BYTES;
+        let pfn_high2 = (20usize << 30) / AWE_PAGE_BYTES;
+
+        // 1. When only >= 4 GiB blocks exist, strict 32-bit pool fails closed and releases them.
+        let high_only_state = Arc::new(Mutex::new(MockAweState {
+            available_pfns: vec![pfn_high1, pfn_high2],
+            ..Default::default()
+        }));
+        let mut high_pool = AweSlabPool::new_strict_32bit(MockAweBackend {
+            state: Arc::clone(&high_only_state),
+        });
+        assert!(high_pool.alloc_dma(4096, 4096, 0).is_err());
+        assert_eq!(high_pool.block_count(), 0);
+        assert_eq!(high_only_state.lock().unwrap().released_events.len(), 2);
+
+        // 2. When one < 4 GiB block and one >= 4 GiB block exist, only the < 4 GiB block is kept.
+        let pfn_low = (2usize << 30) / AWE_PAGE_BYTES;
+        let mixed_state = Arc::new(Mutex::new(MockAweState {
+            available_pfns: vec![pfn_high1, pfn_low],
+            ..Default::default()
+        }));
+        let mut mixed_pool = AweSlabPool::new_strict_32bit(MockAweBackend {
+            state: Arc::clone(&mixed_state),
+        });
+        let alloc = mixed_pool.alloc_dma(4096, 4096, 0).unwrap();
+        assert!(alloc.device_addr + alloc.size as u64 <= AWE_LIMIT_4GIB);
+        assert_eq!(mixed_pool.block_count(), 1);
+        mixed_pool.zero_and_release_all();
     }
 }

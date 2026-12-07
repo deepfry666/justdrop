@@ -26,6 +26,8 @@ PnpLockdown = 1
 %RTL8852CE.DeviceDesc% = JustDropRegProxy_Install, PCI\VEN_10EC&DEV_C852
 %RTL8852BE.DeviceDesc% = JustDropRegProxy_Install, PCI\VEN_10EC&DEV_B852
 %RTL8922AE.DeviceDesc% = JustDropRegProxy_Install, PCI\VEN_10EC&DEV_8922
+; --- Experimental Target: Realtek Wi-Fi 5 (rtlwifi) ---
+%RTL8821AE.DeviceDesc% = JustDropRegProxy_Install, PCI\VEN_10EC&DEV_8821
 
 ; --- Intel Wi-Fi 6 / 6E (AX200 - AX211) ---
 %AX200.DeviceDesc%     = JustDropRegProxy_Install, PCI\VEN_8086&DEV_2723
@@ -115,6 +117,7 @@ WudfRdDisplayName    = "Windows Driver Foundation - User-mode Driver Framework R
 RTL8852CE.DeviceDesc = "JustDrop PCIe RegProxy (Realtek RTL8852CE)"
 RTL8852BE.DeviceDesc = "JustDrop PCIe RegProxy (Realtek RTL8852BE)"
 RTL8922AE.DeviceDesc = "JustDrop PCIe RegProxy (Realtek RTL8922AE)"
+RTL8821AE.DeviceDesc = "JustDrop PCIe RegProxy (Realtek RTL8821AE)"
 AX200.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6 AX200)"
 AX201.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6 AX201)"
 AX210.DeviceDesc     = "JustDrop PCIe RegProxy (Intel Wi-Fi 6E AX210)"

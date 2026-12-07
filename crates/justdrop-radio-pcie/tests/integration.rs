@@ -2806,3 +2806,56 @@ fn suspend_safe_teardown_quiesces_dma_masks_irqs_clears_hisr_and_is_idempotent()
     );
     assert_eq!(mock.active_dma_count(), 0);
 }
+
+#[test]
+fn rtl8821ae_phase0_32bit_dma_guard_and_phase1_readonly_probe() {
+    use justdrop_radio_pcie::{
+        RTL8821AE_PCI_DEVICE_ID, RTLWIFI_8821AE_FW_PATH, RTLWIFI_8821AE_FW_SHA256,
+        probe_rtl8821ae_hardware,
+    };
+
+    // Catalog lookup & metadata
+    let entry = lookup_pcie_device(REALTEK_PCI_VENDOR_ID, RTL8821AE_PCI_DEVICE_ID)
+        .expect("RTL8821AE must be registered in experimental PCIe catalog");
+    assert_eq!(entry.chipset, PcieChipset::Rtl8821ae);
+    assert_eq!(entry.chipset.family(), "rtlwifi");
+    assert!(entry.chipset.requires_32bit_dma());
+    assert!(entry.chipset.is_experimental());
+
+    // Verified upstream firmware specification
+    let fw_spec = FirmwareSpec::default_for_chipset(PcieChipset::Rtl8821ae);
+    assert_eq!(fw_spec.relative_path, RTLWIFI_8821AE_FW_PATH);
+    assert!(fw_spec.allowed_sha256.contains(&RTLWIFI_8821AE_FW_SHA256.to_string()));
+
+    // Rtw89PcieDriver must explicitly reject RTL8821AE rather than mis-driving rtw89 registers
+    let mock_for_reject = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8821ae);
+    assert!(Rtw89PcieDriver::open(mock_for_reject).is_err());
+
+    // Phase 0: 32-bit DMA guard accepts < 4 GiB and rejects >= 4 GiB
+    let mock_8821 = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8821ae);
+    let alloc32 = mock_8821.alloc_dma_32bit(4096, 4096, 0).unwrap();
+    assert!(alloc32.device_addr + alloc32.size as u64 <= (1u64 << 32));
+    mock_8821.free_dma(alloc32.handle).unwrap();
+
+    // High 64-bit transport (RTL8852CE mock starts at 0x1_0000_0000) must be rejected by alloc_dma_32bit
+    let mock_64 = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8852ce);
+    assert!(mock_64.alloc_dma_32bit(4096, 4096, 0).is_err());
+    assert_eq!(
+        mock_64.active_dma_count(),
+        0,
+        "rejected >=4 GiB allocation must be freed immediately"
+    );
+
+    // Phase 1: Zero-DMA read-only hardware probe reads SYS_CFG + eFuse MAC cleanly
+    let probe = probe_rtl8821ae_hardware(&mock_8821).unwrap();
+    assert_eq!(probe.vendor_id, REALTEK_PCI_VENDOR_ID);
+    assert_eq!(probe.device_id, RTL8821AE_PCI_DEVICE_ID);
+    assert_eq!(probe.bar_length, 0x4000);
+    assert_eq!(probe.chip_cut, 1);
+    assert!(probe.vendor_umc);
+    assert_eq!(
+        probe.efuse.mac_address_display.as_deref(),
+        Some("02:00:88:21:AE:01")
+    );
+    assert_eq!(mock_8821.active_dma_count(), 0);
+}
