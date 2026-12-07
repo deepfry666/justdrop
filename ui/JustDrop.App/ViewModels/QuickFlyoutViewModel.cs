@@ -12,7 +12,8 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for the 336px Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click.
+/// ViewModel for the Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click,
+/// including pin-window state for drag-and-drop, inline error banner, and synchronized visibility.
 /// </summary>
 public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
 {
@@ -20,12 +21,17 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     private readonly WindowLifecycleService _windows;
     private bool _disposed;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PinGlyph))]
+    [NotifyPropertyChangedFor(nameof(PinTooltip))]
+    private bool _isPinned;
+
     public AppStateStore Store => _store;
     public LocalizationService Loc => _store.Localization;
 
     public string DeviceName => _store.Settings.DeviceName;
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
-    public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+    public bool IsRadioReady => _store.IsRadioReady;
     public bool AreAnimationsEnabled => _store.Theme.AreAnimationsEnabled;
     public int SelectedVisibilityIndex => _store.VisibilityMode switch
     {
@@ -33,20 +39,26 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
         ServiceVisibilityMode.Everyone => 2,
         _ => 0,
     };
-    public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
-    public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
-    public bool IsEveryoneSelected => _store.VisibilityMode == ServiceVisibilityMode.Everyone;
     public bool IsCountdownVisible => _store.IsEveryoneCountdownVisible;
     public string CountdownText => _store.EveryoneCountdownText;
     public string RadioModeLabel => _store.BuildRadioModeLabel();
     public bool IsReceiveOnly => _store.ActiveRadio?.ReceiveOnly == true;
+
+    public bool HasError => _store.LastError is not null;
+    public string ErrorHeadline => _store.LastError?.WhatHappened ?? string.Empty;
+    public string ErrorActionLabel => Loc.Get("FlyoutErrorOpenMainBtn");
+
+    public string PinGlyph => IsPinned ? "\uE77A" : "\uE718";
+    public string PinTooltip => IsPinned ? Loc.Get("FlyoutUnpinTooltip") : Loc.Get("FlyoutPinTooltip");
 
     public string VisibilityOffLabel => Loc.Get("VisibilityOff");
     public string VisibilityContactsLabel => Loc.Get("VisibilityContactsOnly");
     public string VisibilityEveryoneLabel => Loc.Get("VisibilityEveryone10Min");
     public string RadioReceiveOnlyLabel => Loc.Get("RadioReceiveOnlyBadge");
     public string DropZoneTitle => Loc.Get("FlyoutDropZoneTitle");
-    public string DropZoneSubtitle => Loc.Get("FlyoutDropZoneSubtitle");
+    public string DropZoneSubtitle => IsPinned
+        ? Loc.Get("FlyoutDropZoneSubtitlePinned")
+        : Loc.Get("FlyoutDropZoneSubtitle");
     public string SendFolderLabel => Loc.Get("FlyoutBtnSendFolder");
     public string SendLinkLabel => Loc.Get("FlyoutBtnSendLink");
     public string LinkCompatibilityLabel => Loc.Get("FlyoutLinkCompatibility");
@@ -59,6 +71,17 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
         _windows = windows;
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.Localization.LanguageChanged += OnLanguageChanged;
+    }
+
+    partial void OnIsPinnedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(DropZoneSubtitle));
+    }
+
+    [RelayCommand]
+    private void TogglePin()
+    {
+        IsPinned = !IsPinned;
     }
 
     [RelayCommand]
@@ -77,6 +100,13 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
             _ => ServiceVisibilityMode.Off,
         };
         await _store.SetVisibilityAsync(mode);
+    }
+
+    [RelayCommand]
+    private void OpenMainForError()
+    {
+        _windows.CloseQuickFlyout();
+        _windows.ShowMainWindow("Overview");
     }
 
     [RelayCommand]

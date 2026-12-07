@@ -35,6 +35,7 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
             ViewModel = new CompatibilityViewModel(ctx.Item1);
             ApplyLocalizedText();
             _store.Localization.LanguageChanged += OnLanguageChanged;
+            _store.Theme.ThemeOrMotionChanged += OnThemeOrMotionChanged;
             ViewModel.PropertyChanged += OnViewModelPropertyChanged;
             await ViewModel.RefreshDiagnosticsAsync();
             if (!_isReleased)
@@ -59,6 +60,7 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         if (_store is not null)
         {
             _store.Localization.LanguageChanged -= OnLanguageChanged;
+            _store.Theme.ThemeOrMotionChanged -= OnThemeOrMotionChanged;
         }
         if (ViewModel is not null)
         {
@@ -83,6 +85,12 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
             ApplyLocalizedText();
     }
 
+    private void OnThemeOrMotionChanged(object? sender, EventArgs e)
+    {
+        if (!_isReleased)
+            UpdateVerdictVisuals(popBadge: false);
+    }
+
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (_isReleased)
@@ -95,6 +103,11 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         }
     }
 
+    private void OnExportInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel.ClearExportFeedback();
+    }
+
     private void ApplyLocalizedText()
     {
         var loc = ViewModel.Loc;
@@ -102,11 +115,16 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         PageSubtitleText.Text = loc.Get("CompatSubtitle.Text");
         RefreshBtn.Content = loc.Get("CompatRefreshBtn.Content");
         ExportBtn.Content = loc.Get("CompatExportBtn.Content");
+        OpenExportFolderBtn.Content = loc.Get("CompatOpenExportFolderBtn");
         VerdictTitle.Text = loc.Get("CompatVerdictTitle.Text");
+        OpenBluetoothSettingsTopBtn.Content = loc.Get("CompatOpenBluetoothSettingsBtn");
+        OpenBluetoothSettingsCardBtn.Content = loc.Get("CompatOpenBluetoothSettingsBtn");
         ExperimentalTier3ToggleLabel.Text = loc.Get("CompatExperimentalTier3ToggleLabel.Text");
-        AdaptersTitle.Text = loc.Get("CompatAdaptersTitle.Text");
+        WifiSummaryHeading.Text = loc.Get("CompatWifiSummaryTitle");
         BleTitle.Text = loc.Get("CompatBleTitle.Text");
         GuidanceTitle.Text = loc.Get("CompatGuidanceTitle.Text");
+        HardwareDetailsHeaderText.Text = loc.Get("CompatHardwareDetailsTitle");
+        AdaptersTitle.Text = loc.Get("CompatAdaptersTitle.Text");
         RecommendedUsbTitle.Text = loc.Get("CompatRecommendedUsbTitle.Text");
     }
 

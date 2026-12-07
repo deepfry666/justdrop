@@ -14,9 +14,9 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for <c>OverviewPage</c>: radio status (USB / PCIe / Idle),
-/// visibility controls with live 10-min countdown, drag-drop / folder / link send zone,
-/// and persisted transfer history (up to 100 entries).
+/// ViewModel for the single-screen responsive <c>OverviewPage</c>: natural device status,
+/// gentle onboarding banner, visibility controls with live countdown, drag-drop / folder / link
+/// send zone, and persisted transfer history with success/failure differentiation.
 /// </summary>
 public sealed partial class OverviewViewModel : ObservableObject, IDisposable
 {
@@ -24,17 +24,29 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     private readonly WindowLifecycleService _windows;
     private bool _disposed;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasNoticeBanner))]
+    private string? _noticeBannerMessage;
+
     public AppStateStore Store => _store;
     public LocalizationService Loc => _store.Localization;
     public ObservableCollection<TransferHistoryItem> RecentTransfers => _store.RecentTransfers;
 
+    public bool HasNoticeBanner => !string.IsNullOrWhiteSpace(NoticeBannerMessage);
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
-    public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+    public bool IsRadioReady => _store.IsRadioReady;
     public bool AreAnimationsEnabled => _store.Theme.AreAnimationsEnabled;
     public string RadioStatusLabel => _store.BuildRadioModeLabel();
-    public string ActiveAdapterDetail => _store.ActiveRadio is not null
-        ? $"{_store.ActiveRadio.AdapterName} · {_store.ActiveRadio.HardwareId}"
-        : _store.Settings.DeviceName;
+
+    public string ActiveDeviceDetail => Loc.Format("OverviewDeviceNameFmt", _store.Settings.DeviceName);
+
+    public bool ShowBuiltInWifiNotice => _store.IsUsingBuiltInWifiMode;
+
+    public bool ShowOnboardingCard =>
+        !_store.Settings.OnboardingDismissed
+        && !_store.IsAirDropEnabled
+        && _store.IsServiceConnected
+        && _store.LastError is null;
 
     public int SelectedVisibilityIndex => _store.VisibilityMode switch
     {
@@ -43,9 +55,6 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
         _ => 0,
     };
 
-    public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
-    public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
-    public bool IsEveryoneSelected => _store.VisibilityMode == ServiceVisibilityMode.Everyone;
     public bool IsCountdownVisible => _store.IsEveryoneCountdownVisible;
     public string CountdownText => _store.EveryoneCountdownText;
     public bool HasNoRecentTransfers => _store.RecentTransfers.Count == 0;
@@ -74,7 +83,24 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task ToggleAirDropAsync(bool enabled)
     {
+        if (enabled)
+        {
+            _store.DismissOnboarding();
+        }
         await _store.SetAirDropEnabledAsync(enabled);
+    }
+
+    [RelayCommand]
+    private async Task QuickStartEnableAsync()
+    {
+        _store.DismissOnboarding();
+        await _store.SetAirDropEnabledAsync(true);
+    }
+
+    [RelayCommand]
+    private void DismissOnboarding()
+    {
+        _store.DismissOnboarding();
     }
 
     [RelayCommand]
@@ -96,6 +122,12 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void OpenSettings()
+    {
+        _windows.ShowMainWindow("Settings");
+    }
+
+    [RelayCommand]
     private async Task SetVisibilityAsync(string modeName)
     {
         var mode = modeName switch
@@ -104,7 +136,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
             "Everyone" => ServiceVisibilityMode.Everyone,
             _ => ServiceVisibilityMode.Off,
         };
-        await _store.SetVisibilityAsync(mode);
+        await _store.SetVisibilityAsync(mode, promptContactsIfEmpty: false);
     }
 
     [RelayCommand]
@@ -113,21 +145,38 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
         _store.OpenDownloadsFolder();
     }
 
-    [RelayCommand]
-    private void ClearHistory()
+    public void ConfirmClearHistory()
     {
         _store.ClearTransferHistory();
     }
 
     public void RevealTransferItem(TransferHistoryItem item)
     {
+        if (!item.Succeeded)
+        {
+            // Never try to open source/incomplete files for failed transfers
+            NoticeBannerMessage = Loc.Format("OverviewHistoryFailedNoticeFmt", item.FailureDisplayText);
+            return;
+        }
+
         if (item.IsUrlItem)
         {
-            _store.OpenValidatedUrl(item.PrimaryUrl);
+            if (!_store.OpenValidatedUrl(item.PrimaryUrl))
+            {
+                NoticeBannerMessage = Loc.Get("OverviewHistoryLinkInvalidNotice");
+            }
+            return;
         }
-        else
+
+        if (string.IsNullOrWhiteSpace(item.PrimaryPath))
         {
-            _store.OpenDownloadsFolder(item.PrimaryPath);
+            _store.OpenDownloadsFolder();
+            return;
+        }
+
+        if (!_store.OpenDownloadsFolder(item.PrimaryPath))
+        {
+            NoticeBannerMessage = Loc.Get("OverviewHistoryFileMissingNotice");
         }
     }
 

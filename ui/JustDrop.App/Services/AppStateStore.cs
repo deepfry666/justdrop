@@ -18,7 +18,7 @@ namespace JustDrop.App.Services;
 /// <summary>
 /// Central reactive state store mediating between <see cref="ControlPipeClient"/>,
 /// <see cref="LocalizationService"/>, <see cref="ThemeService"/>, the system tray,
-/// ephemeral transfer cards, and on-demand WinUI 3 windows.
+/// ephemeral transfer cards, and WinUI 3 windows.
 /// </summary>
 public sealed partial class AppStateStore : ObservableObject, IDisposable
 {
@@ -27,6 +27,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     private const int MaxPersistedHistoryEntries = 100;
     private const ulong MinAutoReleaseIdleSecs = 60;
     private const ulong MaxAutoReleaseIdleSecs = 3600;
+    private const ulong SyntheticTransferIdBase = 0x8000_0000_0000_0000UL;
 
     private static readonly JsonSerializerOptions HistoryJsonOptions = new()
     {
@@ -42,12 +43,21 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly SynchronizationContext? _uiContext;
 
+    // Concurrent multi-transfer tracking & send-ID race buffering (UI thread owned)
+    private readonly Dictionary<ulong, ActiveTransferState> _transfersById = new();
+    private readonly List<ActiveTransferState> _pendingOutboundTransfers = new();
+    private readonly Dictionary<ulong, List<(ServiceEvent Event, DateTimeOffset ReceivedAt)>> _bufferedTransferEvents = new();
+    private long _nextSyntheticIdCounter;
+
     private Task? _syncLoopTask;
     private Task? _eventLoopTask;
     private PeriodicTimer? _countdownTimer;
     private string? _lastSyncedReceiveDir;
+    private string? _failedSyncReceiveDir;
     private volatile bool _pendingDeviceNameSync;
     private volatile bool _pendingAutoReleaseSync;
+    private bool _defaultVisibilityAppliedForSession;
+    private bool _hasHydratedIdentityForConnection;
     private bool _disposed;
 
     [ObservableProperty]
@@ -96,13 +106,35 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     public event EventHandler<ActiveTransferState>? TransferCardRequested;
     public event EventHandler? TrayStateChanged;
+    public event EventHandler? ContactsSetupRequired;
+    public event EventHandler<(string Title, string Message, bool IsError)>? UserNotificationRequested;
 
     public ControlPipeClient Rpc => _rpc;
     public LocalizationService Localization => _localization;
     public ThemeService Theme => _theme;
 
     public bool IsAirDropEnabled =>
-        RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie or RadioLifecycleState.Probing;
+        IsServiceConnected
+        && RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie or RadioLifecycleState.Probing;
+
+    public bool IsRadioReady =>
+        IsServiceConnected
+        && RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+
+    public bool IsUsingBuiltInWifiMode =>
+        RadioState == RadioLifecycleState.RunningPcie
+        || IsPcieAuthorizationRequired
+        || IsExperimentalTier3AuthorizationRequired;
+
+    public bool HasContactsOrIdentity =>
+        Settings.AppleIdSignedIn
+        || TrustedContacts.Count > 0
+        || Settings.AppleIdContactCount > 0;
+
+    public bool HasActiveTransfer =>
+        _transfersById.Values.Any(t => t.Stage is TransferCardStage.InProgress or TransferCardStage.IncomingOffer)
+        || _pendingOutboundTransfers.Any(t => t.Stage == TransferCardStage.InProgress)
+        || ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer };
 
     public bool IsPcieAuthorizationRequired
     {
@@ -146,9 +178,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         get
         {
-            if (ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
+            if (HasActiveTransfer)
                 return TrayVisualState.ActiveTransfer;
-            if (IsServiceConnected && RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie)
+            if (IsRadioReady)
                 return TrayVisualState.Ready;
             return TrayVisualState.Stopped;
         }
@@ -172,6 +204,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         _historyPath = Path.Combine(appDataDir, "history.json");
 
         _settings = LoadSettings();
+        // Calibrate AutoStart from Windows Registry on startup without modifying the registry
+        if (TryReadAutoStartRegistry(out var regAutoStart))
+        {
+            _settings.AutoStart = regAutoStart;
+        }
+
         _pendingDeviceNameSync = _settings.DeviceNameCustomized;
         LoadTransferHistory();
         _localization.ApplyPreference(_settings.Language, notify: false);
@@ -184,8 +222,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 IsServiceConnected = connected;
                 if (!connected)
                 {
-                    RadioState = RadioLifecycleState.Idle;
-                    ActiveRadio = null;
+                    HandleServiceDisconnectedUi();
                 }
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
@@ -195,7 +232,13 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             DispatchToUi(() =>
             {
+                if (LastError is not null)
+                {
+                    LastError = _localization.RelocalizeError(LastError);
+                }
                 UpdateCountdownDisplay();
+                RefreshLocalizedCollectionBindings();
+                OnPropertyChanged(string.Empty);
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
         };
@@ -212,17 +255,26 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     public string BuildTrayTooltip()
     {
-        if (ActiveTransfer is { Stage: TransferCardStage.InProgress } transfer)
+        var active = GetPrimaryInProgressTransfer();
+        if (active is not null)
         {
-            var pct = (int)Math.Round(transfer.ProgressPercent);
-            var rate = LocalizationService.FormatTransferRate(transfer.BytesPerSecond);
-            var key = transfer.Direction == TransferDirection.Incoming
+            if (active.IsAwaitingTransferStart)
+            {
+                var waitKey = active.Direction == TransferDirection.Incoming
+                    ? "TrayTooltipConnecting"
+                    : "TrayTooltipWaitingAccept";
+                return _localization.Get(waitKey);
+            }
+
+            var pct = (int)Math.Round(active.ProgressPercent);
+            var rate = LocalizationService.FormatTransferRate(active.BytesPerSecond);
+            var key = active.Direction == TransferDirection.Incoming
                 ? "TrayTooltipReceivingFmt"
                 : "TrayTooltipSendingFmt";
             return _localization.Format(key, pct, rate);
         }
 
-        if (IsServiceConnected && RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie)
+        if (IsRadioReady)
         {
             return _localization.Get("TrayTooltipReady");
         }
@@ -237,12 +289,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
         return RadioState switch
         {
-            RadioLifecycleState.RunningUsb => ActiveRadio is not null
-                ? $"{_localization.Get("RadioStateRunningUsb")} ({ActiveRadio.Chipset})"
-                : _localization.Get("RadioStateRunningUsb"),
-            RadioLifecycleState.RunningPcie => ActiveRadio is not null
-                ? $"{_localization.Get("RadioStateRunningPcie")} ({ActiveRadio.Chipset})"
-                : _localization.Get("RadioStateRunningPcie"),
+            RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie => _localization.Get("RadioStateReady"),
             RadioLifecycleState.Probing => _localization.Get("RadioStateProbing"),
             RadioLifecycleState.Restoring => _localization.Get("RadioStateRestoring"),
             RadioLifecycleState.Unsupported => IsPcieAuthorizationRequired
@@ -264,17 +311,14 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (result.Success && result.Value is not null)
         {
             ApplyServiceStatus(result.Value);
-            var idResult = await _rpc.GetIdentityStatusAsync(ct).ConfigureAwait(false);
-            if (idResult.Success && idResult.Value is not null)
-            {
-                ApplyIdentityStatus(idResult.Value);
-            }
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
         }
         else if (result.Error is not null)
         {
             DispatchToUi(() =>
             {
                 IsServiceConnected = false;
+                HandleServiceDisconnectedUi();
                 LastError = result.Error;
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
@@ -295,12 +339,27 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
         if (result.Success && result.Value is not null)
         {
+            if (enabled)
+            {
+                _defaultVisibilityAppliedForSession = false;
+            }
             ApplyServiceStatus(result.Value);
             DispatchToUi(() =>
             {
                 LastError = null;
+                if (!enabled)
+                {
+                    Peers.Clear();
+                    VisibilityMode = ServiceVisibilityMode.Off;
+                    EveryoneExpiresAtUnixMs = null;
+                    UpdateCountdownDisplay();
+                }
+                OnPropertyChanged(nameof(IsAirDropEnabled));
+                OnPropertyChanged(nameof(IsRadioReady));
+                OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
                 OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
                 OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
+                TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
             return true;
         }
@@ -308,6 +367,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         DispatchToUi(() =>
         {
             LastError = result.Error;
+            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
             OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
         });
@@ -319,10 +379,11 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (!Settings.AllowPcieTakeover)
         {
             Settings.AllowPcieTakeover = true;
-            SaveSettings();
+            PersistSettingsFileOnly();
             DispatchToUi(() =>
             {
                 OnPropertyChanged(nameof(Settings));
+                OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
                 OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
                 OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             });
@@ -345,10 +406,11 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
         if (changed)
         {
-            SaveSettings();
+            PersistSettingsFileOnly();
             DispatchToUi(() =>
             {
                 OnPropertyChanged(nameof(Settings));
+                OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
                 OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
                 OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             });
@@ -380,6 +442,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             }
 
             OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
             OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
         });
@@ -405,13 +468,41 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             }
 
             OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
             OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
         });
     }
 
-    public async Task<bool> SetVisibilityAsync(ServiceVisibilityMode mode, CancellationToken ct = default)
+    public async Task<bool> SetVisibilityAsync(
+        ServiceVisibilityMode mode,
+        bool promptContactsIfEmpty = true,
+        CancellationToken ct = default)
     {
+        if (mode == ServiceVisibilityMode.ContactsOnly && !HasContactsOrIdentity)
+        {
+            // Refresh once from backend in case contacts were added outside this session
+            await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+            if (!HasContactsOrIdentity)
+            {
+                if (promptContactsIfEmpty)
+                {
+                    DispatchToUi(() =>
+                    {
+                        OnPropertyChanged(nameof(VisibilityMode));
+                        ContactsSetupRequired?.Invoke(this, EventArgs.Empty);
+                    });
+                }
+                return false;
+            }
+        }
+
+        if (mode == ServiceVisibilityMode.Off)
+        {
+            // Respect explicit user choice to turn visibility Off for this session
+            _defaultVisibilityAppliedForSession = true;
+        }
+
         ulong? duration = mode == ServiceVisibilityMode.Everyone
             ? JustDropProtocol.DefaultEveryoneTimeoutSecs
             : null;
@@ -419,6 +510,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var result = await _rpc.SetVisibilityAsync(mode, duration, ct).ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
+            _defaultVisibilityAppliedForSession = true;
             DispatchToUi(() =>
             {
                 VisibilityMode = result.Value.Mode;
@@ -430,12 +522,26 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             return true;
         }
 
-        DispatchToUi(() => LastError = result.Error);
+        DispatchToUi(() =>
+        {
+            LastError = result.Error;
+            OnPropertyChanged(nameof(VisibilityMode));
+        });
         return false;
     }
 
     public async Task<List<PeerInfo>> RefreshPeersAsync(CancellationToken ct = default)
     {
+        if (!IsServiceConnected || !IsRadioReady)
+        {
+            DispatchToUi(() =>
+            {
+                if (Peers.Count > 0)
+                    Peers.Clear();
+            });
+            return new List<PeerInfo>();
+        }
+
         var result = await _rpc.ListPeersAsync(ct).ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
@@ -482,15 +588,23 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             DispatchToUi(() =>
             {
-                if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
+                if (_transfersById.TryGetValue(transferId, out var transfer))
+                {
+                    transfer.Stage = TransferCardStage.InProgress;
+                    transfer.StartedAtUtc = DateTimeOffset.UtcNow;
+                    transfer.LastUpdatedUtc = DateTimeOffset.UtcNow;
+                    ActiveTransfer = transfer;
+                    TransferCardRequested?.Invoke(this, transfer);
+                }
+                else if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
                 {
                     ActiveTransfer.Stage = TransferCardStage.InProgress;
                     ActiveTransfer.StartedAtUtc = DateTimeOffset.UtcNow;
                     ActiveTransfer.LastUpdatedUtc = DateTimeOffset.UtcNow;
                     TransferCardRequested?.Invoke(this, ActiveTransfer);
-                    TrayStateChanged?.Invoke(this, EventArgs.Empty);
                 }
                 LastError = null;
+                TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
             return true;
         }
@@ -504,29 +618,73 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var result = await _rpc.DeclineTransferAsync(transferId, ct).ConfigureAwait(false);
         DispatchToUi(() =>
         {
+            _transfersById.Remove(transferId);
             if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
             {
-                ActiveTransfer = null;
-                TrayStateChanged?.Invoke(this, EventArgs.Empty);
+                PromoteNextActiveTransferUi();
             }
             if (!result.Success) LastError = result.Error;
+            TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
         return result.Success;
     }
 
     public async Task<bool> CancelTransferAsync(ulong transferId, CancellationToken ct = default)
     {
+        var pendingLocal = await InvokeOnUiAsync(() =>
+        {
+            var pending = _pendingOutboundTransfers.FirstOrDefault(t => t.TransferId == transferId);
+            if (pending is not null && !pending.HasServerTransferId)
+            {
+                pending.CancelRequestedBeforeAssigned = true;
+                _pendingOutboundTransfers.Remove(pending);
+                if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
+                {
+                    PromoteNextActiveTransferUi();
+                }
+                TrayStateChanged?.Invoke(this, EventArgs.Empty);
+                return true;
+            }
+            return false;
+        }).ConfigureAwait(false);
+
+        if (pendingLocal)
+        {
+            return true;
+        }
+
         var result = await _rpc.CancelTransferAsync(transferId, ct).ConfigureAwait(false);
         DispatchToUi(() =>
         {
+            _transfersById.Remove(transferId);
             if (ActiveTransfer is not null && ActiveTransfer.TransferId == transferId)
             {
-                ActiveTransfer = null;
-                TrayStateChanged?.Invoke(this, EventArgs.Empty);
+                PromoteNextActiveTransferUi();
             }
-            if (!result.Success) LastError = result.Error;
+            if (!result.Success && result.Error?.Code != ServiceErrorCode.TransferNotFound)
+            {
+                LastError = result.Error;
+            }
+            TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
         return result.Success;
+    }
+
+    /// <summary>
+    /// Called when a completed or failed transfer card finishes dismissing so any other queued
+    /// concurrent incoming offer or in-flight transfer surfaces automatically.
+    /// </summary>
+    public void OnTransferCardDismissed(ulong dismissedTransferId)
+    {
+        DispatchToUi(() =>
+        {
+            if (ActiveTransfer is not null && ActiveTransfer.TransferId == dismissedTransferId
+                && ActiveTransfer.Stage is TransferCardStage.Completed or TransferCardStage.Failed)
+            {
+                PromoteNextActiveTransferUi();
+                TrayStateChanged?.Invoke(this, EventArgs.Empty);
+            }
+        });
     }
 
     public async Task<SendFilesResult?> SendFilesToPeerAsync(
@@ -534,30 +692,32 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         IReadOnlyList<string> paths,
         CancellationToken ct = default)
     {
-        ulong totalBytes = 0;
         var displayNames = new List<string>(paths.Count);
         foreach (var path in paths)
         {
             displayNames.Add(Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
-            try
-            {
-                if (File.Exists(path))
-                    totalBytes += (ulong)new FileInfo(path).Length;
-            }
-            catch
-            {
-                // Directory or transient file size lookup error
-            }
         }
 
-        var syntheticTransferId = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        ulong totalBytes = 0;
+        try
+        {
+            var stats = await FilePickerHelper.CalculatePathsStatsAsync(paths, ct).ConfigureAwait(false);
+            totalBytes = stats.TotalBytes;
+        }
+        catch
+        {
+            // Non-fatal size calculation failure
+        }
+
+        var syntheticTransferId = AllocateSyntheticTransferId();
         var outbound = new ActiveTransferState
         {
             TransferId = syntheticTransferId,
+            HasServerTransferId = false,
             Direction = TransferDirection.Outgoing,
             Stage = TransferCardStage.InProgress,
             PeerName = peer.ComputerName,
-            PeerModel = peer.ModelName ?? "Apple Device",
+            PeerModel = peer.ModelName ?? _localization.Get("DeviceDefaultLabel"),
             DeviceKind = ActiveTransferState.ClassifyDeviceModel(peer.ModelName, peer.ComputerName),
             FileNames = displayNames,
             CommittedPaths = new List<string>(paths),
@@ -569,6 +729,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
         DispatchToUi(() =>
         {
+            _pendingOutboundTransfers.Add(outbound);
             ActiveTransfer = outbound;
             TransferCardRequested?.Invoke(this, outbound);
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
@@ -577,52 +738,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var target = string.IsNullOrWhiteSpace(peer.Address) ? peer.PeerId : peer.Address;
         var result = await _rpc.SendFilesAsync(target, paths, ct).ConfigureAwait(false);
 
-        if (result.Success && result.Value is not null)
-        {
-            var outcome = result.Value.Outcome;
-            var assignedId = result.Value.TransferId;
-            DispatchToUi(() =>
-            {
-                if (assignedId.HasValue)
-                {
-                    outbound.TransferId = assignedId.Value;
-                }
-                if (outcome.Kind == SendOutcomeKind.Queued)
-                {
-                    // Async outbound transfer queued by service; WaitEvents will drive
-                    // TransferProgress / TransferCompleted / TransferFailed updates (Issues #5, #8).
-                    outbound.Stage = TransferCardStage.InProgress;
-                }
-                else if (outcome.Kind == SendOutcomeKind.Delivered)
-                {
-                    outbound.Stage = TransferCardStage.Completed;
-                    outbound.BytesTransferred = outbound.TotalBytes;
-                    AddHistoryEntry(outbound, succeeded: true);
-                }
-                else
-                {
-                    outbound.Stage = TransferCardStage.Failed;
-                    outbound.FailureReason = outcome.Kind == SendOutcomeKind.Declined
-                        ? _localization.Get("TransferBtnDecline")
-                        : LocalizationService.SanitizeErrorText(outcome.FailureReason ?? string.Empty);
-                    AddHistoryEntry(outbound, succeeded: false);
-                }
-                TransferCardRequested?.Invoke(this, outbound);
-                TrayStateChanged?.Invoke(this, EventArgs.Empty);
-            });
-            return result.Value;
-        }
-
-        DispatchToUi(() =>
-        {
-            outbound.Stage = TransferCardStage.Failed;
-            outbound.FailureReason = result.Error?.WhatHappened ?? _localization.Get("TransferFailedTitle");
-            LastError = result.Error;
-            AddHistoryEntry(outbound, succeeded: false);
-            TransferCardRequested?.Invoke(this, outbound);
-            TrayStateChanged?.Invoke(this, EventArgs.Empty);
-        });
-        return null;
+        return HandleOutboundSendResult(outbound, result);
     }
 
     public async Task<SendFilesResult?> SendUrlsToPeerAsync(
@@ -633,7 +749,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var validUrls = new List<string>(rawUrls.Count);
         foreach (var raw in rawUrls)
         {
-            if (SafeUrlHelper.TryValidateHttpUrl(raw, out var uri) && uri is not null)
+            if (SafeUrlHelper.TryExtractHttpUrl(raw, out var uri) && uri is not null)
             {
                 validUrls.Add(uri.AbsoluteUri);
             }
@@ -642,14 +758,15 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (validUrls.Count == 0)
             return null;
 
-        var syntheticTransferId = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var syntheticTransferId = AllocateSyntheticTransferId();
         var outbound = new ActiveTransferState
         {
             TransferId = syntheticTransferId,
+            HasServerTransferId = false,
             Direction = TransferDirection.Outgoing,
             Stage = TransferCardStage.InProgress,
             PeerName = peer.ComputerName,
-            PeerModel = peer.ModelName ?? "Apple Device",
+            PeerModel = peer.ModelName ?? _localization.Get("DeviceDefaultLabel"),
             DeviceKind = ActiveTransferState.ClassifyDeviceModel(peer.ModelName, peer.ComputerName),
             Urls = validUrls,
             TotalBytes = 0,
@@ -660,6 +777,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
         DispatchToUi(() =>
         {
+            _pendingOutboundTransfers.Add(outbound);
             ActiveTransfer = outbound;
             TransferCardRequested?.Invoke(this, outbound);
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
@@ -668,45 +786,105 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         var target = string.IsNullOrWhiteSpace(peer.Address) ? peer.PeerId : peer.Address;
         var result = await _rpc.SendUrlsAsync(target, validUrls, ct).ConfigureAwait(false);
 
+        return HandleOutboundSendResult(outbound, result);
+    }
+
+    private SendFilesResult? HandleOutboundSendResult(
+        ActiveTransferState outbound,
+        RpcCallResult<SendFilesResult> result)
+    {
         if (result.Success && result.Value is not null)
         {
             var outcome = result.Value.Outcome;
             var assignedId = result.Value.TransferId;
+            ulong? cancelAfterAssignId = null;
+
             DispatchToUi(() =>
             {
+                _pendingOutboundTransfers.Remove(outbound);
+
                 if (assignedId.HasValue)
                 {
                     outbound.TransferId = assignedId.Value;
+                    outbound.HasServerTransferId = true;
+                    _transfersById[assignedId.Value] = outbound;
                 }
-                if (outcome.Kind == SendOutcomeKind.Queued)
+
+                if (outbound.CancelRequestedBeforeAssigned)
                 {
-                    outbound.Stage = TransferCardStage.InProgress;
+                    if (assignedId.HasValue)
+                    {
+                        cancelAfterAssignId = assignedId.Value;
+                        _transfersById.Remove(assignedId.Value);
+                    }
+                    _bufferedTransferEvents.Remove(outbound.TransferId);
+                    TrayStateChanged?.Invoke(this, EventArgs.Empty);
+                    return;
                 }
-                else if (outcome.Kind == SendOutcomeKind.Delivered)
+
+                // Replay any progress/completed/failed events that arrived before RPC returned
+                var replayedTerminal = false;
+                if (assignedId.HasValue && _bufferedTransferEvents.Remove(assignedId.Value, out var buffered))
                 {
-                    outbound.Stage = TransferCardStage.Completed;
-                    AddHistoryEntry(outbound, succeeded: true);
+                    foreach (var item in buffered)
+                    {
+                        ApplyServiceEventUi(item.Event);
+                        if (outbound.Stage is TransferCardStage.Completed or TransferCardStage.Failed)
+                        {
+                            replayedTerminal = true;
+                        }
+                    }
                 }
-                else
+
+                if (!replayedTerminal)
                 {
-                    outbound.Stage = TransferCardStage.Failed;
-                    outbound.FailureReason = outcome.Kind == SendOutcomeKind.Declined
-                        ? _localization.Get("TransferBtnDecline")
-                        : LocalizationService.SanitizeErrorText(outcome.FailureReason ?? string.Empty);
-                    AddHistoryEntry(outbound, succeeded: false);
+                    if (outcome.Kind == SendOutcomeKind.Queued)
+                    {
+                        outbound.Stage = TransferCardStage.InProgress;
+                    }
+                    else if (outcome.Kind == SendOutcomeKind.Delivered)
+                    {
+                        outbound.Stage = TransferCardStage.Completed;
+                        outbound.BytesTransferred = outbound.TotalBytes;
+                        _transfersById.Remove(outbound.TransferId);
+                        AddHistoryEntryOnce(outbound, succeeded: true);
+                    }
+                    else
+                    {
+                        outbound.Stage = TransferCardStage.Failed;
+                        outbound.FailureReason = outcome.Kind == SendOutcomeKind.Declined
+                            ? _localization.Get("TransferDeclinedByPeer")
+                            : LocalizationService.SanitizeErrorText(outcome.FailureReason ?? string.Empty);
+                        _transfersById.Remove(outbound.TransferId);
+                        AddHistoryEntryOnce(outbound, succeeded: false);
+                    }
+
+                    ActiveTransfer = outbound;
+                    TransferCardRequested?.Invoke(this, outbound);
                 }
-                TransferCardRequested?.Invoke(this, outbound);
+
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
             });
+
+            if (cancelAfterAssignId.HasValue)
+            {
+                _ = _rpc.CancelTransferAsync(cancelAfterAssignId.Value, _cts.Token);
+            }
+
             return result.Value;
         }
 
         DispatchToUi(() =>
         {
+            _pendingOutboundTransfers.Remove(outbound);
+            if (outbound.CancelRequestedBeforeAssigned)
+                return;
+
             outbound.Stage = TransferCardStage.Failed;
             outbound.FailureReason = result.Error?.WhatHappened ?? _localization.Get("TransferFailedTitle");
             LastError = result.Error;
-            AddHistoryEntry(outbound, succeeded: false);
+            AddHistoryEntryOnce(outbound, succeeded: false);
+            ActiveTransfer = outbound;
             TransferCardRequested?.Invoke(this, outbound);
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
@@ -727,15 +905,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                     "SettingsDeviceNameInvalidFix"));
         }
 
-        _pendingDeviceNameSync = true;
-        DispatchToUi(() =>
-        {
-            Settings.DeviceName = trimmed;
-            Settings.DeviceNameCustomized = true;
-            PersistSettingsFileOnly();
-            OnPropertyChanged(nameof(Settings));
-        });
-
         var result = await _rpc.SetDeviceNameAsync(trimmed, ct).ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
@@ -754,6 +923,80 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             return result;
         }
 
+        // Only queue offline sync when service is genuinely offline; reject invalid/busy RPC errors without mutating Settings.
+        if (result.Error?.Code == ServiceErrorCode.ServiceOffline)
+        {
+            _pendingDeviceNameSync = true;
+            DispatchToUi(() =>
+            {
+                Settings.DeviceName = trimmed;
+                Settings.DeviceNameCustomized = true;
+                PersistSettingsFileOnly();
+                OnPropertyChanged(nameof(Settings));
+            });
+        }
+
+        return result;
+    }
+
+    public async Task<RpcCallResult<SetReceiveDirectoryResult>> SetSaveDirectoryAsync(
+        string newPath,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(newPath))
+        {
+            return RpcCallResult<SetReceiveDirectoryResult>.Fail(
+                _localization.CreateThreePartError(
+                    ServiceErrorCode.InvalidParams,
+                    "SettingsSaveDirFailedWhat",
+                    "SettingsSaveDirFailedWhy",
+                    "SettingsSaveDirFailedFix"));
+        }
+
+        try
+        {
+            Directory.CreateDirectory(newPath);
+        }
+        catch
+        {
+            return RpcCallResult<SetReceiveDirectoryResult>.Fail(
+                _localization.CreateThreePartError(
+                    ServiceErrorCode.IoError,
+                    "SettingsSaveDirFailedWhat",
+                    "SettingsSaveDirFailedWhy",
+                    "SettingsSaveDirFailedFix"));
+        }
+
+        var result = await _rpc.SetReceiveDirectoryAsync(newPath, ct).ConfigureAwait(false);
+        if (result.Success && result.Value is not null)
+        {
+            var canonical = string.IsNullOrWhiteSpace(result.Value.ReceiveDir)
+                ? newPath
+                : result.Value.ReceiveDir;
+            _lastSyncedReceiveDir = canonical;
+            _failedSyncReceiveDir = null;
+            DispatchToUi(() =>
+            {
+                Settings.SaveDirectory = canonical;
+                PersistSettingsFileOnly();
+                LastError = null;
+                OnPropertyChanged(nameof(Settings));
+            });
+            return result;
+        }
+
+        if (result.Error?.Code == ServiceErrorCode.ServiceOffline)
+        {
+            _lastSyncedReceiveDir = null;
+            _failedSyncReceiveDir = null;
+            DispatchToUi(() =>
+            {
+                Settings.SaveDirectory = newPath;
+                PersistSettingsFileOnly();
+                OnPropertyChanged(nameof(Settings));
+            });
+        }
+
         return result;
     }
 
@@ -763,15 +1006,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         CancellationToken ct = default)
     {
         var clamped = Math.Clamp(idleSecs, MinAutoReleaseIdleSecs, MaxAutoReleaseIdleSecs);
-        _pendingAutoReleaseSync = true;
-        DispatchToUi(() =>
-        {
-            Settings.AutoReleaseEnabled = enabled;
-            Settings.AutoReleaseIdleSecs = clamped;
-            PersistSettingsFileOnly();
-            OnPropertyChanged(nameof(Settings));
-        });
-
         var result = await _rpc.SetAutoReleasePolicyAsync(enabled, clamped, ct).ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
@@ -780,6 +1014,38 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             {
                 Settings.AutoReleaseEnabled = result.Value.Enabled;
                 Settings.AutoReleaseIdleSecs = result.Value.IdleSecs;
+                PersistSettingsFileOnly();
+                LastError = null;
+                OnPropertyChanged(nameof(Settings));
+            });
+            return result;
+        }
+
+        if (result.Error?.Code == ServiceErrorCode.ServiceOffline)
+        {
+            _pendingAutoReleaseSync = true;
+            DispatchToUi(() =>
+            {
+                Settings.AutoReleaseEnabled = enabled;
+                Settings.AutoReleaseIdleSecs = clamped;
+                PersistSettingsFileOnly();
+                OnPropertyChanged(nameof(Settings));
+            });
+        }
+
+        return result;
+    }
+
+    public async Task<RpcCallResult<SetAutoAcceptOwnDevicesResult>> SetAutoAcceptOwnDevicesAsync(
+        bool enabled,
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.SetAutoAcceptOwnDevicesAsync(enabled, ct).ConfigureAwait(false);
+        if (result.Success && result.Value is not null)
+        {
+            DispatchToUi(() =>
+            {
+                Settings.AutoAcceptOwnDevices = result.Value.Enabled;
                 PersistSettingsFileOnly();
                 LastError = null;
                 OnPropertyChanged(nameof(Settings));
@@ -822,9 +1088,10 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         string label,
         string identifier,
         string kind,
+        string? defaultCountryCode = null,
         CancellationToken ct = default)
     {
-        var result = await _rpc.AddContactAsync(label, identifier, kind, ct).ConfigureAwait(false);
+        var result = await _rpc.AddContactAsync(label, identifier, kind, defaultCountryCode, ct).ConfigureAwait(false);
         if (result.Success)
         {
             await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
@@ -880,24 +1147,76 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         });
     }
 
-    public async Task<RestoreReport?> RestoreWifiAsync(CancellationToken ct = default)
+    public async Task<RestoreReport?> RestoreWifiAsync(bool emitTrayNotification = false, CancellationToken ct = default)
     {
         var result = await _rpc.RestoreWifiAsync(ct).ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
-            var summary = _localization.IsChinese ? result.Value.SummaryZh : result.Value.SummaryEn;
+            var report = result.Value;
+            var summary = _localization.IsChinese ? report.SummaryZh : report.SummaryEn;
+            if (string.IsNullOrWhiteSpace(summary))
+            {
+                summary = report.Succeeded
+                    ? _localization.Get("AboutRestoreWifiSuccess")
+                    : _localization.Get("AboutRestoreWifiFailed");
+            }
+            if (report.RebootRequired)
+            {
+                summary = $"{summary} {_localization.Get("AboutRestoreWifiRebootHint")}";
+            }
+
             DispatchToUi(() =>
             {
                 RadioState = RadioLifecycleState.Idle;
                 ActiveRadio = null;
-                StatusBannerMessage = summary;
-                LastError = null;
+                VisibilityMode = ServiceVisibilityMode.Off;
+                EveryoneExpiresAtUnixMs = null;
+                UpdateCountdownDisplay();
+
+                if (report.Succeeded)
+                {
+                    StatusBannerMessage = summary;
+                    LastError = null;
+                }
+                else
+                {
+                    StatusBannerMessage = null;
+                    LastError = new UserFriendlyError
+                    {
+                        Code = ServiceErrorCode.WatchdogError,
+                        WhatHappened = _localization.Get("AboutRestoreWifiFailed"),
+                        Why = summary,
+                        HowToFix = report.RebootRequired
+                            ? _localization.Get("AboutRestoreWifiRebootHint")
+                            : _localization.Get("AboutRestoreWifiRetryHint"),
+                    };
+                }
+
+                OnPropertyChanged(nameof(IsAirDropEnabled));
+                OnPropertyChanged(nameof(IsRadioReady));
                 TrayStateChanged?.Invoke(this, EventArgs.Empty);
+
+                if (emitTrayNotification)
+                {
+                    var title = report.Succeeded
+                        ? _localization.Get("TrayRestoreWifiNotifyTitleOk")
+                        : _localization.Get("TrayRestoreWifiNotifyTitleFail");
+                    UserNotificationRequested?.Invoke(this, (title, summary, !report.Succeeded));
+                }
             });
-            return result.Value;
+            return report;
         }
 
-        DispatchToUi(() => LastError = result.Error);
+        DispatchToUi(() =>
+        {
+            LastError = result.Error;
+            if (emitTrayNotification && result.Error is not null)
+            {
+                UserNotificationRequested?.Invoke(
+                    this,
+                    (_localization.Get("TrayRestoreWifiNotifyTitleFail"), result.Error.WhatHappened, true));
+            }
+        });
         return null;
     }
 
@@ -905,137 +1224,275 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         DispatchToUi(() =>
         {
-            switch (ev)
-            {
-                case StateChangedEvent st:
-                    RadioState = st.To;
-                    if (st.To is RadioLifecycleState.Idle or RadioLifecycleState.Restoring)
-                        ActiveRadio = null;
-                    break;
-
-                case VisibilityChangedEvent vis:
-                    VisibilityMode = vis.Mode;
-                    EveryoneExpiresAtUnixMs = vis.ExpiresAtUnixMs;
-                    UpdateCountdownDisplay();
-                    break;
-
-                case PeersUpdatedEvent peersEv:
-                    UpdatePeersCollection(peersEv.Peers);
-                    break;
-
-                case TransferIncomingEvent incoming:
-                    if (ActiveTransfer is not null && ActiveTransfer.TransferId == incoming.TransferId)
-                        break;
-                    var transfer = new ActiveTransferState
-                    {
-                        TransferId = incoming.TransferId,
-                        Direction = TransferDirection.Incoming,
-                        Stage = TransferCardStage.IncomingOffer,
-                        PeerName = incoming.SenderName,
-                        PeerModel = incoming.SenderModel,
-                        DeviceKind = ActiveTransferState.ClassifyDeviceModel(incoming.SenderModel, incoming.SenderName),
-                        FileNames = new List<string>(incoming.Files),
-                        StartedAtUtc = DateTimeOffset.UtcNow,
-                        LastUpdatedUtc = DateTimeOffset.UtcNow,
-                    };
-                    ActiveTransfer = transfer;
-                    TransferCardRequested?.Invoke(this, transfer);
-                    break;
-
-                case TransferProgressEvent progress:
-                    if (ActiveTransfer is not null && ActiveTransfer.TransferId == progress.TransferId)
-                    {
-                        var now = DateTimeOffset.UtcNow;
-                        var elapsed = Math.Max(0.1, (now - ActiveTransfer.StartedAtUtc).TotalSeconds);
-                        ActiveTransfer.Stage = TransferCardStage.InProgress;
-                        ActiveTransfer.BytesTransferred = progress.BytesTransferred;
-                        ActiveTransfer.TotalBytes = progress.TotalBytes;
-                        ActiveTransfer.BytesPerSecond = progress.BytesTransferred / elapsed;
-                        if (ActiveTransfer.BytesPerSecond > 0 && progress.TotalBytes > progress.BytesTransferred)
-                        {
-                            var remainingBytes = progress.TotalBytes - progress.BytesTransferred;
-                            ActiveTransfer.EstimatedRemaining = TimeSpan.FromSeconds(remainingBytes / ActiveTransfer.BytesPerSecond);
-                        }
-                        ActiveTransfer.LastUpdatedUtc = now;
-                        TransferCardRequested?.Invoke(this, ActiveTransfer);
-                    }
-                    break;
-
-                case TransferCompletedEvent completed:
-                    if (ActiveTransfer is not null && ActiveTransfer.TransferId == completed.TransferId)
-                    {
-                        ActiveTransfer.Stage = TransferCardStage.Completed;
-                        ActiveTransfer.CommittedPaths = new List<string>(completed.CommittedPaths);
-                        ActiveTransfer.TotalBytes = completed.TotalBytes;
-                        ActiveTransfer.BytesTransferred = completed.TotalBytes;
-                        AddHistoryEntry(ActiveTransfer, succeeded: true);
-                        TransferCardRequested?.Invoke(this, ActiveTransfer);
-
-                        if (Settings.AutoOpenFolderOnComplete && !ActiveTransfer.IsUrlTransfer)
-                        {
-                            OpenDownloadsFolder(completed.CommittedPaths.FirstOrDefault());
-                        }
-                    }
-                    break;
-
-                case UrlsReceivedEvent urlsEv:
-                    var validUrls = new List<string>(urlsEv.Urls.Count);
-                    foreach (var rawUrl in urlsEv.Urls)
-                    {
-                        if (SafeUrlHelper.TryValidateHttpUrl(rawUrl, out var parsed) && parsed is not null)
-                        {
-                            validUrls.Add(parsed.AbsoluteUri);
-                        }
-                    }
-                    if (validUrls.Count == 0)
-                        break;
-
-                    var senderName = string.IsNullOrWhiteSpace(urlsEv.SenderName)
-                        ? "Apple Device"
-                        : urlsEv.SenderName;
-                    var urlTransfer = new ActiveTransferState
-                    {
-                        TransferId = urlsEv.TransferId,
-                        Direction = TransferDirection.Incoming,
-                        Stage = TransferCardStage.Completed,
-                        PeerName = senderName,
-                        PeerModel = "Apple Device",
-                        DeviceKind = ActiveTransferState.ClassifyDeviceModel(null, senderName),
-                        Urls = validUrls,
-                        StartedAtUtc = DateTimeOffset.UtcNow,
-                        LastUpdatedUtc = DateTimeOffset.UtcNow,
-                    };
-                    ActiveTransfer = urlTransfer;
-                    AddHistoryEntry(urlTransfer, succeeded: true);
-                    TransferCardRequested?.Invoke(this, urlTransfer);
-                    break;
-
-                case TransferFailedEvent failed:
-                    if (ActiveTransfer is not null && ActiveTransfer.TransferId == failed.TransferId)
-                    {
-                        ActiveTransfer.Stage = TransferCardStage.Failed;
-                        ActiveTransfer.FailureReason = LocalizationService.SanitizeErrorText(failed.Reason);
-                        AddHistoryEntry(ActiveTransfer, succeeded: false);
-                        TransferCardRequested?.Invoke(this, ActiveTransfer);
-                    }
-                    break;
-
-                case WifiRestoredEvent restored:
-                    RadioState = RadioLifecycleState.Idle;
-                    ActiveRadio = null;
-                    StatusBannerMessage = _localization.IsChinese ? restored.Report.SummaryZh : restored.Report.SummaryEn;
-                    break;
-
-                case ShutdownRequestedEvent:
-                    IsServiceConnected = false;
-                    RadioState = RadioLifecycleState.Idle;
-                    break;
-            }
-
+            ApplyServiceEventUi(ev);
             OnPropertyChanged(nameof(IsAirDropEnabled));
+            OnPropertyChanged(nameof(IsRadioReady));
+            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
         });
     }
+
+    private void ApplyServiceEventUi(ServiceEvent ev)
+    {
+        switch (ev)
+        {
+            case StateChangedEvent st:
+                RadioState = st.To;
+                if (st.To is RadioLifecycleState.Idle or RadioLifecycleState.Restoring or RadioLifecycleState.Unsupported)
+                {
+                    ActiveRadio = null;
+                    if (st.To == RadioLifecycleState.Idle)
+                    {
+                        Peers.Clear();
+                        _defaultVisibilityAppliedForSession = false;
+                    }
+                }
+                UpdateCountdownDisplay();
+                break;
+
+            case VisibilityChangedEvent vis:
+                VisibilityMode = vis.Mode;
+                EveryoneExpiresAtUnixMs = vis.ExpiresAtUnixMs;
+                UpdateCountdownDisplay();
+                break;
+
+            case PeersUpdatedEvent peersEv:
+                UpdatePeersCollectionUi(peersEv.Peers);
+                break;
+
+            case TransferIncomingEvent incoming:
+                if (_transfersById.ContainsKey(incoming.TransferId))
+                    break;
+                var transfer = new ActiveTransferState
+                {
+                    TransferId = incoming.TransferId,
+                    HasServerTransferId = true,
+                    Direction = TransferDirection.Incoming,
+                    Stage = TransferCardStage.IncomingOffer,
+                    PeerName = string.IsNullOrWhiteSpace(incoming.SenderName)
+                        ? _localization.Get("DeviceDefaultLabel")
+                        : incoming.SenderName,
+                    PeerModel = string.IsNullOrWhiteSpace(incoming.SenderModel)
+                        ? _localization.Get("DeviceDefaultLabel")
+                        : incoming.SenderModel,
+                    DeviceKind = ActiveTransferState.ClassifyDeviceModel(incoming.SenderModel, incoming.SenderName),
+                    FileNames = new List<string>(incoming.Files),
+                    TotalBytes = incoming.TotalBytes,
+                    ThumbnailBase64 = incoming.ThumbnailBase64,
+                    StartedAtUtc = DateTimeOffset.UtcNow,
+                    LastUpdatedUtc = DateTimeOffset.UtcNow,
+                };
+                _transfersById[incoming.TransferId] = transfer;
+                ActiveTransfer = transfer;
+                TransferCardRequested?.Invoke(this, transfer);
+                break;
+
+            case TransferProgressEvent progress:
+                if (!_transfersById.TryGetValue(progress.TransferId, out var progTransfer))
+                {
+                    if (_pendingOutboundTransfers.Count > 0)
+                    {
+                        BufferEarlyTransferEvent(progress.TransferId, progress);
+                    }
+                    break;
+                }
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    if (progTransfer.BytesTransferred == 0 && progress.BytesTransferred > 0)
+                    {
+                        // Reset speed clock when actual payload bytes begin flowing after acceptance
+                        progTransfer.StartedAtUtc = now;
+                    }
+                    var elapsed = Math.Max(0.15, (now - progTransfer.StartedAtUtc).TotalSeconds);
+                    progTransfer.Stage = TransferCardStage.InProgress;
+                    progTransfer.BytesTransferred = progress.BytesTransferred;
+                    if (progress.TotalBytes > 0)
+                    {
+                        progTransfer.TotalBytes = progress.TotalBytes;
+                    }
+                    progTransfer.BytesPerSecond = progress.BytesTransferred > 0
+                        ? progress.BytesTransferred / elapsed
+                        : 0.0;
+                    if (progTransfer.BytesPerSecond > 0 && progTransfer.TotalBytes > progTransfer.BytesTransferred)
+                    {
+                        var remainingBytes = progTransfer.TotalBytes - progTransfer.BytesTransferred;
+                        progTransfer.EstimatedRemaining = TimeSpan.FromSeconds(remainingBytes / progTransfer.BytesPerSecond);
+                    }
+                    else
+                    {
+                        progTransfer.EstimatedRemaining = null;
+                    }
+                    progTransfer.LastUpdatedUtc = now;
+                    ActiveTransfer = progTransfer;
+                    TransferCardRequested?.Invoke(this, progTransfer);
+                }
+                break;
+
+            case TransferCompletedEvent completed:
+                if (!_transfersById.TryGetValue(completed.TransferId, out var doneTransfer))
+                {
+                    if (_pendingOutboundTransfers.Count > 0)
+                    {
+                        BufferEarlyTransferEvent(completed.TransferId, completed);
+                    }
+                    break;
+                }
+                {
+                    doneTransfer.Stage = TransferCardStage.Completed;
+                    if (doneTransfer.Direction == TransferDirection.Incoming)
+                    {
+                        doneTransfer.CommittedPaths = new List<string>(completed.CommittedPaths);
+                    }
+                    if (completed.TotalBytes > 0)
+                    {
+                        doneTransfer.TotalBytes = completed.TotalBytes;
+                        doneTransfer.BytesTransferred = completed.TotalBytes;
+                    }
+                    else
+                    {
+                        doneTransfer.BytesTransferred = doneTransfer.TotalBytes;
+                    }
+
+                    _transfersById.Remove(completed.TransferId);
+                    AddHistoryEntryOnce(doneTransfer, succeeded: true);
+                    ActiveTransfer = doneTransfer;
+                    TransferCardRequested?.Invoke(this, doneTransfer);
+
+                    // Strictly open downloads folder ONLY for incoming file transfers (never for outgoing sends!)
+                    if (doneTransfer.Direction == TransferDirection.Incoming
+                        && Settings.AutoOpenFolderOnComplete
+                        && !doneTransfer.IsUrlTransfer)
+                    {
+                        OpenDownloadsFolder(doneTransfer.CommittedPaths.FirstOrDefault());
+                    }
+                }
+                break;
+
+            case UrlsReceivedEvent urlsEv:
+                var validUrls = new List<string>(urlsEv.Urls.Count);
+                foreach (var rawUrl in urlsEv.Urls)
+                {
+                    if (SafeUrlHelper.TryValidateHttpUrl(rawUrl, out var parsed) && parsed is not null)
+                    {
+                        validUrls.Add(parsed.AbsoluteUri);
+                    }
+                }
+                if (validUrls.Count == 0)
+                    break;
+
+                _transfersById.Remove(urlsEv.TransferId);
+                var defaultDeviceLabel = _localization.Get("DeviceDefaultLabel");
+                var senderName = string.IsNullOrWhiteSpace(urlsEv.SenderName)
+                    ? defaultDeviceLabel
+                    : urlsEv.SenderName;
+                var urlTransfer = new ActiveTransferState
+                {
+                    TransferId = urlsEv.TransferId,
+                    HasServerTransferId = true,
+                    Direction = TransferDirection.Incoming,
+                    Stage = TransferCardStage.Completed,
+                    PeerName = senderName,
+                    PeerModel = defaultDeviceLabel,
+                    DeviceKind = ActiveTransferState.ClassifyDeviceModel(null, senderName),
+                    Urls = validUrls,
+                    StartedAtUtc = DateTimeOffset.UtcNow,
+                    LastUpdatedUtc = DateTimeOffset.UtcNow,
+                };
+                ActiveTransfer = urlTransfer;
+                AddHistoryEntryOnce(urlTransfer, succeeded: true);
+                TransferCardRequested?.Invoke(this, urlTransfer);
+                break;
+
+            case TransferFailedEvent failed:
+                if (!_transfersById.TryGetValue(failed.TransferId, out var failedTransfer))
+                {
+                    if (_pendingOutboundTransfers.Count > 0)
+                    {
+                        BufferEarlyTransferEvent(failed.TransferId, failed);
+                    }
+                    break;
+                }
+                {
+                    failedTransfer.Stage = TransferCardStage.Failed;
+                    failedTransfer.FailureReason = LocalizationService.SanitizeErrorText(failed.Reason);
+                    _transfersById.Remove(failed.TransferId);
+                    AddHistoryEntryOnce(failedTransfer, succeeded: false);
+                    ActiveTransfer = failedTransfer;
+                    TransferCardRequested?.Invoke(this, failedTransfer);
+                }
+                break;
+
+            case WifiRestoredEvent restored:
+                RadioState = RadioLifecycleState.Idle;
+                ActiveRadio = null;
+                VisibilityMode = ServiceVisibilityMode.Off;
+                EveryoneExpiresAtUnixMs = null;
+                UpdateCountdownDisplay();
+                StatusBannerMessage = _localization.IsChinese ? restored.Report.SummaryZh : restored.Report.SummaryEn;
+                break;
+
+            case ShutdownRequestedEvent:
+                IsServiceConnected = false;
+                HandleServiceDisconnectedUi();
+                break;
+        }
+    }
+
+    private void BufferEarlyTransferEvent(ulong transferId, ServiceEvent ev)
+    {
+        PruneStaleBufferedEvents();
+        if (!_bufferedTransferEvents.TryGetValue(transferId, out var list))
+        {
+            list = new List<(ServiceEvent, DateTimeOffset)>(4);
+            _bufferedTransferEvents[transferId] = list;
+        }
+        list.Add((ev, DateTimeOffset.UtcNow));
+    }
+
+    private void PruneStaleBufferedEvents()
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddSeconds(-30);
+        List<ulong>? expiredKeys = null;
+        foreach (var kvp in _bufferedTransferEvents)
+        {
+            if (kvp.Value.Count == 0 || kvp.Value[^1].ReceivedAt < cutoff)
+            {
+                expiredKeys ??= new List<ulong>();
+                expiredKeys.Add(kvp.Key);
+            }
+        }
+        if (expiredKeys is not null)
+        {
+            foreach (var key in expiredKeys)
+                _bufferedTransferEvents.Remove(key);
+        }
+    }
+
+    private void PromoteNextActiveTransferUi()
+    {
+        // Prefer pending incoming offers first, then any active in-progress transfer
+        var next = _transfersById.Values.FirstOrDefault(t => t.Stage == TransferCardStage.IncomingOffer)
+            ?? _transfersById.Values.FirstOrDefault(t => t.Stage == TransferCardStage.InProgress)
+            ?? _pendingOutboundTransfers.FirstOrDefault(t => t.Stage == TransferCardStage.InProgress);
+
+        ActiveTransfer = next;
+        if (next is not null)
+        {
+            TransferCardRequested?.Invoke(this, next);
+        }
+    }
+
+    private ActiveTransferState? GetPrimaryInProgressTransfer()
+    {
+        if (ActiveTransfer is { Stage: TransferCardStage.InProgress } active)
+            return active;
+
+        return _transfersById.Values.FirstOrDefault(t => t.Stage == TransferCardStage.InProgress)
+            ?? _pendingOutboundTransfers.FirstOrDefault(t => t.Stage == TransferCardStage.InProgress);
+    }
+
+    private ulong AllocateSyntheticTransferId() =>
+        SyntheticTransferIdBase + (ulong)Interlocked.Increment(ref _nextSyntheticIdCounter);
 
     // ========================================================================
     // Settings Persistence & OS Integrations
@@ -1046,16 +1503,56 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         try
         {
             PersistSettingsFileOnly();
-
-            ApplyAutoStartRegistry(_settings.AutoStart);
             _localization.ApplyPreference(_settings.Language);
             _theme.ApplySettings(_settings.Theme, _settings.AccentColor);
-            _ = SyncReceiveDirectoryToServiceAsync(_settings.SaveDirectory, _cts.Token);
         }
         catch
         {
             // Non-fatal persistence failure
         }
+    }
+
+    public void PersistWindowGeometry(int widthDip, int heightDip, bool maximized)
+    {
+        if (widthDip < 400 || heightDip < 300)
+            return;
+
+        _settings.WindowWidth = widthDip;
+        _settings.WindowHeight = heightDip;
+        _settings.WindowMaximized = maximized;
+        PersistSettingsFileOnly();
+    }
+
+    public void DismissOnboarding()
+    {
+        if (_settings.OnboardingDismissed)
+            return;
+        _settings.OnboardingDismissed = true;
+        PersistSettingsFileOnly();
+        DispatchToUi(() => OnPropertyChanged(nameof(Settings)));
+    }
+
+    /// <summary>
+    /// Updates the HKCU Windows Run key ONLY when the user explicitly toggles AutoStart.
+    /// Returns <c>false</c> and leaves <see cref="AppSettings.AutoStart"/> unchanged on error.
+    /// </summary>
+    public bool SetAutoStart(bool enable, out UserFriendlyError? error)
+    {
+        error = null;
+        if (!TryWriteAutoStartRegistry(enable))
+        {
+            error = _localization.CreateThreePartError(
+                ServiceErrorCode.IoError,
+                "SettingsAutoStartFailedWhat",
+                "SettingsAutoStartFailedWhy",
+                "SettingsAutoStartFailedFix");
+            return false;
+        }
+
+        _settings.AutoStart = enable;
+        PersistSettingsFileOnly();
+        OnPropertyChanged(nameof(Settings));
+        return true;
     }
 
     private void PersistSettingsFileOnly()
@@ -1087,7 +1584,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     public async Task SignOutAppleIdAsync(CancellationToken ct = default)
     {
-        // Ask justdrop-service to wipe DPAPI blobs & zeroize in-memory keys first
         var rpcRes = await _rpc.SignOutIdentityAsync(ct).ConfigureAwait(false);
         if (rpcRes.Success && rpcRes.Value is not null)
         {
@@ -1095,6 +1591,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
 
         SignOutAppleId();
+        await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
     }
 
     private void ApplyIdentityStatus(IdentityStatusDto status)
@@ -1104,12 +1601,13 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             Settings.AppleIdSignedIn = status.Kind is IdentityStatusKind.Active or IdentityStatusKind.ExpiringSoon;
             Settings.AppleIdAccountHint = status.AccountHintRedacted;
             Settings.AppleIdOwnDeviceCount = status.OwnDeviceCount;
-            Settings.AppleIdContactCount = status.ContactCount;
+            Settings.AppleIdContactCount = Math.Max(status.ContactCount, TrustedContacts.Count);
             if (!Settings.AppleIdSignedIn)
             {
                 Settings.AutoAcceptOwnDevices = false;
             }
             OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(HasContactsOrIdentity));
         });
     }
 
@@ -1132,70 +1630,92 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             Settings.AppleIdContactCount = TrustedContacts.Count;
             Settings.AppleIdOwnDeviceCount = OwnDevices.Count;
             OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(HasContactsOrIdentity));
         });
     }
 
     public void SignOutAppleId()
     {
-        // Wipe local DPAPI identity artifacts under %LOCALAPPDATA%\JustDrop\identity
-        try
-        {
-            var identityDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "JustDrop",
-                "identity");
-            if (Directory.Exists(identityDir))
-            {
-                Directory.Delete(identityDir, recursive: true);
-            }
-        }
-        catch
-        {
-            // Ignore if already absent
-        }
-
         DispatchToUi(() =>
         {
-            TrustedContacts.Clear();
             OwnDevices.Clear();
             Settings.AppleIdSignedIn = false;
             Settings.AppleIdAccountHint = null;
             Settings.AppleIdOwnDeviceCount = 0;
-            Settings.AppleIdContactCount = 0;
             Settings.AutoAcceptOwnDevices = false;
-            SaveSettings();
+            PersistSettingsFileOnly();
             OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(HasContactsOrIdentity));
         });
     }
 
-    public void OpenDownloadsFolder(string? specificPath = null)
+    /// <summary>
+    /// Opens Explorer to the saved folder or selects a specific file.
+    /// Returns <c>false</c> when <paramref name="specificPath"/> was supplied but no longer exists on disk.
+    /// </summary>
+    public bool OpenDownloadsFolder(string? specificPath = null)
     {
         try
         {
-            var target = !string.IsNullOrWhiteSpace(specificPath) ? specificPath : Settings.SaveDirectory;
-            if (!Directory.Exists(target) && !File.Exists(target))
+            if (!string.IsNullOrWhiteSpace(specificPath))
             {
-                Directory.CreateDirectory(Settings.SaveDirectory);
-                target = Settings.SaveDirectory;
+                if (!File.Exists(specificPath) && !Directory.Exists(specificPath))
+                {
+                    return false;
+                }
+
+                var specificArgs = File.Exists(specificPath)
+                    ? $"/select,\"{specificPath}\""
+                    : $"\"{specificPath}\"";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = specificArgs,
+                    UseShellExecute = true,
+                });
+                return true;
             }
 
-            var args = File.Exists(target) ? $"/select,\"{target}\"" : $"\"{target}\"";
+            var target = Settings.SaveDirectory;
+            if (!Directory.Exists(target))
+            {
+                Directory.CreateDirectory(target);
+            }
+
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
-                Arguments = args,
+                Arguments = $"\"{target}\"",
                 UseShellExecute = true,
             });
+            return true;
         }
         catch
         {
-            // Ignore shell launch error
+            return false;
         }
     }
 
     // ========================================================================
     // Internal Loops & Helpers
     // ========================================================================
+
+    private void HandleServiceDisconnectedUi()
+    {
+        RadioState = RadioLifecycleState.Idle;
+        ActiveRadio = null;
+        VisibilityMode = ServiceVisibilityMode.Off;
+        EveryoneExpiresAtUnixMs = null;
+        UpdateCountdownDisplay();
+        if (Peers.Count > 0)
+            Peers.Clear();
+        _defaultVisibilityAppliedForSession = false;
+        _hasHydratedIdentityForConnection = false;
+        _failedSyncReceiveDir = null;
+        OnPropertyChanged(nameof(IsAirDropEnabled));
+        OnPropertyChanged(nameof(IsRadioReady));
+        OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
+    }
 
     private async Task SyncAndReconnectLoopAsync(CancellationToken ct)
     {
@@ -1209,8 +1729,28 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                 {
                     backoffMs = 1000;
                     ApplyServiceStatus(statusRes.Value);
-                    await SyncReceiveDirectoryToServiceAsync(_settings.SaveDirectory, ct).ConfigureAwait(false);
+                    await SyncReceiveDirectoryOnConnectAsync(_settings.SaveDirectory, ct).ConfigureAwait(false);
                     await SyncPendingSettingsToServiceAsync(ct).ConfigureAwait(false);
+
+                    if (!_hasHydratedIdentityForConnection)
+                    {
+                        _hasHydratedIdentityForConnection = true;
+                        await RefreshIdentityAndContactsAsync(ct).ConfigureAwait(false);
+                    }
+
+                    // Apply configured DefaultVisibility once when radio is active and currently Off
+                    if (!_defaultVisibilityAppliedForSession
+                        && statusRes.Value.State is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie
+                        && statusRes.Value.Visibility == ServiceVisibilityMode.Off
+                        && _settings.DefaultVisibility != ServiceVisibilityMode.Off)
+                    {
+                        _defaultVisibilityAppliedForSession = true;
+                        if (_settings.DefaultVisibility != ServiceVisibilityMode.ContactsOnly || HasContactsOrIdentity)
+                        {
+                            await SetVisibilityAsync(_settings.DefaultVisibility, promptContactsIfEmpty: false, ct: ct)
+                                .ConfigureAwait(false);
+                        }
+                    }
 
                     if (statusRes.Value.State is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie)
                     {
@@ -1220,6 +1760,13 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                             UpdatePeersCollection(peersRes.Value);
                         }
                     }
+                    else
+                    {
+                        DispatchToUi(() =>
+                        {
+                            if (Peers.Count > 0) Peers.Clear();
+                        });
+                    }
 
                     await Task.Delay(2500, ct).ConfigureAwait(false);
                 }
@@ -1228,6 +1775,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                     DispatchToUi(() =>
                     {
                         IsServiceConnected = false;
+                        HandleServiceDisconnectedUi();
                         TrayStateChanged?.Invoke(this, EventArgs.Empty);
                     });
                     await Task.Delay(backoffMs, ct).ConfigureAwait(false);
@@ -1246,10 +1794,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
     }
 
-    private async Task SyncReceiveDirectoryToServiceAsync(string? saveDir, CancellationToken ct)
+    private async Task SyncReceiveDirectoryOnConnectAsync(string? saveDir, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(saveDir)) return;
         if (string.Equals(_lastSyncedReceiveDir, saveDir, StringComparison.OrdinalIgnoreCase)) return;
+        if (string.Equals(_failedSyncReceiveDir, saveDir, StringComparison.OrdinalIgnoreCase)) return;
+
         try
         {
             Directory.CreateDirectory(saveDir);
@@ -1257,11 +1807,17 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             if (res.Success)
             {
                 _lastSyncedReceiveDir = saveDir;
+                _failedSyncReceiveDir = null;
+            }
+            else if (res.Error?.Code != ServiceErrorCode.ServiceOffline)
+            {
+                // Avoid hammering a rejected directory every 2.5s; user can choose a new folder in Settings
+                _failedSyncReceiveDir = saveDir;
             }
         }
         catch
         {
-            // Service may be offline; retry on next reconnect cycle.
+            _failedSyncReceiveDir = saveDir;
         }
     }
 
@@ -1270,7 +1826,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         if (_pendingDeviceNameSync && SafeUrlHelper.TryValidateDeviceName(_settings.DeviceName, out var trimmed))
         {
             var res = await _rpc.SetDeviceNameAsync(trimmed, ct).ConfigureAwait(false);
-            if (res.Success)
+            if (res.Success || res.Error?.Code != ServiceErrorCode.ServiceOffline)
             {
                 _pendingDeviceNameSync = false;
             }
@@ -1280,7 +1836,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             var clamped = Math.Clamp(_settings.AutoReleaseIdleSecs, MinAutoReleaseIdleSecs, MaxAutoReleaseIdleSecs);
             var res = await _rpc.SetAutoReleasePolicyAsync(_settings.AutoReleaseEnabled, clamped, ct).ConfigureAwait(false);
-            if (res.Success)
+            if (res.Success || res.Error?.Code != ServiceErrorCode.ServiceOffline)
             {
                 _pendingAutoReleaseSync = false;
             }
@@ -1300,11 +1856,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             {
                 if (!cursorInitialized)
                 {
-                    // Issue #5: Snapshot `instance_id` & `latest_seq` FIRST, THEN hydrate active
-                    // pending offers via ListPendingTransfers so no incoming offer can slip between
-                    // the two calls. Preserve `lastSeq` across brief disconnects when the service
-                    // instance_id has NOT changed so in-flight TransferProgress/Completed/Failed
-                    // events emitted during the disconnect are NEVER dropped!
                     var initEv = await _eventRpc.WaitEventsAsync(0, 0, ct).ConfigureAwait(false);
                     if (initEv.Success && initEv.Value is not null)
                     {
@@ -1316,7 +1867,6 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
                         if (!sameInstance)
                         {
-                            // First launch OR service restarted: jump to current head without replaying stale history.
                             serviceInstanceId = initEv.Value.InstanceId;
                             lastSeq = initEv.Value.LatestSeq;
                         }
@@ -1353,11 +1903,10 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
                     if (restarted)
                     {
-                        // Service restarted and reset its monotonic sequence counter: reset cursor
-                        // and re-sync active pending offers cleanly without losing future events.
                         serviceInstanceId = evRes.Value.InstanceId;
                         lastSeq = 0;
                         _lastSyncedReceiveDir = null;
+                        _failedSyncReceiveDir = null;
                         var restartEv = await _eventRpc.WaitEventsAsync(0, 0, ct).ConfigureAwait(false);
                         if (restartEv.Success && restartEv.Value is not null)
                         {
@@ -1416,7 +1965,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             while (await _countdownTimer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                if (VisibilityMode == ServiceVisibilityMode.Everyone && EveryoneExpiresAtUnixMs.HasValue)
+                if (IsAirDropEnabled
+                    && VisibilityMode == ServiceVisibilityMode.Everyone
+                    && EveryoneExpiresAtUnixMs.HasValue)
                 {
                     DispatchToUi(UpdateCountdownDisplay);
                 }
@@ -1432,7 +1983,7 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
     {
         DispatchToUi(() =>
         {
-            if (ActiveTransfer is not null && ActiveTransfer.TransferId == offer.TransferId)
+            if (_transfersById.ContainsKey(offer.TransferId))
                 return;
 
             var validUrls = new List<string>();
@@ -1442,20 +1993,24 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
                     validUrls.Add(uri.AbsoluteUri);
             }
 
+            var defaultLabel = _localization.Get("DeviceDefaultLabel");
             var transfer = new ActiveTransferState
             {
                 TransferId = offer.TransferId,
+                HasServerTransferId = true,
                 Direction = TransferDirection.Incoming,
                 Stage = TransferCardStage.IncomingOffer,
-                PeerName = offer.SenderName,
-                PeerModel = offer.SenderModel ?? "Apple Device",
+                PeerName = string.IsNullOrWhiteSpace(offer.SenderName) ? defaultLabel : offer.SenderName,
+                PeerModel = string.IsNullOrWhiteSpace(offer.SenderModel) ? defaultLabel : offer.SenderModel,
                 DeviceKind = ActiveTransferState.ClassifyDeviceModel(offer.SenderModel, offer.SenderName),
                 FileNames = new List<string>(offer.FileNames),
                 Urls = validUrls,
                 TotalBytes = offer.TotalBytes,
+                ThumbnailBase64 = offer.ThumbnailBase64,
                 StartedAtUtc = DateTimeOffset.UtcNow,
                 LastUpdatedUtc = DateTimeOffset.UtcNow,
             };
+            _transfersById[offer.TransferId] = transfer;
             ActiveTransfer = transfer;
             TransferCardRequested?.Invoke(this, transfer);
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
@@ -1467,6 +2022,12 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         DispatchToUi(() =>
         {
             IsServiceConnected = true;
+            // Automatically clear transient offline / pipe-broken errors once service reconnects
+            if (LastError?.Code is ServiceErrorCode.ServiceOffline or ServiceErrorCode.IpcError)
+            {
+                LastError = null;
+            }
+
             RadioState = status.State;
             VisibilityMode = status.Visibility;
             EveryoneExpiresAtUnixMs = status.EveryoneExpiresAtUnixMs;
@@ -1507,6 +2068,8 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
             UpdateCountdownDisplay();
             OnPropertyChanged(nameof(IsAirDropEnabled));
+            OnPropertyChanged(nameof(IsRadioReady));
+            OnPropertyChanged(nameof(IsUsingBuiltInWifiMode));
             OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
             OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
             TrayStateChanged?.Invoke(this, EventArgs.Empty);
@@ -1515,7 +2078,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     private void UpdateCountdownDisplay()
     {
-        if (VisibilityMode == ServiceVisibilityMode.Everyone && EveryoneExpiresAtUnixMs.HasValue)
+        if (IsAirDropEnabled
+            && VisibilityMode == ServiceVisibilityMode.Everyone
+            && EveryoneExpiresAtUnixMs.HasValue)
         {
             var nowMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var remainingMs = EveryoneExpiresAtUnixMs.Value > nowMs
@@ -1536,18 +2101,95 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
     private void UpdatePeersCollection(IReadOnlyList<PeerInfo> peers)
     {
-        DispatchToUi(() =>
-        {
-            Peers.Clear();
-            foreach (var peer in peers)
-            {
-                Peers.Add(peer);
-            }
-        });
+        DispatchToUi(() => UpdatePeersCollectionUi(peers));
     }
 
-    private void AddHistoryEntry(ActiveTransferState transfer, bool succeeded)
+    /// <summary>
+    /// Incremental diff update preserving stable peer rows so ListView items never flicker
+    /// or replay entrance animations every 1.25s scan tick.
+    /// </summary>
+    private void UpdatePeersCollectionUi(IReadOnlyList<PeerInfo> incoming)
     {
+        static string KeyOf(PeerInfo p) =>
+            string.IsNullOrWhiteSpace(p.PeerId) ? p.Address : p.PeerId;
+
+        var incomingByKey = new Dictionary<string, PeerInfo>(StringComparer.OrdinalIgnoreCase);
+        var orderedIncoming = new List<PeerInfo>(incoming.Count);
+        foreach (var peer in incoming)
+        {
+            var key = KeyOf(peer);
+            if (incomingByKey.TryAdd(key, peer))
+            {
+                orderedIncoming.Add(peer);
+            }
+        }
+
+        // 1. Remove vanished peers
+        for (var i = Peers.Count - 1; i >= 0; i--)
+        {
+            if (!incomingByKey.ContainsKey(KeyOf(Peers[i])))
+            {
+                Peers.RemoveAt(i);
+            }
+        }
+
+        // 2. Update changed peers in-place & add genuinely new peers
+        for (var i = 0; i < orderedIncoming.Count; i++)
+        {
+            var next = orderedIncoming[i];
+            var nextKey = KeyOf(next);
+            var existingIdx = -1;
+            for (var j = 0; j < Peers.Count; j++)
+            {
+                if (string.Equals(KeyOf(Peers[j]), nextKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    existingIdx = j;
+                    break;
+                }
+            }
+
+            if (existingIdx >= 0)
+            {
+                var cur = Peers[existingIdx];
+                if (!string.Equals(cur.ComputerName, next.ComputerName, StringComparison.Ordinal)
+                    || !string.Equals(cur.ModelName, next.ModelName, StringComparison.Ordinal)
+                    || !string.Equals(cur.Address, next.Address, StringComparison.Ordinal))
+                {
+                    Peers[existingIdx] = next;
+                }
+            }
+            else
+            {
+                Peers.Add(next);
+            }
+        }
+    }
+
+    private void RefreshLocalizedCollectionBindings()
+    {
+        for (var i = 0; i < TrustedContacts.Count; i++)
+        {
+            var item = TrustedContacts[i];
+            TrustedContacts[i] = item;
+        }
+        for (var i = 0; i < OwnDevices.Count; i++)
+        {
+            var item = OwnDevices[i];
+            OwnDevices[i] = item;
+        }
+        for (var i = 0; i < Peers.Count; i++)
+        {
+            var item = Peers[i];
+            Peers[i] = item;
+        }
+    }
+
+    private void AddHistoryEntryOnce(ActiveTransferState transfer, bool succeeded)
+    {
+        if (transfer.HistoryRecorded)
+            return;
+        transfer.HistoryRecorded = true;
+
         string summary;
         if (transfer.IsUrlTransfer)
         {
@@ -1558,10 +2200,19 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         }
         else
         {
-            var firstName = transfer.FileNames.FirstOrDefault() ?? "AirDrop";
-            summary = transfer.FileNames.Count <= 1
-                ? _localization.Format("TransferFileSummarySingleFmt", firstName, LocalizationService.FormatBytes(transfer.TotalBytes))
-                : _localization.Format("TransferFileSummaryMultiFmt", firstName, transfer.FileNames.Count, LocalizationService.FormatBytes(transfer.TotalBytes));
+            var firstName = transfer.FileNames.FirstOrDefault() ?? _localization.Get("TransferGenericItemName");
+            if (transfer.TotalBytes > 0)
+            {
+                summary = transfer.FileNames.Count <= 1
+                    ? _localization.Format("TransferFileSummarySingleFmt", firstName, LocalizationService.FormatBytes(transfer.TotalBytes))
+                    : _localization.Format("TransferFileSummaryMultiFmt", firstName, transfer.FileNames.Count, LocalizationService.FormatBytes(transfer.TotalBytes));
+            }
+            else
+            {
+                summary = transfer.FileNames.Count <= 1
+                    ? firstName
+                    : _localization.Format("TransferFileSummaryNoSizeMultiFmt", firstName, transfer.FileNames.Count);
+            }
         }
 
         RecentTransfers.Insert(0, new TransferHistoryItem
@@ -1573,8 +2224,9 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
             Summary = summary,
             TotalBytes = transfer.TotalBytes,
             Succeeded = succeeded,
-            PrimaryPath = transfer.IsUrlTransfer ? null : transfer.CommittedPaths.FirstOrDefault(),
-            PrimaryUrl = transfer.PrimaryUrl,
+            FailureReason = succeeded ? null : transfer.FailureReason,
+            PrimaryPath = (transfer.IsUrlTransfer || !succeeded) ? null : transfer.CommittedPaths.FirstOrDefault(),
+            PrimaryUrl = succeeded ? transfer.PrimaryUrl : null,
             CompletedAt = DateTimeOffset.Now,
         });
 
@@ -1659,29 +2311,51 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         return new AppSettings();
     }
 
-    private static void ApplyAutoStartRegistry(bool enable)
+    private static bool TryReadAutoStartRegistry(out bool enabled)
+    {
+        enabled = false;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(AutoStartRegistryPath, writable: false);
+            if (key is null)
+                return false;
+
+            var val = key.GetValue(AutoStartValueName) as string;
+            enabled = !string.IsNullOrWhiteSpace(val);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryWriteAutoStartRegistry(bool enable)
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(AutoStartRegistryPath, writable: true);
-            if (key is null) return;
+            if (key is null)
+                return false;
 
             if (enable)
             {
                 var exePath = Environment.ProcessPath;
-                if (!string.IsNullOrEmpty(exePath))
-                {
-                    key.SetValue(AutoStartValueName, $"\"{exePath}\" --tray");
-                }
+                if (string.IsNullOrEmpty(exePath))
+                    return false;
+
+                key.SetValue(AutoStartValueName, $"\"{exePath}\" --tray");
             }
             else
             {
                 key.DeleteValue(AutoStartValueName, throwOnMissingValue: false);
             }
+
+            return true;
         }
         catch
         {
-            // Ignore registry permission errors in restricted sandboxes
+            return false;
         }
     }
 
@@ -1695,6 +2369,21 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         {
             action();
         }
+    }
+
+    private Task<T> InvokeOnUiAsync<T>(Func<T> func)
+    {
+        if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+        {
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _uiContext.Post(_ =>
+            {
+                try { tcs.TrySetResult(func()); }
+                catch (Exception ex) { tcs.TrySetException(ex); }
+            }, null);
+            return tcs.Task;
+        }
+        return Task.FromResult(func());
     }
 
     public void Dispose()

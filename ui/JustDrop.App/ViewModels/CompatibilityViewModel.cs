@@ -13,8 +13,8 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// Presentation wrapper for an evaluated wireless adapter card on <c>CompatibilityPage</c>,
-/// providing localized tier badges, semantic tier flags, bus icon glyph, and deduplicated chipset display.
+/// Presentation wrapper for an evaluated wireless adapter shown inside the collapsible
+/// hardware details section on <c>CompatibilityPage</c>.
 /// </summary>
 public sealed class AdapterDisplayItem
 {
@@ -31,9 +31,10 @@ public sealed class AdapterDisplayItem
 }
 
 /// <summary>
-/// ViewModel for <c>CompatibilityPage</c>: one-click refresh calling <c>RunDiagnostics</c>,
-/// 3-part verdict badge aligned with PCIe authorization policy, Tier 1–4 wireless adapter cards,
-/// BLE capability card, and one-click <c>ExportRedactedDiagnostics</c> (<c>docs/COMPATIBILITY.md</c> §3).
+/// ViewModel for <c>CompatibilityPage</c>: plain-language overall compatibility verdict,
+/// quick Wi-Fi &amp; Bluetooth status cards (with direct <c>ms-settings:bluetooth</c> action when
+/// Bluetooth is turned off), one-click enablement, exportable diagnostics with "Open Folder",
+/// and a default-collapsed hardware details expander.
 /// </summary>
 public sealed partial class CompatibilityViewModel : ObservableObject, IDisposable
 {
@@ -75,10 +76,16 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     private bool _showPrimaryAction;
 
     [ObservableProperty]
+    private bool _showBluetoothSettingsAction;
+
+    [ObservableProperty]
     private bool _hasExperimentalTier3Adapter;
 
     [ObservableProperty]
     private string _primaryActionLabel = string.Empty;
+
+    [ObservableProperty]
+    private string _wifiQuickSummaryText = string.Empty;
 
     [ObservableProperty]
     private string _osSummaryText = string.Empty;
@@ -99,8 +106,14 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     [NotifyPropertyChangedFor(nameof(HasExportFeedback))]
     private string? _exportFeedbackText;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasExportedFolder))]
+    private string? _exportedFolderPath;
+
     public bool HasVerdictNote => !string.IsNullOrWhiteSpace(VerdictNoteText);
     public bool HasExportFeedback => !string.IsNullOrWhiteSpace(ExportFeedbackText);
+    public bool HasExportedFolder => !string.IsNullOrWhiteSpace(ExportedFolderPath);
+    public bool HasGuidanceItems => GuidanceItems.Count > 0;
     public bool HasRecommendedUsbSpecs => RecommendedUsbSpecs.Count > 0;
 
     public bool AllowExperimentalTier3
@@ -148,7 +161,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     public async Task RefreshDiagnosticsAsync()
     {
         IsBusy = true;
-        ExportFeedbackText = null;
+        ClearExportFeedback();
         try
         {
             var result = await _store.RunDiagnosticsAsync(m1UsbOnly: false);
@@ -167,6 +180,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     private async Task ExportRedactedDiagnosticsAsync()
     {
         IsBusy = true;
+        ClearExportFeedback();
         try
         {
             var exported = await _store.ExportRedactedDiagnosticsAsync();
@@ -178,6 +192,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
                 Directory.CreateDirectory(targetDir);
                 await File.WriteAllTextAsync(Path.Combine(targetDir, "diagnostic-report.json"), exported.Json);
                 await File.WriteAllTextAsync(Path.Combine(targetDir, "diagnostic-summary.md"), exported.Markdown);
+                ExportedFolderPath = targetDir;
                 ExportFeedbackText = Loc.Format("CompatExportSuccessFmt", targetDir);
             }
             OnPropertyChanged(nameof(LastError));
@@ -188,6 +203,27 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         {
             IsBusy = false;
         }
+    }
+
+    [RelayCommand]
+    private void OpenExportedFolder()
+    {
+        if (!string.IsNullOrWhiteSpace(ExportedFolderPath))
+        {
+            _store.OpenDownloadsFolder(ExportedFolderPath);
+        }
+    }
+
+    [RelayCommand]
+    private void OpenBluetoothSettings()
+    {
+        SafeUrlHelper.TryOpenWindowsSettings("ms-settings:bluetooth");
+    }
+
+    public void ClearExportFeedback()
+    {
+        ExportFeedbackText = null;
+        ExportedFolderPath = null;
     }
 
     [RelayCommand]
@@ -237,6 +273,9 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     private void OnLanguageChanged(object? sender, string locale)
     {
         ApplyReport(_store.LastDiagnostics);
+        OnPropertyChanged(nameof(LastError));
+        OnPropertyChanged(nameof(HasError));
+        OnPropertyChanged(nameof(ErrorDetailMessage));
     }
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -266,27 +305,40 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
 
         if (result is null)
         {
+            WifiQuickSummaryText = string.Empty;
             OsSummaryText = string.Empty;
             BleSummaryText = string.Empty;
             BleRadioText = string.Empty;
             BlePeripheralDisplay = string.Empty;
             BleOffloadDisplay = string.Empty;
+            ShowBluetoothSettingsAction = false;
+            OnPropertyChanged(nameof(HasGuidanceItems));
             OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
             return;
         }
 
-        var os = result.Report.Os;
-        OsSummaryText = $"{os.ProductName} {os.Major}.{os.Minor}.{os.Build} ({os.Arch})";
+        var report = result.Report;
+        var os = report.Os;
+        OsSummaryText = $"{os.ProductName} (Build {os.Build}, {os.Arch})";
 
-        var ble = result.Report.Ble;
+        WifiQuickSummaryText = report.RecommendedMode?.ToLowerInvariant() switch
+        {
+            "dedicated_usb" => Loc.Get("CompatWifiQuickUsb"),
+            "built_in_on_demand" => Loc.Get("CompatWifiQuickBuiltIn"),
+            "experimental_built_in" => Loc.Get("CompatWifiQuickCompat"),
+            _ => Loc.Get("CompatWifiQuickUnsupported"),
+        };
+
+        var ble = report.Ble;
         BleSummaryText = ble.CanInitiateSend ? Loc.Get("CompatBleCanSend") : Loc.Get("CompatBleReceiveOnly");
         BleRadioText = ble.IsRadioOn ? Loc.Get("CompatBleRadioOn") : Loc.Get("CompatBleRadioOff");
+        ShowBluetoothSettingsAction = !ble.IsRadioOn || ble.BluetoothServiceRunning == false;
         var peripheralVal = ble.IsPeripheralRoleSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
         var offloadVal = ble.IsAdvertisementOffloadSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
         BlePeripheralDisplay = $"{Loc.Get("CompatBlePeripheralLabel")}: {peripheralVal}";
         BleOffloadDisplay = $"{Loc.Get("CompatBleOffloadLabel")}: {offloadVal}";
 
-        foreach (var adapter in result.Report.Adapters)
+        foreach (var adapter in report.Adapters)
         {
             var tier = adapter.Tier?.ToLowerInvariant() ?? "tier4";
             var showChipset = !string.IsNullOrWhiteSpace(adapter.Chipset)
@@ -309,9 +361,10 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         foreach (var g in result.Guidance)
             GuidanceItems.Add(g);
 
-        foreach (var spec in result.Report.RecommendedUsbSpecs)
+        foreach (var spec in report.RecommendedUsbSpecs)
             RecommendedUsbSpecs.Add(spec);
 
+        OnPropertyChanged(nameof(HasGuidanceItems));
         OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
     }
 

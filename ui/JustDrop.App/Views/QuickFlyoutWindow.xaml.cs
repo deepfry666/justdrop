@@ -14,8 +14,8 @@ namespace JustDrop.App.Views;
 
 /// <summary>
 /// Edge-to-edge Windows 11 Acrylic quick-control flyout anchored above the system tray icon
-/// with DWM native rounded corners, spring-animated segmented visibility control, and graceful
-/// slide/fade entrance &amp; dismissal.
+/// with DWM native rounded corners, pin toggle for drag-and-drop workflows, inline error notice,
+/// spring-animated segmented visibility control, and graceful slide/fade entrance &amp; dismissal.
 /// </summary>
 public sealed partial class QuickFlyoutWindow : Window
 {
@@ -26,6 +26,8 @@ public sealed partial class QuickFlyoutWindow : Window
     private bool _isClosed;
     private bool _hasAnimatedIn;
     private bool _isPickerOpen;
+    private bool _lastHaloActive;
+    private bool _lastHaloAnimEnabled;
 
     public QuickFlyoutWindow(AppStateStore store, WindowLifecycleService windows)
     {
@@ -41,15 +43,13 @@ public sealed partial class QuickFlyoutWindow : Window
         ApplyLocalizationLabels();
         _store.Localization.LanguageChanged += OnLanguageChanged;
         _store.PropertyChanged += OnStorePropertyChanged;
+        _store.Theme.ThemeOrMotionChanged += OnThemeOrMotionChanged;
 
         RootGrid.Loaded += OnRootLoaded;
         Activated += OnWindowActivated;
         Closed += OnWindowClosed;
     }
 
-    /// <summary>
-    /// Smoothly fades and slides down the flyout before closing it.
-    /// </summary>
     public async Task DismissGracefullyAsync()
     {
         if (_isDismissing || _isClosed)
@@ -81,29 +81,55 @@ public sealed partial class QuickFlyoutWindow : Window
                 durationMs: 220);
         }
 
-        UpdateStatusHalo();
+        UpdateStatusHalo(forceRefresh: true);
     }
 
-    private void OnLanguageChanged(object? sender, string locale) => ApplyLocalizationLabels();
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        if (!_isClosed)
+            ApplyLocalizationLabels();
+    }
 
-    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) => UpdateStatusHalo();
+    private void OnThemeOrMotionChanged(object? sender, EventArgs e)
+    {
+        if (!_isClosed)
+            UpdateStatusHalo(forceRefresh: true);
+    }
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        // Only touch the breathing animation when radio state changes (never replay on 1s countdown ticks!)
+        if (e.PropertyName is nameof(AppStateStore.RadioState)
+            or nameof(AppStateStore.IsServiceConnected)
+            or "")
+        {
+            UpdateStatusHalo(forceRefresh: false);
+        }
+    }
 
     private void ApplyLocalizationLabels()
     {
         VisibilityHeading.Text = ViewModel.Loc.Get("FlyoutVisibilityLabel");
     }
 
-    private void UpdateStatusHalo()
+    private void UpdateStatusHalo(bool forceRefresh)
     {
-        FluentMotion.StartStatusBreathing(
-            FlyoutStatusHalo,
-            ViewModel.IsRadioReady,
-            _store.Theme.AreAnimationsEnabled);
+        if (_isClosed) return;
+        var shouldPulse = ViewModel.IsRadioReady;
+        var animEnabled = _store.Theme.AreAnimationsEnabled;
+        if (forceRefresh || _lastHaloActive != shouldPulse || _lastHaloAnimEnabled != animEnabled)
+        {
+            _lastHaloActive = shouldPulse;
+            _lastHaloAnimEnabled = animEnabled;
+            FluentMotion.StartStatusBreathing(FlyoutStatusHalo, shouldPulse, animEnabled);
+        }
     }
 
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
-        if (args.WindowActivationState == WindowActivationState.Deactivated && !_isPickerOpen)
+        if (args.WindowActivationState == WindowActivationState.Deactivated
+            && !_isPickerOpen
+            && !ViewModel.IsPinned)
         {
             _ = DismissGracefullyAsync();
         }
@@ -116,6 +142,7 @@ public sealed partial class QuickFlyoutWindow : Window
         _store.Theme.UnregisterWindow(this);
         _store.Localization.LanguageChanged -= OnLanguageChanged;
         _store.PropertyChanged -= OnStorePropertyChanged;
+        _store.Theme.ThemeOrMotionChanged -= OnThemeOrMotionChanged;
         FluentMotion.StopPulseRing(FlyoutStatusHalo);
         ViewModel.Dispose();
     }
@@ -144,7 +171,10 @@ public sealed partial class QuickFlyoutWindow : Window
 
     private void OnDropZoneDragEnter(object sender, DragEventArgs e)
     {
-        SetDropHighlight(active: true);
+        if (FilePickerHelper.CanAcceptDragData(e.DataView))
+        {
+            SetDropHighlight(active: true);
+        }
     }
 
     private void OnDropZoneDragOver(object sender, DragEventArgs e) =>
@@ -158,9 +188,15 @@ public sealed partial class QuickFlyoutWindow : Window
     private async void OnDropZoneDrop(object sender, DragEventArgs e)
     {
         SetDropHighlight(active: false);
-        var paths = await FilePickerHelper.ExtractDroppedPathsAsync(e);
-        if (paths is not null)
-            ViewModel.LaunchSendRadar(paths);
+        var payload = await FilePickerHelper.ExtractDroppedPayloadAsync(e);
+        if (payload.HasFiles && payload.FilePaths is not null)
+        {
+            ViewModel.LaunchSendRadar(payload.FilePaths);
+        }
+        else if (payload.HasUrl)
+        {
+            ViewModel.LaunchSendLinkRadar(payload.Url);
+        }
     }
 
     private void SetDropHighlight(bool active)
@@ -169,12 +205,20 @@ public sealed partial class QuickFlyoutWindow : Window
         FluentMotion.AnimateSpringScale(DropSendButton, active ? 1.02f : 1.0f, animEnabled);
         FluentMotion.AnimateSpringScale(DropIconBadge, active ? 1.12f : 1.0f, animEnabled);
 
-        var accent = _store.Theme.ResolveActiveAccentColor();
-        var isDark = _store.Theme.IsEffectiveDarkTheme();
-        byte bgAlpha = active ? (isDark ? (byte)0x2A : (byte)0x1C) : (isDark ? (byte)0x12 : (byte)0x08);
-        byte borderAlpha = active ? (byte)0xFF : (isDark ? (byte)0x59 : (byte)0x4D);
-        DropSendButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
-        DropSendButton.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(borderAlpha, accent.R, accent.G, accent.B));
+        if (active)
+        {
+            var accent = _store.Theme.ResolveActiveAccentColor();
+            var isDark = _store.Theme.IsEffectiveDarkTheme();
+            byte bgAlpha = isDark ? (byte)0x28 : (byte)0x1A;
+            DropSendButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
+            DropSendButton.BorderBrush = new SolidColorBrush(accent);
+        }
+        else
+        {
+            // Clear local values so JustDropFlyoutDropButtonStyle ThemeResources stay live
+            DropSendButton.ClearValue(Button.BackgroundProperty);
+            DropSendButton.ClearValue(Button.BorderBrushProperty);
+        }
     }
 
     private async void OnPickFilesClicked(object sender, RoutedEventArgs e)

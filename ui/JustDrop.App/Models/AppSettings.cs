@@ -109,4 +109,19 @@ public sealed class AppSettings
 
     [JsonPropertyName("auto_accept_own_devices")]
     public bool AutoAcceptOwnDevices { get; set; }
+
+    [JsonPropertyName("minimize_to_tray_on_close")]
+    public bool MinimizeToTrayOnClose { get; set; } = true;
+
+    [JsonPropertyName("window_width")]
+    public int? WindowWidth { get; set; }
+
+    [JsonPropertyName("window_height")]
+    public int? WindowHeight { get; set; }
+
+    [JsonPropertyName("window_maximized")]
+    public bool WindowMaximized { get; set; }
+
+    [JsonPropertyName("onboarding_dismissed")]
+    public bool OnboardingDismissed { get; set; }
 }

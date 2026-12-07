@@ -66,6 +66,7 @@ public static class RpcMethods
     public const string RemoveContact = "RemoveContact";
     public const string RegisterOwnDevice = "RegisterOwnDevice";
     public const string RemoveOwnDevice = "RemoveOwnDevice";
+    public const string SetAutoAcceptOwnDevices = "SetAutoAcceptOwnDevices";
 
     public static readonly IReadOnlyList<string> Allowlist = new[]
     {
@@ -96,6 +97,7 @@ public static class RpcMethods
         RemoveContact,
         RegisterOwnDevice,
         RemoveOwnDevice,
+        SetAutoAcceptOwnDevices,
     };
 }
 
@@ -272,7 +274,9 @@ public sealed class PeerInfo
     };
 
     [JsonIgnore]
-    public string DisplayModelName => string.IsNullOrWhiteSpace(ModelName) ? "Apple" : ModelName;
+    public string DisplayModelName => string.IsNullOrWhiteSpace(ModelName)
+        ? Services.LocalizationService.GetCurrentOrFallback("DeviceDefaultLabel", "Apple Device")
+        : ModelName;
 }
 
 /// <summary>
@@ -473,16 +477,12 @@ public sealed class TrustedContactDto
         : "\uE715";
 
     [JsonIgnore]
-    public string ShortHashDisplay
-    {
-        get
-        {
-            var hashPart = HashHex.Length > 16 ? $"{HashHex[..16]}…" : HashHex;
-            return string.IsNullOrWhiteSpace(BleShortHashHex)
-                ? hashPart
-                : $"{Kind.ToUpperInvariant()} · BLE {BleShortHashHex} · {hashPart}";
-        }
-    }
+    public string FriendlyKindDisplay => string.Equals(Kind, "phone", StringComparison.OrdinalIgnoreCase)
+        ? Services.LocalizationService.GetCurrentOrFallback("SettingsContactBadgePhone", "Phone contact")
+        : Services.LocalizationService.GetCurrentOrFallback("SettingsContactBadgeEmail", "Email contact");
+
+    [JsonIgnore]
+    public string ShortHashDisplay => FriendlyKindDisplay;
 }
 
 public sealed class OwnDeviceDto
@@ -495,9 +495,7 @@ public sealed class OwnDeviceDto
 
     [JsonIgnore]
     public string ShortFingerprintDisplay =>
-        CertFingerprintSha256.Length > 24
-            ? $"SHA-256 {CertFingerprintSha256[..24]}…"
-            : $"SHA-256 {CertFingerprintSha256}";
+        Services.LocalizationService.GetCurrentOrFallback("SettingsOwnDeviceVerifiedLabel", "Verified device");
 
     [JsonIgnore]
     public string DeviceFontGlyph => ActiveTransferState.ClassifyDeviceModel(DeviceName, DeviceName) switch
@@ -527,6 +525,21 @@ public sealed class AddContactParams
 
     [JsonPropertyName("kind")]
     public string Kind { get; set; } = "email";
+
+    [JsonPropertyName("default_country_code")]
+    public string? DefaultCountryCode { get; set; }
+}
+
+public sealed class SetAutoAcceptOwnDevicesParams
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+}
+
+public sealed class SetAutoAcceptOwnDevicesResult
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
 }
 
 public sealed class RemoveContactParams
@@ -617,6 +630,9 @@ public sealed class PendingOfferSummary
 
     [JsonPropertyName("total_bytes")]
     public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("thumbnail_base64")]
+    public string? ThumbnailBase64 { get; set; }
 }
 
 public sealed class SetReceiveDirectoryParams
@@ -720,6 +736,12 @@ public sealed class RestoreReport
 
     [JsonPropertyName("summary_zh")]
     public string SummaryZh { get; set; } = string.Empty;
+
+    [JsonPropertyName("succeeded")]
+    public bool Succeeded { get; set; } = true;
+
+    [JsonPropertyName("reboot_required")]
+    public bool RebootRequired { get; set; }
 }
 
 public sealed class ShutdownResult
@@ -904,10 +926,10 @@ public sealed class EvaluatedAdapter
     [JsonIgnore]
     public string TierDisplay => Tier switch
     {
-        "tier1" => "Tier 1 · USB",
-        "tier2" => "Tier 2 · PCIe",
-        "tier3" => "Tier 3",
-        _ => "Tier 4",
+        "tier1" => Services.LocalizationService.GetCurrentOrFallback("CompatTier1Badge", "Dedicated USB"),
+        "tier2" => Services.LocalizationService.GetCurrentOrFallback("CompatTier2Badge", "Built-in Wi-Fi"),
+        "tier3" => Services.LocalizationService.GetCurrentOrFallback("CompatTier3Badge", "Compatibility Mode"),
+        _ => Services.LocalizationService.GetCurrentOrFallback("CompatTier4Badge", "Not Supported"),
     };
 }
 
@@ -1115,6 +1137,12 @@ public sealed class TransferIncomingEvent : ServiceEvent
 
     [JsonPropertyName("files")]
     public List<string> Files { get; set; } = new();
+
+    [JsonPropertyName("total_bytes")]
+    public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("thumbnail_base64")]
+    public string? ThumbnailBase64 { get; set; }
 }
 
 public sealed class TransferProgressEvent : ServiceEvent
@@ -1129,6 +1157,9 @@ public sealed class TransferProgressEvent : ServiceEvent
 
     [JsonPropertyName("total_bytes")]
     public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("thumbnail_base64")]
+    public string? ThumbnailBase64 { get; set; }
 }
 
 public sealed class TransferCompletedEvent : ServiceEvent
@@ -1143,6 +1174,9 @@ public sealed class TransferCompletedEvent : ServiceEvent
 
     [JsonPropertyName("total_bytes")]
     public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("thumbnail_base64")]
+    public string? ThumbnailBase64 { get; set; }
 }
 
 public sealed class UrlsReceivedEvent : ServiceEvent

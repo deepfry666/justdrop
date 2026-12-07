@@ -15,7 +15,7 @@ using JustDrop.App.Models;
 namespace JustDrop.App.Services;
 
 /// <summary>
-/// Enforces single-instance desktop execution and listens on
+/// Enforces single-instance desktop execution and listens concurrently on
 /// <c>\\.\pipe\JustDrop.App.Activation.v1</c> for <see cref="ShellSendRequest"/> JSON frames
 /// dispatched by <c>ui/JustDrop.ShellExt</c> (4-byte LE length prefix + UTF-8 JSON, max 4 MiB,
 /// max 256 deduplicated paths) as well as cold-start <c>--send-manifest "&lt;temp.json&gt;"</c>.
@@ -23,10 +23,12 @@ namespace JustDrop.App.Services;
 public sealed class ActivationPipeServer : IDisposable
 {
     private const string SingleInstanceMutexName = @"Local\JustDrop.App.SingleInstance.v1";
+    private const int ConcurrentAcceptWorkers = 2;
+    private const int MaxServerInstances = 8;
 
     private Mutex? _instanceMutex;
     private CancellationTokenSource? _cts;
-    private Task? _listenTask;
+    private Task[]? _listenTasks;
     private bool _disposed;
 
     public event EventHandler<ShellSendRequest>? SendRequested;
@@ -52,27 +54,35 @@ public sealed class ActivationPipeServer : IDisposable
     {
         if (_cts is not null) return;
         _cts = new CancellationTokenSource();
-        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+        _listenTasks = new Task[ConcurrentAcceptWorkers];
+        for (var i = 0; i < ConcurrentAcceptWorkers; i++)
+        {
+            _listenTasks[i] = Task.Run(() => ListenLoopAsync(_cts.Token));
+        }
     }
 
     /// <summary>
     /// Parses cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments passed by
-    /// <c>JustDrop.ShellExt</c> via <c>CreateProcessW</c> when the tray app was not yet running.
+    /// <c>JustDrop.ShellExt</c> via <c>CreateProcessW</c>. Does NOT delete the manifest file
+    /// prematurely — callers MUST call <see cref="TryDeleteTempManifest"/> only after the request
+    /// has been accepted locally or confirmed forwarded to the primary instance.
     /// </summary>
-    public static ShellSendRequest? TryParseColdStartManifest(string[] args)
+    public static ShellSendRequest? TryParseColdStartManifest(string[] args, out string? manifestPath)
     {
+        manifestPath = null;
         for (var i = 0; i < args.Length - 1; i++)
         {
             if (!string.Equals(args[i], "--send-manifest", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            var manifestPath = args[i + 1];
-            if (string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
+            var candidatePath = args[i + 1];
+            if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
                 return null;
 
+            manifestPath = candidatePath;
             try
             {
-                var bytes = File.ReadAllBytes(manifestPath);
+                var bytes = File.ReadAllBytes(candidatePath);
                 if (bytes.Length == 0 || bytes.Length > JustDropProtocol.MaxRpcFrameBytes)
                     return null;
 
@@ -83,10 +93,6 @@ public sealed class ActivationPipeServer : IDisposable
             {
                 return null;
             }
-            finally
-            {
-                TryDeleteTempManifest(manifestPath);
-            }
         }
         return null;
     }
@@ -94,35 +100,49 @@ public sealed class ActivationPipeServer : IDisposable
     /// <summary>
     /// Forwards a <see cref="ShellSendRequest"/> (or an empty focus ping) to the already-running
     /// primary instance over <c>\\.\pipe\JustDrop.App.Activation.v1</c> using the exact 4-byte LE
-    /// length-prefixed framing contract.
+    /// length-prefixed framing contract, with brief retries while the primary instance starts up.
     /// </summary>
     public static async Task<bool> TryForwardToPrimaryInstanceAsync(
         ShellSendRequest? request,
         CancellationToken ct = default)
     {
-        try
+        var payload = request ?? new ShellSendRequest
         {
-            using var client = new NamedPipeClientStream(
-                serverName: ".",
-                pipeName: JustDropProtocol.ActivationPipeName,
-                direction: PipeDirection.Out,
-                options: PipeOptions.Asynchronous,
-                impersonationLevel: TokenImpersonationLevel.Identification);
+            Version = JustDropProtocol.ActivationProtocolVersion,
+            Source = "focus",
+            Paths = new List<string>(),
+        };
 
-            await client.ConnectAsync(1500, ct).ConfigureAwait(false);
-            var payload = request ?? new ShellSendRequest
-            {
-                Version = JustDropProtocol.ActivationProtocolVersion,
-                Source = "focus",
-                Paths = new List<string>(),
-            };
-            await ControlPipeClient.WriteFrameAsync(client, payload, ct).ConfigureAwait(false);
-            return true;
-        }
-        catch
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            return false;
+            try
+            {
+                using var client = new NamedPipeClientStream(
+                    serverName: ".",
+                    pipeName: JustDropProtocol.ActivationPipeName,
+                    direction: PipeDirection.Out,
+                    options: PipeOptions.Asynchronous,
+                    impersonationLevel: TokenImpersonationLevel.Identification);
+
+                await client.ConnectAsync(1200, ct).ConfigureAwait(false);
+                await ControlPipeClient.WriteFrameAsync(client, payload, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch
+            {
+                if (attempt < 3)
+                {
+                    try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return false; }
+                }
+            }
         }
+
+        return false;
     }
 
     /// <summary>
@@ -169,19 +189,11 @@ public sealed class ActivationPipeServer : IDisposable
                 server = CreateCurrentUserPipeServer();
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
-                var raw = await ControlPipeClient.ReadFrameAsync<ShellSendRequest>(server, ct).ConfigureAwait(false);
-                var sanitized = SanitizeRequest(raw);
-                if (sanitized is not null)
-                {
-                    if (sanitized.Paths.Count > 0)
-                    {
-                        SendRequested?.Invoke(this, sanitized);
-                    }
-                    else if (string.Equals(sanitized.Source, "focus", StringComparison.OrdinalIgnoreCase))
-                    {
-                        FocusMainWindowRequested?.Invoke(this, EventArgs.Empty);
-                    }
-                }
+                // Hand off the connected stream to an independent task and immediately return
+                // to listening so concurrent Explorer activations never hit ERROR_PIPE_BUSY.
+                var accepted = server;
+                server = null;
+                _ = Task.Run(() => HandleConnectedClientAsync(accepted, ct), ct);
             }
             catch (OperationCanceledException)
             {
@@ -209,6 +221,37 @@ public sealed class ActivationPipeServer : IDisposable
         }
     }
 
+    private async Task HandleConnectedClientAsync(NamedPipeServerStream server, CancellationToken ct)
+    {
+        try
+        {
+            using (server)
+            {
+                var raw = await ControlPipeClient.ReadFrameAsync<ShellSendRequest>(server, ct).ConfigureAwait(false);
+                var sanitized = SanitizeRequest(raw);
+                if (sanitized is not null)
+                {
+                    if (sanitized.Paths.Count > 0)
+                    {
+                        SendRequested?.Invoke(this, sanitized);
+                    }
+                    else if (string.Equals(sanitized.Source, "focus", StringComparison.OrdinalIgnoreCase))
+                    {
+                        FocusMainWindowRequested?.Invoke(this, EventArgs.Empty);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down
+        }
+        catch (Exception ex)
+        {
+            LogPipeWarning($"Activation pipe client read error: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
     /// <summary>
     /// Restricts <c>\\.\pipe\JustDrop.App.Activation.v1</c> to the current user SID + local clients only.
     /// Does NOT combine <see cref="PipeOptions.CurrentUserOnly"/> with non-null <see cref="PipeSecurity"/>
@@ -230,7 +273,7 @@ public sealed class ActivationPipeServer : IDisposable
         return NamedPipeServerStreamAcl.Create(
             pipeName: JustDropProtocol.ActivationPipeName,
             direction: PipeDirection.In,
-            maxNumberOfServerInstances: 4,
+            maxNumberOfServerInstances: MaxServerInstances,
             transmissionMode: PipeTransmissionMode.Byte,
             options: PipeOptions.Asynchronous,
             inBufferSize: 64 * 1024,
@@ -257,8 +300,11 @@ public sealed class ActivationPipeServer : IDisposable
         }
     }
 
-    private static void TryDeleteTempManifest(string path)
+    public static void TryDeleteTempManifest(string? path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
         try
         {
             var fullTemp = Path.GetFullPath(Path.GetTempPath());
@@ -270,7 +316,10 @@ public sealed class ActivationPipeServer : IDisposable
             if (fullPath.StartsWith(fullTemp, StringComparison.OrdinalIgnoreCase)
                 || fullPath.StartsWith(fullActivationDir, StringComparison.OrdinalIgnoreCase))
             {
-                File.Delete(fullPath);
+                if (File.Exists(fullPath))
+                {
+                    File.Delete(fullPath);
+                }
             }
         }
         catch

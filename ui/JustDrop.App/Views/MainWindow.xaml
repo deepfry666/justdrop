@@ -167,7 +167,7 @@
                 </Border>
             </NavigationView.PaneFooter>
 
-            <Frame x:Name="ContentFrame" Padding="28,12,28,28" />
+            <Frame x:Name="ContentFrame" Padding="24,8,24,20" />
         </NavigationView>
     </Grid>
 </Window>

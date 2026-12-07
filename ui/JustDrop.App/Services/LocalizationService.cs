@@ -14,6 +14,8 @@ namespace JustDrop.App.Services;
 /// <summary>
 /// Runtime bilingual localization engine supporting instant <c>zh-CN</c> / <c>en-US</c>
 /// switching (<c>docs/UI_DESIGN.md</c> §3) for unpackaged WinUI 3 deployments without restart.
+/// Captures the original OS UI culture at startup so switching back to <see cref="LanguagePreference.System"/>
+/// always restores the true Windows display language.
 /// </summary>
 public sealed class LocalizationService
 {
@@ -21,7 +23,10 @@ public sealed class LocalizationService
 
     private readonly Dictionary<string, IReadOnlyDictionary<string, string>> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _fallbackCache = new();
+    private readonly string _startupSystemLocale;
     private string _activeLocale = "zh-CN";
+
+    public static LocalizationService? Current { get; private set; }
 
     public event EventHandler<string>? LanguageChanged;
 
@@ -30,9 +35,16 @@ public sealed class LocalizationService
 
     public LocalizationService()
     {
+        _startupSystemLocale = CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+            ? "zh-CN"
+            : "en-US";
+        Current = this;
         LoadTablesFromDisk();
         ApplyPreference(LanguagePreference.System, notify: false);
     }
+
+    public static string GetCurrentOrFallback(string key, string fallback) =>
+        Current is not null ? Current.Get(key) : fallback;
 
     public void ApplyPreference(LanguagePreference preference, bool notify = true)
     {
@@ -40,9 +52,7 @@ public sealed class LocalizationService
         {
             LanguagePreference.ZhCn => "zh-CN",
             LanguagePreference.EnUs => "en-US",
-            _ => CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-                ? "zh-CN"
-                : "en-US",
+            _ => _startupSystemLocale,
         };
 
         var changed = !string.Equals(_activeLocale, nextLocale, StringComparison.OrdinalIgnoreCase);
@@ -94,6 +104,7 @@ public sealed class LocalizationService
             WhatHappened = SanitizeErrorText(what),
             Why = SanitizeErrorText(why),
             HowToFix = SanitizeErrorText(fix),
+            SourceRpcError = error,
         };
     }
 
@@ -104,7 +115,31 @@ public sealed class LocalizationService
             WhatHappened = Get(whatKey),
             Why = Get(whyKey),
             HowToFix = Get(fixKey),
+            WhatKey = whatKey,
+            WhyKey = whyKey,
+            FixKey = fixKey,
         };
+
+    /// <summary>
+    /// Re-resolves a previously emitted <see cref="UserFriendlyError"/> when the active language changes.
+    /// </summary>
+    public UserFriendlyError? RelocalizeError(UserFriendlyError? error)
+    {
+        if (error is null)
+            return null;
+
+        if (error.SourceRpcError is not null)
+            return FromRpcError(error.SourceRpcError);
+
+        if (!string.IsNullOrWhiteSpace(error.WhatKey)
+            && !string.IsNullOrWhiteSpace(error.WhyKey)
+            && !string.IsNullOrWhiteSpace(error.FixKey))
+        {
+            return CreateThreePartError(error.Code, error.WhatKey, error.WhyKey, error.FixKey);
+        }
+
+        return error;
+    }
 
     /// <summary>
     /// Strips raw Win32 hex codes (e.g. <c>0x80070490</c>) from user-visible error prose

@@ -46,7 +46,7 @@ public sealed class ControlPipeClient : IDisposable
     }
 
     // ========================================================================
-    // All 27 Allowlisted Control Plane v1 RPC Methods
+    // All 28 Allowlisted Control Plane v1 RPC Methods
     // ========================================================================
 
     public Task<RpcCallResult<ServiceStatus>> GetStatusAsync(CancellationToken ct = default) =>
@@ -201,10 +201,25 @@ public sealed class ControlPipeClient : IDisposable
         string label,
         string identifier,
         string kind,
+        string? defaultCountryCode = null,
         CancellationToken ct = default) =>
         CallAsync<TrustedContactDto>(
             RpcMethods.AddContact,
-            new AddContactParams { Label = label, Identifier = identifier, Kind = kind },
+            new AddContactParams
+            {
+                Label = label,
+                Identifier = identifier,
+                Kind = kind,
+                DefaultCountryCode = defaultCountryCode,
+            },
+            ct);
+
+    public Task<RpcCallResult<SetAutoAcceptOwnDevicesResult>> SetAutoAcceptOwnDevicesAsync(
+        bool enabled,
+        CancellationToken ct = default) =>
+        CallAsync<SetAutoAcceptOwnDevicesResult>(
+            RpcMethods.SetAutoAcceptOwnDevices,
+            new SetAutoAcceptOwnDevicesParams { Enabled = enabled },
             ct);
 
     public Task<RpcCallResult<RemoveContactResult>> RemoveContactAsync(

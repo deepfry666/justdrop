@@ -4,15 +4,15 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,16,12">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,12">
         <StackPanel
             x:Name="ContentStack"
             Spacing="14"
-            MaxWidth="860"
+            MaxWidth="1040"
             HorizontalAlignment="Stretch">
 
             <!-- Native Page Header -->
-            <StackPanel Spacing="4" Margin="0,0,0,4">
+            <StackPanel Spacing="3" Margin="0,0,0,2">
                 <TextBlock
                     x:Name="PageTitleText"
                     x:Uid="AboutTitle"
@@ -78,7 +78,7 @@
                 Visibility="{x:Bind ViewModel.IsCheckingUpdates, Mode=OneWay}"
                 AutomationProperties.Name="Checking for updates" />
 
-            <!-- Available Update Card (SHA-256 verified one-click download & install) -->
+            <!-- Available Update Card -->
             <Border
                 Visibility="{x:Bind ViewModel.HasAvailableUpdate, Mode=OneWay}"
                 CornerRadius="{StaticResource JustDropHeroCardCornerRadius}"
@@ -128,24 +128,42 @@
                             x:Name="ViewReleaseBtn"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
                             Command="{x:Bind ViewModel.OpenReleasePageCommand}"
-                            AutomationProperties.Name="Open GitHub Release page in browser" />
+                            AutomationProperties.Name="Open release page in browser" />
                     </StackPanel>
                 </StackPanel>
             </Border>
 
-            <!-- Native InfoBar for Update Errors -->
+            <!-- Service / RestoreWifi 3-Part Error InfoBar -->
+            <InfoBar
+                Severity="Error"
+                IsClosable="False"
+                IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
+                Title="{x:Bind ViewModel.LastError.WhatHappened, Mode=OneWay}"
+                Message="{x:Bind ViewModel.ErrorDetailMessage, Mode=OneWay}" />
+
+            <!-- Update Errors InfoBar -->
             <InfoBar
                 Severity="Error"
                 IsClosable="True"
                 IsOpen="{x:Bind ViewModel.HasUpdateError, Mode=OneWay}"
-                Message="{x:Bind ViewModel.UpdateErrorMessage, Mode=OneWay}" />
+                Message="{x:Bind ViewModel.UpdateErrorMessage, Mode=OneWay}"
+                Closed="OnUpdateErrorInfoBarClosed" />
 
-            <!-- Native InfoBar for Action Feedback -->
+            <!-- Warning Feedback (e.g., Reboot required after Wi-Fi recovery) -->
+            <InfoBar
+                Severity="Warning"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.HasActionWarning, Mode=OneWay}"
+                Message="{x:Bind ViewModel.ActionWarningMessage, Mode=OneWay}"
+                Closed="OnActionWarningInfoBarClosed" />
+
+            <!-- Success Action Feedback -->
             <InfoBar
                 Severity="Success"
                 IsClosable="True"
                 IsOpen="{x:Bind ViewModel.HasActionFeedback, Mode=OneWay}"
-                Message="{x:Bind ViewModel.ActionFeedbackMessage, Mode=OneWay}" />
+                Message="{x:Bind ViewModel.ActionFeedbackMessage, Mode=OneWay}"
+                Closed="OnActionFeedbackInfoBarClosed" />
 
             <!-- One-Click Restore Windows Wi-Fi Safety Action -->
             <Border Style="{StaticResource JustDropCardBorderStyle}">

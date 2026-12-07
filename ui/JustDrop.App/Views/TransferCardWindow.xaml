@@ -66,7 +66,7 @@
                                 TextTrimming="CharacterEllipsis" />
                         </StackPanel>
 
-                        <!-- Photo Thumbnail Preview -->
+                        <!-- Photo Thumbnail Preview (supports Base64 payload or file path) -->
                         <Border
                             x:Name="ThumbnailPreviewBorder"
                             Grid.Column="2"
@@ -106,11 +106,11 @@
                     </Grid>
                 </Grid>
 
-                <!-- Stage 2: Active Transfer Compact Progress Capsule -->
+                <!-- Stage 2: Active Transfer Progress (Waiting state, filename, %, rate/ETA, always-visible Cancel) -->
                 <Grid
                     x:Name="StageProgressPanel"
                     Visibility="{x:Bind ViewModel.IsInProgress, Mode=OneWay}"
-                    RowSpacing="10"
+                    RowSpacing="9"
                     VerticalAlignment="Center">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -125,9 +125,9 @@
                         </Grid.ColumnDefinitions>
 
                         <Border
-                            Width="34"
-                            Height="34"
-                            CornerRadius="17"
+                            Width="36"
+                            Height="36"
+                            CornerRadius="18"
                             Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
                             VerticalAlignment="Center">
                             <PathIcon
@@ -145,29 +145,24 @@
                                 FontSize="13"
                                 FontWeight="SemiBold"
                                 TextTrimming="CharacterEllipsis" />
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <TextBlock
-                                    Text="{x:Bind ViewModel.RateText, Mode=OneWay}"
-                                    Typography.NumeralAlignment="Tabular"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}"
-                                    Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                                    FontWeight="SemiBold" />
-                                <TextBlock
-                                    Text="·"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
-                                <TextBlock
-                                    Text="{x:Bind ViewModel.EtaText, Mode=OneWay}"
-                                    Typography.NumeralAlignment="Tabular"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
-                            </StackPanel>
+                            <TextBlock
+                                Text="{x:Bind ViewModel.FileSummaryText, Mode=OneWay}"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                FontSize="11.5"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                Text="{x:Bind ViewModel.ProgressStatusLine, Mode=OneWay}"
+                                Typography.NumeralAlignment="Tabular"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
                         </StackPanel>
 
-                        <!-- Smoothly Hover-Revealed Cancel Button -->
+                        <!-- Always-visible Cancel Button -->
                         <Button
-                            x:Name="HoverCancelButton"
+                            x:Name="CancelTransferButton"
                             Grid.Column="2"
-                            Opacity="0"
-                            IsHitTestVisible="False"
                             VerticalAlignment="Center"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
                             Padding="10,5"
@@ -181,12 +176,13 @@
                         Grid.Row="1"
                         Minimum="0"
                         Maximum="100"
+                        IsIndeterminate="{x:Bind ViewModel.IsProgressIndeterminate, Mode=OneWay}"
                         Value="{x:Bind ViewModel.ProgressPercent, Mode=OneWay}"
                         Foreground="{ThemeResource JustDropBrandAccentBrush}"
                         AutomationProperties.Name="AirDrop transfer progress" />
                 </Grid>
 
-                <!-- Stage 3: Completed Toast (Spring Checkmark + 4s Graceful Auto-Fade) -->
+                <!-- Stage 3: Completed Toast (strictly separates Incoming vs Outgoing actions) -->
                 <Grid
                     x:Name="StageCompletedPanel"
                     Visibility="{x:Bind ViewModel.IsCompleted, Mode=OneWay}"
@@ -253,44 +249,69 @@
                             Style="{StaticResource JustDropPrimaryButtonStyle}"
                             Content="{x:Bind ViewModel.OpenFolderLabel, Mode=OneWay}"
                             Command="{x:Bind ViewModel.OpenFolderCommand}"
-                            AutomationProperties.Name="Open downloads folder" />
+                            AutomationProperties.Name="Open save folder" />
+                        <Button
+                            Visibility="{x:Bind ViewModel.ShowOutgoingCompletedClose, Mode=OneWay}"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Content="{x:Bind ViewModel.CloseLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.CloseCardCommand}"
+                            AutomationProperties.Name="Close transfer notification" />
                     </StackPanel>
                 </Grid>
 
-                <!-- Stage 4: Failed Transfer Notice -->
+                <!-- Stage 4: Failed Transfer Notice (with explicit Close button) -->
                 <Grid
                     x:Name="StageFailedPanel"
                     Visibility="{x:Bind ViewModel.IsFailed, Mode=OneWay}"
-                    ColumnSpacing="12"
+                    RowSpacing="10"
                     VerticalAlignment="Center">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
 
-                    <Border
-                        Width="38"
-                        Height="38"
-                        CornerRadius="19"
-                        Background="{ThemeResource JustDropStatusErrorSubtleBrush}">
-                        <FontIcon
-                            Glyph="&#xEA39;"
-                            FontSize="17"
-                            Foreground="{ThemeResource JustDropStatusErrorBrush}" />
-                    </Border>
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
 
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                        <TextBlock
-                            Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="13.5"
-                            FontWeight="SemiBold" />
-                        <TextBlock
-                            Text="{x:Bind ViewModel.FailureMessageText, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="12"
-                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                            TextWrapping="Wrap" />
+                        <Border
+                            Width="38"
+                            Height="38"
+                            CornerRadius="19"
+                            Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
+                            VerticalAlignment="Top">
+                            <FontIcon
+                                Glyph="&#xEA39;"
+                                FontSize="17"
+                                Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                            <TextBlock
+                                Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="13.5"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                Text="{x:Bind ViewModel.FailureMessageText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="12"
+                                Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                TextWrapping="Wrap"
+                                MaxLines="2"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Content="{x:Bind ViewModel.CloseLabel, Mode=OneWay}"
+                            Command="{x:Bind ViewModel.CloseCardCommand}"
+                            AutomationProperties.Name="Close failed transfer notice" />
                     </StackPanel>
                 </Grid>
             </Grid>
