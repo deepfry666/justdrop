@@ -5,6 +5,9 @@
 //! - Named Pipe: `\\.\pipe\JustDrop.App.Activation.v1`
 //! - Wire framing: 4-byte little-endian `u32` byte length + UTF-8 JSON [`ShellSendRequest`]
 //!   (identical to `crates/justdrop-service/src/ipc.rs`, capped at [`MAX_ACTIVATION_FRAME_BYTES`]).
+//! - Busy retry: on `ERROR_PIPE_BUSY` (`231`), waits via `WaitNamedPipeW` up to
+//!   [`ACTIVATION_PIPE_BUSY_MAX_RETRIES`] times ([`ACTIVATION_PIPE_WAIT_TIMEOUT_MS`] ms each)
+//!   before falling back to cold start, eliminating dropped rapid-fire right-clicks.
 //! - Cold-start fallback: if `JustDrop.App.exe` is not currently listening on the activation pipe,
 //!   writes the raw UTF-8 JSON [`ShellSendRequest`] to a uniquely named manifest file and spawns
 //!   the sibling `JustDrop.App.exe --send-manifest "<manifest-path>"` directly via `CreateProcessW`
@@ -34,7 +37,52 @@ pub const MAX_SELECTED_PATHS: usize = 256;
 /// Maximum serialized activation payload size in bytes (4 MiB).
 pub const MAX_ACTIVATION_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Win32 `ERROR_PIPE_BUSY` error code (`231`).
+pub const WIN32_ERROR_PIPE_BUSY: u32 = 231;
+
+/// Maximum number of `WaitNamedPipeW` retries when the activation pipe reports `ERROR_PIPE_BUSY`.
+pub const ACTIVATION_PIPE_BUSY_MAX_RETRIES: usize = 3;
+
+/// Per-retry wait timeout in milliseconds passed to `WaitNamedPipeW`.
+pub const ACTIVATION_PIPE_WAIT_TIMEOUT_MS: u32 = 200;
+
+/// Maximum number of non-filesystem items probed synchronously when `fOkToBeSlow == FALSE`
+/// before returning `E_PENDING` so Explorer retries on a background thread.
+pub const FAST_STATE_PROBE_LIMIT: usize = 16;
+
+/// Upper bound on consecutive/total non-filesystem virtual Shell items skipped during inspection
+/// so giant virtual folders cannot stall File Explorer.
+pub const MAX_VIRTUAL_ITEMS_TO_SKIP: usize = 1024;
+
 static MANIFEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Result of classifying a File Explorer selection for `IExplorerCommand::GetState`,
+/// `GetTitle`, and `GetToolTip`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionClassification {
+    /// No valid local filesystem items were found (hide command).
+    Empty,
+    /// Between `1` and [`MAX_SELECTED_PATHS`] unique valid local filesystem items (enable command).
+    Valid,
+    /// More than [`MAX_SELECTED_PATHS`] unique valid local filesystem items (disable with guidance).
+    TooMany {
+        /// Configured upper bound ([`MAX_SELECTED_PATHS`]).
+        max: usize,
+    },
+    /// Selection inspection was deferred because `fOkToBeSlow` is `false` (return `E_PENDING`).
+    Pending,
+}
+
+/// Outcome of a single attempt to open the single-instance activation Named Pipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeOpenAttempt<T> {
+    /// Pipe handle opened successfully.
+    Opened(T),
+    /// All pipe server instances are momentarily busy (`ERROR_PIPE_BUSY` / 231).
+    Busy(String),
+    /// Non-retryable failure (such as `ERROR_FILE_NOT_FOUND` when `JustDrop.App` is not running).
+    Failed(String),
+}
 
 /// Errors produced during selection validation, payload framing, or app activation dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +129,11 @@ pub enum DispatchError {
     Deserialization(String),
     /// Filesystem or transport I/O error.
     Io(String),
+    /// Sibling `JustDrop.App.exe` could not be found on disk for cold-start activation.
+    AppExecutableNotFound {
+        /// Expected path to `JustDrop.App.exe`.
+        path: String,
+    },
     /// Both the single-instance Named Pipe and cold-start process spawn failed.
     ActivationFailed {
         /// Error returned while connecting/writing to the activation Named Pipe.
@@ -116,6 +169,9 @@ impl fmt::Display for DispatchError {
                 write!(f, "failed to deserialize activation payload: {msg}")
             }
             Self::Io(msg) => write!(f, "activation I/O error: {msg}"),
+            Self::AppExecutableNotFound { path } => {
+                write!(f, "JustDrop application executable not found at {path}")
+            }
             Self::ActivationFailed {
                 pipe_error,
                 spawn_error,
@@ -131,6 +187,154 @@ impl std::error::Error for DispatchError {}
 
 const fn default_protocol_version() -> u32 {
     ACTIVATION_PROTOCOL_VERSION
+}
+
+/// Returns `true` when `raw` is a non-empty local filesystem path containing no embedded NUL bytes.
+pub fn is_valid_explorer_path(raw: &str) -> bool {
+    !raw.contains('\0') && !raw.trim().is_empty()
+}
+
+/// Classifies an indexed File Explorer selection with short-circuiting and `fOkToBeSlow` support.
+///
+/// Performance guarantees:
+/// - `total_count == 0`: returns [`SelectionClassification::Empty`] in O(1) without querying items.
+/// - `total_count <= MAX_SELECTED_PATHS`: cannot exceed the 256-item limit, so it short-circuits
+///   as soon as the **first** valid local filesystem path is observed (1 item query in the normal
+///   case). If `ok_to_be_slow` is `false` and the first [`FAST_STATE_PROBE_LIMIT`] items are all
+///   virtual/non-filesystem, returns [`SelectionClassification::Pending`].
+/// - `total_count > MAX_SELECTED_PATHS`:
+///   - When `ok_to_be_slow` is `false`, immediately returns [`SelectionClassification::Pending`]
+///     (0 item queries on the Explorer UI thread) so Windows re-invokes `GetState` asynchronously.
+///   - When `ok_to_be_slow` is `true`, deduplicates valid paths and short-circuits immediately on
+///     the `(MAX_SELECTED_PATHS + 1)`-th unique valid path, never enumerating the rest of a huge
+///     selection.
+pub fn classify_selection_with<F>(
+    total_count: usize,
+    ok_to_be_slow: bool,
+    mut get_path: F,
+) -> SelectionClassification
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    if total_count == 0 {
+        return SelectionClassification::Empty;
+    }
+
+    if total_count <= MAX_SELECTED_PATHS {
+        for idx in 0..total_count {
+            if !ok_to_be_slow && idx >= FAST_STATE_PROBE_LIMIT {
+                return SelectionClassification::Pending;
+            }
+            if let Some(raw) = get_path(idx)
+                && is_valid_explorer_path(&raw)
+            {
+                return SelectionClassification::Valid;
+            }
+        }
+        return SelectionClassification::Empty;
+    }
+
+    if !ok_to_be_slow {
+        return SelectionClassification::Pending;
+    }
+
+    let mut seen = HashSet::with_capacity(MAX_SELECTED_PATHS + 1);
+    let mut skipped_virtual = 0usize;
+
+    for idx in 0..total_count {
+        match get_path(idx) {
+            Some(raw) if is_valid_explorer_path(&raw) => {
+                let key = raw.trim().to_lowercase();
+                if seen.insert(key) && seen.len() > MAX_SELECTED_PATHS {
+                    return SelectionClassification::TooMany {
+                        max: MAX_SELECTED_PATHS,
+                    };
+                }
+            }
+            _ => {
+                skipped_virtual += 1;
+                if skipped_virtual >= MAX_VIRTUAL_ITEMS_TO_SKIP {
+                    break;
+                }
+            }
+        }
+    }
+
+    if seen.is_empty() {
+        SelectionClassification::Empty
+    } else {
+        SelectionClassification::Valid
+    }
+}
+
+/// Collects up to `MAX_SELECTED_PATHS + 1` unique valid filesystem paths from an indexed shell
+/// item source, skipping virtual items (bounded by [`MAX_VIRTUAL_ITEMS_TO_SKIP`]) and
+/// short-circuiting immediately once [`MAX_SELECTED_PATHS`] is exceeded.
+pub fn collect_unique_valid_paths_with<F>(total_count: usize, mut get_path: F) -> Vec<String>
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    let cap = total_count.min(MAX_SELECTED_PATHS + 1);
+    let mut seen = HashSet::with_capacity(cap);
+    let mut collected = Vec::with_capacity(cap);
+    let mut skipped_virtual = 0usize;
+
+    for idx in 0..total_count {
+        match get_path(idx) {
+            Some(raw) if is_valid_explorer_path(&raw) => {
+                let trimmed = raw.trim();
+                let key = trimmed.to_lowercase();
+                if seen.insert(key) {
+                    collected.push(trimmed.to_string());
+                    if collected.len() > MAX_SELECTED_PATHS {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                skipped_virtual += 1;
+                if skipped_virtual >= MAX_VIRTUAL_ITEMS_TO_SKIP {
+                    break;
+                }
+            }
+        }
+    }
+
+    collected
+}
+
+/// Opens the activation Named Pipe with bounded `WaitNamedPipeW` retries on `ERROR_PIPE_BUSY`.
+///
+/// Calls `try_open` up to `max_retries + 1` times. Whenever `try_open` reports
+/// [`PipeOpenAttempt::Busy`], waits via `wait_for_pipe(wait_timeout_ms)` before retrying.
+/// Non-busy failures (such as `ERROR_FILE_NOT_FOUND` when `JustDrop.App` is not running) return
+/// immediately with zero wait delay so cold start stays instant.
+pub fn open_activation_pipe_with_retry<T, OpenFn, WaitFn>(
+    max_retries: usize,
+    wait_timeout_ms: u32,
+    mut try_open: OpenFn,
+    mut wait_for_pipe: WaitFn,
+) -> Result<T, DispatchError>
+where
+    OpenFn: FnMut(usize) -> PipeOpenAttempt<T>,
+    WaitFn: FnMut(u32) -> bool,
+{
+    let mut attempt = 0usize;
+    loop {
+        match try_open(attempt) {
+            PipeOpenAttempt::Opened(handle) => return Ok(handle),
+            PipeOpenAttempt::Failed(msg) => return Err(DispatchError::Io(msg)),
+            PipeOpenAttempt::Busy(msg) => {
+                if attempt >= max_retries {
+                    return Err(DispatchError::Io(format!(
+                        "{msg} (still busy after {max_retries} WaitNamedPipeW retries)"
+                    )));
+                }
+                attempt += 1;
+                let _ = wait_for_pipe(wait_timeout_ms);
+            }
+        }
+    }
 }
 
 /// Validates and sanitizes raw filesystem paths selected in Windows File Explorer.
@@ -366,15 +570,20 @@ pub fn format_cold_start_command_line(
 #[cfg(windows)]
 pub mod windows_dispatch {
     use super::{
-        ACTIVATION_PIPE_PATH, DispatchError, ShellSendRequest, format_cold_start_command_line,
-        write_temp_manifest,
+        ACTIVATION_PIPE_BUSY_MAX_RETRIES, ACTIVATION_PIPE_PATH, ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
+        DispatchError, PipeOpenAttempt, ShellSendRequest, format_cold_start_command_line,
+        open_activation_pipe_with_retry, write_temp_manifest,
     };
     use std::path::{Path, PathBuf};
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_WRITE,
+        HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT, WriteFile,
     };
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
     use windows::Win32::System::Threading::{
         CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
     };
@@ -415,27 +624,50 @@ pub mod windows_dispatch {
     }
 
     /// Sends `request` to a running `JustDrop.App` instance over `\\.\pipe\JustDrop.App.Activation.v1`.
+    ///
+    /// When the activation pipe transiently returns `ERROR_PIPE_BUSY` (`231`), waits via
+    /// `WaitNamedPipeW` (up to [`ACTIVATION_PIPE_BUSY_MAX_RETRIES`] retries of
+    /// [`ACTIVATION_PIPE_WAIT_TIMEOUT_MS`] ms) so rapid consecutive right-clicks do not falsely
+    /// fall back to cold start.
     pub fn send_via_activation_pipe(request: &ShellSendRequest) -> Result<(), DispatchError> {
         let frame = request.encode_pipe_frame()?;
         let pipe_wide = encode_wide_nul(ACTIVATION_PIPE_PATH);
         let sqos_flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        let busy_hr = ERROR_PIPE_BUSY.to_hresult();
 
-        // SAFETY: `pipe_wide` is NUL-terminated UTF-16. `SECURITY_IDENTIFICATION` prevents a
-        // malicious pipe squatter from impersonating the Explorer user token.
-        let raw_handle = unsafe {
-            CreateFileW(
-                PCWSTR(pipe_wide.as_ptr()),
-                GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                sqos_flags,
-                None,
-            )
-        }
-        .map_err(|e| DispatchError::Io(format!("CreateFileW({ACTIVATION_PIPE_PATH}): {e}")))?;
+        let handle = open_activation_pipe_with_retry(
+            ACTIVATION_PIPE_BUSY_MAX_RETRIES,
+            ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
+            |attempt| {
+                // SAFETY: `pipe_wide` is NUL-terminated UTF-16. `SECURITY_IDENTIFICATION` prevents
+                // a malicious pipe squatter from impersonating the Explorer user token.
+                match unsafe {
+                    CreateFileW(
+                        PCWSTR(pipe_wide.as_ptr()),
+                        GENERIC_WRITE.0,
+                        FILE_SHARE_NONE,
+                        None,
+                        OPEN_EXISTING,
+                        sqos_flags,
+                        None,
+                    )
+                } {
+                    Ok(raw_handle) => PipeOpenAttempt::Opened(OwnedHandle(raw_handle)),
+                    Err(err) if err.code() == busy_hr => PipeOpenAttempt::Busy(format!(
+                        "CreateFileW({ACTIVATION_PIPE_PATH}) attempt {}: {err}",
+                        attempt + 1
+                    )),
+                    Err(err) => PipeOpenAttempt::Failed(format!(
+                        "CreateFileW({ACTIVATION_PIPE_PATH}): {err}"
+                    )),
+                }
+            },
+            |timeout_ms| {
+                // SAFETY: `pipe_wide` is NUL-terminated UTF-16 valid for the duration of the call.
+                unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), timeout_ms) }.as_bool()
+            },
+        )?;
 
-        let handle = OwnedHandle(raw_handle);
         write_all_handle(handle.0, &frame)?;
 
         // SAFETY: `handle.0` is a valid open Named Pipe handle.
@@ -464,6 +696,12 @@ pub mod windows_dispatch {
         app_exe: &Path,
         request: &ShellSendRequest,
     ) -> Result<(), DispatchError> {
+        if !app_exe.is_file() {
+            return Err(DispatchError::AppExecutableNotFound {
+                path: app_exe.display().to_string(),
+            });
+        }
+
         let manifest_dir = activation_manifest_dir();
         let manifest_path = write_temp_manifest(request, &manifest_dir)?;
 
@@ -511,6 +749,13 @@ pub mod windows_dispatch {
 
         if let Err(err) = spawn_result {
             let _ = std::fs::remove_file(&manifest_path);
+            if err.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                || err.code() == ERROR_PATH_NOT_FOUND.to_hresult()
+            {
+                return Err(DispatchError::AppExecutableNotFound {
+                    path: app_exe.display().to_string(),
+                });
+            }
             return Err(DispatchError::Io(format!(
                 "CreateProcessW({}): {err}",
                 app_exe.display()
@@ -525,20 +770,25 @@ pub mod windows_dispatch {
 
     /// Dispatches a validated [`ShellSendRequest`] to `JustDrop.App`.
     ///
-    /// First attempts single-instance Named Pipe activation; if no running tray instance is
-    /// listening, falls back to launching `JustDrop.App.exe --send-manifest "<temp-json>"`.
+    /// First attempts single-instance Named Pipe activation (with `WaitNamedPipeW` retry on
+    /// `ERROR_PIPE_BUSY`); if no running tray instance is listening, falls back to launching
+    /// `JustDrop.App.exe --send-manifest "<temp-json>"`.
     pub fn dispatch_shell_send(
         app_exe: &Path,
         request: &ShellSendRequest,
     ) -> Result<(), DispatchError> {
         match send_via_activation_pipe(request) {
             Ok(()) => Ok(()),
-            Err(pipe_err) => spawn_app_with_manifest(app_exe, request).map_err(|spawn_err| {
-                DispatchError::ActivationFailed {
+            Err(pipe_err) => match spawn_app_with_manifest(app_exe, request) {
+                Ok(()) => Ok(()),
+                Err(DispatchError::AppExecutableNotFound { path }) => {
+                    Err(DispatchError::AppExecutableNotFound { path })
+                }
+                Err(spawn_err) => Err(DispatchError::ActivationFailed {
                     pipe_error: pipe_err.to_string(),
                     spawn_error: spawn_err.to_string(),
-                }
-            }),
+                }),
+            },
         }
     }
 }

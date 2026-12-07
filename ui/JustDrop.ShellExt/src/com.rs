@@ -7,31 +7,41 @@
 
 use crate::JUSTDROP_SHELL_EXT_GUID_PARTS;
 use crate::dispatch::windows_dispatch::dispatch_shell_send;
-use crate::dispatch::{DispatchError, MAX_SELECTED_PATHS, ShellSendRequest};
+use crate::dispatch::{
+    DispatchError, MAX_SELECTED_PATHS, SelectionClassification, ShellSendRequest,
+    classify_selection_with, collect_unique_valid_paths_with,
+};
 use crate::i18n::{
-    menu_title_for_locale, menu_tooltip_for_locale, resolve_app_exe_path,
-    resolve_icon_resource_path,
+    AppLanguagePreference, fallback_locale_for_windows_langid, format_invoke_error_dialog,
+    menu_title_for_selection, menu_tooltip_for_selection, read_language_preference_from_file,
+    resolve_app_exe_path, resolve_effective_locale, resolve_icon_resource_path, settings_json_path,
 };
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL,
-    E_OUTOFMEMORY, E_POINTER, HMODULE, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
+    E_POINTER, ERROR_CANCELLED, HMODULE, S_FALSE, S_OK,
 };
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::Globalization::{
+    GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
+};
 use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
 };
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::Shell::{
-    ECF_DEFAULT, ECS_DISABLED, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
-    IExplorerCommand_Impl, IShellItemArray, SIGDN_FILESYSPATH,
+    ECF_DEFAULT, ECS_DISABLED, ECS_ENABLED, ECS_HIDDEN, FOLDERID_LocalAppData,
+    IEnumExplorerCommand, IExplorerCommand, IExplorerCommand_Impl, IShellItemArray,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW,
 };
 use windows::core::{
-    BOOL, Error, GUID, HRESULT, IUnknown, Interface, PWSTR, Ref, Result, implement,
+    BOOL, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement,
 };
 
 /// Active COM object + `IClassFactory::LockServer` reference count for `DllCanUnloadNow`.
@@ -54,6 +64,10 @@ const MAX_EXTENDED_PATH_UTF16: usize = 32_768;
 
 /// Windows `LOCALE_NAME_MAX_LENGTH` (85 UTF-16 code units including NUL).
 const LOCALE_NAME_BUF_LEN: usize = 85;
+
+/// Standard Win32/COM `E_PENDING` (`0x8000000A`) returned by `IExplorerCommand::GetState`
+/// when `fOkToBeSlow == FALSE` and enumerating the selection should move to a worker thread.
+const E_PENDING: HRESULT = HRESULT(0x8000_000A_u32 as i32);
 
 struct CoTaskMemGuard(PWSTR);
 
@@ -88,9 +102,13 @@ fn decrement_dll_ref_count() {
     }
 }
 
+fn encode_wide_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Allocates a NUL-terminated UTF-16 string via `CoTaskMemAlloc` for Shell COM out-parameters.
 fn alloc_co_task_mem_utf16(text: &str) -> Result<PWSTR> {
-    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let utf16 = encode_wide_nul(text);
     let byte_len = utf16
         .len()
         .checked_mul(std::mem::size_of::<u16>())
@@ -110,7 +128,48 @@ fn alloc_co_task_mem_utf16(text: &str) -> Result<PWSTR> {
     Ok(PWSTR(raw))
 }
 
-fn current_user_locale() -> String {
+fn current_local_app_data() -> Option<String> {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    // SAFETY: `FOLDERID_LocalAppData` is a static Win32 known-folder GUID; the returned `PWSTR`
+    // is allocated with `CoTaskMemAlloc` and freed unconditionally by `CoTaskMemGuard`.
+    let raw_pwstr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }.ok()?;
+    let guard = CoTaskMemGuard(raw_pwstr);
+    if guard.0.is_null() {
+        return None;
+    }
+
+    // SAFETY: `guard.0` is a valid NUL-terminated UTF-16 string owned until `guard` drops.
+    unsafe { guard.0.to_string() }
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Queries the current Windows UI display language (preferring `GetUserDefaultUILanguage` +
+/// `LCIDToLocaleName` over regional format `GetUserDefaultLocaleName`).
+fn current_windows_ui_locale() -> String {
+    // SAFETY: `GetUserDefaultUILanguage` takes no pointers and returns the user's UI `LANGID`.
+    let ui_lang_id = unsafe { GetUserDefaultUILanguage() };
+    if ui_lang_id != 0 {
+        let mut buf = [0u16; LOCALE_NAME_BUF_LEN];
+        // SAFETY: `buf` is valid writable UTF-16 memory of length `LOCALE_NAME_BUF_LEN`.
+        let len = unsafe { LCIDToLocaleName(u32::from(ui_lang_id), Some(&mut buf), 0) };
+        if len > 1 {
+            let slice_len = ((len - 1) as usize).min(buf.len());
+            return String::from_utf16_lossy(&buf[..slice_len]);
+        }
+        if let Some(fallback) = fallback_locale_for_windows_langid(ui_lang_id) {
+            return fallback.to_string();
+        }
+    }
+
     let mut buf = [0u16; LOCALE_NAME_BUF_LEN];
     // SAFETY: `buf` is valid writable UTF-16 memory of length `LOCALE_NAME_BUF_LEN`.
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
@@ -119,6 +178,25 @@ fn current_user_locale() -> String {
     }
     let slice_len = ((len - 1) as usize).min(buf.len());
     String::from_utf16_lossy(&buf[..slice_len])
+}
+
+/// Resolves the effective display locale for the File Explorer context menu by reading
+/// `%LOCALAPPDATA%\JustDrop\settings.json` (`language`) first and falling back to Windows UI
+/// display language when set to `"System"` or unavailable.
+fn current_effective_locale() -> String {
+    let pref = settings_json_path(current_local_app_data().as_deref())
+        .map(|path| read_language_preference_from_file(&path))
+        .unwrap_or(AppLanguagePreference::System);
+
+    match pref {
+        AppLanguagePreference::ZhCn | AppLanguagePreference::EnUs => {
+            resolve_effective_locale(pref, "").to_string()
+        }
+        AppLanguagePreference::System => {
+            let system_locale = current_windows_ui_locale();
+            resolve_effective_locale(pref, &system_locale).to_string()
+        }
+    }
 }
 
 fn current_module_dir() -> Option<PathBuf> {
@@ -147,41 +225,73 @@ fn current_module_dir() -> Option<PathBuf> {
     }
 }
 
-/// Extracts up to `max_items` local filesystem paths from a Windows Shell `IShellItemArray`.
-///
-/// Non-filesystem virtual Shell items (e.g. Recycle Bin, Control Panel) fail
-/// `IShellItem::GetDisplayName(SIGDN_FILESYSPATH)` and are skipped cleanly.
-fn extract_filesystem_paths(items: &IShellItemArray, max_items: usize) -> Result<Vec<String>> {
+/// Reads the local filesystem path of item `idx` inside `items`, returning `None` for virtual
+/// non-filesystem Shell items (e.g. Recycle Bin, Control Panel).
+fn shell_item_filesystem_path(items: &IShellItemArray, idx: usize) -> Option<String> {
+    let idx_u32 = u32::try_from(idx).ok()?;
     // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
-    let count = unsafe { items.GetCount() }? as usize;
-    let bounded_count = count.min(max_items);
-    let mut paths = Vec::with_capacity(bounded_count.min(MAX_SELECTED_PATHS));
-
-    for idx in 0..bounded_count {
-        // SAFETY: `idx < count` for the valid `IShellItemArray`.
-        let item = match unsafe { items.GetItemAt(idx as u32) } {
-            Ok(item) => item,
-            Err(_) => continue,
-        };
-
-        // SAFETY: `SIGDN_FILESYSPATH` returns a `CoTaskMemAlloc`-allocated UTF-16 path if the
-        // shell item backs onto a real filesystem entry.
-        let raw_pwstr = match unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
-            Ok(pwstr) => pwstr,
-            Err(_) => continue,
-        };
-        let guard = CoTaskMemGuard(raw_pwstr);
-        if guard.0.is_null() {
-            continue;
-        }
-
-        // SAFETY: `guard.0` is a valid NUL-terminated UTF-16 string owned until `guard` drops.
-        if let Ok(path) = unsafe { guard.0.to_string() } {
-            paths.push(path);
-        }
+    let item = unsafe { items.GetItemAt(idx_u32) }.ok()?;
+    // SAFETY: `SIGDN_FILESYSPATH` returns a `CoTaskMemAlloc`-allocated UTF-16 path when the shell
+    // item backs onto a real filesystem entry.
+    let raw_pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    let guard = CoTaskMemGuard(raw_pwstr);
+    if guard.0.is_null() {
+        return None;
     }
 
-    Ok(paths)
+    // SAFETY: `guard.0` is a valid NUL-terminated UTF-16 string owned until `guard` drops.
+    unsafe { guard.0.to_string() }.ok()
+}
+
+fn classify_shell_items(
+    items: &IShellItemArray,
+    ok_to_be_slow: bool,
+) -> Result<SelectionClassification> {
+    // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
+    let count = unsafe { items.GetCount() }? as usize;
+    Ok(classify_selection_with(count, ok_to_be_slow, |idx| {
+        shell_item_filesystem_path(items, idx)
+    }))
+}
+
+fn selection_exceeds_limit(items: Option<&IShellItemArray>) -> bool {
+    let Some(items) = items else {
+        return false;
+    };
+    // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
+    let Ok(count) = (unsafe { items.GetCount() }) else {
+        return false;
+    };
+    let count = count as usize;
+    if count <= MAX_SELECTED_PATHS {
+        return false;
+    }
+    matches!(
+        classify_selection_with(count, true, |idx| shell_item_filesystem_path(items, idx)),
+        SelectionClassification::TooMany { .. }
+    )
+}
+
+fn show_invoke_error_dialog(app_exe: &Path, error: &DispatchError) {
+    let locale = current_effective_locale();
+    let content = format_invoke_error_dialog(&locale, error, app_exe);
+    let title_wide = encode_wide_nul(&content.title);
+    let body_wide = encode_wide_nul(&content.message);
+    let icon_flag = if content.is_warning {
+        MB_ICONWARNING
+    } else {
+        MB_ICONERROR
+    };
+
+    // SAFETY: `title_wide` and `body_wide` are valid NUL-terminated UTF-16 buffers for the call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_OK | MB_SETFOREGROUND | icon_flag,
+        );
+    }
 }
 
 /// Windows File Explorer top-level context menu command (`IExplorerCommand`).
@@ -209,9 +319,10 @@ impl Drop for JustDropExplorerCommand {
 }
 
 impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
-    fn GetTitle(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let locale = current_user_locale();
-        alloc_co_task_mem_utf16(menu_title_for_locale(&locale))
+    fn GetTitle(&self, psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
+        let locale = current_effective_locale();
+        let exceeds_limit = selection_exceeds_limit(psiitemarray.as_ref());
+        alloc_co_task_mem_utf16(menu_title_for_selection(&locale, exceeds_limit))
     }
 
     fn GetIcon(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
@@ -220,39 +331,63 @@ impl IExplorerCommand_Impl for JustDropExplorerCommand_Impl {
         alloc_co_task_mem_utf16(&icon_spec)
     }
 
-    fn GetToolTip(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let locale = current_user_locale();
-        alloc_co_task_mem_utf16(menu_tooltip_for_locale(&locale))
+    fn GetToolTip(&self, psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
+        let locale = current_effective_locale();
+        let exceeds_limit = selection_exceeds_limit(psiitemarray.as_ref());
+        alloc_co_task_mem_utf16(menu_tooltip_for_selection(&locale, exceeds_limit))
     }
 
     fn GetCanonicalName(&self) -> Result<GUID> {
         Ok(JUSTDROP_SHELL_EXT_GUID)
     }
 
-    fn GetState(&self, psiitemarray: Ref<IShellItemArray>, _foktobeslow: BOOL) -> Result<u32> {
+    fn GetState(&self, psiitemarray: Ref<IShellItemArray>, foktobeslow: BOOL) -> Result<u32> {
         let Some(items) = psiitemarray.as_ref() else {
             return Ok(ECS_HIDDEN.0 as u32);
         };
 
-        let paths = extract_filesystem_paths(items, MAX_SELECTED_PATHS + 1)?;
-        match ShellSendRequest::from_explorer_paths(paths) {
-            Ok(_) => Ok(ECS_ENABLED.0 as u32),
-            Err(DispatchError::TooManyPaths { .. }) => Ok(ECS_DISABLED.0 as u32),
-            Err(_) => Ok(ECS_HIDDEN.0 as u32),
+        match classify_shell_items(items, foktobeslow.as_bool())? {
+            SelectionClassification::Empty => Ok(ECS_HIDDEN.0 as u32),
+            SelectionClassification::Valid => Ok(ECS_ENABLED.0 as u32),
+            SelectionClassification::TooMany { .. } => Ok(ECS_DISABLED.0 as u32),
+            SelectionClassification::Pending => Err(Error::from(E_PENDING)),
         }
     }
 
     fn Invoke(&self, psiitemarray: Ref<IShellItemArray>, _pbc: Ref<IBindCtx>) -> Result<()> {
+        let app_exe = resolve_app_exe_path(current_module_dir().as_deref());
         let Some(items) = psiitemarray.as_ref() else {
+            show_invoke_error_dialog(&app_exe, &DispatchError::EmptySelection);
             return Err(Error::from(E_INVALIDARG));
         };
 
-        let paths = extract_filesystem_paths(items, MAX_SELECTED_PATHS + 1)?;
-        let request =
-            ShellSendRequest::from_explorer_paths(paths).map_err(|_| Error::from(E_INVALIDARG))?;
-        let app_exe = resolve_app_exe_path(current_module_dir().as_deref());
+        // SAFETY: `items` is a valid COM `IShellItemArray` interface pointer.
+        let count = match unsafe { items.GetCount() } {
+            Ok(c) => c as usize,
+            Err(err) => {
+                show_invoke_error_dialog(&app_exe, &DispatchError::Io(err.to_string()));
+                // Returning ERROR_CANCELLED after presenting our own localized dialog tells
+                // Windows Explorer not to pop up a second generic COM error dialog.
+                return Err(Error::from(ERROR_CANCELLED.to_hresult()));
+            }
+        };
 
-        dispatch_shell_send(&app_exe, &request).map_err(|_| Error::from(E_FAIL))
+        let paths =
+            collect_unique_valid_paths_with(count, |idx| shell_item_filesystem_path(items, idx));
+        let request = match ShellSendRequest::from_explorer_paths(paths) {
+            Ok(req) => req,
+            Err(err) => {
+                show_invoke_error_dialog(&app_exe, &err);
+                return Err(Error::from(ERROR_CANCELLED.to_hresult()));
+            }
+        };
+
+        if let Err(err) = dispatch_shell_send(&app_exe, &request) {
+            show_invoke_error_dialog(&app_exe, &err);
+            return Err(Error::from(ERROR_CANCELLED.to_hresult()));
+        }
+
+        Ok(())
     }
 
     fn GetFlags(&self) -> Result<u32> {
