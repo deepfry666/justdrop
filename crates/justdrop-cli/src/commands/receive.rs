@@ -7,16 +7,17 @@ use crate::error::{
 };
 use clap::Args;
 use justdrop_core::{
-    AirDropConfig, AirDropEngine, EngineEvent, MOTW_ZONE_CONTENT, MotwWriter, VisibilityMode,
-    default_motw_writer,
+    AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MOTW_ZONE_CONTENT, MotwWriter,
+    VisibilityMode, default_motw_writer,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 use std::net::SocketAddrV6;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// Hard security ceiling for `Everyone` visibility mode (10 minutes, matching iOS 16.2+).
 pub const MAX_EVERYONE_DURATION_SECS: u64 = 600;
@@ -149,7 +150,7 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
         AirDropEngine::start(cfg, Arc::clone(&motw) as Arc<dyn MotwWriter>).await?;
 
     let fingerprint = tls_fingerprint_colon_hex(&engine);
-    println!("=== JustDrop AirDrop Receiver ===");
+    println!("=== JustDrop AirDrop Receiver (Standalone Direct/Loopback Mode) ===");
     println!("  Device Name:     {}", sanitize_terminal_text(&args.name));
     println!("  Listening On:    https://{}", engine.local_addr());
     println!("  TLS SHA-256:     {fingerprint}");
@@ -163,6 +164,15 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
             "  Visibility:      Everyone (auto-fallback to ContactsOnly after {}s)",
             clamped_duration_secs
         ),
+    }
+    println!(
+        "  NOTE:            Standalone `justdrop receive` does NOT register mDNS `_airdrop._tcp` or BLE wake adverts; nearby Apple devices will not auto-discover it. For live Apple AirDrop, run `JustDropService` (`justdrop enable`)."
+    );
+    if args.bind.ip().is_loopback() {
+        println!(
+            "  WARNING:         Bound to loopback [::1]; only local senders (e.g. `justdrop send --to {}`) can connect.",
+            engine.local_addr()
+        );
     }
     if args.auto_accept {
         println!(
@@ -179,12 +189,23 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
         None
     };
 
+    let mut stdin_rx = if args.auto_accept {
+        None
+    } else {
+        Some(spawn_nonblocking_stdin_reader())
+    };
+    let mut pending_offers: VecDeque<IncomingOffer> = VecDeque::new();
+
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
     loop {
+        let has_pending = !pending_offers.is_empty();
         tokio::select! {
             _ = &mut ctrl_c => {
+                while let Some(offer) = pending_offers.pop_front() {
+                    offer.decline();
+                }
                 println!("\nCtrl+C received; shutting down AirDrop receiver cleanly.");
                 break;
             }
@@ -198,14 +219,45 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
                 fallback_sleep = None;
                 engine.set_visibility(VisibilityMode::ContactsOnly);
                 println!(
-                    "[visibility] 10-minute Everyone window expired; automatically fell back to ContactsOnly."
+                    "\n[visibility] 10-minute Everyone window expired; automatically fell back to ContactsOnly."
                 );
+            }
+            maybe_line = async {
+                if let Some(rx) = stdin_rx.as_mut() {
+                    rx.recv().await
+                } else {
+                    std::future::pending::<Option<io::Result<String>>>().await
+                }
+            }, if has_pending => {
+                match maybe_line {
+                    Some(Ok(line)) => {
+                        if let Some(offer) = pending_offers.pop_front() {
+                            resolve_offer_decision(offer, &line);
+                        }
+                        if let Some(next_offer) = pending_offers.front() {
+                            print_offer_prompt(next_offer.id)?;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        while let Some(offer) = pending_offers.pop_front() {
+                            offer.decline();
+                        }
+                        return Err(CliError::io("read confirmation from stdin", err));
+                    }
+                    None => {
+                        while let Some(offer) = pending_offers.pop_front() {
+                            println!("\n[offer #{}] Declined (stdin closed).", offer.id);
+                            offer.decline();
+                        }
+                        stdin_rx = None;
+                    }
+                }
             }
             maybe_event = events.recv() => {
                 let Some(event) = maybe_event else {
                     break;
                 };
-                handle_event(event, args.auto_accept, &motw).await?;
+                handle_event(event, args.auto_accept, &motw, &mut pending_offers)?;
             }
         }
     }
@@ -214,10 +266,60 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
     Ok(String::new())
 }
 
-async fn handle_event(
+fn spawn_nonblocking_stdin_reader() -> mpsc::UnboundedReceiver<io::Result<String>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _ = std::thread::Builder::new()
+        .name("justdrop-receive-stdin".to_string())
+        .spawn(move || {
+            let stdin = io::stdin();
+            loop {
+                let mut line = String::new();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+    rx
+}
+
+fn print_offer_prompt(offer_id: u64) -> Result<()> {
+    print!("Accept transfer #{offer_id}? [y/N]: ");
+    io::stdout()
+        .flush()
+        .map_err(|e| CliError::io("flush stdout prompt", e))?;
+    Ok(())
+}
+
+/// Evaluates a user's yes/no confirmation answer for an active offer.
+pub fn parse_yes_no_answer(line: &str) -> bool {
+    let answer = line.trim().to_ascii_lowercase();
+    matches!(answer.as_str(), "y" | "yes")
+}
+
+fn resolve_offer_decision(offer: IncomingOffer, line: &str) {
+    if parse_yes_no_answer(line) {
+        println!("[offer #{}] Accepted.", offer.id);
+        offer.accept();
+    } else {
+        println!("[offer #{}] Declined.", offer.id);
+        offer.decline();
+    }
+}
+
+fn handle_event(
     event: EngineEvent,
     auto_accept: bool,
     motw: &VerifyingMotwWriter,
+    pending_offers: &mut VecDeque<IncomingOffer>,
 ) -> Result<()> {
     match event {
         EngineEvent::Discovered {
@@ -262,13 +364,11 @@ async fn handle_event(
                 println!("[offer #{}] Auto-accepting transfer...", offer.id);
                 offer.accept();
             } else {
-                let accept = prompt_yes_no("Accept transfer? [y/N]: ").await?;
-                if accept {
-                    println!("[offer #{}] Accepted.", offer.id);
-                    offer.accept();
-                } else {
-                    println!("[offer #{}] Declined.", offer.id);
-                    offer.decline();
+                let should_prompt = pending_offers.is_empty();
+                let offer_id = offer.id;
+                pending_offers.push_back(*offer);
+                if should_prompt {
+                    print_offer_prompt(offer_id)?;
                 }
             }
         }
@@ -316,28 +416,17 @@ async fn handle_event(
             eprintln!("[failed #{id}] {error}");
         }
         EngineEvent::Withdrawn { id } => {
-            println!("[withdrawn #{id}] Sender cancelled or offer timed out.");
+            let was_head = pending_offers.front().is_some_and(|o| o.id == id);
+            if let Some(pos) = pending_offers.iter().position(|o| o.id == id) {
+                let _ = pending_offers.remove(pos);
+            }
+            println!("\n[withdrawn #{id}] Sender cancelled or offer timed out.");
+            if was_head && let Some(next_offer) = pending_offers.front() {
+                print_offer_prompt(next_offer.id)?;
+            }
         }
     }
     Ok(())
-}
-
-async fn prompt_yes_no(prompt: &str) -> Result<bool> {
-    let prompt_owned = prompt.to_string();
-    tokio::task::spawn_blocking(move || -> Result<bool> {
-        print!("{prompt_owned}");
-        io::stdout()
-            .flush()
-            .map_err(|e| CliError::io("flush stdout prompt", e))?;
-        let mut line = String::new();
-        io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| CliError::io("read confirmation from stdin", e))?;
-        let answer = line.trim().to_ascii_lowercase();
-        Ok(matches!(answer.as_str(), "y" | "yes"))
-    })
-    .await
-    .map_err(|e| CliError::TransferFailed(format!("prompt task failed: {e}")))?
 }
 
 /// Computes lowercase hex SHA-256 of arbitrary bytes (helper shared with sibling commands).

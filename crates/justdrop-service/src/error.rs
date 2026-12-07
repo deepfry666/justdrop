@@ -336,6 +336,7 @@ impl ServiceError {
             Self::Ipc { reason } | Self::Watchdog { reason } => {
                 build_radio_or_ipc_rpc_error(code, message, reason)
             }
+            Self::Identity(id_err) => build_identity_rpc_error(code, message, id_err),
             _ => RpcError {
                 code,
                 message: message.clone(),
@@ -351,6 +352,60 @@ impl ServiceError {
                         .into(),
             },
         }
+    }
+}
+
+fn build_identity_rpc_error(
+    code: ServiceErrorCode,
+    message: String,
+    err: &justdrop_identity::IdentityError,
+) -> RpcError {
+    use justdrop_identity::IdentityError;
+    match err {
+        IdentityError::NotSignedIn => RpcError {
+            code,
+            message,
+            what_happened_en: "Apple ID sign-in is required for this operation.".into(),
+            why_en: "Contacts Only mode and contact management require an active Apple ID identity session.".into(),
+            how_to_fix_en: "Sign in with your Apple ID in JustDrop Settings first, or switch visibility to Everyone (10 minutes).".into(),
+            what_happened_zh: "此操作需要先登录 Apple ID。".into(),
+            why_zh: "「仅限联系人」模式与信任联系人管理依赖有效的 Apple ID 身份会话。".into(),
+            how_to_fix_zh: "请先在 JustDrop 设置中登录 Apple ID，或先切换为「所有人（10 分钟）」。".into(),
+        },
+        IdentityError::InvalidSession { reason }
+            if reason.to_ascii_lowercase().contains("expired") =>
+        {
+            RpcError {
+                code,
+                message,
+                what_happened_en: "Your Apple ID identity session has expired.".into(),
+                why_en: "Contacts Only verification cannot accept peers after the short-lived identity certificate expires.".into(),
+                how_to_fix_en: "Sign in again in JustDrop Settings to renew your Apple ID session, or temporarily use Everyone (10 minutes).".into(),
+                what_happened_zh: "您的 Apple ID 身份会话已过期。".into(),
+                why_zh: "短期身份证书过期后，无法进行「仅限联系人」加密核验。".into(),
+                how_to_fix_zh: "请在 JustDrop 设置中重新登录 Apple ID 以刷新会话，或临时切换为「所有人（10 分钟）」。".into(),
+            }
+        }
+        IdentityError::Dpapi { .. } | IdentityError::SecretStore { .. } => RpcError {
+            code,
+            message,
+            what_happened_en: "Could not read or write the encrypted Apple ID credential store.".into(),
+            why_en: "The saved Windows DPAPI session file may be unreadable (for example, after a Windows password reset or file corruption).".into(),
+            how_to_fix_en: "Sign in to your Apple ID again in JustDrop Settings to replace the saved credential file cleanly.".into(),
+            what_happened_zh: "无法读取或写入已加密的 Apple ID 凭据存储。".into(),
+            why_zh: "已保存的 Windows DPAPI 会话文件可能已损坏，或在重置 Windows 密码后无法解密。".into(),
+            how_to_fix_zh: "请在 JustDrop 设置中重新登录 Apple ID，系统将自动覆盖重建凭据文件。".into(),
+        },
+        _ => RpcError {
+            code,
+            message: message.clone(),
+            what_happened_en: "Apple ID identity operation failed.".into(),
+            why_en: err.to_string(),
+            how_to_fix_en: "Check the provided Apple ID session, contact email/phone, or certificate format and retry.".into(),
+            what_happened_zh: "Apple ID 身份操作失败。".into(),
+            why_zh: err.to_string(),
+            how_to_fix_zh: "请检查提供的 Apple ID 会话、联系人邮箱/手机号或证书格式后重试。".into(),
+        },
     }
 }
 

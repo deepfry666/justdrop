@@ -466,6 +466,11 @@ impl VisibilityController {
         self.config.fallback_mode
     }
 
+    /// Updates the automatic fallback mode applied when the 10-minute `Everyone` timer expires.
+    pub fn set_fallback_mode(&mut self, fallback: FallbackVisibility) {
+        self.config.fallback_mode = fallback;
+    }
+
     /// Returns the current visibility mode (without mutating expired state; call
     /// [`Self::poll_expiry`] to materialize expiration transitions).
     pub const fn mode(&self) -> ServiceVisibilityMode {
@@ -532,16 +537,25 @@ impl VisibilityController {
     /// If expired, automatically transitions to `self.config.fallback_mode` (`Off` by default)
     /// and returns `Some(VisibilityTransition)`.
     pub fn poll_expiry(&mut self, now: Instant) -> Option<VisibilityTransition> {
+        self.poll_expiry_with_fallback(now, self.config.fallback_mode)
+    }
+
+    /// Checks whether the `Everyone` timer has expired at `now`, falling back to `fallback`.
+    pub fn poll_expiry_with_fallback(
+        &mut self,
+        now: Instant,
+        fallback: FallbackVisibility,
+    ) -> Option<VisibilityTransition> {
         if self.mode == ServiceVisibilityMode::Everyone
             && let Some(deadline) = self.expires_at_mono
             && now >= deadline
         {
-            let fallback = self.config.fallback_mode.as_visibility();
-            self.mode = fallback;
+            let target = fallback.as_visibility();
+            self.mode = target;
             self.expires_at_mono = None;
             self.expires_at_wall = None;
             return Some(VisibilityTransition {
-                mode: fallback,
+                mode: target,
                 expires_at_unix_ms: None,
                 reason: "everyone_timeout_expired".to_string(),
             });

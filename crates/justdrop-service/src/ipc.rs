@@ -116,6 +116,8 @@ define_rpc_methods! {
     RegisterOwnDevice,
     /// Remove a verified own device by its 64-char SHA-256 certificate fingerprint.
     RemoveOwnDevice,
+    /// Enable or disable automatic acceptance for cryptographically verified own Apple devices.
+    SetAutoAcceptOwnDevices,
 }
 
 /// Versioned JSON-RPC v1 request sent over `\\.\pipe\JustDrop.Control.v1`.
@@ -266,6 +268,12 @@ pub enum ServiceEvent {
         sender_model: String,
         /// Offered display filenames.
         files: Vec<String>,
+        /// Total declared byte size across offered files (0 if URL-only or unknown).
+        #[serde(default)]
+        total_bytes: u64,
+        /// Offered URLs when this incoming transfer is a URL share.
+        #[serde(default)]
+        urls: Vec<String>,
     },
     /// Incremental transfer progress update.
     TransferProgress {
@@ -599,6 +607,20 @@ pub struct RemoveOwnDeviceResult {
     pub cert_fingerprint_sha256: String,
 }
 
+/// Parameters for `SetAutoAcceptOwnDevices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAutoAcceptOwnDevicesParams {
+    /// Whether cryptographically verified own Apple devices should be auto-accepted.
+    pub enabled: bool,
+}
+
+/// Response payload for `SetAutoAcceptOwnDevices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAutoAcceptOwnDevicesResult {
+    /// Effective auto-accept policy for verified own Apple devices.
+    pub auto_accept_own_devices: bool,
+}
+
 /// Kind of validated filesystem target inspected under the caller's token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallerPathKind {
@@ -655,6 +677,25 @@ impl CallerIdentity {
             let _ = (path, require_write);
         }
         Ok(())
+    }
+
+    /// Creates `path` (and missing parent directories) under the caller's impersonated Windows
+    /// token when non-privileged so new receive directories are owned by the interactive user
+    /// rather than `LocalSystem`.
+    pub fn create_dir_all(&self, path: &std::path::Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            if !self.is_privileged {
+                let Some(token) = self.impersonation_token.as_ref() else {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason: "caller impersonation token unavailable; refusing LocalSystem directory creation"
+                            .into(),
+                    });
+                };
+                return token.create_dir_all(path);
+            }
+        }
+        std::fs::create_dir_all(path).map_err(|e| ServiceError::io("create receive directory", e))
     }
 
     /// Opens `path` for read strictly under the caller's own impersonated Windows token with
@@ -1497,6 +1538,21 @@ pub mod windows_pipe {
             Ok(())
         }
 
+        /// Creates `path` under the caller's own impersonated Windows token so the created
+        /// directory inherits the user's owner and ACL instead of `LocalSystem`.
+        pub fn create_dir_all(&self, path: &std::path::Path) -> Result<()> {
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!(
+                        "failed to impersonate caller token for directory creation: {e}"
+                    ),
+                })?;
+            }
+            let _revert = RevertGuard;
+            std::fs::create_dir_all(path)
+                .map_err(|e| ServiceError::io("create receive directory as caller", e))
+        }
+
         /// Opens a regular file strictly while impersonating the Named Pipe caller with
         /// `FILE_FLAG_OPEN_REPARSE_POINT`, validates `GetFinalPathNameByHandleW` on that exact
         /// open handle to block junction/symlink swaps, and returns the live `std::fs::File`
@@ -1900,20 +1956,44 @@ pub mod windows_pipe {
             let wide_name: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
             let flags = SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION;
 
-            // SAFETY: `wide_name` is a NUL-terminated UTF-16 path.
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR(wide_name.as_ptr()),
-                    GENERIC_READ.0 | GENERIC_WRITE.0,
-                    FILE_SHARE_NONE,
-                    None,
-                    OPEN_EXISTING,
-                    flags,
-                    None,
-                )
+            let mut last_err = None;
+            let mut connected = None;
+            for attempt in 0..20u32 {
+                // SAFETY: `wide_name` is a NUL-terminated UTF-16 path.
+                let res = unsafe {
+                    CreateFileW(
+                        PCWSTR(wide_name.as_ptr()),
+                        GENERIC_READ.0 | GENERIC_WRITE.0,
+                        FILE_SHARE_NONE,
+                        None,
+                        OPEN_EXISTING,
+                        flags,
+                        None,
+                    )
+                };
+                match res {
+                    Ok(handle) => {
+                        connected = Some(handle);
+                        break;
+                    }
+                    Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && attempt < 19 => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => {
+                        return Err(ServiceError::Ipc {
+                            reason: format!("CreateFileW({pipe_path}) failed: {e}"),
+                        });
+                    }
+                }
             }
-            .map_err(|e| ServiceError::Ipc {
-                reason: format!("CreateFileW({pipe_path}) failed: {e}"),
+            let handle = connected.ok_or_else(|| ServiceError::Ipc {
+                reason: format!(
+                    "CreateFileW({pipe_path}) timed out while pipe remained busy: {}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "ERROR_PIPE_BUSY".into())
+                ),
             })?;
 
             let owned = OwnedPipeHandle(handle);

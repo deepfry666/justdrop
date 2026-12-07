@@ -339,33 +339,34 @@ fn sddl_policy_accepts_strict_default_and_rejects_permissive_sids() {
     assert_eq!(validated.aces.len(), 3);
     assert!(validated.dacl_flags.contains('P'));
     assert!(
-        CONTROL_PIPE_SDDL.contains("0x0012019B"),
-        "default SDDL must grant explicit safe IU pipe mask excluding FILE_CREATE_PIPE_INSTANCE"
+        CONTROL_PIPE_SDDL.contains("0x0012019F"),
+        "default SDDL must grant FILE_GENERIC_READ | FILE_GENERIC_WRITE (0x0012019F) to IU"
     );
 
     let forbidden_cases = [
-        // Issue #8: GRGW for IU includes FILE_CREATE_PIPE_INSTANCE (0x0004) enabling pipe spoofing!
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
+        // Escalated IU rights (WRITE_DAC / WRITE_OWNER / DELETE / FA) must be rejected!
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0013019F;;;IU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;FA;;;IU)",
         // Everyone (WD)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;0x0012019B;;;WD)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)(A;;0x0012019F;;;WD)",
         // Everyone numeric SID
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;GR;;;S-1-1-0)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)(A;;GR;;;S-1-1-0)",
         // Anonymous Logon (AN)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;GR;;;AN)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)(A;;GR;;;AN)",
         // Network (NU)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;0x0012019B;;;NU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)(A;;0x0012019F;;;NU)",
         // Guests (BG)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)(A;;GR;;;BG)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)(A;;GR;;;BG)",
         // Authenticated Users (AU - includes network logons)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;AU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;AU)",
         // Built-in Users (BU - broader than Interactive User)
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;BU)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;BU)",
         // Missing Protected flag 'P'
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)",
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019F;;;IU)",
         // Over-privileged Interactive User (GA allows DACL modification)
         "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
         // Missing required trustee (BA omitted)
-        "D:P(A;;GA;;;SY)(A;;0x0012019B;;;IU)",
+        "D:P(A;;GA;;;SY)(A;;0x0012019F;;;IU)",
         // Empty / malformed
         "",
         "D:P(A;;GA;;;SY",
@@ -612,14 +613,19 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
     proc_ctrl.set_running_pid(Some(9999));
     proc_ctrl.set_virtual_adapter_active(true);
 
-    // Starting ServiceRuntime must automatically detect the stale marker and recover Wi-Fi!
-    let rt = ServiceRuntime::new(
+    // Starting ServiceRuntime with an OEM Wi-Fi restorer must automatically detect the stale
+    // PCIe marker, roll back OEM Wi-Fi, and clear the crash marker cleanly.
+    let oem = Arc::new(MockOemWifiDriverRestorer::new());
+    let rt = ServiceRuntime::with_pcie_backends(
         cfg,
         Arc::new(MockProbe::new(tier2_pcie_snapshot())),
         Arc::clone(&fw) as Arc<dyn FirewallManager>,
         Arc::clone(&proc_ctrl) as Arc<dyn justdrop_service::RadioProcessController>,
+        Some(Arc::clone(&oem) as Arc<dyn OemWifiDriverRestorer>),
+        None,
     )
     .expect("startup recovery should succeed cleanly");
+    assert_eq!(oem.call_count(), 1);
 
     let status = rt.status().unwrap();
     assert_eq!(status.state, RadioLifecycleState::Idle);
@@ -645,8 +651,8 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
 
 #[tokio::test]
 async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
-    // Verify all 27 documented allowlisted methods parse cleanly.
-    assert_eq!(ALLOWED_RPC_METHODS.len(), 27);
+    // Verify all 28 documented allowlisted methods parse cleanly.
+    assert_eq!(ALLOWED_RPC_METHODS.len(), 28);
     for expected_method in [
         "GetStatus",
         "RunDiagnostics",
@@ -675,6 +681,7 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         "RemoveContact",
         "RegisterOwnDevice",
         "RemoveOwnDevice",
+        "SetAutoAcceptOwnDevices",
     ] {
         assert!(
             ALLOWED_RPC_METHODS.contains(&expected_method),
@@ -1053,20 +1060,20 @@ async fn identity_rpc_and_contacts_only_cryptographic_peer_evaluation() {
     let st: IdentityStatus = rpc_ok(&rt, RpcMethod::GetIdentityStatus, Value::Null).await;
     assert_eq!(st, IdentityStatus::SignedOut);
 
-    // 2. Switch to ContactsOnly while signed out -> rejects peers with IdentitySignedOut.
-    assert!(
-        rpc_call(
-            &rt,
-            RpcMethod::SetVisibility,
-            json!({ "mode": "contacts_only" })
-        )
-        .await
-        .ok
-    );
+    // 2. Switching to ContactsOnly while signed out MUST be rejected with a clear IdentityError (`SC-10`).
+    let err = rpc_err(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "contacts_only" }),
+        ServiceErrorCode::IdentityError,
+    )
+    .await;
+    assert!(err.how_to_fix_en.contains("Sign in"));
+    assert!(err.how_to_fix_zh.contains("Apple ID"));
     let spoofed = PeerIdentityClaim::unauthenticated("Alice's iPhone 16 Pro");
     assert_eq!(
         rt.evaluate_incoming_peer(&spoofed).unwrap(),
-        AccessDecision::Reject(RejectReason::IdentitySignedOut)
+        AccessDecision::Reject(RejectReason::VisibilityOff)
     );
 
     // 3. Sign in with valid short-lived session (ASN.1 DER SEQUENCE bytes).
@@ -1097,6 +1104,17 @@ async fn identity_rpc_and_contacts_only_cryptographic_peer_evaluation() {
         })
         .unwrap();
     assert!(matches!(signed_in, IdentityStatus::Active { .. }));
+
+    // Now that Apple ID is signed in, SetVisibility(ContactsOnly) succeeds cleanly!
+    assert!(
+        rpc_call(
+            &rt,
+            RpcMethod::SetVisibility,
+            json!({ "mode": "contacts_only" })
+        )
+        .await
+        .ok
+    );
 
     // 4. GetIdentityStatus RPC returns Active with redacted hint (no raw email).
     let active_status: IdentityStatus =
@@ -2967,6 +2985,11 @@ async fn identity_rpcs_contacts_own_devices_cms_verification_and_ble_short_hashe
     rt.set_ble_advertiser(Some(Arc::clone(&mock_ble) as Arc<dyn BleAdvertiser>))
         .unwrap();
     let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    // Visibility starts Off -> BLE advertising MUST stay stopped (`SC-10`).
+    assert!(!mock_ble.is_advertising());
+    // Switching to Everyone starts anonymous BLE advertising when signed out.
+    let _: VisibilityStatusResult =
+        rpc_ok(&rt, RpcMethod::SetVisibility, json!({ "mode": "everyone" })).await;
     assert!(mock_ble.is_advertising());
     assert!(
         mock_ble.current_advert().unwrap().is_anonymous(),
@@ -3436,8 +3459,13 @@ async fn identity_rpcs_contacts_own_devices_cms_verification_and_ble_short_hashe
     assert_eq!(listed_after.contacts.len(), 1);
     assert!(listed_after.own_devices.is_empty());
 
-    // SignOutIdentity reverts BLE advert back to anonymous zeros.
+    // SignOutIdentity while in ContactsOnly transitions visibility to Off and stops BLE advert;
+    // re-entering Everyone advertises anonymous zeros (SC-10).
     let _: SignOutIdentityResult = rpc_ok(&rt, RpcMethod::SignOutIdentity, Value::Null).await;
+    assert_eq!(rt.status().unwrap().visibility, ServiceVisibilityMode::Off);
+    assert!(!mock_ble.is_advertising());
+    let _: Value = rpc_ok(&rt, RpcMethod::SetVisibility, json!({ "mode": "everyone" })).await;
+    assert!(mock_ble.is_advertising());
     assert!(mock_ble.current_advert().unwrap().is_anonymous());
 }
 
@@ -3800,4 +3828,823 @@ async fn rtl8821ae_tier3_enable_airdrop_requires_experimental_opt_in_and_survive
     // 5. DisableAirDrop restores OEM Wi-Fi and returns to Idle.
     let stopped: ServiceStatus = rpc_ok(rt, RpcMethod::DisableAirDrop, Value::Null).await;
     assert_eq!(stopped.state, RadioLifecycleState::Idle);
+}
+
+#[tokio::test]
+async fn sc02_radio_liveness_watchdog_recovers_dead_pcie_and_usb_radio() {
+    // 1. PCIe: sudden radio exit while RunningPcie triggers OEM recovery + transition to Idle.
+    let pcie_proc = Arc::new(MockRadioProcessController::new());
+    let pcie = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
+        Arc::clone(&pcie_proc) as Arc<dyn RadioProcessController>,
+        |_, cfg, _| {
+            cfg.preflight_policy.allow_pcie_takeover = true;
+        },
+    );
+    let enabled: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    assert_eq!(enabled.state, RadioLifecycleState::RunningPcie);
+    assert!(pcie_proc.is_radio_alive());
+
+    let seq_before = rpc_ok::<justdrop_service::WaitEventsResult>(
+        &pcie.rt,
+        RpcMethod::WaitEvents,
+        json!({ "since_seq": 0, "timeout_ms": 0 }),
+    )
+    .await
+    .latest_seq;
+    // Simulate unexpected radio subprocess crash.
+    pcie_proc.set_running_pid(None);
+    assert!(!pcie_proc.is_radio_alive());
+
+    let recovered = pcie.rt.poll_radio_liveness().unwrap();
+    assert!(recovered, "watchdog must detect dead PCIe radio subprocess");
+    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::Idle);
+    assert!(
+        pcie.oem.call_count() >= 1,
+        "PCIe radio crash must invoke OEM Wi-Fi recovery"
+    );
+    let events = rpc_ok::<justdrop_service::WaitEventsResult>(
+        &pcie.rt,
+        RpcMethod::WaitEvents,
+        json!({ "since_seq": seq_before, "timeout_ms": 0 }),
+    )
+    .await
+    .events;
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        ServiceEvent::WifiRestored { report } if report.triggered_by == RestoreTrigger::WatchdogFault
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        ServiceEvent::StateChanged {
+            to: RadioLifecycleState::Idle,
+            ..
+        }
+    )));
+
+    // 2. USB: sudden radio exit while RunningUsb transitions cleanly out of RunningUsb to Idle.
+    let tmp = TempDir::new().unwrap();
+    let (usb_rt, _fw, usb_proc) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let usb_on: ServiceStatus = rpc_ok(&usb_rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    assert_eq!(usb_on.state, RadioLifecycleState::RunningUsb);
+    usb_proc.set_running_pid(None);
+    assert!(usb_rt.poll_radio_liveness().unwrap());
+    assert_eq!(usb_rt.status().unwrap().state, RadioLifecycleState::Idle);
+}
+
+#[tokio::test]
+async fn sc03_sc04_restore_wifi_terminates_external_pid_keeps_marker_on_oem_failure_and_never_deadlocks_restoring()
+ {
+    struct FailingOemRestorer;
+    impl OemWifiDriverRestorer for FailingOemRestorer {
+        fn restore_oem_driver(
+            &self,
+            _hardware_id: Option<&str>,
+        ) -> justdrop_service::Result<justdrop_service::OemDriverRestoreResult> {
+            Err(ServiceError::Watchdog {
+                reason: "simulated missing restore-oem-wifi.ps1".into(),
+            })
+        }
+    }
+
+    struct UnverifiedOemRestorer;
+    impl OemWifiDriverRestorer for UnverifiedOemRestorer {
+        fn restore_oem_driver(
+            &self,
+            _hardware_id: Option<&str>,
+        ) -> justdrop_service::Result<justdrop_service::OemDriverRestoreResult> {
+            Ok(justdrop_service::OemDriverRestoreResult {
+                attempted: true,
+                restored: false,
+                method: "mock_unverified".into(),
+                detail: "simulated partial rollback".into(),
+            })
+        }
+    }
+
+    // 1. Firewall remove command no longer swallows errors with `-ErrorAction SilentlyContinue`.
+    let rm_args =
+        FirewallRuleSpec::build_windows_remove_rule_args("JustDrop-AWDL-Inbound").unwrap();
+    let joined = rm_args.join(" ");
+    assert!(joined.contains("-ErrorAction Stop"));
+    assert!(!joined.contains("-ErrorAction SilentlyContinue"));
+
+    // 2. OsOemWifiDriverRestorer passes validated `-HardwareId` when provided.
+    let ps_args = OsOemWifiDriverRestorer::build_powershell_args_with_hwid(
+        std::path::Path::new(r"C:\Program Files\JustDrop\scripts\restore-oem-wifi.ps1"),
+        Some(r"PCI\VEN_10EC&DEV_C852"),
+    );
+    assert!(ps_args.iter().any(|a| a == "-HardwareId"));
+    assert!(ps_args.iter().any(|a| a == r"PCI\VEN_10EC&DEV_C852"));
+
+    // 3a. WifiRestorer terminates external CrashMarker.radio_pid AND keeps marker when OEM restore returns restored=false (`SC-03`).
+    let tmp = TempDir::new().unwrap();
+    let marker_store = CrashMarkerStore::new(tmp.path().join("radio_takeover.marker.json"));
+    let marker = CrashMarker::new(
+        RadioTakeoverKind::Pcie,
+        "Realtek 8852CE",
+        r"PCI\VEN_10EC&DEV_C852",
+        Some(7777),
+    );
+    marker_store.write(&marker).unwrap();
+
+    let proc_ctrl = Arc::new(MockRadioProcessController::new());
+    proc_ctrl.register_external_pid(7777);
+    let fw = Arc::new(MockFirewallManager::new());
+    let restorer = WifiRestorer::new(
+        marker_store.clone(),
+        Arc::clone(&fw) as Arc<dyn FirewallManager>,
+        Arc::clone(&proc_ctrl) as Arc<dyn RadioProcessController>,
+    )
+    .with_oem_restorer(Arc::new(UnverifiedOemRestorer));
+
+    let report = restorer
+        .restore_wifi(RestoreTrigger::ManualRequest)
+        .unwrap();
+    assert!(report.radio_process_terminated);
+    assert_eq!(proc_ctrl.terminated_external_pids(), vec![7777]);
+    assert!(!report.is_oem_recovery_verified());
+    assert!(
+        !report.crash_marker_cleared,
+        "crash marker MUST NOT be cleared when OEM Wi-Fi rollback did not succeed"
+    );
+    assert!(
+        marker_store.exists(),
+        "crash marker file MUST remain on disk for retry when OEM restore fails"
+    );
+
+    // 3b. When OEM restorer returns Err (e.g. missing script), restore_wifi returns Err AND keeps marker on disk!
+    let failing_restorer = WifiRestorer::new(
+        marker_store.clone(),
+        Arc::clone(&fw) as Arc<dyn FirewallManager>,
+        Arc::clone(&proc_ctrl) as Arc<dyn RadioProcessController>,
+    )
+    .with_oem_restorer(Arc::new(FailingOemRestorer));
+    assert!(
+        failing_restorer
+            .restore_wifi(RestoreTrigger::ManualRequest)
+            .is_err()
+    );
+    assert!(marker_store.exists());
+
+    // 4. ServiceRuntime MUST NEVER deadlock in `Restoring` even when OEM restore returns Err (`SC-04`).
+    let tmp2 = TempDir::new().unwrap();
+    let mut cfg = ServiceConfig::with_data_dir(tmp2.path());
+    cfg.bind_airdrop_engine = false;
+    cfg.preflight_policy.allow_pcie_takeover = true;
+    let rt = ServiceRuntime::with_pcie_backends(
+        cfg,
+        Arc::new(MockProbe::new(realtek_8852ce_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Some(Arc::new(FailingOemRestorer)),
+        Some(Arc::new(MockPcieRegproxyBinder::new())),
+    )
+    .unwrap();
+    let en: ServiceStatus = rpc_ok(
+        &rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    assert_eq!(en.state, RadioLifecycleState::RunningPcie);
+
+    // Call RestoreWifi — OEM rollback errors, yet state machine exits `Restoring` -> `Idle` cleanly!
+    let restore_resp = rpc_call(&rt, RpcMethod::RestoreWifi, Value::Null).await;
+    assert!(
+        !restore_resp.ok,
+        "OEM rollback failure must surface an error to caller"
+    );
+    assert_eq!(
+        rt.status().unwrap().state,
+        RadioLifecycleState::Idle,
+        "service must never deadlock in Restoring after OEM restore failure"
+    );
+}
+
+#[tokio::test]
+async fn sc06_power_events_cover_usb_and_respect_expired_visibility_on_pcie_resume() {
+    // 1. USB suspend releases USB radio and resume cleanly re-acquires `RunningUsb`.
+    let tmp = TempDir::new().unwrap();
+    let (usb_rt, _fw, usb_proc) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let on: ServiceStatus = rpc_ok(&usb_rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    assert_eq!(on.state, RadioLifecycleState::RunningUsb);
+
+    let susp = usb_rt
+        .handle_power_event(PowerEvent::Suspend)
+        .await
+        .unwrap();
+    assert!(susp.usb_released);
+    assert!(!susp.pcie_released);
+    assert_eq!(usb_rt.status().unwrap().state, RadioLifecycleState::Idle);
+    assert!(!usb_proc.is_radio_alive());
+
+    let res = usb_rt.handle_power_event(PowerEvent::Resume).await.unwrap();
+    assert!(res.usb_restored);
+    assert_eq!(
+        usb_rt.status().unwrap().state,
+        RadioLifecycleState::RunningUsb
+    );
+    assert!(usb_proc.is_radio_alive());
+
+    // 2. PCIe: if Everyone visibility expires to Off during sleep, Resume MUST NOT re-acquire PCIe!
+    let pcie = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
+        Arc::new(MockRadioProcessController::new()),
+        |_, cfg, _| {
+            cfg.preflight_policy.allow_pcie_takeover = true;
+        },
+    );
+    let _: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 1 }),
+    )
+    .await;
+    let susp_p = pcie
+        .rt
+        .handle_power_event(PowerEvent::Suspend)
+        .await
+        .unwrap();
+    assert!(susp_p.pcie_released);
+
+    // Wait for the 1-second Everyone window to expire to Off during sleep.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let res_p = pcie
+        .rt
+        .handle_power_event(PowerEvent::Resume)
+        .await
+        .unwrap();
+    assert!(
+        !res_p.pcie_restored,
+        "PCIe must NOT be re-acquired on wake when Everyone visibility expired to Off during sleep"
+    );
+    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::Idle);
+
+    // 3. PCIe with auto-release enabled and visibility == Off skips re-acquire on wake.
+    let _: AutoReleasePolicyResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetAutoReleasePolicy,
+        json!({ "enabled": true, "idle_secs": 60 }),
+    )
+    .await;
+    let _: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    let susp_ar = pcie
+        .rt
+        .handle_power_event(PowerEvent::Suspend)
+        .await
+        .unwrap();
+    assert!(susp_ar.pcie_released);
+    let res_ar = pcie
+        .rt
+        .handle_power_event(PowerEvent::Resume)
+        .await
+        .unwrap();
+    assert!(
+        !res_ar.pcie_restored,
+        "PCIe with auto-release enabled and visibility=Off should stay released on wake"
+    );
+}
+
+#[tokio::test]
+async fn sc07_pcie_auto_release_respects_active_visibility_broadcasts_peers_and_reacquires_on_visibility()
+ {
+    let pcie = make_pcie_runtime(
+        realtek_8852ce_snapshot(),
+        Arc::new(MockRadioProcessController::new()),
+        |_, cfg, _| {
+            cfg.preflight_policy.allow_pcie_takeover = true;
+        },
+    );
+    let _: AutoReleasePolicyResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetAutoReleasePolicy,
+        json!({ "enabled": true, "idle_secs": 60 }),
+    )
+    .await;
+    let _: ServiceStatus = rpc_ok(
+        &pcie.rt,
+        RpcMethod::EnableAirDrop,
+        json!({ "allow_pcie_takeover": true }),
+    )
+    .await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 600 }),
+    )
+    .await;
+
+    // Active Everyone receiving mode (still inside its 600s window, even past 60s idle_secs)
+    // must NOT be treated as PCIe-idle.
+    assert!(
+        !pcie
+            .rt
+            .poll_auto_release_at(Instant::now() + Duration::from_secs(120))
+            .unwrap(),
+        "active Everyone receiving mode must block PCIe auto-release"
+    );
+    assert_eq!(
+        pcie.rt.status().unwrap().state,
+        RadioLifecycleState::RunningPcie
+    );
+
+    // Register a peer, turn visibility Off, and trigger auto-release: PeersUpdated([]) must be broadcast.
+    pcie.rt
+        .upsert_peer(PeerInfo {
+            peer_id: "peer-iphone".into(),
+            computer_name: "Alice's iPhone".into(),
+            model_name: Some("iPhone16,1".into()),
+            address: "[fe80::1234%9]:8771".into(),
+        })
+        .unwrap();
+    let _: VisibilityStatusResult =
+        rpc_ok(&pcie.rt, RpcMethod::SetVisibility, json!({ "mode": "off" })).await;
+    let seq_before = rpc_ok::<justdrop_service::WaitEventsResult>(
+        &pcie.rt,
+        RpcMethod::WaitEvents,
+        json!({ "since_seq": 0, "timeout_ms": 0 }),
+    )
+    .await
+    .latest_seq;
+    assert!(
+        pcie.rt
+            .poll_auto_release_at(Instant::now() + Duration::from_secs(600))
+            .unwrap()
+    );
+    assert_eq!(pcie.rt.status().unwrap().state, RadioLifecycleState::Idle);
+    assert_eq!(pcie.rt.status().unwrap().peer_count, 0);
+    let events = rpc_ok::<justdrop_service::WaitEventsResult>(
+        &pcie.rt,
+        RpcMethod::WaitEvents,
+        json!({ "since_seq": seq_before, "timeout_ms": 0 }),
+    )
+    .await
+    .events;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.event, ServiceEvent::PeersUpdated { peers } if peers.is_empty())),
+        "auto-release must broadcast PeersUpdated with empty peers"
+    );
+
+    // Calling SetVisibility(Everyone) after auto-release re-acquires PCIe automatically!
+    let _: VisibilityStatusResult = rpc_ok(
+        &pcie.rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 300 }),
+    )
+    .await;
+    assert_eq!(
+        pcie.rt.status().unwrap().state,
+        RadioLifecycleState::RunningPcie,
+        "SetVisibility(Everyone) after auto-release must re-acquire PCIe"
+    );
+}
+
+#[tokio::test]
+async fn sc08_receive_dir_persists_across_service_restarts() {
+    let tmp = TempDir::new().unwrap();
+    let custom_dir = tmp.path().join("custom_received");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+
+    {
+        let (rt1, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+            cfg.bind_airdrop_engine = false;
+        });
+        let resp = rpc_call(
+            &rt1,
+            RpcMethod::SetReceiveDirectory,
+            json!({ "path": custom_dir.to_string_lossy() }),
+        )
+        .await;
+        assert!(resp.ok, "SetReceiveDirectory failed: {:?}", resp.error);
+        assert_eq!(
+            rt1.status().unwrap().receive_dir.as_deref(),
+            Some(custom_dir.as_path())
+        );
+    }
+
+    // Restart ServiceRuntime on the same data_dir — persisted receive_dir must be restored!
+    let (rt2, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    assert_eq!(
+        rt2.status().unwrap().receive_dir.as_deref(),
+        Some(custom_dir.as_path()),
+        "receive_dir must persist across service restarts"
+    );
+}
+
+#[tokio::test]
+async fn sc09_identity_sid_persists_corrupt_dpapi_recovers_and_cross_user_read_does_not_clobber() {
+    use justdrop_service::CallerIdentity;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(InMemorySecretStore::new());
+    let ble = Arc::new(MockBleAdvertiser::new());
+
+    let user_a = CallerIdentity {
+        sid: Some("S-1-5-21-1000-1000-1000-1001".to_string()),
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+    let user_b = CallerIdentity {
+        sid: Some("S-1-5-21-1000-1000-1000-1002".to_string()),
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+
+    let dummy_der = vec![0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+    let cert_pem = encode_pem_block("CERTIFICATE", &dummy_der);
+    let key_pem = encode_pem_block("PRIVATE KEY", &dummy_der);
+
+    {
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = false;
+        let rt = ServiceRuntime::with_motw_and_identity(
+            cfg,
+            Arc::new(MockProbe::new(tier1_usb_snapshot())),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Arc::new(RecordingMotwWriter::new()),
+            Arc::clone(&store) as Arc<dyn justdrop_identity::SecretStore>,
+        )
+        .unwrap();
+        rt.set_ble_advertiser(Some(Arc::clone(&ble) as Arc<dyn BleAdvertiser>))
+            .unwrap();
+
+        // Enable AirDrop and sign in as User A.
+        let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+        let sign_a = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(
+                    1,
+                    RpcMethod::SignInIdentity,
+                    json!({
+                        "account_hint": "alice@icloud.com",
+                        "session_token": "tok-a",
+                        "cert_pem": cert_pem,
+                        "private_key_pem": key_pem,
+                        "expires_at_unix": unix_now() + 86_400 * 30,
+                    }),
+                ),
+                user_a.clone(),
+            )
+            .await;
+        assert!(sign_a.ok, "User A sign-in failed: {:?}", sign_a.error);
+        let add_c = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(
+                    2,
+                    RpcMethod::AddContact,
+                    json!({ "label": "Bob", "kind": "email", "identifier": "bob@icloud.com" }),
+                ),
+                user_a.clone(),
+            )
+            .await;
+        assert!(add_c.ok);
+
+        // User B runs read-only GetIdentityStatus + ListContacts: MUST NOT clobber User A!
+        let b_status = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(3, RpcMethod::GetIdentityStatus, Value::Null),
+                user_b.clone(),
+            )
+            .await;
+        assert!(b_status.ok);
+        let b_id: IdentityStatus = serde_json::from_value(b_status.result.unwrap()).unwrap();
+        assert_eq!(b_id, IdentityStatus::SignedOut);
+
+        let b_contacts = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(4, RpcMethod::ListContacts, Value::Null),
+                user_b.clone(),
+            )
+            .await;
+        assert!(b_contacts.ok);
+        let b_list: ListContactsResult =
+            serde_json::from_value(b_contacts.result.unwrap()).unwrap();
+        assert!(b_list.contacts.is_empty());
+
+        // User A's session and contacts MUST still be active!
+        let a_status = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(5, RpcMethod::GetIdentityStatus, Value::Null),
+                user_a.clone(),
+            )
+            .await;
+        assert!(a_status.ok);
+        let a_id: IdentityStatus = serde_json::from_value(a_status.result.unwrap()).unwrap();
+        assert!(matches!(a_id, IdentityStatus::Active { .. }));
+        let a_contacts = rt
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(6, RpcMethod::ListContacts, Value::Null),
+                user_a.clone(),
+            )
+            .await;
+        let a_list: ListContactsResult =
+            serde_json::from_value(a_contacts.result.unwrap()).unwrap();
+        assert_eq!(a_list.contacts.len(), 1);
+    }
+
+    // Restart ServiceRuntime on same data_dir & SecretStore -> User A's SID session auto-loads!
+    {
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = false;
+        let rt2 = ServiceRuntime::with_motw_and_identity(
+            cfg,
+            Arc::new(MockProbe::new(tier1_usb_snapshot())),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Arc::new(RecordingMotwWriter::new()),
+            Arc::clone(&store) as Arc<dyn justdrop_identity::SecretStore>,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                rt2.identity_status().unwrap(),
+                IdentityStatus::Active { .. }
+            ),
+            "restarted service must automatically reload last_identity_sid session"
+        );
+
+        // Corrupt User B's stored secret blob and verify SignInIdentity recovers cleanly!
+        let user_b_key =
+            justdrop_identity::session_key_for_user_sid(user_b.sid.as_deref().unwrap()).unwrap();
+        use justdrop_identity::SecretStore;
+        store.store(&user_b_key, b"corrupt-dpapi-blob").unwrap();
+
+        let sign_b = rt2
+            .handle_rpc_with_caller(
+                ControlRpcRequest::new(
+                    7,
+                    RpcMethod::SignInIdentity,
+                    json!({
+                        "account_hint": "bob_user@icloud.com",
+                        "session_token": "tok-b",
+                        "cert_pem": cert_pem,
+                        "private_key_pem": key_pem,
+                        "expires_at_unix": unix_now() + 86_400 * 30,
+                    }),
+                ),
+                user_b.clone(),
+            )
+            .await;
+        assert!(
+            sign_b.ok,
+            "SignInIdentity must recover cleanly over a corrupted prior session blob: {:?}",
+            sign_b.error
+        );
+    }
+}
+
+#[tokio::test]
+async fn sc10_ble_stops_on_off_and_expiry_and_signed_in_everyone_falls_back_to_contacts_only() {
+    let tmp = TempDir::new().unwrap();
+    let (rt, _, _) = make_runtime(&tmp, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    let ble = Arc::new(MockBleAdvertiser::new());
+    rt.set_ble_advertiser(Some(Arc::clone(&ble) as Arc<dyn BleAdvertiser>))
+        .unwrap();
+
+    let _: ServiceStatus = rpc_ok(&rt, RpcMethod::EnableAirDrop, Value::Null).await;
+    // Visibility defaults to Off -> BLE MUST NOT be advertising.
+    assert!(!ble.is_advertising());
+
+    // Signed out: SetVisibility(ContactsOnly) MUST be rejected with an actionable error.
+    let err = rpc_err(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "contacts_only" }),
+        ServiceErrorCode::IdentityError,
+    )
+    .await;
+    assert!(!err.how_to_fix_en.is_empty());
+
+    // Signed out: Everyone starts anonymous BLE, Off stops BLE.
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 60 }),
+    )
+    .await;
+    assert!(ble.is_advertising());
+    assert!(ble.current_advert().unwrap().is_anonymous());
+
+    let _: VisibilityStatusResult =
+        rpc_ok(&rt, RpcMethod::SetVisibility, json!({ "mode": "off" })).await;
+    assert!(!ble.is_advertising());
+
+    // Signed in: Everyone 10-min expiry falls back to ContactsOnly (NOT Off!) and keeps BLE on.
+    let dummy_der = vec![0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+    let cert_pem = encode_pem_block("CERTIFICATE", &dummy_der);
+    let key_pem = encode_pem_block("PRIVATE KEY", &dummy_der);
+    let _: Value = rpc_ok(
+        &rt,
+        RpcMethod::SignInIdentity,
+        json!({
+            "account_hint": "owner@icloud.com",
+            "session_token": "tok-sc10",
+            "cert_pem": cert_pem,
+            "private_key_pem": key_pem,
+            "expires_at_unix": unix_now() + 86_400,
+        }),
+    )
+    .await;
+    let _: VisibilityStatusResult = rpc_ok(
+        &rt,
+        RpcMethod::SetVisibility,
+        json!({ "mode": "everyone", "duration_secs": 1 }),
+    )
+    .await;
+    assert!(ble.is_advertising());
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert_eq!(
+        rt.status().unwrap().visibility,
+        ServiceVisibilityMode::ContactsOnly,
+        "signed-in Everyone timer expiry must fall back to ContactsOnly"
+    );
+    assert!(ble.is_advertising());
+}
+
+#[tokio::test]
+async fn up05_ci08_sc15_auto_accept_toggle_unique_sender_identity_and_contact_prefix_remove() {
+    let tmp1 = TempDir::new().unwrap();
+    let tmp2 = TempDir::new().unwrap();
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let (sender_id_1, mac_1, alice_prefix, alice_full, own_fp) = {
+        let mut cfg = ServiceConfig::with_data_dir(tmp1.path());
+        cfg.bind_airdrop_engine = false;
+        let rt = ServiceRuntime::with_motw_and_identity(
+            cfg,
+            Arc::new(MockProbe::new(tier1_usb_snapshot())),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Arc::new(RecordingMotwWriter::new()),
+            Arc::clone(&store) as Arc<dyn justdrop_identity::SecretStore>,
+        )
+        .unwrap();
+
+        // CI-08: unique per-machine random 12-hex sender_id + locally-administered unicast AWDL MAC.
+        let sid = rt.sender_id();
+        assert_eq!(sid.len(), 12);
+        assert!(sid.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(sid, "000000000001");
+        let mac = rt.awdl_mac();
+        assert_eq!(mac[0] & 0x02, 0x02, "AWDL MAC must be locally administered");
+        assert_eq!(mac[0] & 0x01, 0x00, "AWDL MAC must be unicast");
+
+        // Sign in and register an own device + contact.
+        let dummy_der = vec![0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+        let cert_pem = encode_pem_block("CERTIFICATE", &dummy_der);
+        let key_pem = encode_pem_block("PRIVATE KEY", &dummy_der);
+        let _: Value = rpc_ok(
+            &rt,
+            RpcMethod::SignInIdentity,
+            json!({
+                "account_hint": "owner@icloud.com",
+                "session_token": "tok-up05",
+                "cert_pem": cert_pem,
+                "private_key_pem": key_pem,
+                "expires_at_unix": unix_now() + 86_400,
+            }),
+        )
+        .await;
+        let _: VisibilityStatusResult = rpc_ok(
+            &rt,
+            RpcMethod::SetVisibility,
+            json!({ "mode": "contacts_only" }),
+        )
+        .await;
+
+        let own_cert_der: &[u8] = &[0x30, 0x06, 0x02, 0x01, 0x09, 0x02, 0x01, 0x0a];
+        let own_fp = cert_sha256_fingerprint(own_cert_der);
+        let own_cert_pem = encode_pem_block("CERTIFICATE", own_cert_der);
+        let _: Value = rpc_ok(
+            &rt,
+            RpcMethod::RegisterOwnDevice,
+            json!({
+                "device_name": "My iPhone",
+                "cert_pem": own_cert_pem,
+            }),
+        )
+        .await;
+
+        // Fail-closed default auto_accept_own_devices == false -> RequireUserPrompt.
+        assert!(!rt.status().unwrap().auto_accept_own_devices);
+        let own_claim = PeerIdentityClaim::verified(own_fp, vec![]);
+        assert_eq!(
+            rt.evaluate_incoming_peer(&own_claim).unwrap(),
+            AccessDecision::RequireUserPrompt {
+                matched_contact_id: None,
+                is_verified_own_device: true,
+            }
+        );
+
+        // UP-05: enable auto-accept via SetAutoAcceptOwnDevices RPC -> AutoAcceptOwnDevice!
+        let enabled_res: justdrop_service::SetAutoAcceptOwnDevicesResult = rpc_ok(
+            &rt,
+            RpcMethod::SetAutoAcceptOwnDevices,
+            json!({ "enabled": true }),
+        )
+        .await;
+        assert!(enabled_res.auto_accept_own_devices);
+        assert!(rt.status().unwrap().auto_accept_own_devices);
+        assert!(
+            rt.evaluate_incoming_peer(&own_claim)
+                .unwrap()
+                .is_auto_accept()
+        );
+
+        // SC-15: Add contact and verify unambiguous prefix removal works.
+        let added: ContactSummary = rpc_ok(
+            &rt,
+            RpcMethod::AddContact,
+            json!({ "label": "Alice", "kind": "email", "identifier": "alice@example.com" }),
+        )
+        .await;
+        let prefix = added.hash_hex[..12].to_string();
+        (sid, mac, prefix, added.hash_hex, own_fp)
+    };
+
+    // Restart on tmp1: sender_id, awdl_mac, and auto_accept_own_devices=true MUST persist!
+    {
+        let mut cfg = ServiceConfig::with_data_dir(tmp1.path());
+        cfg.bind_airdrop_engine = false;
+        let rt_restarted = ServiceRuntime::with_motw_and_identity(
+            cfg,
+            Arc::new(MockProbe::new(tier1_usb_snapshot())),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Arc::new(RecordingMotwWriter::new()),
+            Arc::clone(&store) as Arc<dyn justdrop_identity::SecretStore>,
+        )
+        .unwrap();
+        assert_eq!(rt_restarted.sender_id(), sender_id_1);
+        assert_eq!(rt_restarted.awdl_mac(), mac_1);
+        assert!(rt_restarted.status().unwrap().auto_accept_own_devices);
+
+        // Toggling back to false downgrades verified own device back to RequireUserPrompt.
+        let _: VisibilityStatusResult = rpc_ok(
+            &rt_restarted,
+            RpcMethod::SetVisibility,
+            json!({ "mode": "contacts_only" }),
+        )
+        .await;
+        let disabled_res: justdrop_service::SetAutoAcceptOwnDevicesResult = rpc_ok(
+            &rt_restarted,
+            RpcMethod::SetAutoAcceptOwnDevices,
+            json!({ "enabled": false }),
+        )
+        .await;
+        assert!(!disabled_res.auto_accept_own_devices);
+        assert_eq!(
+            rt_restarted
+                .evaluate_incoming_peer(&PeerIdentityClaim::verified(own_fp, vec![]))
+                .unwrap(),
+            AccessDecision::RequireUserPrompt {
+                matched_contact_id: None,
+                is_verified_own_device: true,
+            }
+        );
+
+        let rm: RemoveContactResult = rpc_ok(
+            &rt_restarted,
+            RpcMethod::RemoveContact,
+            json!({ "hash_hex": alice_prefix }),
+        )
+        .await;
+        assert!(rm.removed);
+        assert_eq!(rm.hash_hex, alice_full);
+    }
+
+    // Second independent installation gets a distinct per-machine sender_id.
+    let (rt_other, _, _) = make_runtime(&tmp2, tier1_usb_snapshot(), |cfg| {
+        cfg.bind_airdrop_engine = false;
+    });
+    assert_ne!(rt_other.sender_id(), sender_id_1);
 }
