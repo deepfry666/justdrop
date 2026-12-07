@@ -30,16 +30,18 @@ pub use contacts::{
     BleShortHash, CertFingerprint, ContactBook, ContactHash, TrustedContact, VerifiedOwnDevice,
     ct_eq, ct_eq_2, ct_eq_32, normalize_email, normalize_phone, normalize_phone_e164,
 };
-pub use error::{IdentityError, Result};
+pub use error::{IdentityError, Result, format_dpapi_error};
 pub use policy::{AccessDecision, PeerIdentityClaim, RejectReason, VisibilityMode};
 #[cfg(windows)]
 pub use secret_store::DpapiSecretStore;
 pub use secret_store::{
-    DPAPI_BLOB_DESCRIPTION, DPAPI_ENTROPY, IDENTITY_SUBDIR_COMPONENTS, InMemorySecretStore,
-    SecretStore, TestFileSecretStore, default_dpapi_identity_dir, validate_secret_key,
+    DEFAULT_WINDOWS_PROGRAM_DATA, DPAPI_BLOB_DESCRIPTION, DPAPI_ENTROPY, DpapiScope,
+    IDENTITY_SUBDIR_COMPONENTS, InMemorySecretStore, SecretStore, TestFileSecretStore,
+    default_dpapi_identity_dir, default_service_dpapi_identity_dir, resolve_default_dpapi_location,
+    validate_secret_key,
 };
 pub use session::{
-    CertificateRotation, DEFAULT_RENEWAL_WINDOW_SECS, IdentityManager, IdentityStatus,
-    SESSION_SECRET_KEY, VerifiedSessionInput, redact_account_hint, session_key_for_user_sid,
-    unix_now,
+    CertificateRotation, DEFAULT_BLE_ROTATION_PERIOD_SECS, DEFAULT_RENEWAL_WINDOW_SECS,
+    IdentityManager, IdentityStatus, SESSION_SECRET_KEY, VerifiedSessionInput, redact_account_hint,
+    session_key_for_user_sid, unix_now,
 };

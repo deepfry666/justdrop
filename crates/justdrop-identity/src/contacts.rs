@@ -37,30 +37,68 @@ pub fn ct_eq_2(a: &[u8; 2], b: &[u8; 2]) -> bool {
     ct_eq(a, b)
 }
 
+/// Returns `true` for invisible Unicode directional/isolate/zero-width formatting marks
+/// commonly embedded when copying phone numbers or emails from iOS/macOS Contacts.
+const fn is_invisible_contact_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' // Arabic Letter Mark
+            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
+            | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
+            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI (iOS Contacts)
+            | '\u{FEFF}' // BOM / ZWNBSP
+    )
+}
+
+/// Normalizes full-width ASCII variants (`！`..`～`, ideographic space) and Unicode dashes to
+/// their canonical ASCII equivalents.
+const fn normalize_fullwidth_char(ch: char) -> char {
+    match ch {
+        '\u{FF01}'..='\u{FF5E}' => {
+            // Safe: 0xFF01..=0xFF5E maps 1-to-1 onto ASCII 0x21..=0x7E.
+            match char::from_u32((ch as u32) - 0xFF00 + 0x20) {
+                Some(ascii) => ascii,
+                None => ch,
+            }
+        }
+        '\u{3000}' | '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        _ => ch,
+    }
+}
+
+/// Returns `true` for ITU-T E.164 closed-numbering-plan country calling codes where a leading
+/// `'0'` in the national significant number MUST be preserved (e.g. Italy `+39 06...`).
+fn keeps_leading_zero_in_national_number(cc_digits: &str) -> bool {
+    matches!(cc_digits, "39" | "378" | "379" | "225" | "241" | "242")
+}
+
 /// Canonicalizes an email address for Apple AirDrop contact hashing:
-/// trims outer whitespace, validates basic `local@domain.tld` structure, and converts
-/// ASCII characters to lowercase.
+/// strips invisible iOS/macOS bidi formatting marks, normalizes full-width ASCII characters,
+/// trims outer whitespace, validates `local@domain.tld` structure, and converts to lowercase.
 pub fn normalize_email(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !is_invisible_contact_mark(c))
+        .map(normalize_fullwidth_char)
+        .collect();
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Err(IdentityError::InvalidIdentifier {
             kind: "email",
             reason: "email address is empty".to_string(),
         });
     }
-    if trimmed.len() > 254 {
+    if trimmed.chars().count() > 254 {
         return Err(IdentityError::InvalidIdentifier {
             kind: "email",
             reason: "email address exceeds 254 characters".to_string(),
         });
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || !c.is_ascii())
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(IdentityError::InvalidIdentifier {
             kind: "email",
-            reason: "email contains whitespace, control, or non-ASCII characters".to_string(),
+            reason: "email contains whitespace or control characters".to_string(),
         });
     }
 
@@ -74,7 +112,7 @@ pub fn normalize_email(raw: &str) -> Result<String> {
                 .to_string(),
         });
     }
-    if local.len() > 64 {
+    if local.chars().count() > 64 {
         return Err(IdentityError::InvalidIdentifier {
             kind: "email",
             reason: "email local part exceeds 64 characters".to_string(),
@@ -91,16 +129,20 @@ pub fn normalize_email(raw: &str) -> Result<String> {
         });
     }
 
-    Ok(trimmed.to_ascii_lowercase())
+    Ok(trimmed.to_lowercase())
 }
 
 /// Canonicalizes a phone number into ITU-T E.164 format (`+<digits>`) for Apple AirDrop
 /// contact hashing.
 ///
-/// - Strips formatting characters (` `, `-`, `(`, `)`, `.`, `/`, NBSP, Unicode bidi marks).
-/// - Accepts explicit `+` international prefix or `00` international dialing prefix.
+/// - Strips formatting characters (` `, `-`, `(`, `)`, `.`, `/`, NBSP, narrow NBSP `\u{202F}`,
+///   Unicode bidi/isolate marks `\u{2066}`..`\u{2069}`, `\u{061C}`, etc.) and normalizes
+///   full-width digits/symbols (`＋`, `－`, `（`, `）`, `０`..`９`).
+/// - Accepts explicit `+` international prefix and standard IDD prefixes (`00`, `0011`, and
+///   `011`/`010` where unambiguous).
 /// - If no international prefix is present, uses `default_country_code` (e.g. `"+1"`, `"86"`),
-///   stripping a single leading national trunk `'0'` if present.
+///   avoiding double country-code prefixing (`86138...` + `+86`) and preserving leading `'0'`
+///   in closed numbering plans (e.g. Italy `+39 06...`).
 /// - Enforces E.164 length of 7..=15 digits and a non-zero leading country digit.
 pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<String> {
     let trimmed = raw.trim();
@@ -114,7 +156,11 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
     let mut has_plus = false;
     let mut digits = String::with_capacity(trimmed.len());
 
-    for ch in trimmed.chars() {
+    for raw_ch in trimmed.chars() {
+        if is_invisible_contact_mark(raw_ch) {
+            continue;
+        }
+        let ch = normalize_fullwidth_char(raw_ch);
         match ch {
             '+' => {
                 if has_plus || !digits.is_empty() {
@@ -127,17 +173,8 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
                 has_plus = true;
             }
             '0'..='9' => digits.push(ch),
-            // Common human phone formatting separators & bidi controls from address books.
-            ' '
-            | '-'
-            | '('
-            | ')'
-            | '.'
-            | '/'
-            | '\u{00A0}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}' => {}
+            // Common human phone formatting separators from address books.
+            ' ' | '-' | '(' | ')' | '.' | '/' => {}
             _ => {
                 return Err(IdentityError::InvalidIdentifier {
                     kind: "phone",
@@ -147,29 +184,85 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
         }
     }
 
+    if digits.is_empty() {
+        return Err(IdentityError::InvalidIdentifier {
+            kind: "phone",
+            reason: "phone number contains no digits".to_string(),
+        });
+    }
+
+    let cc_digits_opt = match default_country_code {
+        Some(cc) => {
+            let cc_digits: String = cc
+                .chars()
+                .filter(|&c| !is_invisible_contact_mark(c))
+                .map(normalize_fullwidth_char)
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if cc_digits.is_empty() || cc_digits.starts_with('0') || cc_digits.len() > 3 {
+                return Err(IdentityError::InvalidIdentifier {
+                    kind: "phone",
+                    reason: "invalid default country code".to_string(),
+                });
+            }
+            Some(cc_digits)
+        }
+        None => None,
+    };
+
     let normalized_digits = if has_plus {
         digits
+    } else if let Some(stripped) = digits.strip_prefix("0011").filter(|rest| {
+        rest.len() >= 7
+            && !rest.starts_with('0')
+            && matches!(cc_digits_opt.as_deref(), None | Some("61"))
+    }) {
+        // Australia IDD `0011` (checked before `00` because NANP `+1` area codes never start with 1).
+        stripped.to_string()
     } else if let Some(stripped) = digits.strip_prefix("00") {
         stripped.to_string()
-    } else if let Some(cc) = default_country_code {
-        let cc_digits: String = cc
-            .trim()
-            .trim_start_matches('+')
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if cc_digits.is_empty() || cc_digits.starts_with('0') || cc_digits.len() > 3 {
-            return Err(IdentityError::InvalidIdentifier {
-                kind: "phone",
-                reason: "invalid default country code".to_string(),
-            });
+    } else if let Some(stripped) = digits.strip_prefix("011").filter(|rest| {
+        rest.len() >= 7
+            && !rest.starts_with('0')
+            && matches!(cc_digits_opt.as_deref(), None | Some("1"))
+    }) {
+        // NANP (US/Canada) IDD `011`.
+        stripped.to_string()
+    } else if let Some(stripped) = digits.strip_prefix("010").filter(|rest| {
+        rest.len() >= 7
+            && !rest.starts_with('0')
+            && matches!(cc_digits_opt.as_deref(), None | Some("81"))
+    }) {
+        // Japan IDD `010`.
+        stripped.to_string()
+    } else if let Some(cc_digits) = cc_digits_opt {
+        let already_has_cc = if let Some(rest) = digits.strip_prefix(cc_digits.as_str()) {
+            if cc_digits == "1" {
+                rest.len() == 10 && rest.as_bytes()[0] >= b'2'
+            } else if keeps_leading_zero_in_national_number(&cc_digits) {
+                (rest.len() >= 9 && (rest.starts_with('0') || rest.starts_with('3')))
+                    || digits.len() + cc_digits.len() > 15
+            } else {
+                (rest.len() >= 9 && !rest.starts_with('0')) || digits.len() + cc_digits.len() > 15
+            }
+        } else {
+            false
+        };
+
+        if already_has_cc {
+            digits
+        } else {
+            let national = if keeps_leading_zero_in_national_number(&cc_digits) {
+                digits.as_str()
+            } else {
+                digits.strip_prefix('0').unwrap_or(digits.as_str())
+            };
+            format!("{cc_digits}{national}")
         }
-        let national = digits.strip_prefix('0').unwrap_or(&digits);
-        format!("{cc_digits}{national}")
     } else {
         return Err(IdentityError::InvalidIdentifier {
             kind: "phone",
-            reason: "phone number missing '+' or '00' country prefix and no default country code supplied".to_string(),
+            reason: "phone number missing '+' or international prefix ('00'/'011'/'010'/'0011') and no default country code supplied".to_string(),
         });
     };
 
