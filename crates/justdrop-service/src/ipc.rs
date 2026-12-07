@@ -116,6 +116,8 @@ define_rpc_methods! {
     RegisterOwnDevice,
     /// Remove a verified own device by its 64-char SHA-256 certificate fingerprint.
     RemoveOwnDevice,
+    /// Synchronize whether cryptographically verified own devices may auto-accept transfers.
+    SetAutoAcceptOwnDevices,
 }
 
 /// Versioned JSON-RPC v1 request sent over `\\.\pipe\JustDrop.Control.v1`.
@@ -266,6 +268,12 @@ pub enum ServiceEvent {
         sender_model: String,
         /// Offered display filenames.
         files: Vec<String>,
+        /// Total declared byte size across all offered files.
+        #[serde(default)]
+        total_bytes: u64,
+        /// Optional base64-encoded preview thumbnail (`FileIcon` from `/Ask`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbnail_base64: Option<String>,
     },
     /// Incremental transfer progress update.
     TransferProgress {
@@ -556,6 +564,24 @@ pub struct AddContactParams {
     pub identifier: String,
     /// Identifier kind (`"email"` or `"phone"`).
     pub kind: ContactIdentifierKind,
+    /// Optional default country dialing code (e.g. `"+86"`, `"+1"`) used when normalizing
+    /// national phone numbers without an international prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_country_code: Option<String>,
+}
+
+/// Parameters for `SetAutoAcceptOwnDevices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAutoAcceptOwnDevicesParams {
+    /// Whether cryptographically verified own devices may auto-accept incoming transfers.
+    pub enabled: bool,
+}
+
+/// Response payload for `SetAutoAcceptOwnDevices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoAcceptOwnDevicesResult {
+    /// Active auto-accept setting for cryptographically verified own devices.
+    pub enabled: bool,
 }
 
 /// Parameters for `RemoveContact`.

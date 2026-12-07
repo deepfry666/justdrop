@@ -39,7 +39,7 @@ pub use secret_store::{
     SecretStore, TestFileSecretStore, default_dpapi_identity_dir, validate_secret_key,
 };
 pub use session::{
-    CertificateRotation, DEFAULT_RENEWAL_WINDOW_SECS, IdentityManager, IdentityStatus,
-    SESSION_SECRET_KEY, VerifiedSessionInput, redact_account_hint, session_key_for_user_sid,
-    unix_now,
+    CONTACTS_SECRET_KEY, CertificateRotation, DEFAULT_RENEWAL_WINDOW_SECS, IdentityManager,
+    IdentityStatus, SESSION_SECRET_KEY, VerifiedSessionInput, contacts_key_for_user_sid,
+    redact_account_hint, session_key_for_user_sid, unix_now,
 };

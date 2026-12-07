@@ -391,6 +391,7 @@ pub struct OsRadioProcessController {
     pcie_binary: Option<PathBuf>,
     radio_id: String,
     pcie_radio_id: String,
+    kill_residual_by_name: bool,
     child: Mutex<Option<Child>>,
     last_stderr: Arc<Mutex<String>>,
     virtual_adapter_open: Mutex<bool>,
@@ -429,12 +430,21 @@ impl OsRadioProcessController {
             pcie_binary: None,
             radio_id,
             pcie_radio_id: DEFAULT_PCIE_RADIO_ID.to_string(),
+            kill_residual_by_name: false,
             child: Mutex::new(None),
             last_stderr: Arc::new(Mutex::new(String::new())),
             virtual_adapter_open: Mutex::new(false),
             #[cfg(windows)]
             job_object,
         })
+    }
+
+    /// Enables or disables fallback cleanup of orphaned `justdrop-radio-usb.exe` /
+    /// `justdrop-radio-pcie.exe` processes by image name on Windows when no tracked child
+    /// handle is held (used by standalone `justdrop-restore-wifi` and crash recovery).
+    pub fn with_residual_process_cleanup(mut self, enabled: bool) -> Self {
+        self.kill_residual_by_name = enabled;
+        self
     }
 
     /// Configures the `justdrop-radio-pcie` executable path used when starting a Tier 2 PCIe radio.
@@ -1354,12 +1364,34 @@ impl RadioProcessController for OsRadioProcessController {
             .child
             .lock()
             .map_err(|_| watchdog_err("OS radio process mutex poisoned"))?;
-        let Some(mut child) = guard.take() else {
-            return Ok(false);
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        Ok(true)
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(true);
+        }
+        drop(guard);
+
+        if self.kill_residual_by_name {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+                let mut killed_any = false;
+                for image_name in ["justdrop-radio-pcie.exe", "justdrop-radio-usb.exe"] {
+                    if let Ok(output) = Command::new("taskkill.exe")
+                        .args(["/F", "/T", "/IM", image_name])
+                        .creation_flags(CREATE_NO_WINDOW.0)
+                        .output()
+                        && output.status.success()
+                    {
+                        killed_any = true;
+                    }
+                }
+                return Ok(killed_any);
+            }
+        }
+        Ok(false)
     }
 
     fn is_radio_alive(&self) -> bool {
@@ -1416,6 +1448,24 @@ pub enum RestoreTrigger {
     Shutdown,
 }
 
+/// Machine-parseable stdout prefix emitted by `restore-oem-wifi.ps1` to signal whether
+/// Windows requested a reboot after `UpdateDriverForPlugAndPlayDevicesW`.
+pub const REBOOT_REQUIRED_MARKER_PREFIX: &str = "JUSTDROP_REBOOT_REQUIRED=";
+
+/// Parses the `JUSTDROP_REBOOT_REQUIRED=true|false` marker line emitted by
+/// `restore-oem-wifi.ps1`.
+pub fn parse_reboot_required_marker(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        line.trim()
+            .strip_prefix(REBOOT_REQUIRED_MARKER_PREFIX)
+            .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Outcome of the optional OEM Wi-Fi PnP driver rollback hook (`restore-oem-wifi.ps1` / `pnputil`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OemDriverRestoreResult {
@@ -1423,6 +1473,9 @@ pub struct OemDriverRestoreResult {
     pub attempted: bool,
     /// Whether the OEM Wi-Fi driver rollback step succeeded.
     pub restored: bool,
+    /// Whether Windows reported that a system restart is required to finish binding the OEM driver.
+    #[serde(default)]
+    pub reboot_required: bool,
     /// Mechanism used (`"restore-oem-wifi.ps1"`, `"pnputil"`, `"mock"`, `"non_windows_noop"`).
     pub method: String,
     /// Human-readable diagnostic note.
@@ -1479,6 +1532,7 @@ impl OemWifiDriverRestorer for MockOemWifiDriverRestorer {
         Ok(OemDriverRestoreResult {
             attempted: true,
             restored: true,
+            reboot_required: false,
             method: "mock".to_string(),
             detail: match hardware_id {
                 Some(hwid) => format!("simulated OEM Wi-Fi PnP rollback for {hwid}"),
@@ -1544,13 +1598,20 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
                         )
                     })?;
                 let ok = output.status.success();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let reboot_required = parse_reboot_required_marker(&stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 return Ok(OemDriverRestoreResult {
                     attempted: true,
                     restored: ok,
+                    reboot_required,
                     method: "restore-oem-wifi.ps1".to_string(),
                     detail: if ok {
-                        format!("executed {}", script.display())
+                        if reboot_required {
+                            format!("executed {} (reboot required)", script.display())
+                        } else {
+                            format!("executed {}", script.display())
+                        }
                     } else {
                         format!("script exited with {}: {stderr}", output.status)
                     },
@@ -1566,6 +1627,7 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
             Ok(OemDriverRestoreResult {
                 attempted: true,
                 restored: ok,
+                reboot_required: false,
                 method: "pnputil".to_string(),
                 detail: if ok {
                     "pnputil /scan-devices completed".to_string()
@@ -1581,6 +1643,7 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
             Ok(OemDriverRestoreResult {
                 attempted: false,
                 restored: false,
+                reboot_required: false,
                 method: "non_windows_noop".to_string(),
                 detail:
                     "OEM Wi-Fi PnP driver rollback is Windows-only; skipped on non-Windows host"
@@ -1611,6 +1674,13 @@ pub struct RestoreReport {
     /// Optional OEM Wi-Fi PnP driver rollback outcome (when configured for PCIe recovery).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oem_driver_rollback: Option<OemDriverRestoreResult>,
+    /// `true` only when recovery succeeded (OEM driver rollback succeeded or was not needed);
+    /// `false` if OEM rollback failed or was missing after a PCIe takeover.
+    #[serde(default = "default_true")]
+    pub succeeded: bool,
+    /// `true` when Windows indicated a system restart is required to complete OEM Wi-Fi restore.
+    #[serde(default)]
+    pub reboot_required: bool,
     /// English summary note for UI/CLI logs.
     pub summary_en: String,
     /// Simplified Chinese summary note for UI/CLI logs.
@@ -1699,7 +1769,23 @@ impl WifiRestorer {
             None
         };
 
-        let crash_marker_cleared = self.marker_store.clear()?;
+        let oem_ok = match (previous_mode, &oem_driver_rollback) {
+            (Some(RadioTakeoverKind::Pcie), Some(r)) => r.restored,
+            (Some(RadioTakeoverKind::Pcie), None) => false,
+            (_, Some(r)) => !r.attempted || r.restored,
+            (_, None) => true,
+        };
+        let reboot_required = oem_driver_rollback
+            .as_ref()
+            .is_some_and(|r| r.reboot_required);
+
+        // Preserve the crash marker when OEM Wi-Fi driver rollback did not succeed so
+        // reboot / next service startup retries automatic recovery.
+        let crash_marker_cleared = if oem_ok {
+            self.marker_store.clear()?
+        } else {
+            false
+        };
 
         let oem_note_en = oem_driver_rollback
             .as_ref()
@@ -1710,22 +1796,19 @@ impl WifiRestorer {
             .map(|r| format!("，原厂驱动回滚={}（{}）", r.restored, r.method))
             .unwrap_or_default();
 
-        let oem_ok = match (previous_mode, &oem_driver_rollback) {
-            (Some(RadioTakeoverKind::Pcie), Some(r)) => r.restored,
-            (Some(RadioTakeoverKind::Pcie), None) => false,
-            (_, Some(r)) => r.restored,
-            (_, None) => true,
-        };
-
-        let status_tail_en = if oem_ok {
-            "Built-in Windows Wi-Fi recovery verified."
-        } else {
+        let status_tail_en = if !oem_ok {
             "WARNING: OEM Wi-Fi driver rollback did NOT complete; run justdrop-restore-wifi.exe as Administrator."
-        };
-        let status_tail_zh = if oem_ok {
-            "系统原厂 Wi-Fi 恢复已确认。"
+        } else if reboot_required {
+            "OEM Wi-Fi driver restored, but Windows requires a restart to finish activating the adapter."
         } else {
+            "Built-in Windows Wi-Fi recovery verified."
+        };
+        let status_tail_zh = if !oem_ok {
             "警告：原厂 Wi-Fi 驱动回滚未完成，请以管理员身份运行 justdrop-restore-wifi.exe。"
+        } else if reboot_required {
+            "原厂 Wi-Fi 驱动已恢复，但 Windows 提示需要重启电脑以完成网卡激活。"
+        } else {
+            "系统原厂 Wi-Fi 恢复已确认。"
         };
 
         let summary_en = format!(
@@ -1750,6 +1833,8 @@ impl WifiRestorer {
             virtual_adapter_torn_down,
             crash_marker_cleared,
             oem_driver_rollback,
+            succeeded: oem_ok,
+            reboot_required,
             summary_en,
             summary_zh,
         })
@@ -1839,6 +1924,21 @@ pub fn render_restore_report(
             oem.method,
             oem.detail
         );
+    }
+    let result_line = match (report.succeeded, zh) {
+        (true, true) => "  恢复结果:           成功",
+        (false, true) => "  恢复结果:           未完全成功（请以管理员身份重试或重启电脑）",
+        (true, false) => "  Overall Result:         Succeeded",
+        (false, false) => "  Overall Result:         Incomplete (retry as Administrator or reboot)",
+    };
+    let _ = writeln!(body, "{result_line}");
+    if report.reboot_required {
+        let reboot_note = if zh {
+            "  需要重启系统:       是（请重启 Windows 以完成原厂 Wi-Fi 驱动生效）"
+        } else {
+            "  Reboot Required:        Yes (please restart Windows to finish activating OEM Wi-Fi)"
+        };
+        let _ = writeln!(body, "{reboot_note}");
     }
     if dry_run {
         let note = if zh {

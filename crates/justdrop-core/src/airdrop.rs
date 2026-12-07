@@ -1,36 +1,57 @@
-//! High-level AirDrop engine wrapping `owly-airdrop` (`Identity`, `Mdns`, `Receiver`,
-//! `Sender`) and routing all received transfers through JustDrop's cross-platform
-//! Windows-safe path sanitizer, isolated atomic staging, and Mark-of-the-Web pipeline.
+//! High-level AirDrop engine wrapping `owly-airdrop` (`Identity`, `Mdns`, `Sender`,
+//! `proto::receiver::Connection`) and routing all received transfers through JustDrop's
+//! cross-platform Windows-safe path sanitizer, isolated atomic staging, and Mark-of-the-Web
+//! pipeline.
 
 use crate::error::{CoreError, Result};
 use crate::motw::MotwWriter;
-use crate::security::{LivePhotoPair, ReceiveLimits, sanitize_relative_path};
-use crate::staging::{IsolatedStaging, verify_no_reparse_or_symlink};
+use crate::security::{LivePhotoPair, ReceiveLimits, collision_name, sanitize_relative_path};
+use crate::staging::{IsolatedStaging, long_path_for_fs, verify_no_reparse_or_symlink};
 use owly_airdrop::driver::mdns::{Browse, Mdns, Registration};
-use owly_airdrop::driver::receiver::{
-    Options as ReceiverOptions, Receiver, ReceiverEvent, Request,
-};
 use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
-use owly_airdrop::driver::tls::Identity;
+use owly_airdrop::driver::tls::{self, Identity};
+use owly_airdrop::proto::http as owly_http;
 use owly_airdrop::proto::mdns::{Burst, RECEIVER_FLAGS, Service};
-use owly_airdrop::proto::messages::Offer;
-use owly_airdrop::proto::receiver::Config as ReceiverProtoConfig;
+use owly_airdrop::proto::messages::{
+    AskRequest, DiscoverRequest, DiscoverResponse, Offer, STATUS_NOT_A_CONTACT,
+};
+use owly_airdrop::proto::plist as owly_plist;
+use owly_airdrop::proto::receiver::{
+    Answer, Config as ReceiverProtoConfig, Connection as ReceiverConnection,
+    Event as ReceiverProtoEvent,
+};
 use owly_airdrop::proto::sender::{Config as SenderProtoConfig, Outcome as SenderOutcome};
+use rustls::{ServerConfig, ServerConnection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
-use std::time::{Duration, SystemTime};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use std::time::{Duration, Instant as StdInstant, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::{Instant, sleep_until, timeout};
 
 /// Default iOS 16.2+ "Everyone" visibility timeout (10 minutes).
 pub const DEFAULT_EVERYONE_DURATION: Duration = Duration::from_secs(10 * 60);
 
+/// Default incoming `/Ask` user confirmation timeout (60 seconds).
+pub const DEFAULT_ASK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default AirDrop HTTPS port used by JustDrop.
 pub const DEFAULT_AIRDROP_PORT: u16 = 8771;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 16;
+const MAX_PER_PEER: usize = 4;
+const MIN_UPLOAD_BYTES: u64 = 32 << 10;
+const RATE_WINDOW: Duration = Duration::from_secs(30);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
@@ -47,9 +68,9 @@ pub fn ensure_crypto_provider() {
 /// AirDrop discoverability and receive visibility policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VisibilityMode {
-    /// Receiving disabled; all incoming transfer offers are declined.
+    /// Receiving disabled; all incoming transfer offers are declined and `/Discover` is shielded.
     Off,
-    /// Only authenticated contacts may send (M3 Apple ID verification).
+    /// Only authenticated contacts may send.
     ContactsOnly,
     /// Open to nearby AirDrop senders until `expires_at` (defaults to 10 minutes
     /// to match iOS 16.2+ anti-spam behavior).
@@ -136,14 +157,14 @@ impl AirDropConfig {
             bind_addr,
             visibility: VisibilityMode::Off,
             receive_limits: ReceiveLimits::default(),
-            ask_timeout: Duration::from_secs(15),
+            ask_timeout: DEFAULT_ASK_TIMEOUT,
             idle_timeout: Duration::from_secs(60),
             delegate_contacts_only: false,
         }
     }
 }
 
-/// Transfer byte-progress snapshot emitted while sending.
+/// Transfer byte-progress snapshot emitted while sending or receiving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferProgress {
     /// Bytes transferred so far.
@@ -163,6 +184,24 @@ pub struct OfferedFile {
     pub size: Option<u64>,
     /// Whether the offered item is a directory.
     pub is_directory: bool,
+}
+
+#[derive(Debug)]
+struct PendingRequest {
+    id: u64,
+    peer: SocketAddrV6,
+    ask: AskRequest,
+    reply: oneshot::Sender<Answer>,
+}
+
+impl PendingRequest {
+    fn accept(self) {
+        let _ = self.reply.send(Answer::Accept);
+    }
+
+    fn decline(self) {
+        let _ = self.reply.send(Answer::Decline);
+    }
 }
 
 /// An incoming AirDrop `/Ask` request that passed visibility and path-safety prechecks.
@@ -186,7 +225,9 @@ pub struct IncomingOffer {
     pub urls: Vec<String>,
     /// Optional raw Apple AirDrop `SenderRecordData` CMS/DER blob from `/Ask` or `/Discover`.
     pub sender_record: Option<Vec<u8>>,
-    inner: Request,
+    /// Optional raw thumbnail image bytes (`FileIcon` from `/Ask`, typically JPEG/PNG).
+    pub file_icon: Option<Vec<u8>>,
+    inner: PendingRequest,
 }
 
 impl IncomingOffer {
@@ -283,13 +324,926 @@ pub enum EngineEvent {
     },
 }
 
+/// Cancel-safe async TLS server stream built directly on `rustls::ServerConnection`
+/// and `tokio::net::TcpStream` (avoids extra crates while preserving exact TLS 1.2/1.3
+/// semantics from `owly_airdrop::driver::tls::server_config`).
+struct AsyncTlsServerStream {
+    tcp: TcpStream,
+    tls: ServerConnection,
+    read_buf: Box<[u8; 16 * 1024]>,
+    read_pos: usize,
+    read_len: usize,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+}
+
+impl AsyncTlsServerStream {
+    async fn accept(tcp: TcpStream, config: Arc<ServerConfig>) -> io::Result<Self> {
+        let tls = ServerConnection::new(config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut stream = Self {
+            tcp,
+            tls,
+            read_buf: Box::new([0u8; 16 * 1024]),
+            read_pos: 0,
+            read_len: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
+        };
+        while stream.tls.is_handshaking() {
+            stream.drain_write_buf().await?;
+            if !stream.tls.is_handshaking() {
+                break;
+            }
+            if stream.read_pos == stream.read_len {
+                let n = stream.tcp.read(&mut stream.read_buf[..]).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection during TLS handshake",
+                    ));
+                }
+                stream.read_pos = 0;
+                stream.read_len = n;
+            }
+            let consumed = stream.feed_buffered_ciphertext_once()?;
+            if consumed == 0 && stream.tls.is_handshaking() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS handshake stalled with unconsumed ciphertext",
+                ));
+            }
+        }
+        stream.drain_write_buf().await?;
+        Ok(stream)
+    }
+
+    fn buffer_tls_writes(&mut self) -> io::Result<()> {
+        while self.tls.wants_write() {
+            self.tls.write_tls(&mut self.write_buf)?;
+        }
+        Ok(())
+    }
+
+    async fn drain_write_buf(&mut self) -> io::Result<()> {
+        self.buffer_tls_writes()?;
+        while self.write_pos < self.write_buf.len() {
+            let n = self.tcp.write(&self.write_buf[self.write_pos..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write TLS ciphertext to TCP stream",
+                ));
+            }
+            self.write_pos += n;
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Ok(())
+    }
+
+    /// Feeds one bounded step of buffered ciphertext into `rustls` and processes any complete
+    /// records. Callers MUST drain `self.tls.reader()` before invoking this again so rustls's
+    /// 16 KiB `received_plaintext` buffer never overflows on incompressible uploads.
+    fn feed_buffered_ciphertext_once(&mut self) -> io::Result<usize> {
+        let mut slice = &self.read_buf[self.read_pos..self.read_len];
+        let consumed = self.tls.read_tls(&mut slice)?;
+        self.read_pos += consumed;
+        if self.read_pos == self.read_len {
+            self.read_pos = 0;
+            self.read_len = 0;
+        }
+        self.tls
+            .process_new_packets()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.buffer_tls_writes()?;
+        Ok(consumed)
+    }
+
+    /// Cancellation-safe read of decrypted application plaintext.
+    async fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.tls.reader().read(out) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            self.drain_write_buf().await?;
+            if self.read_pos < self.read_len {
+                let consumed = self.feed_buffered_ciphertext_once()?;
+                if consumed > 0 {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS deframer stalled with buffered ciphertext",
+                ));
+            }
+            let n = self.tcp.read(&mut self.read_buf[..]).await?;
+            if n == 0 {
+                match self.tls.reader().read(out) {
+                    Ok(m) => return Ok(m),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                    Err(e) => return Err(e),
+                }
+            }
+            self.read_pos = 0;
+            self.read_len = n;
+        }
+    }
+
+    async fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let n = self.tls.writer().write(data)?;
+            data = &data[n..];
+            self.drain_write_buf().await?;
+        }
+        self.tcp.flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.tls.send_close_notify();
+        let _ = self.drain_write_buf().await;
+        let _ = self.tcp.shutdown().await;
+        Ok(())
+    }
+}
+
+/// Per-upload sanitized intake sandbox created inside the live destination directory.
+///
+/// Field declaration order is load-bearing on Windows (Rust drops fields in declaration
+/// order per RFC 1857): `file` MUST remain declared before `dir` so the open file handle is
+/// closed before `TempDir::drop` executes `remove_dir_all`.
+struct UploadIntake {
+    file: Option<tokio::fs::File>,
+    dir: tempfile::TempDir,
+    dest_root: PathBuf,
+    limits: ReceiveLimits,
+    top_level: Vec<PathBuf>,
+    seen_top: HashSet<String>,
+}
+
+impl UploadIntake {
+    async fn new(dest_root: PathBuf, limits: ReceiveLimits) -> io::Result<Self> {
+        tokio::fs::create_dir_all(&*long_path_for_fs(&dest_root)).await?;
+        let dest_for_temp = dest_root.clone();
+        let dir = tokio::task::spawn_blocking(move || {
+            verify_no_reparse_or_symlink(&dest_for_temp, &dest_for_temp)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+            tempfile::Builder::new()
+                .prefix(".justdrop-intake-")
+                .tempdir_in(&*long_path_for_fs(&dest_for_temp))
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        Ok(Self {
+            file: None,
+            dir,
+            dest_root,
+            limits,
+            top_level: Vec::new(),
+            seen_top: HashSet::new(),
+        })
+    }
+
+    fn record_top(&mut self, top_component: &str) {
+        if self.seen_top.insert(top_component.to_string()) {
+            self.top_level.push(self.dir.path().join(top_component));
+        }
+    }
+
+    async fn create_dir(&mut self, raw_rel: &str) -> io::Result<()> {
+        let safe = sanitize_relative_path(raw_rel, &self.limits)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        self.record_top(safe.top_level());
+        let full = safe.join_onto(self.dir.path());
+        tokio::fs::create_dir_all(&*long_path_for_fs(&full)).await
+    }
+
+    async fn create_file(&mut self, raw_rel: &str) -> io::Result<()> {
+        self.end_file().await?;
+        let safe = sanitize_relative_path(raw_rel, &self.limits)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        self.record_top(safe.top_level());
+        let mut full = safe.join_onto(self.dir.path());
+        if let Some(parent) = full.parent() {
+            tokio::fs::create_dir_all(&*long_path_for_fs(parent)).await?;
+        }
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o644);
+
+        match opts.open(&*long_path_for_fs(&full)).await {
+            Ok(f) => {
+                self.file = Some(f);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Two distinct macOS filenames (e.g. `a:b.txt` and `a?b.txt`) sanitized
+                // to the same Windows-safe name: assign a non-clobbering sibling suffix.
+                let file_name = full
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid file name")
+                    })?
+                    .to_string();
+                let parent = full
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.dir.path().to_path_buf());
+                for attempt in 1..1_000u32 {
+                    let cand = collision_name(&file_name, attempt);
+                    full = parent.join(&cand);
+                    match opts.open(&*long_path_for_fs(&full)).await {
+                        Ok(f) => {
+                            if parent == self.dir.path() {
+                                self.record_top(&cand);
+                            }
+                            self.file = Some(f);
+                            return Ok(());
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "exhausted sanitized intake collision names",
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        match &mut self.file {
+            Some(file) => file.write_all(data).await,
+            None => Err(io::Error::other("no intake file open for upload data")),
+        }
+    }
+
+    async fn end_file(&mut self) -> io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> io::Result<(tempfile::TempDir, PathBuf, Vec<PathBuf>)> {
+        self.end_file().await?;
+        Ok((self.dir, self.dest_root, self.top_level))
+    }
+}
+
+#[derive(Debug)]
+enum InternalReceiverEvent {
+    Discovered {
+        peer: SocketAddrV6,
+        request: DiscoverRequest,
+    },
+    Request(PendingRequest),
+    Withdrawn {
+        id: u64,
+    },
+    Urls {
+        id: u64,
+        urls: Vec<String>,
+    },
+    Received {
+        id: u64,
+        intake_dir: tempfile::TempDir,
+        dest_root: PathBuf,
+        paths: Vec<PathBuf>,
+    },
+    Failed {
+        id: u64,
+        reason: String,
+    },
+}
+
+#[derive(Default)]
+struct ConnectionSlots {
+    next: u64,
+    held: HashMap<u64, ConnectionSlot>,
+}
+
+struct ConnectionSlot {
+    peer: Ipv6Addr,
+    progress: Instant,
+    busy: bool,
+    abort: Option<AbortHandle>,
+}
+
+impl ConnectionSlots {
+    fn admit(&mut self, peer: Ipv6Addr, max: usize) -> Option<u64> {
+        if self.held.values().filter(|s| s.peer == peer).count() >= MAX_PER_PEER {
+            return None;
+        }
+        if self.held.len() >= max {
+            let (&key, _) = self
+                .held
+                .iter()
+                .filter(|(_, s)| !s.busy)
+                .min_by_key(|(_, s)| s.progress)?;
+            let slot = self.held.remove(&key).unwrap();
+            if let Some(abort) = slot.abort {
+                abort.abort();
+            }
+        }
+        let key = self.next;
+        self.next += 1;
+        self.held.insert(
+            key,
+            ConnectionSlot {
+                peer,
+                progress: Instant::now(),
+                busy: false,
+                abort: None,
+            },
+        );
+        Some(key)
+    }
+}
+
+struct HeldSlot {
+    slots: Arc<Mutex<ConnectionSlots>>,
+    key: u64,
+}
+
+impl HeldSlot {
+    fn update(&self, f: impl FnOnce(&mut ConnectionSlot)) {
+        if let Ok(mut guard) = self.slots.lock()
+            && let Some(slot) = guard.held.get_mut(&self.key)
+        {
+            f(slot);
+        }
+    }
+}
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slots.lock() {
+            guard.held.remove(&self.key);
+        }
+    }
+}
+
+struct CancelRegistryGuard {
+    registry: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    id: u64,
+}
+
+impl Drop for CancelRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.lock() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+type ReceiveProgressSender = Arc<RwLock<Option<mpsc::UnboundedSender<(u64, TransferProgress)>>>>;
+
+struct ReceiverShared {
+    tls_config: Arc<ServerConfig>,
+    base_config: AirDropConfig,
+    computer_name: Arc<RwLock<String>>,
+    visibility: Arc<RwLock<VisibilityMode>>,
+    destination_dir: Arc<RwLock<PathBuf>>,
+    receive_progress_tx: ReceiveProgressSender,
+    active_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    events: mpsc::Sender<InternalReceiverEvent>,
+    ids: Arc<AtomicU64>,
+    slots: Arc<Mutex<ConnectionSlots>>,
+}
+
+impl ReceiverShared {
+    fn current_proto_config(&self) -> Arc<ReceiverProtoConfig> {
+        let name = self
+            .computer_name
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.base_config.computer_name.clone());
+        let mut cfg = ReceiverProtoConfig::new(name);
+        cfg.model_name = self.base_config.model_name.clone();
+        cfg.ask_timeout = self.base_config.ask_timeout;
+        cfg.limits.extract.max_entries = self
+            .base_config
+            .receive_limits
+            .max_files
+            .min(u32::MAX as usize) as u32;
+        cfg.limits.extract.max_total = self.base_config.receive_limits.max_total_bytes;
+        Arc::new(cfg)
+    }
+
+    fn effective_visibility(&self) -> VisibilityMode {
+        self.visibility
+            .read()
+            .map(|g| g.effective_at(SystemTime::now()))
+            .unwrap_or(VisibilityMode::Off)
+    }
+
+    fn current_destination_dir(&self) -> PathBuf {
+        self.destination_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.base_config.destination_dir.clone())
+    }
+
+    fn emit_receive_progress(&self, id: u64, bytes_transferred: u64, total_bytes: u64) {
+        if let Ok(guard) = self.receive_progress_tx.read()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send((
+                id,
+                TransferProgress {
+                    bytes_transferred,
+                    total_bytes,
+                },
+            ));
+        }
+    }
+}
+
+fn shielded_discover_http_response() -> Vec<u8> {
+    let body = owly_plist::to_bytes(
+        &DiscoverResponse {
+            status_code: Some(STATUS_NOT_A_CONTACT),
+            ..Default::default()
+        }
+        .to_plist(),
+    );
+    owly_http::response(200, &[("Content-Type", "application/octet-stream")], &body)
+}
+
+async fn run_receiver_loop(listener: TcpListener, shared: Arc<ReceiverShared>) {
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = shared.events.closed() => return,
+        };
+        let Ok((stream, peer)) = accepted else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let std::net::SocketAddr::V6(peer) = peer else {
+            continue;
+        };
+        let key = {
+            let Ok(mut slots) = shared.slots.lock() else {
+                continue;
+            };
+            let Some(key) = slots.admit(*peer.ip(), MAX_CONNECTIONS) else {
+                continue;
+            };
+            key
+        };
+        let held = HeldSlot {
+            slots: Arc::clone(&shared.slots),
+            key,
+        };
+        let shared_conn = Arc::clone(&shared);
+        let handle = tokio::spawn(async move {
+            if let Err(err) = run_connection(stream, peer, shared_conn, &held).await {
+                tracing::debug!(%peer, "AirDrop receiver connection ended: {err}");
+            }
+        });
+        let abort = handle.abort_handle();
+        if let Ok(mut slots) = shared.slots.lock()
+            && let Some(slot) = slots.held.get_mut(&key)
+        {
+            slot.abort = Some(abort);
+        }
+    }
+}
+
+async fn fail_connection(
+    tls: &mut AsyncTlsServerStream,
+    events: &mpsc::Sender<InternalReceiverEvent>,
+    id: u64,
+    reason: String,
+) -> io::Result<()> {
+    let _ = tls
+        .write_all(&owly_http::response(500, &[("Connection", "close")], b""))
+        .await;
+    let _ = tls.shutdown().await;
+    if id != 0 {
+        let _ = events
+            .send(InternalReceiverEvent::Failed { id, reason })
+            .await;
+    }
+    Ok(())
+}
+
+async fn run_connection(
+    stream: TcpStream,
+    peer: SocketAddrV6,
+    shared: Arc<ReceiverShared>,
+    held: &HeldSlot,
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let mut tls = timeout(
+        HANDSHAKE_TIMEOUT,
+        AsyncTlsServerStream::accept(stream, Arc::clone(&shared.tls_config)),
+    )
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+
+    let mut conn = ReceiverConnection::new(shared.current_proto_config());
+    let mut buf = vec![0u8; 64 << 10];
+    let mut timer: Option<Instant> = None;
+    let idle_timeout = shared.base_config.idle_timeout;
+    let mut idle = Instant::now() + idle_timeout;
+    let mut answer: Option<oneshot::Receiver<Answer>> = None;
+    let mut cancel_rx: Option<oneshot::Receiver<()>> = None;
+    let mut _cancel_guard: Option<CancelRegistryGuard> = None;
+    let mut staging: Option<UploadIntake> = None;
+    let mut id: u64 = 0;
+    let mut ask_is_files = false;
+    let mut accepted_file_transfer = false;
+    let mut expected_total_bytes: u64 = 0;
+    let mut received_bytes: u64 = 0;
+    let mut last_progress_emit: Option<StdInstant> = None;
+    let mut eof = false;
+    let mut window = (0u64, Instant::now() + RATE_WINDOW);
+
+    loop {
+        // Drain batches from the state machine until idle (so events queued by
+        // `conn.finish_upload(...)` are immediately transmitted before entering `select!`).
+        loop {
+            let mut batch = Vec::new();
+            while let Some(ev) = conn.poll() {
+                batch.push(ev);
+            }
+            if batch.is_empty() {
+                break;
+            }
+
+            let shield_discover = matches!(shared.effective_visibility(), VisibilityMode::Off)
+                && batch
+                    .iter()
+                    .any(|ev| matches!(ev, ReceiverProtoEvent::Discovered(_)));
+
+            let mut shielded_tx_idx = None;
+            if shield_discover {
+                for (idx, ev) in batch.iter().enumerate() {
+                    if matches!(ev, ReceiverProtoEvent::Discovered(_)) {
+                        for back in (0..idx).rev() {
+                            if matches!(batch[back], ReceiverProtoEvent::Transmit(_)) {
+                                shielded_tx_idx = Some(back);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            for (idx, event) in batch.into_iter().enumerate() {
+                match event {
+                    ReceiverProtoEvent::Transmit(bytes) => {
+                        let wire = if shielded_tx_idx == Some(idx) {
+                            shielded_discover_http_response()
+                        } else {
+                            bytes
+                        };
+                        if wire.starts_with(b"HTTP/") {
+                            held.update(|s| s.progress = Instant::now());
+                        }
+                        if let Err(err) = tls.write_all(&wire).await {
+                            if accepted_file_transfer || staging.is_some() {
+                                drop(staging.take());
+                                let _ = shared
+                                    .events
+                                    .send(InternalReceiverEvent::Failed {
+                                        id,
+                                        reason: format!("TLS write failed: {err}"),
+                                    })
+                                    .await;
+                            }
+                            return Err(err);
+                        }
+                    }
+                    ReceiverProtoEvent::SetTimer(after) => {
+                        timer = after.map(|d| Instant::now() + d);
+                    }
+                    ReceiverProtoEvent::Discovered(request) => {
+                        if !shield_discover {
+                            let _ = shared
+                                .events
+                                .try_send(InternalReceiverEvent::Discovered { peer, request });
+                        }
+                    }
+                    ReceiverProtoEvent::Ask(ask) => {
+                        id = shared.ids.fetch_add(1, Ordering::Relaxed);
+                        ask_is_files = matches!(ask.offer, Offer::Files(_));
+                        accepted_file_transfer = false;
+                        expected_total_bytes = match &ask.offer {
+                            Offer::Files(list) => list.iter().filter_map(|f| f.size).sum(),
+                            Offer::Urls(_) => 0,
+                        };
+                        received_bytes = 0;
+                        last_progress_emit = None;
+                        held.update(|s| s.busy = true);
+
+                        let (c_tx, c_rx) = oneshot::channel();
+                        if let Ok(mut reg) = shared.active_cancels.lock() {
+                            reg.insert(id, c_tx);
+                        }
+                        cancel_rx = Some(c_rx);
+                        _cancel_guard = Some(CancelRegistryGuard {
+                            registry: Arc::clone(&shared.active_cancels),
+                            id,
+                        });
+
+                        let (reply, rx) = oneshot::channel();
+                        answer = Some(rx);
+                        let request = PendingRequest {
+                            id,
+                            peer,
+                            ask,
+                            reply,
+                        };
+                        let _ = shared
+                            .events
+                            .try_send(InternalReceiverEvent::Request(request));
+                    }
+                    ReceiverProtoEvent::AskWithdrawn => {
+                        answer = None;
+                        accepted_file_transfer = false;
+                        cancel_rx = None;
+                        _cancel_guard = None;
+                        held.update(|s| s.busy = false);
+                        let _ = shared
+                            .events
+                            .try_send(InternalReceiverEvent::Withdrawn { id });
+                    }
+                    ReceiverProtoEvent::Urls(urls) => {
+                        accepted_file_transfer = false;
+                        cancel_rx = None;
+                        _cancel_guard = None;
+                        held.update(|s| s.busy = false);
+                        let _ = shared
+                            .events
+                            .send(InternalReceiverEvent::Urls { id, urls })
+                            .await;
+                    }
+                    ReceiverProtoEvent::UploadStarted => {
+                        let dest_root = shared.current_destination_dir();
+                        match UploadIntake::new(dest_root, shared.base_config.receive_limits).await
+                        {
+                            Ok(s) => {
+                                staging = Some(s);
+                                window = (0, Instant::now() + RATE_WINDOW);
+                                shared.emit_receive_progress(id, 0, expected_total_bytes);
+                                last_progress_emit = Some(StdInstant::now());
+                            }
+                            Err(e) => {
+                                return fail_connection(
+                                    &mut tls,
+                                    &shared.events,
+                                    id,
+                                    e.to_string(),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    ReceiverProtoEvent::CreateDir(path) => {
+                        let rel = path.to_string();
+                        if let Err(e) = staging.as_mut().unwrap().create_dir(&rel).await {
+                            drop(staging.take());
+                            return fail_connection(&mut tls, &shared.events, id, e.to_string())
+                                .await;
+                        }
+                    }
+                    ReceiverProtoEvent::CreateFile(path) => {
+                        let rel = path.to_string();
+                        if let Err(e) = staging.as_mut().unwrap().create_file(&rel).await {
+                            drop(staging.take());
+                            return fail_connection(&mut tls, &shared.events, id, e.to_string())
+                                .await;
+                        }
+                    }
+                    ReceiverProtoEvent::Data(data) => {
+                        let chunk_len = data.len() as u64;
+                        if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                            drop(staging.take());
+                            return fail_connection(&mut tls, &shared.events, id, e.to_string())
+                                .await;
+                        }
+                        received_bytes = received_bytes.saturating_add(chunk_len);
+                        let now = StdInstant::now();
+                        let should_emit = last_progress_emit
+                            .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL);
+                        if should_emit {
+                            shared.emit_receive_progress(
+                                id,
+                                received_bytes,
+                                expected_total_bytes.max(received_bytes),
+                            );
+                            last_progress_emit = Some(now);
+                        }
+                    }
+                    ReceiverProtoEvent::EndFile => {
+                        if let Err(e) = staging.as_mut().unwrap().end_file().await {
+                            drop(staging.take());
+                            return fail_connection(&mut tls, &shared.events, id, e.to_string())
+                                .await;
+                        }
+                    }
+                    ReceiverProtoEvent::UploadComplete => {
+                        held.update(|s| s.busy = false);
+                        accepted_file_transfer = false;
+                        cancel_rx = None;
+                        _cancel_guard = None;
+                        shared.emit_receive_progress(
+                            id,
+                            received_bytes,
+                            expected_total_bytes.max(received_bytes),
+                        );
+                        let result = staging.take().unwrap().finish().await;
+                        conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                        let event = match result {
+                            Ok((intake_dir, dest_root, paths)) => InternalReceiverEvent::Received {
+                                id,
+                                intake_dir,
+                                dest_root,
+                                paths,
+                            },
+                            Err(e) => InternalReceiverEvent::Failed {
+                                id,
+                                reason: e.to_string(),
+                            },
+                        };
+                        let _ = shared.events.send(event).await;
+                    }
+                    ReceiverProtoEvent::UploadFailed(reason) => {
+                        staging = None;
+                        accepted_file_transfer = false;
+                        cancel_rx = None;
+                        _cancel_guard = None;
+                        held.update(|s| s.busy = false);
+                        let _ = shared
+                            .events
+                            .send(InternalReceiverEvent::Failed { id, reason })
+                            .await;
+                    }
+                    ReceiverProtoEvent::Close => {
+                        if accepted_file_transfer || staging.is_some() {
+                            drop(staging.take());
+                            let _ = shared
+                                .events
+                                .send(InternalReceiverEvent::Failed {
+                                    id,
+                                    reason: "peer closed connection before upload completed"
+                                        .to_string(),
+                                })
+                                .await;
+                        }
+                        let _ = tls.shutdown().await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let prompting = answer.is_some();
+        let can_cancel = cancel_rx.is_some();
+        tokio::select! {
+            _ = async {
+                if let Some(rx) = cancel_rx.as_mut() {
+                    let _ = rx.await;
+                }
+            }, if can_cancel => {
+                drop(cancel_rx.take());
+                drop(_cancel_guard.take());
+                drop(staging.take());
+                held.update(|s| s.busy = false);
+                if let Some(mut ans_rx) = answer.take()
+                    && !matches!(ans_rx.try_recv(), Ok(Answer::Accept))
+                {
+                    conn.decline();
+                    let _ = shared.events.try_send(InternalReceiverEvent::Withdrawn { id });
+                    let _ = tls.shutdown().await;
+                    return Ok(());
+                }
+                return fail_connection(
+                    &mut tls,
+                    &shared.events,
+                    id,
+                    "transfer cancelled by user".to_string(),
+                ).await;
+            }
+            read = tls.read(&mut buf), if !eof => {
+                match read {
+                    Ok(0) => {
+                        eof = true;
+                        conn.receive_eof();
+                        if accepted_file_transfer && staging.is_none() {
+                            let _ = shared
+                                .events
+                                .send(InternalReceiverEvent::Failed {
+                                    id,
+                                    reason: "sender disconnected before starting /Upload".to_string(),
+                                })
+                                .await;
+                            let _ = tls.shutdown().await;
+                            return Ok(());
+                        }
+                    }
+                    Ok(n) => {
+                        let now = Instant::now();
+                        idle = now + idle_timeout;
+                        if staging.is_some() {
+                            window.0 += n as u64;
+                            if now >= window.1 {
+                                if window.0 < MIN_UPLOAD_BYTES {
+                                    drop(staging.take());
+                                    return fail_connection(
+                                        &mut tls,
+                                        &shared.events,
+                                        id,
+                                        "upload too slow".to_string(),
+                                    ).await;
+                                }
+                                window = (0, now + RATE_WINDOW);
+                            }
+                        }
+                        conn.receive(&buf[..n]);
+                    }
+                    Err(e) => {
+                        if prompting {
+                            let _ = shared.events.try_send(InternalReceiverEvent::Withdrawn { id });
+                        }
+                        if accepted_file_transfer || staging.is_some() {
+                            drop(staging.take());
+                            let _ = shared
+                                .events
+                                .send(InternalReceiverEvent::Failed {
+                                    id,
+                                    reason: e.to_string(),
+                                })
+                                .await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            () = sleep_until(timer.unwrap_or(idle)), if timer.is_some() => {
+                timer = None;
+                if answer.take().is_some() {
+                    cancel_rx = None;
+                    _cancel_guard = None;
+                    held.update(|s| s.busy = false);
+                    let _ = shared.events.try_send(InternalReceiverEvent::Withdrawn { id });
+                }
+                conn.timeout();
+            }
+            () = sleep_until(idle), if !prompting && timer.is_none() => {
+                if accepted_file_transfer || staging.is_some() {
+                    drop(staging.take());
+                    let _ = shared
+                        .events
+                        .send(InternalReceiverEvent::Failed {
+                            id,
+                            reason: "timed out waiting for sender upload".to_string(),
+                        })
+                        .await;
+                }
+                let _ = tls.shutdown().await;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            reply = async { answer.as_mut().unwrap().await }, if prompting => {
+                answer = None;
+                let reply = reply.unwrap_or(Answer::Decline);
+                if reply == Answer::Decline {
+                    accepted_file_transfer = false;
+                    cancel_rx = None;
+                    _cancel_guard = None;
+                    held.update(|s| s.busy = false);
+                } else if ask_is_files {
+                    accepted_file_transfer = true;
+                }
+                conn.answer(reply);
+                idle = Instant::now() + idle_timeout;
+            }
+        }
+    }
+}
+
 struct EngineTasks {
     receiver_task: Option<JoinHandle<()>>,
     coordinator_task: Option<JoinHandle<()>>,
 }
 
 /// High-level AirDrop engine combining `owly-airdrop` TLS/HTTPS/mDNS with
-/// JustDrop's Windows-safe receive sandbox and MotW writer.
+/// JustDrop's Windows-safe receive sandbox, receive progress/cancellation, and MotW writer.
 pub struct AirDropEngine {
     config: AirDropConfig,
     computer_name: Arc<RwLock<String>>,
@@ -297,42 +1251,22 @@ pub struct AirDropEngine {
     local_addr: SocketAddrV6,
     visibility: Arc<RwLock<VisibilityMode>>,
     destination_dir: Arc<RwLock<PathBuf>>,
+    receive_progress_tx: ReceiveProgressSender,
+    active_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     sender: Arc<RwLock<Arc<Sender>>>,
-    motw: Arc<dyn MotwWriter>,
-    event_tx: mpsc::Sender<EngineEvent>,
-    _intake_dir: tempfile::TempDir,
     tasks: Mutex<EngineTasks>,
-    rebind_lock: tokio::sync::Mutex<()>,
-}
-
-fn build_receiver_options(
-    config: &AirDropConfig,
-    computer_name: &str,
-    intake_dir: &Path,
-) -> ReceiverOptions {
-    let mut rx_proto_cfg = ReceiverProtoConfig::new(computer_name.to_string());
-    rx_proto_cfg.model_name = config.model_name.clone();
-    rx_proto_cfg.ask_timeout = config.ask_timeout;
-    rx_proto_cfg.limits.extract.max_entries =
-        config.receive_limits.max_files.min(u32::MAX as usize) as u32;
-    rx_proto_cfg.limits.extract.max_total = config.receive_limits.max_total_bytes;
-
-    let mut rx_opts = ReceiverOptions::new(rx_proto_cfg, intake_dir.to_path_buf());
-    rx_opts.idle_timeout = config.idle_timeout;
-    rx_opts
 }
 
 fn build_sender(config: &AirDropConfig, computer_name: &str) -> Result<Sender> {
     let mut sender_cfg = SenderProtoConfig::new(computer_name, &config.sender_id);
     sender_cfg.model_name = config.model_name.clone();
+    sender_cfg.ask_timeout = config.ask_timeout.max(Duration::from_secs(65));
     Sender::new(sender_cfg).map_err(|e| CoreError::TlsError {
         reason: format!("failed to initialize AirDrop TLS sender: {e}"),
     })
 }
 
 struct CoordinatorContext {
-    dest: Arc<RwLock<PathBuf>>,
-    intake: PathBuf,
     limits: ReceiveLimits,
     visibility: Arc<RwLock<VisibilityMode>>,
     delegate_contacts_only: bool,
@@ -340,13 +1274,11 @@ struct CoordinatorContext {
 }
 
 fn spawn_coordinator(
-    mut raw_events: mpsc::Receiver<ReceiverEvent>,
+    mut raw_events: mpsc::Receiver<InternalReceiverEvent>,
     event_tx: mpsc::Sender<EngineEvent>,
     ctx: CoordinatorContext,
 ) -> JoinHandle<()> {
     let CoordinatorContext {
-        dest: coord_dest,
-        intake: coord_intake,
         limits: coord_limits,
         visibility: coord_vis,
         delegate_contacts_only: coord_delegate_contacts_only,
@@ -356,7 +1288,7 @@ fn spawn_coordinator(
         let mut discovered_records: HashMap<Ipv6Addr, Vec<u8>> = HashMap::new();
         while let Some(raw) = raw_events.recv().await {
             match raw {
-                ReceiverEvent::Discovered { peer, request } => {
+                InternalReceiverEvent::Discovered { peer, request } => {
                     if let Some(record) = request.sender_record {
                         if discovered_records.len() >= 64 {
                             discovered_records.clear();
@@ -371,7 +1303,7 @@ fn spawn_coordinator(
                         })
                         .await;
                 }
-                ReceiverEvent::Request(req) => {
+                InternalReceiverEvent::Request(req) => {
                     let effective_vis = coord_vis
                         .read()
                         .map(|g| g.effective_at(SystemTime::now()))
@@ -425,6 +1357,7 @@ fn spawn_coordinator(
                         .sender_record
                         .clone()
                         .or_else(|| discovered_records.get(req.peer.ip()).cloned());
+                    let file_icon = req.ask.file_icon.clone();
 
                     let offer = IncomingOffer {
                         id: req.id,
@@ -435,6 +1368,7 @@ fn spawn_coordinator(
                         files,
                         urls,
                         sender_record,
+                        file_icon,
                         inner: req,
                     };
                     if event_tx
@@ -445,51 +1379,56 @@ fn spawn_coordinator(
                         break;
                     }
                 }
-                ReceiverEvent::Withdrawn { id } => {
+                InternalReceiverEvent::Withdrawn { id } => {
                     let _ = event_tx.send(EngineEvent::Withdrawn { id }).await;
                 }
-                ReceiverEvent::Urls { id, urls } => {
+                InternalReceiverEvent::Urls { id, urls } => {
                     let _ = event_tx.send(EngineEvent::UrlsReceived { id, urls }).await;
                 }
-                ReceiverEvent::Received { id, paths } => {
-                    let dest = coord_dest
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_else(|_| coord_intake.clone());
-                    let intake = coord_intake.clone();
+                InternalReceiverEvent::Received {
+                    id,
+                    intake_dir,
+                    dest_root,
+                    paths,
+                } => {
+                    // Run blocking commit I/O in a detached async task so the coordinator
+                    // never stalls while committing large batches of files.
                     let motw_clone = Arc::clone(&motw);
-                    let commit_res = tokio::task::spawn_blocking(move || {
-                        commit_quarantined_transfer(
-                            &intake,
-                            &dest,
-                            &paths,
-                            coord_limits,
-                            motw_clone,
-                        )
-                    })
-                    .await;
+                    let tx_clone = event_tx.clone();
+                    tokio::spawn(async move {
+                        let commit_res = tokio::task::spawn_blocking(move || {
+                            let res = commit_quarantined_transfer(
+                                intake_dir.path(),
+                                &dest_root,
+                                &paths,
+                                coord_limits,
+                                motw_clone,
+                            );
+                            drop(intake_dir);
+                            res
+                        })
+                        .await;
 
-                    let event = match commit_res {
-                        Ok(Ok(outcome)) => EngineEvent::TransferReceived(ReceivedTransfer {
-                            id,
-                            committed_paths: outcome.committed_paths,
-                            committed_files: outcome.committed_files,
-                            live_photo_pairs: outcome.live_photo_pairs,
-                            total_bytes: outcome.total_bytes,
-                        }),
-                        Ok(Err(error)) => EngineEvent::TransferFailed { id, error },
-                        Err(join_err) => EngineEvent::TransferFailed {
-                            id,
-                            error: CoreError::AirDropProtocol {
-                                reason: format!("safe commit worker panicked: {join_err}"),
+                        let event = match commit_res {
+                            Ok(Ok(outcome)) => EngineEvent::TransferReceived(ReceivedTransfer {
+                                id,
+                                committed_paths: outcome.committed_paths,
+                                committed_files: outcome.committed_files,
+                                live_photo_pairs: outcome.live_photo_pairs,
+                                total_bytes: outcome.total_bytes,
+                            }),
+                            Ok(Err(error)) => EngineEvent::TransferFailed { id, error },
+                            Err(join_err) => EngineEvent::TransferFailed {
+                                id,
+                                error: CoreError::AirDropProtocol {
+                                    reason: format!("safe commit worker panicked: {join_err}"),
+                                },
                             },
-                        },
-                    };
-                    if event_tx.send(event).await.is_err() {
-                        break;
-                    }
+                        };
+                        let _ = tx_clone.send(event).await;
+                    });
                 }
-                ReceiverEvent::Failed { id, reason } => {
+                InternalReceiverEvent::Failed { id, reason } => {
                     let _ = event_tx
                         .send(EngineEvent::TransferFailed {
                             id,
@@ -525,50 +1464,65 @@ impl AirDropEngine {
             })?,
         };
 
-        // Dedicated quarantine intake directory inside `destination_dir`: `owly-airdrop`
-        // extracts uploads here first so nothing reaches `destination_dir` until our
-        // cross-platform Windows-safe sanitizer, `IsolatedStaging`, and `MotwWriter` succeed.
-        let intake_dir = tempfile::Builder::new()
-            .prefix(".justdrop-intake-")
-            .tempdir_in(&config.destination_dir)
-            .map_err(|e| CoreError::io("create intake quarantine dir", e))?;
+        let tls_config = tls::server_config(&identity).map_err(|e| CoreError::TlsError {
+            reason: format!("failed to initialize AirDrop TLS server config: {e}"),
+        })?;
 
-        let rx_opts = build_receiver_options(&config, &config.computer_name, intake_dir.path());
+        let listener =
+            TcpListener::bind(config.bind_addr)
+                .await
+                .map_err(|e| CoreError::AirDropProtocol {
+                    reason: format!("failed to bind AirDrop HTTPS receiver: {e}"),
+                })?;
 
-        let (receiver, raw_events) = Receiver::bind(config.bind_addr, &identity, rx_opts)
-            .await
-            .map_err(|e| CoreError::AirDropProtocol {
-                reason: format!("failed to bind AirDrop HTTPS receiver: {e}"),
-            })?;
-
-        let local_addr = receiver
+        let local_addr = match listener
             .local_addr()
-            .map_err(|e| CoreError::io("query receiver local_addr", e))?;
+            .map_err(|e| CoreError::io("query receiver local_addr", e))?
+        {
+            std::net::SocketAddr::V6(addr) => addr,
+            std::net::SocketAddr::V4(_) => {
+                return Err(CoreError::AirDropProtocol {
+                    reason: "AirDrop receiver listener is not IPv6".to_string(),
+                });
+            }
+        };
 
         let sender = Arc::new(build_sender(&config, &config.computer_name)?);
 
+        let computer_name = Arc::new(RwLock::new(config.computer_name.clone()));
         let visibility = Arc::new(RwLock::new(config.visibility));
+        let destination_dir = Arc::new(RwLock::new(config.destination_dir.clone()));
+        let receive_progress_tx: ReceiveProgressSender = Arc::new(RwLock::new(None));
+        let active_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> = Arc::default();
+
+        let (raw_tx, raw_rx) = mpsc::channel(64);
         let (event_tx, event_rx) = mpsc::channel(64);
 
-        let receiver_task = tokio::spawn(async move {
-            receiver.run().await;
+        let shared = Arc::new(ReceiverShared {
+            tls_config,
+            base_config: config.clone(),
+            computer_name: Arc::clone(&computer_name),
+            visibility: Arc::clone(&visibility),
+            destination_dir: Arc::clone(&destination_dir),
+            receive_progress_tx: Arc::clone(&receive_progress_tx),
+            active_cancels: Arc::clone(&active_cancels),
+            events: raw_tx,
+            ids: Arc::new(AtomicU64::new(1)),
+            slots: Arc::default(),
         });
 
-        let destination_dir = Arc::new(RwLock::new(config.destination_dir.clone()));
+        let receiver_task = tokio::spawn(run_receiver_loop(listener, shared));
+
         let coordinator_task = spawn_coordinator(
-            raw_events,
-            event_tx.clone(),
+            raw_rx,
+            event_tx,
             CoordinatorContext {
-                dest: Arc::clone(&destination_dir),
-                intake: intake_dir.path().to_path_buf(),
                 limits: config.receive_limits,
                 visibility: Arc::clone(&visibility),
                 delegate_contacts_only: config.delegate_contacts_only,
-                motw: Arc::clone(&motw),
+                motw,
             },
         );
-
-        let computer_name = Arc::new(RwLock::new(config.computer_name.clone()));
 
         Ok((
             Self {
@@ -578,18 +1532,43 @@ impl AirDropEngine {
                 local_addr,
                 visibility,
                 destination_dir,
+                receive_progress_tx,
+                active_cancels,
                 sender: Arc::new(RwLock::new(sender)),
-                motw,
-                event_tx,
-                _intake_dir: intake_dir,
                 tasks: Mutex::new(EngineTasks {
                     receiver_task: Some(receiver_task),
                     coordinator_task: Some(coordinator_task),
                 }),
-                rebind_lock: tokio::sync::Mutex::new(()),
             },
             event_rx,
         ))
+    }
+
+    /// Registers or clears an optional side-channel receiving throttled incoming transfer
+    /// progress tuples `(transfer_id, TransferProgress)`.
+    pub fn set_receive_progress_sender(
+        &self,
+        tx: Option<mpsc::UnboundedSender<(u64, TransferProgress)>>,
+    ) {
+        if let Ok(mut guard) = self.receive_progress_tx.write() {
+            *guard = tx;
+        }
+    }
+
+    /// Cancels an active incoming transfer by `id`, closing its TLS connection, deleting
+    /// partial staged intake files, and triggering a terminal `TransferFailed`/`Withdrawn` event.
+    ///
+    /// Returns `true` if a matching live incoming transfer was found and signalled.
+    pub fn cancel_incoming_transfer(&self, id: u64) -> bool {
+        let sender = self
+            .active_cancels
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.remove(&id));
+        match sender {
+            Some(tx) => tx.send(()).is_ok(),
+            None => false,
+        }
     }
 
     /// Returns the actual bound IPv6 socket address of the AirDrop HTTPS listener.
@@ -614,113 +1593,13 @@ impl AirDropEngine {
     }
 
     /// Updates the live AirDrop computer name for both `/Discover` + `/Ask` receiver
-    /// responses and outbound `Sender` requests without changing [`Self::local_addr`]
-    /// or breaking the existing [`EngineEvent`] channel.
-    ///
-    /// On bind failure, attempts to roll back the receiver with the previous computer name so
-    /// the engine is never left silently dead while callers believe it is still running.
+    /// responses and outbound `Sender` requests without dropping the bound listener.
     pub async fn set_computer_name(&self, new_name: impl Into<String>) -> Result<()> {
         let new_name = new_name.into();
-        let _rebind = self.rebind_lock.lock().await;
-
-        let old_name = self.computer_name();
-        if old_name == new_name && self.is_receiver_alive() {
+        if self.computer_name() == new_name && self.is_receiver_alive() {
             return Ok(());
         }
-
         let new_sender = Arc::new(build_sender(&self.config, &new_name)?);
-        let rx_opts = build_receiver_options(&self.config, &new_name, self._intake_dir.path());
-
-        let (old_rx, old_coord) = {
-            let mut guard = self.tasks.lock().map_err(|_| CoreError::AirDropProtocol {
-                reason: "AirDrop engine task mutex poisoned".to_string(),
-            })?;
-            (guard.receiver_task.take(), guard.coordinator_task.take())
-        };
-        if let Some(h) = old_rx {
-            h.abort();
-            let _ = h.await;
-        }
-        if let Some(h) = old_coord {
-            h.abort();
-            let _ = h.await;
-        }
-
-        let mut last_err = None;
-        let mut rebound = None;
-        for attempt in 0..10 {
-            match Receiver::bind(self.local_addr, &self.identity, rx_opts.clone()).await {
-                Ok(pair) => {
-                    rebound = Some(pair);
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 9 {
-                        let backoff_ms = 15 + (attempt as u64) * 5;
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    }
-                }
-            }
-        }
-        let Some((receiver, raw_events)) = rebound else {
-            // Rollback: attempt to rebind the receiver with `old_name` so the engine stays healthy.
-            let rollback_opts =
-                build_receiver_options(&self.config, &old_name, self._intake_dir.path());
-            if let Ok((rb_receiver, rb_events)) =
-                Receiver::bind(self.local_addr, &self.identity, rollback_opts).await
-            {
-                let receiver_task = tokio::spawn(async move {
-                    rb_receiver.run().await;
-                });
-                let coordinator_task = spawn_coordinator(
-                    rb_events,
-                    self.event_tx.clone(),
-                    CoordinatorContext {
-                        dest: Arc::clone(&self.destination_dir),
-                        intake: self._intake_dir.path().to_path_buf(),
-                        limits: self.config.receive_limits,
-                        visibility: Arc::clone(&self.visibility),
-                        delegate_contacts_only: self.config.delegate_contacts_only,
-                        motw: Arc::clone(&self.motw),
-                    },
-                );
-                if let Ok(mut guard) = self.tasks.lock() {
-                    guard.receiver_task = Some(receiver_task);
-                    guard.coordinator_task = Some(coordinator_task);
-                }
-            }
-            return Err(CoreError::AirDropProtocol {
-                reason: format!(
-                    "failed to rebind AirDrop HTTPS receiver on {} with updated device name: {}",
-                    self.local_addr,
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "unknown bind error".to_string())
-                ),
-            });
-        };
-
-        let receiver_task = tokio::spawn(async move {
-            receiver.run().await;
-        });
-        let coordinator_task = spawn_coordinator(
-            raw_events,
-            self.event_tx.clone(),
-            CoordinatorContext {
-                dest: Arc::clone(&self.destination_dir),
-                intake: self._intake_dir.path().to_path_buf(),
-                limits: self.config.receive_limits,
-                visibility: Arc::clone(&self.visibility),
-                delegate_contacts_only: self.config.delegate_contacts_only,
-                motw: Arc::clone(&self.motw),
-            },
-        );
-
-        if let Ok(mut guard) = self.tasks.lock() {
-            guard.receiver_task = Some(receiver_task);
-            guard.coordinator_task = Some(coordinator_task);
-        }
         if let Ok(mut guard) = self.sender.write() {
             *guard = new_sender;
         }
@@ -758,7 +1637,8 @@ impl AirDropEngine {
             .unwrap_or_else(|_| self.config.destination_dir.clone())
     }
 
-    /// Updates the destination directory used when committing future received transfers (Issue #15).
+    /// Updates the destination directory used for both incoming intake staging and
+    /// atomic commit on future transfers (avoiding slow cross-volume copies).
     pub fn set_receive_dir(&self, dir: PathBuf) -> Result<()> {
         if !dir.exists() {
             fs::create_dir_all(&dir).map_err(|e| CoreError::io("create receive_dir", e))?;
@@ -893,6 +1773,11 @@ impl AirDropEngine {
 
     /// Stops the receiver listener and coordinator tasks cleanly via shared reference.
     pub fn stop(&self) {
+        if let Ok(mut reg) = self.active_cancels.lock() {
+            for (_, tx) in reg.drain() {
+                let _ = tx.send(());
+            }
+        }
         if let Ok(mut guard) = self.tasks.lock() {
             if let Some(h) = guard.receiver_task.take() {
                 h.abort();
@@ -903,7 +1788,7 @@ impl AirDropEngine {
         }
     }
 
-    /// Cleanly shuts down the receiver listener, coordinator task, and intake quarantine.
+    /// Cleanly shuts down the receiver listener and coordinator task.
     pub fn shutdown(self) {
         self.stop();
     }
