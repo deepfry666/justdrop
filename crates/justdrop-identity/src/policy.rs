@@ -5,7 +5,7 @@
 //! unauthenticated device display names are NEVER trusted for auto-accept or "Contacts Only"
 //! authorization — cryptographic certificate and signed record proof is mandatory.
 
-use crate::contacts::{CertFingerprint, ContactBook, ContactHash};
+use crate::contacts::{CertFingerprint, ContactBook, ContactHash, ct_eq_32};
 use serde::{Deserialize, Serialize};
 
 /// Effective AirDrop receiving visibility mode passed to the identity policy evaluator.
@@ -87,6 +87,30 @@ impl PeerIdentityClaim {
         Self {
             claimed_device_name: None,
             tls_cert_fingerprint: None,
+            apple_cert_chain_verified: true,
+            verified_dsid: None,
+            verified_contact_hashes,
+            verified_record_hash: Some(record_hash),
+        }
+    }
+
+    /// Attaches a live mTLS client-certificate fingerprint to this claim.
+    pub fn with_tls_cert_fingerprint(mut self, fingerprint: CertFingerprint) -> Self {
+        self.tls_cert_fingerprint = Some(fingerprint);
+        self
+    }
+
+    /// Creates a cryptographically verified peer claim backed by BOTH live mTLS client
+    /// certificate proof-of-possession AND a verified `/Discover` or `/Ask` `SenderRecordData`
+    /// CMS `SignedData` blob.
+    pub fn verified_with_tls_and_cms(
+        tls_cert_fingerprint: CertFingerprint,
+        verified_contact_hashes: Vec<ContactHash>,
+        record_hash: ContactHash,
+    ) -> Self {
+        Self {
+            claimed_device_name: None,
+            tls_cert_fingerprint: Some(tls_cert_fingerprint),
             apple_cert_chain_verified: true,
             verified_dsid: None,
             verified_contact_hashes,
@@ -186,9 +210,22 @@ impl AccessDecision {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ActivePolicyContext<'a> {
     pub account_dsid: &'a str,
+    pub self_identifiers: &'a [ContactHash],
     pub contact_book: &'a ContactBook,
     pub auto_accept_own_devices: bool,
     pub is_expired: bool,
+}
+
+/// Checks in constant time (scanning all pairs) whether any verified peer contact hash
+/// matches one of the signed-in user's own Apple ID identifiers (`self_identifiers`).
+fn matches_self_identifiers(self_identifiers: &[ContactHash], candidates: &[ContactHash]) -> bool {
+    let mut matched = false;
+    for own in self_identifiers {
+        for candidate in candidates {
+            matched |= ct_eq_32(own.as_bytes(), candidate.as_bytes());
+        }
+    }
+    matched
 }
 
 /// Evaluates an incoming peer claim against `mode` and the optional local identity session.
@@ -251,6 +288,13 @@ pub(crate) fn evaluate_incoming_peer(
                 };
             }
 
+            if matches_self_identifiers(ctx.self_identifiers, &claim.verified_contact_hashes) {
+                return AccessDecision::RequireUserPrompt {
+                    matched_contact_id: None,
+                    is_verified_own_device: true,
+                };
+            }
+
             let matched_contact_id = ctx
                 .contact_book
                 .find_matching_contact_id(&claim.verified_contact_hashes);
@@ -286,6 +330,16 @@ pub(crate) fn evaluate_incoming_peer(
                         cert_fingerprint_sha256: own.cert_fingerprint.to_hex(),
                     };
                 }
+                return AccessDecision::RequireUserPrompt {
+                    matched_contact_id: None,
+                    is_verified_own_device: true,
+                };
+            }
+
+            // Own Apple ID devices presenting verified email/phone hashes matching our
+            // `self_identifiers` are always recognized in `ContactsOnly` (never rejected
+            // as `UnknownSender` even before being explicitly registered as a trusted contact).
+            if matches_self_identifiers(ctx.self_identifiers, &claim.verified_contact_hashes) {
                 return AccessDecision::RequireUserPrompt {
                     matched_contact_id: None,
                     is_verified_own_device: true,

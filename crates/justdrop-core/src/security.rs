@@ -40,9 +40,9 @@ pub struct ReceiveLimits {
     pub max_file_bytes: u64,
     /// Maximum directory nesting depth (number of path components).
     pub max_path_depth: usize,
-    /// Maximum UTF-8 byte length of a normalized relative path.
+    /// Maximum UTF-16 code unit length of a normalized relative path.
     pub max_path_len: usize,
-    /// Maximum UTF-8 byte length of any single path component.
+    /// Maximum UTF-16 code unit length of any single path component.
     pub max_component_len: usize,
 }
 
@@ -174,8 +174,22 @@ pub fn validate_cpio_entry_mode(mode: u32, nlink: u32) -> Result<SafeEntryKind> 
     }
 }
 
-/// Validates and normalizes an untrusted relative path (e.g. from an AirDrop `/Ask`
-/// offer or `cpio` archive header) using strict Windows-safe rules on **all** platforms.
+/// Validates and sanitizes an untrusted relative path (e.g. from an AirDrop `/Ask`
+/// offer or `cpio` archive header) into a cross-platform Windows-safe [`SafeRelPath`].
+///
+/// Hard security rejections (never sanitized):
+/// - Empty path, `.`, `..`, empty path segments (`a//b`), leading/trailing slashes.
+/// - NUL (`\0`) bytes.
+/// - Rooted paths (`/`), UNC/network prefixes (`\\`, `//`), backslash separators (`\`),
+///   or Windows drive-letter prefixes (`C:foo`, `C:/foo`).
+/// - Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, etc.).
+/// - Depth or UTF-16 length limits exceeding [`ReceiveLimits`].
+///
+/// Deterministic safe sanitization (so valid macOS/iOS filenames are preserved rather than
+/// rejected outright):
+/// - Windows-illegal filename characters (`:`, `<`, `>`, `"`, `|`, `?`, `*`), non-NUL control
+///   characters, and Unicode bidirectional override/isolate/ALM marks are replaced with `'_'`.
+/// - Trailing dots (`.`) and ASCII spaces (` `) on any component are replaced with `'_'`.
 pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeRelPath> {
     if raw.is_empty() {
         return Err(CoreError::PathTraversal {
@@ -183,23 +197,11 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
         });
     }
 
-    // Reject NUL, control characters, and Unicode bidi override/embedding/isolate chars early.
-    for ch in raw.chars() {
-        if ch == '\0' {
-            return Err(CoreError::InvalidFilename {
-                reason: "NUL byte in path".to_string(),
-            });
-        }
-        if ch.is_control() {
-            return Err(CoreError::InvalidFilename {
-                reason: "control character in path".to_string(),
-            });
-        }
-        if is_bidi_override(ch) {
-            return Err(CoreError::InvalidFilename {
-                reason: "Unicode bidirectional override/isolate character in path".to_string(),
-            });
-        }
+    // Hard-reject NUL bytes immediately.
+    if raw.contains('\0') {
+        return Err(CoreError::InvalidFilename {
+            reason: "NUL byte in path".to_string(),
+        });
     }
 
     // Reject UNC paths, Windows extended device prefixes, or any backslash separator.
@@ -219,23 +221,12 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
         });
     }
 
-    // Reject explicit multi-colon NTFS ADS syntax (e.g. `a:ads:$DATA`) immediately.
-    if raw.matches(':').count() >= 2 {
-        return Err(CoreError::AlternateDataStream);
-    }
-
-    // Check Windows drive-letter prefix (e.g. "C:foo" or "C:/foo") before single-colon ADS check
-    // so callers get a clear traversal vs ADS error.
+    // Reject Windows drive-letter prefix (e.g. "C:foo" or "C:/foo").
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return Err(CoreError::PathTraversal {
             reason: "Windows drive-letter prefix".to_string(),
         });
-    }
-
-    // Reject any remaining colon (NTFS Alternate Data Stream such as `file.txt:Zone.Identifier`).
-    if raw.contains(':') {
-        return Err(CoreError::AlternateDataStream);
     }
 
     // Strip a single standard AirDrop/cpio `./` prefix (e.g., `./IMG_0001.HEIC`).
@@ -251,18 +242,15 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
         });
     }
 
-    if stripped.len() > limits.max_path_len {
-        return Err(CoreError::LimitExceeded {
-            limit: "max_path_len",
-            actual: stripped.len() as u64,
-            max: limits.max_path_len as u64,
-        });
-    }
-
     let mut components = Vec::new();
+    let mut total_utf16_len: usize = 0;
     for comp in stripped.split('/') {
-        validate_component(comp, limits)?;
-        components.push(comp.to_string());
+        let sanitized = sanitize_component(comp, limits)?;
+        if !components.is_empty() {
+            total_utf16_len += 1; // '/' separator
+        }
+        total_utf16_len += sanitized.encode_utf16().count();
+        components.push(sanitized);
     }
 
     if components.len() > limits.max_path_depth {
@@ -273,10 +261,88 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
         });
     }
 
+    if total_utf16_len > limits.max_path_len {
+        return Err(CoreError::LimitExceeded {
+            limit: "max_path_len",
+            actual: total_utf16_len as u64,
+            max: limits.max_path_len as u64,
+        });
+    }
+
     Ok(SafeRelPath { components })
 }
 
-/// Validates a single path component against cross-platform Windows-safe filename rules.
+/// Deterministically sanitizes a single path component for Windows compatibility.
+///
+/// Rejects traversal segments (`""`, `"."`, `".."`), path separators, NUL bytes, Windows
+/// reserved DOS device names, and components exceeding `limits.max_component_len` UTF-16
+/// code units. Replaces Windows-forbidden characters (`:`, `<`, `>`, `"`, `|`, `?`, `*`),
+/// non-NUL control characters, Unicode bidi marks, and trailing dots/spaces with `'_'`.
+pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<String> {
+    if component.is_empty() {
+        return Err(CoreError::PathTraversal {
+            reason: "empty path component".to_string(),
+        });
+    }
+    if component == "." || component == ".." {
+        return Err(CoreError::PathTraversal {
+            reason: "dot-segment traversal component".to_string(),
+        });
+    }
+
+    let mut sanitized = String::with_capacity(component.len());
+    for ch in component.chars() {
+        if ch == '\0' {
+            return Err(CoreError::InvalidFilename {
+                reason: "NUL byte in component".to_string(),
+            });
+        }
+        if ch == '/' || ch == '\\' {
+            return Err(CoreError::PathTraversal {
+                reason: "path separator inside component".to_string(),
+            });
+        }
+        if ch.is_control()
+            || is_bidi_override(ch)
+            || matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        {
+            sanitized.push('_');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+
+    // Replace trailing dots and ASCII spaces deterministically with '_' (Windows silently
+    // strips trailing '.' and ' ', which can cause extension spoofing or broken paths).
+    let trimmed_len = sanitized.trim_end_matches(['.', ' ']).len();
+    if trimmed_len < sanitized.len() {
+        let trailing_count = sanitized[trimmed_len..].chars().count();
+        sanitized.truncate(trimmed_len);
+        for _ in 0..trailing_count {
+            sanitized.push('_');
+        }
+    }
+
+    if is_windows_reserved_device_name(&sanitized) {
+        return Err(CoreError::ReservedDeviceName {
+            component: sanitized.escape_default().to_string(),
+        });
+    }
+
+    let utf16_len = sanitized.encode_utf16().count();
+    if utf16_len > limits.max_component_len {
+        return Err(CoreError::LimitExceeded {
+            limit: "max_component_len",
+            actual: utf16_len as u64,
+            max: limits.max_component_len as u64,
+        });
+    }
+
+    Ok(sanitized)
+}
+
+/// Strictly validates a single path component against cross-platform Windows-safe filename rules
+/// without modifying the input (used for service-confined paths and strict invariant checks).
 pub fn validate_component(component: &str, limits: &ReceiveLimits) -> Result<()> {
     if component.is_empty() {
         return Err(CoreError::PathTraversal {
@@ -288,10 +354,11 @@ pub fn validate_component(component: &str, limits: &ReceiveLimits) -> Result<()>
             reason: "dot-segment traversal component".to_string(),
         });
     }
-    if component.len() > limits.max_component_len {
+    let utf16_len = component.encode_utf16().count();
+    if utf16_len > limits.max_component_len {
         return Err(CoreError::LimitExceeded {
             limit: "max_component_len",
-            actual: component.len() as u64,
+            actual: utf16_len as u64,
             max: limits.max_component_len as u64,
         });
     }
@@ -385,6 +452,18 @@ pub fn collision_name(name: &str, index: u32) -> String {
     match name.rfind('.') {
         Some(dot) if dot > 0 => format!("{} ({index}){}", &name[..dot], &name[dot..]),
         _ => format!("{name} ({index})"),
+    }
+}
+
+/// Directory-aware collision naming:
+/// - For directories (`is_dir == true`), always appends ` ({index})` at the end so versioned
+///   folder names like `Release 2.0` become `Release 2.0 (1)` rather than `Release 2 (1).0`.
+/// - For regular files (`is_dir == false`), delegates to [`collision_name`].
+pub fn collision_name_for_kind(name: &str, index: u32, is_dir: bool) -> String {
+    if is_dir {
+        format!("{name} ({index})")
+    } else {
+        collision_name(name, index)
     }
 }
 

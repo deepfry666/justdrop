@@ -8,11 +8,13 @@
 //!    atomic commit, collision renaming, Mark-of-the-Web `ZoneId=3`, and SHA-256
 //!    byte-for-byte integrity.
 
+use justdrop_core::upstream::owly_airdrop::driver::tls::Identity as OwlyIdentity;
 use justdrop_core::upstream::owly_airdrop::proto::mdns::{RECEIVER_FLAGS, SUPPORTS_DVZIP};
 use justdrop_core::upstream::owly_awdl::{Ipv6Packet, MacAddr};
 use justdrop_core::{
     AirDropConfig, AirDropEngine, AwdlNodeConfig, AwdlNodeHandle, ChannelNetif, EngineEvent,
-    MOTW_ZONE_CONTENT, RecordingMotwWriter, SendOutcome, VisibilityMode,
+    MOTW_ZONE_CONTENT, OutboundIdentity, RECOVERY_QUARANTINE_DIR_NAME, RecordingMotwWriter,
+    SendOutcome, VisibilityMode,
 };
 use justdrop_radio_proto::{ChannelBandwidth, MockAirConfig, MockAirMedium, RadioBackend};
 use sha2::{Digest, Sha256};
@@ -572,6 +574,281 @@ async fn airdrop_e2e_live_device_rename_and_url_share_loopback() {
     );
     assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
     assert_eq!(received_urls, urls);
+
+    receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci02_ci03_e2e_outbound_identity_delivers_live_mtls_cert_and_sender_record() {
+    let rx_dest = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+    let id_dir = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+
+    // Generate a real P-256 X.509 cert + PKCS#8 key DER via `owly-airdrop::driver::tls::Identity`.
+    let _generated = OwlyIdentity::load_or_generate(id_dir.path()).unwrap();
+    let cert_der = fs::read(id_dir.path().join("tls-cert.der")).unwrap();
+    let key_der = fs::read(id_dir.path().join("tls-key.der")).unwrap();
+    let expected_fp: [u8; 32] = Sha256::digest(&cert_der).into();
+    let fake_cms_record = b"apple-signed-sender-record-cms-bytes".to_vec();
+
+    let outbound_id = OutboundIdentity::new(cert_der.clone(), key_der)
+        .with_sender_record(fake_cms_record.clone());
+    assert_eq!(outbound_id.leaf_cert_sha256(), Some(expected_fp));
+
+    let rx_cfg = loopback_cfg(
+        "Contacts Receiver",
+        rx_dest.path(),
+        VisibilityMode::everyone_default(),
+    );
+    let tx_cfg = loopback_cfg("Authenticated Mac", tx_dest.path(), VisibilityMode::Off)
+        .with_outbound_identity(outbound_id);
+
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    assert!(sender.has_outbound_identity());
+
+    let file_path = src_dir.path().join("hello.txt");
+    fs::write(&file_path, b"authenticated-airdrop-payload").unwrap();
+
+    let target = receiver.local_addr();
+    let (send_res, (got_fp, got_cert, got_record)) = tokio::join!(
+        sender.send_files(target, vec![file_path.clone()], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            let fp = offer.peer_tls_cert_sha256();
+            let cert = offer.peer_tls_cert_der().map(|b| b.to_vec());
+            let record = offer.sender_record.clone();
+            offer.accept();
+            let EngineEvent::TransferReceived(_) = next_event(&mut rx_events, 10).await else {
+                panic!("expected TransferReceived");
+            };
+            (fp, cert, record)
+        }
+    );
+
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+    assert_eq!(got_fp, Some(expected_fp));
+    assert_eq!(got_cert.as_deref(), Some(cert_der.as_slice()));
+    assert_eq!(got_record.as_deref(), Some(fake_cms_record.as_slice()));
+
+    // Clearing outbound identity reverts to anonymous TLS client (no peer cert presented).
+    sender.set_outbound_identity(None).unwrap();
+    assert!(!sender.has_outbound_identity());
+    let (send_res2, anon_fp) = tokio::join!(
+        sender.send_files(target, vec![file_path], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            let fp = offer.peer_tls_cert_sha256();
+            offer.decline();
+            fp
+        }
+    );
+    assert_eq!(send_res2.unwrap(), SendOutcome::Declined);
+    assert_eq!(anon_fp, None);
+
+    receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci06_post_upload_commit_failure_returns_http_500_and_preserves_recovery_quarantine() {
+    let rx_dest = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+
+    let payload_bytes = b"precious-user-video-must-never-be-silently-deleted".to_vec();
+    let src_file = src_dir.path().join("vacation.mov");
+    fs::write(&src_file, &payload_bytes).unwrap();
+
+    // Inject MotW failure so post-upload commit fails after the entire file is uploaded.
+    let failing_motw = Arc::new(RecordingMotwWriter::new());
+    failing_motw.set_fail_all(true);
+
+    let rx_cfg = loopback_cfg(
+        "Recovery Receiver",
+        rx_dest.path(),
+        VisibilityMode::everyone_default(),
+    );
+    let tx_cfg = loopback_cfg("Sender iPhone", tx_dest.path(), VisibilityMode::Off);
+
+    let (receiver, mut rx_events) = AirDropEngine::start(rx_cfg, failing_motw).await.unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+
+    let target = receiver.local_addr();
+    let (send_res, fail_err) = tokio::join!(
+        sender.send_files(target, vec![src_file], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            offer.accept();
+            let EngineEvent::TransferFailed { error, .. } = next_event(&mut rx_events, 10).await
+            else {
+                panic!("expected TransferFailed");
+            };
+            error
+        }
+    );
+
+    // 1. Sender MUST NOT receive fake green HTTP 200 Delivered — must see Failed (HTTP 500)!
+    assert!(
+        matches!(send_res.unwrap(), SendOutcome::Failed(_)),
+        "sender must observe Failed on commit failure, never fake Delivered"
+    );
+
+    // 2. Destination root MUST NOT contain the unstamped file.
+    assert!(!rx_dest.path().join("vacation.mov").exists());
+
+    // 3. Error event surfaces the exact recovery quarantine folder AND uploaded file is preserved!
+    let err_text = fail_err.to_string();
+    assert!(
+        err_text.contains(RECOVERY_QUARANTINE_DIR_NAME),
+        "TransferFailed must include recovery quarantine path, got: {err_text}"
+    );
+    let quarantine_root = rx_dest.path().join(RECOVERY_QUARANTINE_DIR_NAME);
+    assert!(quarantine_root.is_dir());
+    let preserved_dirs: Vec<_> = fs::read_dir(&quarantine_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(preserved_dirs.len(), 1);
+    let preserved_file = preserved_dirs[0].join("vacation.mov");
+    assert_eq!(fs::read(&preserved_file).unwrap(), payload_bytes);
+
+    receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci07_ci12_hide_discover_when_off_and_relocate_receive_dir_live() {
+    let rx_dest_a = tempfile::tempdir().unwrap();
+    let rx_dest_b = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+
+    let src_file = src_dir.path().join("moved-dir-test.txt");
+    fs::write(&src_file, b"relocated-volume-payload").unwrap();
+
+    let rx_cfg = loopback_cfg("Private PC", rx_dest_a.path(), VisibilityMode::Off)
+        .with_hide_discover_when_off(true);
+    let tx_cfg = loopback_cfg("Sender", tx_dest.path(), VisibilityMode::Off);
+
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    // When Off + hide_discover_when_off=true, /Discover hides this PC (returns None).
+    assert!(sender.discover(target).await.unwrap().is_none());
+    let _ = next_event(&mut rx_events, 5).await; // EngineEvent::Discovered
+
+    // Switch to Everyone -> /Discover now returns PC name.
+    receiver.set_visibility(VisibilityMode::everyone_default());
+    let found = sender.discover(target).await.unwrap().unwrap();
+    assert_eq!(found.computer_name, "Private PC");
+    let _ = next_event(&mut rx_events, 5).await;
+
+    // Relocate receive_dir live to rx_dest_b -> next transfer stages & commits directly in rx_dest_b!
+    receiver
+        .set_receive_dir(rx_dest_b.path().to_path_buf())
+        .unwrap();
+    let (send_res, received) = tokio::join!(
+        sender.send_files(target, vec![src_file], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            offer.accept();
+            let EngineEvent::TransferReceived(tr) = next_event(&mut rx_events, 10).await else {
+                panic!("expected TransferReceived");
+            };
+            tr
+        }
+    );
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+    assert_eq!(
+        received.committed_paths,
+        vec![rx_dest_b.path().join("moved-dir-test.txt")]
+    );
+    assert!(!rx_dest_a.path().join("moved-dir-test.txt").exists());
+    assert_eq!(
+        fs::read(rx_dest_b.path().join("moved-dir-test.txt")).unwrap(),
+        b"relocated-volume-payload"
+    );
+
+    receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_incompressible_payload_streams_cleanly_across_multiple_tls_records() {
+    let rx_dir = tempfile::tempdir().unwrap();
+    let tx_dir = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_file = src_dir.path().join("incompressible-1mb.bin");
+
+    // 1 MiB of deterministic high-entropy bytes so DVZip/Gzip cannot shrink it below one TLS record.
+    let mut payload = vec![0u8; 1024 * 1024];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for chunk in payload.as_chunks_mut::<8>().0 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *chunk = state.to_le_bytes();
+    }
+    fs::write(&src_file, &payload).unwrap();
+
+    let rx_cfg = loopback_cfg(
+        "Large RX",
+        rx_dir.path(),
+        VisibilityMode::everyone_default(),
+    );
+    let tx_cfg = loopback_cfg("Large TX", tx_dir.path(), VisibilityMode::Off);
+
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    let (send_res, received) = tokio::join!(
+        sender.send_files(target, vec![src_file], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            offer.accept();
+            let EngineEvent::TransferReceived(tr) = next_event(&mut rx_events, 20).await else {
+                panic!("expected TransferReceived");
+            };
+            tr
+        }
+    );
+
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+    assert_eq!(received.total_bytes, payload.len() as u64);
+    let received_bytes = fs::read(rx_dir.path().join("incompressible-1mb.bin")).unwrap();
+    assert_eq!(received_bytes, payload);
 
     receiver.shutdown();
     sender.shutdown();

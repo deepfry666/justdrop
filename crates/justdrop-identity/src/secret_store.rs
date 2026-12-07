@@ -20,8 +20,29 @@ pub const DPAPI_ENTROPY: &[u8] = b"JustDrop.Identity.v1";
 /// Human-readable DPAPI blob description attached to encrypted records on Windows.
 pub const DPAPI_BLOB_DESCRIPTION: &str = "JustDrop Identity Store v1";
 
-/// Subdirectory under `%LOCALAPPDATA%` where DPAPI-encrypted identity blobs are stored.
+/// Subdirectory under `%LOCALAPPDATA%` (interactive user) or `%ProgramData%` (Windows service /
+/// SYSTEM account) where DPAPI-encrypted identity blobs are stored.
 pub const IDENTITY_SUBDIR_COMPONENTS: [&str; 2] = ["JustDrop", "identity"];
+
+/// Fallback Windows ProgramData root used when running as a service / SYSTEM account and
+/// `%ProgramData%` is not present in the environment.
+pub const DEFAULT_WINDOWS_PROGRAM_DATA: &str = r"C:\ProgramData";
+
+/// Restrictive SDDL applied to the machine-scoped service identity directory on Windows:
+/// Protected DACL granting Full Control ONLY to `LocalSystem` (`SY`) and Built-in
+/// Administrators (`BA`), removing inherited read access from unprivileged `Users`.
+#[cfg(windows)]
+const SERVICE_IDENTITY_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// DPAPI protection scope for [`DpapiSecretStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DpapiScope {
+    /// Current interactive Windows user's DPAPI master key (`0`).
+    CurrentUser,
+    /// Machine-wide DPAPI master key (`CRYPTPROTECT_LOCAL_MACHINE`), paired with a restrictive
+    /// `SYSTEM` + `Administrators`-only directory ACL for `LocalSystem` service execution.
+    LocalMachine,
+}
 
 /// File extension used for DPAPI ciphertext blobs.
 #[cfg(windows)]
@@ -103,17 +124,105 @@ pub fn validate_secret_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolves the default Windows DPAPI identity storage directory
-/// (`%LOCALAPPDATA%\JustDrop\identity`).
-pub fn default_dpapi_identity_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").ok_or_else(|| IdentityError::SecretStore {
-        reason: "LOCALAPPDATA environment variable is not set".to_string(),
-    })?;
-    let mut path = PathBuf::from(base);
+/// Resolves the service-account DPAPI identity directory
+/// (`%ProgramData%\JustDrop\identity`, falling back to `C:\ProgramData\JustDrop\identity`).
+pub fn default_service_dpapi_identity_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .or_else(|| std::env::var_os("PROGRAMDATA"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_WINDOWS_PROGRAM_DATA));
+    let mut path = base;
     for component in IDENTITY_SUBDIR_COMPONENTS {
         path.push(component);
     }
-    Ok(path)
+    path
+}
+
+/// Pure heuristic helper determining whether the supplied environment values indicate a
+/// Windows service/SYSTEM context (missing `LOCALAPPDATA`, `systemprofile` path, or
+/// built-in service account username).
+pub(crate) fn is_service_context_env(
+    local_appdata: Option<&str>,
+    username: Option<&str>,
+    userprofile: Option<&str>,
+) -> bool {
+    let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let local_lower = local.to_ascii_lowercase();
+    if local_lower.contains("systemprofile")
+        || local_lower.contains("serviceprofiles\\localservice")
+        || local_lower.contains("serviceprofiles\\networkservice")
+    {
+        return true;
+    }
+    if let Some(profile) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        let p_lower = profile.to_ascii_lowercase();
+        if p_lower.contains("systemprofile")
+            || p_lower.contains("serviceprofiles\\localservice")
+            || p_lower.contains("serviceprofiles\\networkservice")
+        {
+            return true;
+        }
+    }
+    if let Some(user) = username.map(str::trim).filter(|s| !s.is_empty()) {
+        let u_upper = user.to_ascii_uppercase();
+        if matches!(
+            u_upper.as_str(),
+            "SYSTEM" | "LOCAL SERVICE" | "NETWORK SERVICE"
+        ) || u_upper.ends_with('$')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the default DPAPI identity storage directory and corresponding scope:
+/// - Interactive user with valid `%LOCALAPPDATA%` -> `%LOCALAPPDATA%\JustDrop\identity` (`CurrentUser`).
+/// - Windows `LocalSystem` / service account or unavailable `%LOCALAPPDATA%` ->
+///   `%ProgramData%\JustDrop\identity` (`LocalMachine` + restrictive ACL).
+pub fn resolve_default_dpapi_location() -> (PathBuf, DpapiScope) {
+    #[cfg(windows)]
+    let running_as_service_sid = is_current_process_service_account();
+    #[cfg(not(windows))]
+    let running_as_service_sid = false;
+
+    let local_appdata_os = std::env::var_os("LOCALAPPDATA");
+    let local_appdata_str = local_appdata_os
+        .as_ref()
+        .and_then(|v| v.to_str())
+        .map(str::to_string);
+    let username = std::env::var("USERNAME").ok();
+    let userprofile = std::env::var("USERPROFILE").ok();
+
+    if running_as_service_sid
+        || is_service_context_env(
+            local_appdata_str.as_deref(),
+            username.as_deref(),
+            userprofile.as_deref(),
+        )
+    {
+        return (
+            default_service_dpapi_identity_dir(),
+            DpapiScope::LocalMachine,
+        );
+    }
+
+    let mut path = PathBuf::from(local_appdata_os.expect("checked non-empty above"));
+    for component in IDENTITY_SUBDIR_COMPONENTS {
+        path.push(component);
+    }
+    (path, DpapiScope::CurrentUser)
+}
+
+/// Resolves the default Windows DPAPI identity storage directory
+/// (`%LOCALAPPDATA%\JustDrop\identity` for interactive users, or
+/// `%ProgramData%\JustDrop\identity` when running as SYSTEM/service or when `%LOCALAPPDATA%`
+/// is unavailable).
+pub fn default_dpapi_identity_dir() -> Result<PathBuf> {
+    Ok(resolve_default_dpapi_location().0)
 }
 
 /// Atomically writes `data` to `target_path` by writing to a unique sibling temporary
@@ -357,18 +466,24 @@ impl SecretStore for TestFileSecretStore {
 
 /// Real Windows DPAPI-protected [`SecretStore`] (`CryptProtectData` / `CryptUnprotectData`).
 ///
-/// - **Current User Scope**: never sets `CRYPTPROTECT_LOCAL_MACHINE`, binding ciphertext to
-///   the current interactive Windows user's DPAPI master key.
+/// - **Scope Selection**:
+///   - Interactive user mode ([`DpapiScope::CurrentUser`]): binds ciphertext to the current
+///     Windows user's DPAPI master key under `%LOCALAPPDATA%\JustDrop\identity\`.
+///   - Service / `LocalSystem` mode ([`DpapiScope::LocalMachine`]): uses
+///     `CRYPTPROTECT_LOCAL_MACHINE` under `%ProgramData%\JustDrop\identity\` (or a custom
+///     directory via [`Self::for_service_dir`]) hardened with a `SYSTEM` + `Administrators`-only
+///     DACL so credentials persist reliably across SCM service restarts instead of falling back
+///     to volatile in-memory storage.
 /// - **Non-interactive**: always passes `CRYPTPROTECT_UI_FORBIDDEN`.
 /// - **Application Entropy**: binds records to [`DPAPI_ENTROPY`] (`b"JustDrop.Identity.v1"`).
 /// - **Memory Hygiene**: zeroizes `LocalAlloc` buffers allocated by DPAPI before releasing
 ///   them with `LocalFree`.
-/// - **Atomic Disk Persistence**: writes ciphertext blobs under
-///   `%LOCALAPPDATA%\JustDrop\identity\` via temp-file + `sync_all` + atomic rename.
+/// - **Atomic Disk Persistence**: writes ciphertext blobs via temp-file + `sync_all` + atomic rename.
 #[cfg(windows)]
 pub struct DpapiSecretStore {
     root_dir: PathBuf,
     entropy: Vec<u8>,
+    scope: DpapiScope,
 }
 
 #[cfg(windows)]
@@ -377,25 +492,57 @@ impl fmt::Debug for DpapiSecretStore {
         f.debug_struct("DpapiSecretStore")
             .field("root_dir", &self.root_dir)
             .field("entropy_len", &self.entropy.len())
+            .field("scope", &self.scope)
             .finish()
     }
 }
 
 #[cfg(windows)]
 impl DpapiSecretStore {
-    /// Creates a DPAPI secret store using the default directory
-    /// `%LOCALAPPDATA%\JustDrop\identity` and [`DPAPI_ENTROPY`].
+    /// Creates a DPAPI secret store using the resolved default location:
+    /// - `%LOCALAPPDATA%\JustDrop\identity` (`CurrentUser`) for interactive users;
+    /// - `%ProgramData%\JustDrop\identity` (`LocalMachine` + restrictive ACL) when running as
+    ///   `LocalSystem`/service account or when `%LOCALAPPDATA%` is unavailable.
     pub fn new() -> Result<Self> {
-        let root_dir = default_dpapi_identity_dir()?;
-        Ok(Self::with_dir(root_dir))
+        let (root_dir, scope) = resolve_default_dpapi_location();
+        match scope {
+            DpapiScope::LocalMachine => Ok(Self::for_service_dir(root_dir)),
+            DpapiScope::CurrentUser => Ok(Self::with_dir(root_dir)),
+        }
     }
 
-    /// Creates a DPAPI secret store rooted at a custom directory with [`DPAPI_ENTROPY`].
+    /// Creates a Current-User-scoped DPAPI secret store rooted at a custom directory with
+    /// [`DPAPI_ENTROPY`].
     pub fn with_dir(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
             entropy: DPAPI_ENTROPY.to_vec(),
+            scope: DpapiScope::CurrentUser,
         }
+    }
+
+    /// Creates a service-scoped (`CRYPTPROTECT_LOCAL_MACHINE`) DPAPI secret store rooted at
+    /// `root_dir` with [`DPAPI_ENTROPY`], applying a restrictive `SYSTEM` + `Administrators`
+    /// ACL to `root_dir` before writing secrets.
+    pub fn for_service_dir(root_dir: impl Into<PathBuf>) -> Self {
+        let root_dir = root_dir.into();
+        if let Err(err) = ensure_service_identity_dir_acl(&root_dir) {
+            tracing::warn!(
+                dir = %root_dir.display(),
+                error = %err,
+                "could not pre-harden service identity directory ACL during initialization"
+            );
+        }
+        Self {
+            root_dir,
+            entropy: DPAPI_ENTROPY.to_vec(),
+            scope: DpapiScope::LocalMachine,
+        }
+    }
+
+    /// Returns the active [`DpapiScope`] used when encrypting new blobs.
+    pub const fn scope(&self) -> DpapiScope {
+        self.scope
     }
 
     /// Returns the root directory storing `.dpapi` ciphertext blobs.
@@ -411,7 +558,8 @@ impl DpapiSecretStore {
 
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         use windows::Win32::Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+            CryptProtectData,
         };
         use windows::core::PCWSTR;
 
@@ -437,6 +585,10 @@ impl DpapiSecretStore {
             .collect();
 
         let mut data_out = CRYPT_INTEGER_BLOB::default();
+        let mut flags = CRYPTPROTECT_UI_FORBIDDEN;
+        if self.scope == DpapiScope::LocalMachine {
+            flags |= CRYPTPROTECT_LOCAL_MACHINE;
+        }
 
         // SAFETY: `data_in` and `entropy_blob` point to valid immutable byte slices that
         // DPAPI only reads; `desc_wide` is NUL-terminated UTF-16; `data_out` receives a
@@ -448,7 +600,7 @@ impl DpapiSecretStore {
                 Some(&entropy_blob),
                 None,
                 None,
-                CRYPTPROTECT_UI_FORBIDDEN,
+                flags,
                 &mut data_out,
             )
         };
@@ -519,6 +671,15 @@ impl DpapiSecretStore {
 impl SecretStore for DpapiSecretStore {
     fn store(&self, key: &str, plaintext: &[u8]) -> Result<()> {
         let path = self.blob_path(key)?;
+        if self.scope == DpapiScope::LocalMachine
+            && let Err(err) = ensure_service_identity_dir_acl(&self.root_dir)
+        {
+            tracing::warn!(
+                dir = %self.root_dir.display(),
+                error = %err,
+                "failed to apply restrictive ACL to service DPAPI directory"
+            );
+        }
         let ciphertext = self.protect(plaintext)?;
         atomic_write_file(&path, &ciphertext)
     }
@@ -588,6 +749,157 @@ impl Drop for LocalBlobGuard {
             self.blob.cbData = 0;
         }
     }
+}
+
+/// Checks whether the current Windows process token belongs to `LocalSystem`, `LocalService`,
+/// or `NetworkService`.
+#[cfg(windows)]
+fn is_current_process_service_account() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `token` is closed before return.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+
+    let mut required_len: u32 = 0;
+    // SAFETY: Querying required buffer length for `TokenUser`.
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut required_len) };
+    if required_len == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return false;
+    }
+
+    let mut buf = vec![0u8; required_len as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            required_len,
+            &mut required_len,
+        )
+    }
+    .is_ok();
+
+    let is_service = if ok && (buf.len() >= std::mem::size_of::<TOKEN_USER>()) {
+        // SAFETY: `buf` holds a `TOKEN_USER` populated by `GetTokenInformation`.
+        let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        let sid = user.User.Sid;
+        unsafe {
+            IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
+                || IsWellKnownSid(sid, WinLocalServiceSid).as_bool()
+                || IsWellKnownSid(sid, WinNetworkServiceSid).as_bool()
+        }
+    } else {
+        false
+    };
+
+    // SAFETY: `token` was opened by `OpenProcessToken`.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    is_service
+}
+
+/// Creates `dir` if missing and applies a protected DACL restricting access to `SYSTEM` and
+/// Built-in `Administrators` so machine-scoped DPAPI blobs cannot be read by non-admin users.
+#[cfg(windows)]
+fn ensure_service_identity_dir_acl(dir: &Path) -> Result<()> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    fs::create_dir_all(dir).map_err(|source| IdentityError::Io {
+        operation: "create service identity directory",
+        source,
+    })?;
+
+    let sddl_wide: Vec<u16> = SERVICE_IDENTITY_DIR_SDDL
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+
+    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sd` is freed via `LocalFree` below.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| IdentityError::SecretStore {
+        reason: format!("failed to parse service identity directory SDDL: {e}"),
+    })?;
+
+    let mut dacl_present = windows::core::BOOL(0);
+    let mut dacl_ptr: *mut ACL = core::ptr::null_mut();
+    let mut dacl_defaulted = windows::core::BOOL(0);
+
+    let dacl_res = unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+    };
+
+    let apply_res = if dacl_res.is_ok() && dacl_present.as_bool() && !dacl_ptr.is_null() {
+        let mut path_wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                PWSTR(path_wide.as_mut_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl_ptr.cast_const()),
+                None,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(IdentityError::SecretStore {
+                reason: format!(
+                    "failed to apply restrictive ACL to service identity directory (Win32 error {})",
+                    status.0
+                ),
+            })
+        }
+    } else {
+        Err(IdentityError::SecretStore {
+            reason: "parsed service identity SDDL did not contain a valid DACL".to_string(),
+        })
+    };
+
+    if !sd.0.is_null() {
+        // SAFETY: `sd.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0.cast::<c_void>())));
+        }
+    }
+
+    apply_res
 }
 
 #[cfg(test)]
@@ -679,6 +991,49 @@ mod tests {
 
         // Idempotent second delete
         store.delete("apple_id_session_v1").unwrap();
+    }
+
+    #[test]
+    fn service_account_env_detection_triggers_local_machine_programdata_fallback() {
+        // Missing or empty LOCALAPPDATA (typical Session 0 LocalSystem) -> service context
+        assert!(is_service_context_env(None, None, None));
+        assert!(is_service_context_env(Some("   "), Some("Alice"), None));
+
+        // systemprofile / serviceprofiles paths -> service context
+        assert!(is_service_context_env(
+            Some(r"C:\Windows\system32\config\systemprofile\AppData\Local"),
+            Some("Alice"),
+            None
+        ));
+        assert!(is_service_context_env(
+            Some(r"C:\Windows\ServiceProfiles\LocalService\AppData\Local"),
+            None,
+            None
+        ));
+        assert!(is_service_context_env(
+            Some(r"C:\Users\Alice\AppData\Local"),
+            Some("SYSTEM"),
+            None
+        ));
+        assert!(is_service_context_env(
+            Some(r"C:\Users\Alice\AppData\Local"),
+            Some("WORKSTATION$"),
+            None
+        ));
+
+        // Normal interactive user -> CurrentUser context
+        assert!(!is_service_context_env(
+            Some(r"C:\Users\Alice\AppData\Local"),
+            Some("Alice"),
+            Some(r"C:\Users\Alice")
+        ));
+
+        let svc_dir = default_service_dpapi_identity_dir();
+        let text = svc_dir.to_string_lossy();
+        assert!(
+            text.ends_with("JustDrop/identity") || text.ends_with(r"JustDrop\identity"),
+            "unexpected service DPAPI dir: {text}"
+        );
     }
 
     #[cfg(windows)]
