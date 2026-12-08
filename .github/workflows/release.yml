@@ -120,6 +120,54 @@ jobs:
           print(f"Binary hygiene PASSED ({len(tracked)} tracked files).")
           '@ | python -
 
+      - name: Stamp release version into Cargo.toml & sync Cargo.lock
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+            throw "Resolved version '$version' is not a valid SemVer 2.0 version for Cargo.toml."
+          }
+
+          $cargoPath = (Resolve-Path -LiteralPath "Cargo.toml").Path
+          $content = [System.IO.File]::ReadAllText($cargoPath)
+          $sectionRegex = [regex]::new('(?m)^\[workspace\.package\][ \t]*(?:#[^\r\n]*)?(?:\r?\n[\s\S]*?)?(?=\r?\n[ \t]*\[|\z)')
+          $sectionMatches = $sectionRegex.Matches($content)
+          if ($sectionMatches.Count -ne 1) {
+            throw "Expected exactly one [workspace.package] table in Cargo.toml, found $($sectionMatches.Count)."
+          }
+
+          $section = $sectionMatches[0]
+          $verRegex = [regex]::new('(?m)^([ \t]*version[ \t]*=[ \t]*")([^"\r\n]+)(")')
+          $verMatches = $verRegex.Matches($section.Value)
+          if ($verMatches.Count -ne 1) {
+            throw "Expected exactly one version key inside [workspace.package] in Cargo.toml, found $($verMatches.Count)."
+          }
+
+          $verMatch = $verMatches[0]
+          $currentVersion = $verMatch.Groups[2].Value
+          if ($currentVersion -eq $version) {
+            Write-Host "Cargo.toml [workspace.package] version is already $version; no stamp needed."
+            exit 0
+          }
+
+          $absIndex = $section.Index + $verMatch.Groups[2].Index
+          $absLen = $verMatch.Groups[2].Length
+          $updated = $content.Substring(0, $absIndex) + $version + $content.Substring($absIndex + $absLen)
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($cargoPath, $updated, $utf8NoBom)
+          Write-Host "Stamped Cargo.toml [workspace.package] version: $currentVersion -> $version"
+
+          & cargo update --workspace --offline
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Offline cargo update --workspace did not succeed (cold cache); retrying online..."
+            & cargo update --workspace
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo update --workspace failed with exit code $LASTEXITCODE"
+            }
+          }
+          Write-Host "Synchronized Cargo.lock workspace package versions to $version."
+
       - name: Generate THIRD_PARTY_NOTICES.md & enforce license compliance
         shell: pwsh
         run: |
@@ -133,6 +181,33 @@ jobs:
 
       - name: Build Rust workspace (Release x64)
         run: cargo build --workspace --release
+
+      - name: Verify built Rust binaries report stamped release version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          $escaped = [regex]::Escape($version)
+          $binaries = @(
+            "target\release\justdrop.exe",
+            "target\release\justdrop-service.exe",
+            "target\release\justdrop-restore-wifi.exe",
+            "target\release\justdrop-radio-usb.exe",
+            "target\release\justdrop-radio-pcie.exe"
+          )
+          foreach ($bin in $binaries) {
+            if (-not (Test-Path -LiteralPath $bin)) {
+              throw "Expected built binary not found: $bin"
+            }
+            $out = ((& $bin --version 2>&1) | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "$bin --version exited with code $LASTEXITCODE (output: $out)"
+            }
+            if ($out -notmatch "(?m)(?:^|\s)$escaped(?:\s|$)") {
+              throw "Version mismatch for ${bin}: expected '$version', got '$out'"
+            }
+            Write-Host "Verified ${bin}: $out"
+          }
 
       - name: Stage Rust binaries & ShellExt DLL
         shell: pwsh
