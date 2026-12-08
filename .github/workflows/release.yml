@@ -105,6 +105,19 @@ jobs:
           cache: true
           cache-dependency-path: installer/setup/go.sum
 
+      # Rust binaries take their version from `env!("CARGO_PKG_VERSION")` (the
+      # auto-updater compares against it), so the release version MUST be written
+      # into Cargo.toml / Cargo.lock / csproj / installer defaults before building.
+      # Otherwise every release reports the stale repo version and the updater
+      # offers the same update forever.
+      - name: Stamp release version into all manifests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          python scripts/sync-version.py --set $version
+          if ($LASTEXITCODE -ne 0) { throw "sync-version.py --set $version failed with exit code $LASTEXITCODE" }
+
       - name: Verify binary hygiene (.dll / .bin / .exe / .sys)
         shell: pwsh
         run: |
@@ -133,6 +146,20 @@ jobs:
 
       - name: Build Rust workspace (Release x64)
         run: cargo build --workspace --release
+
+      - name: Verify Rust binaries report the release version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          foreach ($exe in @("justdrop", "justdrop-service")) {
+            $out = (& "target\release\$exe.exe" --version 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "$exe.exe --version failed with exit code $LASTEXITCODE" }
+            if ($out -ne "$exe $version") {
+              throw "$exe.exe reports '$out', expected '$exe $version' (version stamping did not reach the Rust build)"
+            }
+            Write-Host "$exe.exe --version -> $out"
+          }
 
       - name: Stage Rust binaries & ShellExt DLL
         shell: pwsh

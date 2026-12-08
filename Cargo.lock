@@ -433,7 +433,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "justdrop-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "clap",
  "justdrop-core",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "bytes",
  "justdrop-radio-pcie",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-diag"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "regex",
  "serde",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-identity"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-radio-pcie"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "clap",
  "justdrop-radio-proto",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-radio-proto"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-radio-usb"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "clap",
  "justdrop-radio-proto",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-service"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "clap",
  "justdrop-core",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "justdrop-shell-ext"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.19"
 dependencies = [
  "serde",
  "serde_json",

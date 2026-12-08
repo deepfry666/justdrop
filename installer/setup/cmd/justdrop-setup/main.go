@@ -19,7 +19,7 @@ import (
 )
 
 // buildVersion is injected at link time by cmd/pack-installer.
-var buildVersion = "0.1.0-alpha.1"
+var buildVersion = "0.1.0-alpha.19"
 
 type cliArgs struct {
 	silent           bool

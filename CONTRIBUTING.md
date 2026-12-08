@@ -14,3 +14,9 @@
 - 分支命名：`feat/<name>`、`fix/<name>`、`docs/<name>`、`refactor/<name>`
 - 提交信息遵循 Conventional Commits（如 `feat(diag): add BLE peripheral role probe`）
 - 确保本地及 CI 检查通过后再发起 Pull Request
+
+## 版本号
+
+- 唯一版本源是根目录 `Cargo.toml` 的 `[workspace.package].version`；`Cargo.lock`、`JustDrop.App.csproj`、`installer/justdrop-setup.iss` 与 Go 安装器默认值必须与之一致，CI 通过 `python3 scripts/sync-version.py --check` 校验。
+- 手动改版本：`python3 scripts/sync-version.py --set 0.1.0-alpha.20`（会同步改写上述全部文件）。
+- 发版：推送 `v<版本>` 标签即可，`release.yml` 会在构建前自动把标签版本写入所有清单，并在构建后校验 `justdrop.exe` / `justdrop-service.exe --version` 与标签一致。
