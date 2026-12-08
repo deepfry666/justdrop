@@ -941,9 +941,9 @@ function Select-LivePeer {
                 $p = $peersList[$i]
                 $pName = [string](Get-JsonProp $p 'computer_name' 'Unknown')
                 $pModel = [string](Get-JsonProp $p 'model_name' '-')
-                $pId = [string](Get-JsonProp $p 'peer_id' '')
+                $pPeerId = [string](Get-JsonProp $p 'peer_id' '')
                 $pAddr = [string](Get-JsonProp $p 'address' '')
-                Write-Host ("  [{0}] {1} ({2})  id={3}  addr={4}" -f ($i + 1), $pName, $pModel, $pId, $pAddr)
+                Write-Host ("  [{0}] {1} ({2})  id={3}  addr={4}" -f ($i + 1), $pName, $pModel, $pPeerId, $pAddr)
             }
         }
         $choice = Read-Host '输入编号 (如 1) 或直接粘贴 peer_id / IPv6；输入 R 重新扫描；输入 S 跳过 (Enter defaults to 1 if present)'
