@@ -475,6 +475,7 @@ fn localize_verdict_zh(verdict: &str) -> &'static str {
     match verdict {
         "Ready" => "硬件就绪",
         "ReceiveOnly" => "仅可接收",
+        "ExperimentalAvailable" => "可手动开启实验性支持",
         "NeedsCompatibleAdapter" => "需要兼容无线网卡",
         "UnsupportedOs" => "操作系统不受支持",
         _ => "未通过硬件兼容性预检",

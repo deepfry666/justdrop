@@ -15,8 +15,8 @@ use crate::ipc::{
     RunDiagnosticsParams, SendFilesParams, SendUrlsParams, SequencedServiceEvent, ServiceEvent,
     SetAutoAcceptOwnDevicesParams, SetAutoAcceptOwnDevicesResult, SetAutoReleasePolicyParams,
     SetDeviceNameParams, SetDeviceNameResult, SetReceiveDirectoryParams, SetVisibilityParams,
-    SignInIdentityParams, TransferIdParams, WaitEventsParams, WaitEventsResult,
-    default_auto_release_idle_secs, serve_rpc_stream,
+    SignInIdentityParams, StartBluetoothServiceResult, TransferIdParams, WaitEventsParams,
+    WaitEventsResult, default_auto_release_idle_secs, serve_rpc_stream,
 };
 use crate::state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -29,6 +29,7 @@ use crate::watchdog::{
     RestoreReport, RestoreTrigger, WifiRestorer, default_pcie_firmware_search_dirs,
     discover_installed_oem_wifi_script, verify_pcie_firmware_present,
 };
+use crate::windows_service::{BluetoothServiceStarter, OsBluetoothServiceStarter};
 #[cfg(windows)]
 use justdrop_core::upstream::owly_airdrop::driver::mdns as ad_mdns_drv;
 use justdrop_core::upstream::owly_airdrop::proto::{mdns as ad_mdns, plist as ad_plist};
@@ -699,6 +700,7 @@ pub struct ServiceRuntime {
     restorer: WifiRestorer,
     pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
     motw: Arc<dyn MotwWriter>,
+    bt_service_starter: Arc<dyn BluetoothServiceStarter>,
     inner: Mutex<RuntimeInner>,
     event_tx: broadcast::Sender<ServiceEvent>,
     event_notify: Arc<Notify>,
@@ -816,6 +818,33 @@ impl ServiceRuntime {
         identity_store: Arc<dyn SecretStore>,
         oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>>,
         pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
+    ) -> Result<Arc<Self>> {
+        Self::with_all_backends(
+            config,
+            probe,
+            firewall,
+            process_controller,
+            motw,
+            identity_store,
+            oem_restorer,
+            pcie_binder,
+            Arc::new(OsBluetoothServiceStarter),
+        )
+    }
+
+    /// Constructs a [`ServiceRuntime`] with all pluggable platform backends, including a custom
+    /// [`BluetoothServiceStarter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_backends(
+        config: ServiceConfig,
+        probe: Arc<dyn SystemProbe + Send + Sync>,
+        firewall: Arc<dyn FirewallManager>,
+        process_controller: Arc<dyn RadioProcessController>,
+        motw: Arc<dyn MotwWriter>,
+        identity_store: Arc<dyn SecretStore>,
+        oem_restorer: Option<Arc<dyn OemWifiDriverRestorer>>,
+        pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
+        bt_service_starter: Arc<dyn BluetoothServiceStarter>,
     ) -> Result<Arc<Self>> {
         // Fail fast if SDDL violates JustDrop's strict local-only ACL policy.
         validate_control_pipe_sddl(&config.sddl)?;
@@ -1003,6 +1032,7 @@ impl ServiceRuntime {
             restorer,
             pcie_binder,
             motw,
+            bt_service_starter,
             inner: Mutex::new(initial_inner),
             event_tx,
             event_notify: Arc::new(Notify::new()),
@@ -2226,6 +2256,9 @@ impl ServiceRuntime {
                 id,
                 self.rpc_set_auto_accept_own_devices(request.params, &caller),
             ),
+            RpcMethod::StartBluetoothService => {
+                into_rpc_resp(id, self.rpc_start_bluetooth_service(request.params).await)
+            }
         }
     }
 
@@ -2889,10 +2922,9 @@ impl ServiceRuntime {
 
     fn rpc_run_diagnostics(&self, params: serde_json::Value) -> Result<DiagnosticsRpcResult> {
         let parsed: RunDiagnosticsParams = parse_opt_params(params, "RunDiagnostics")?;
-        let options = if parsed.m1_usb_only {
-            EvalOptions::m1_usb_only()
-        } else {
-            EvalOptions::default()
+        let options = EvalOptions {
+            allow_builtin_tier2: !parsed.m1_usb_only,
+            allow_experimental_tier3: parsed.allow_experimental_tier3,
         };
         let locale = parse_locale(parsed.locale.as_deref(), self.config.locale);
         let report = self.evaluate_diagnostics(options)?;
@@ -2909,6 +2941,29 @@ impl ServiceRuntime {
             verdict_badge,
             guidance,
         })
+    }
+
+    async fn rpc_start_bluetooth_service(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<StartBluetoothServiceResult> {
+        let valid_empty = match &params {
+            serde_json::Value::Null => true,
+            serde_json::Value::Object(map) if map.is_empty() => true,
+            _ => false,
+        };
+        if !valid_empty {
+            return Err(ServiceError::InvalidParams {
+                reason: "StartBluetoothService accepts no parameters and only manages Windows Bluetooth Support Service (bthserv)"
+                    .into(),
+            });
+        }
+        let starter = Arc::clone(&self.bt_service_starter);
+        tokio::task::spawn_blocking(move || starter.start_bthserv())
+            .await
+            .map_err(|err| ServiceError::WindowsService {
+                reason: format!("StartBluetoothService worker failed: {err}"),
+            })?
     }
 
     fn rpc_export_redacted_diagnostics(
@@ -6751,7 +6806,7 @@ mod tests {
                 is_advertisement_offload_supported: true,
                 is_radio_on: true,
                 bluetooth_service_running: Some(true),
-                probe_error: None,
+                ..BleCapabilities::default()
             },
             conflicting_virtual_adapters: Vec::new(),
             security: SecurityEnvironment {
@@ -7146,7 +7201,7 @@ mod tests {
                 is_advertisement_offload_supported: true,
                 is_radio_on: true,
                 bluetooth_service_running: Some(true),
-                probe_error: None,
+                ..BleCapabilities::default()
             },
             conflicting_virtual_adapters: Vec::new(),
             security: SecurityEnvironment {

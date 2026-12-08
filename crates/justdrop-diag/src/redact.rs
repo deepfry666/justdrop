@@ -5,11 +5,12 @@ use crate::database::{
 use crate::error::DiagError;
 use crate::i18n::{self, Locale};
 use crate::probe::{
-    BleCapabilities, HostMetadata, OsInfo, SecurityEnvironment, TelemetrySnapshot,
+    BleCapabilities, BleRootCause, HostMetadata, OsInfo, SecurityEnvironment, TelemetrySnapshot,
     VirtualAdapterConflict,
 };
 use crate::report::{
     DiagnosticReport, EvaluatedAdapter, GuidanceItem, LocalizedAction, OverallVerdict,
+    TransferCapabilities,
 };
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,10 @@ pub struct RedactedDiagnosticReport {
     pub os: OsInfo,
     pub adapters: Vec<RedactedAdapter>,
     pub ble: BleCapabilities,
+    #[serde(default)]
+    pub ble_root_cause: BleRootCause,
+    #[serde(default)]
+    pub capabilities: TransferCapabilities,
     pub conflicting_virtual_adapters: Vec<VirtualAdapterConflict>,
     pub security: SecurityEnvironment,
     pub host: HostMetadata,
@@ -535,6 +540,9 @@ pub fn redact_report(report: &DiagnosticReport, locale: Locale) -> RedactedDiagn
     let mut ble = report.ble.clone();
     ble.adapter_name = ble.adapter_name.as_deref().map(|n| session.scrub_text(n));
     ble.probe_error = ble.probe_error.as_deref().map(|e| session.scrub_text(e));
+    if let Some(pnp) = ble.pnp_device.as_mut() {
+        pnp.device_name = pnp.device_name.as_deref().map(|n| session.scrub_text(n));
+    }
 
     let conflicting_virtual_adapters: Vec<VirtualAdapterConflict> = report
         .conflicting_virtual_adapters
@@ -597,6 +605,8 @@ pub fn redact_report(report: &DiagnosticReport, locale: Locale) -> RedactedDiagn
         os: report.os.clone(),
         adapters,
         ble,
+        ble_root_cause: report.ble_root_cause,
+        capabilities: report.capabilities.clone(),
         conflicting_virtual_adapters,
         security: report.security.clone(),
         host,
@@ -688,6 +698,11 @@ impl RedactedDiagnosticReport {
                     "- **总体结论**：**{}** (`{:?}`)",
                     verdict_text, self.verdict
                 );
+                let (recv_line, send_line) =
+                    i18n::format_capabilities_summary_lines(&self.capabilities, locale);
+                let _ = writeln!(md, "- **能力概览**：");
+                let _ = writeln!(md, "  - {recv_line}");
+                let _ = writeln!(md, "  - {send_line}");
                 let _ = writeln!(
                     md,
                     "- **操作系统**：{} {} ({})",
@@ -734,9 +749,34 @@ impl RedactedDiagnosticReport {
                 let _ = writeln!(md);
                 let _ = writeln!(
                     md,
+                    "- **蓝牙诊断结论**：{}",
+                    i18n::ble_root_cause_label(self.ble_root_cause, locale)
+                );
+                let _ = writeln!(
+                    md,
                     "- **蓝牙适配器存在**：{}",
                     yes_no(self.ble.adapter_present, locale)
                 );
+                if let Some(start_type) = self.ble.bluetooth_service_start_type {
+                    let _ = writeln!(
+                        md,
+                        "- **蓝牙服务启动类型 / 运行状态**：`{start_type:?}` / `{}`",
+                        self.ble
+                            .bluetooth_service_state
+                            .as_deref()
+                            .unwrap_or("unknown")
+                    );
+                }
+                if let Some(pnp) = &self.ble.pnp_device {
+                    let _ = writeln!(
+                        md,
+                        "- **蓝牙 PnP 硬件存在**：{}（problem_code: {}）",
+                        yes_no(pnp.device_present, locale),
+                        pnp.problem_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                }
                 let _ = writeln!(
                     md,
                     "- **低功耗蓝牙 (BLE)**：{}",
@@ -825,6 +865,11 @@ impl RedactedDiagnosticReport {
                     "- **Overall Verdict**: **{}** (`{:?}`)",
                     verdict_text, self.verdict
                 );
+                let (recv_line, send_line) =
+                    i18n::format_capabilities_summary_lines(&self.capabilities, locale);
+                let _ = writeln!(md, "- **Transfer Capabilities**:");
+                let _ = writeln!(md, "  - {recv_line}");
+                let _ = writeln!(md, "  - {send_line}");
                 let _ = writeln!(
                     md,
                     "- **Operating System**: {} {} ({})",
@@ -871,9 +916,34 @@ impl RedactedDiagnosticReport {
                 let _ = writeln!(md);
                 let _ = writeln!(
                     md,
+                    "- **Diagnosed Root Cause**: {}",
+                    i18n::ble_root_cause_label(self.ble_root_cause, locale)
+                );
+                let _ = writeln!(
+                    md,
                     "- **Adapter Present**: {}",
                     yes_no(self.ble.adapter_present, locale)
                 );
+                if let Some(start_type) = self.ble.bluetooth_service_start_type {
+                    let _ = writeln!(
+                        md,
+                        "- **Bluetooth Service Startup / State**: `{start_type:?}` / `{}`",
+                        self.ble
+                            .bluetooth_service_state
+                            .as_deref()
+                            .unwrap_or("unknown")
+                    );
+                }
+                if let Some(pnp) = &self.ble.pnp_device {
+                    let _ = writeln!(
+                        md,
+                        "- **Bluetooth PnP Device Present**: {} (problem_code: {})",
+                        yes_no(pnp.device_present, locale),
+                        pnp.problem_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                }
                 let _ = writeln!(
                     md,
                     "- **Low Energy Supported**: {}",

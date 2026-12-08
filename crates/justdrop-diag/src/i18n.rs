@@ -1,7 +1,11 @@
 use crate::database::{
     recommended_tier1_usb_specs, MilestoneStage, RadioMode, SupportTier, UnsupportedReason,
 };
-use crate::report::{GuidanceCode, GuidanceItem, NextAction, OverallVerdict, Severity};
+use crate::probe::BleRootCause;
+use crate::report::{
+    CapabilityBlockedReason, GuidanceCode, GuidanceItem, NextAction, OverallVerdict, Severity,
+    TransferCapabilities,
+};
 use serde::{Deserialize, Serialize};
 
 /// Supported UI and diagnostic report languages (`docs/UI_DESIGN.md` §3).
@@ -87,9 +91,11 @@ pub const fn verdict_badge(verdict: OverallVerdict, locale: Locale) -> &'static 
     match (verdict, locale) {
         (OverallVerdict::Ready, Locale::ZhCn) => "完全就绪",
         (OverallVerdict::Ready, Locale::EnUs) => "Ready",
-        (OverallVerdict::ReceiveOnly, Locale::ZhCn) => "仅可接收（蓝牙未开启或不支持唤醒广播）",
-        (OverallVerdict::ReceiveOnly, Locale::EnUs) => {
-            "Receive Only (Bluetooth Off or Wake Broadcast Unsupported)"
+        (OverallVerdict::ReceiveOnly, Locale::ZhCn) => "仅可接收（蓝牙不可用）",
+        (OverallVerdict::ReceiveOnly, Locale::EnUs) => "Receive Only (Bluetooth Unavailable)",
+        (OverallVerdict::ExperimentalAvailable, Locale::ZhCn) => "可手动开启实验性支持",
+        (OverallVerdict::ExperimentalAvailable, Locale::EnUs) => {
+            "Experimental Support Available (Opt-In)"
         }
         (OverallVerdict::NeedsCompatibleAdapter, Locale::ZhCn) => "需要兼容无线网卡",
         (OverallVerdict::NeedsCompatibleAdapter, Locale::EnUs) => {
@@ -123,6 +129,8 @@ pub const fn next_action_label(action: NextAction, locale: Locale) -> &'static s
         }
         (NextAction::TurnOnBluetooth, Locale::ZhCn) => "打开蓝牙以启用发送功能",
         (NextAction::TurnOnBluetooth, Locale::EnUs) => "Turn On Bluetooth to Enable Sending",
+        (NextAction::StartBluetoothService, Locale::ZhCn) => "启动蓝牙服务",
+        (NextAction::StartBluetoothService, Locale::EnUs) => "Start Bluetooth Service",
         (NextAction::CleanConflictingVirtualAdapters, Locale::ZhCn) => "清理冲突的残留虚拟网卡",
         (NextAction::CleanConflictingVirtualAdapters, Locale::EnUs) => {
             "Clean Up Conflicting Virtual Network Adapters"
@@ -140,20 +148,162 @@ pub const fn next_action_label(action: NextAction, locale: Locale) -> &'static s
     }
 }
 
-/// Format neutral recommended USB adapter specifications (chipset + VID/PID, zero commercial links).
+/// Plain-language localized label describing a diagnosed Bluetooth root cause.
+pub const fn ble_root_cause_label(cause: BleRootCause, locale: Locale) -> &'static str {
+    match (cause, locale) {
+        (BleRootCause::Ok, Locale::ZhCn) => "蓝牙已就绪（可正常发送与唤醒附近设备）",
+        (BleRootCause::Ok, Locale::EnUs) => "Ready (Sending & Nearby Discovery Supported)",
+        (BleRootCause::ServiceDisabledByPolicy, Locale::ZhCn) => "蓝牙支持服务已被系统策略禁用",
+        (BleRootCause::ServiceDisabledByPolicy, Locale::EnUs) => {
+            "Bluetooth Service Disabled by System Policy"
+        }
+        (BleRootCause::ServiceStopped, Locale::ZhCn) => "蓝牙支持服务未运行",
+        (BleRootCause::ServiceStopped, Locale::EnUs) => "Bluetooth Service Stopped",
+        (BleRootCause::DriverMissing, Locale::ZhCn) => "蓝牙驱动未安装或异常",
+        (BleRootCause::DriverMissing, Locale::EnUs) => "Bluetooth Driver Missing or Failed",
+        (BleRootCause::DeviceDisabled, Locale::ZhCn) => "蓝牙设备在设备管理器中已禁用",
+        (BleRootCause::DeviceDisabled, Locale::EnUs) => "Bluetooth Disabled in Device Manager",
+        (BleRootCause::RadioOff, Locale::ZhCn) => "蓝牙开关已关闭",
+        (BleRootCause::RadioOff, Locale::EnUs) => "Bluetooth Is Turned Off",
+        (BleRootCause::NoPeripheralRole, Locale::ZhCn) => "当前蓝牙硬件不支持发起唤醒广播",
+        (BleRootCause::NoPeripheralRole, Locale::EnUs) => {
+            "Bluetooth Hardware Does Not Support Broadcast Discovery"
+        }
+        (BleRootCause::NoHardware, Locale::ZhCn) => "未检测到蓝牙硬件",
+        (BleRootCause::NoHardware, Locale::EnUs) => "No Bluetooth Hardware Detected",
+        (BleRootCause::Unknown, Locale::ZhCn) => "未能确认蓝牙可用状态",
+        (BleRootCause::Unknown, Locale::EnUs) => "Bluetooth Status Unknown",
+    }
+}
+
+/// Plain-language localized explanation when receive or send capability is blocked.
+pub const fn capability_blocked_reason_text(
+    reason: CapabilityBlockedReason,
+    locale: Locale,
+) -> &'static str {
+    match (reason, locale) {
+        (CapabilityBlockedReason::UnsupportedOs, Locale::ZhCn) => {
+            "系统版本低于 Windows 10 (2004) 64 位要求"
+        }
+        (CapabilityBlockedReason::UnsupportedOs, Locale::EnUs) => {
+            "Requires 64-bit Windows 10 (2004) or later"
+        }
+        (CapabilityBlockedReason::NoCompatibleWifiAdapter, Locale::ZhCn) => {
+            "当前缺少可用的兼容无线网卡，可接入推荐 USB 无线网卡"
+        }
+        (CapabilityBlockedReason::NoCompatibleWifiAdapter, Locale::EnUs) => {
+            "No compatible wireless adapter ready; plug in a recommended USB adapter"
+        }
+        (CapabilityBlockedReason::ExperimentalOptInRequired, Locale::ZhCn) => {
+            "需在「设置 → 高级」开启实验性支持，或接入独立 USB 网卡"
+        }
+        (CapabilityBlockedReason::ExperimentalOptInRequired, Locale::EnUs) => {
+            "Enable experimental adapter support in Settings → Advanced, or plug in a USB adapter"
+        }
+        (CapabilityBlockedReason::ModeswitchRequired, Locale::ZhCn) => {
+            "USB 无线网卡正处于虚拟驱动光盘模式，需切换后使用"
+        }
+        (CapabilityBlockedReason::ModeswitchRequired, Locale::EnUs) => {
+            "USB wireless adapter is in virtual driver CD-ROM mode; switch modes first"
+        }
+        (CapabilityBlockedReason::BleServiceDisabledByPolicy, Locale::ZhCn) => {
+            "Windows 蓝牙支持服务被系统策略设为禁用"
+        }
+        (CapabilityBlockedReason::BleServiceDisabledByPolicy, Locale::EnUs) => {
+            "Windows Bluetooth Support Service is disabled by system policy"
+        }
+        (CapabilityBlockedReason::BleServiceStopped, Locale::ZhCn) => {
+            "Windows 蓝牙支持服务未启动，可点击下方按钮尝试启动"
+        }
+        (CapabilityBlockedReason::BleServiceStopped, Locale::EnUs) => {
+            "Windows Bluetooth Support Service is stopped; start it below to send"
+        }
+        (CapabilityBlockedReason::BleDriverMissing, Locale::ZhCn) => {
+            "检测到蓝牙硬件，但驱动程序未安装或未能正常启动"
+        }
+        (CapabilityBlockedReason::BleDriverMissing, Locale::EnUs) => {
+            "Bluetooth hardware was detected, but its driver is missing or failed to start"
+        }
+        (CapabilityBlockedReason::BleDeviceDisabled, Locale::ZhCn) => {
+            "蓝牙硬件已在设备管理器中被禁用"
+        }
+        (CapabilityBlockedReason::BleDeviceDisabled, Locale::EnUs) => {
+            "Bluetooth hardware is disabled in Device Manager"
+        }
+        (CapabilityBlockedReason::BleRadioOff, Locale::ZhCn) => "本机蓝牙开关当前已关闭",
+        (CapabilityBlockedReason::BleRadioOff, Locale::EnUs) => "Bluetooth switch is turned off",
+        (CapabilityBlockedReason::BleNoPeripheralRole, Locale::ZhCn) => {
+            "当前蓝牙硬件不支持发起设备发现与唤醒（可换用蓝牙 5.0+ USB 适配器）"
+        }
+        (CapabilityBlockedReason::BleNoPeripheralRole, Locale::EnUs) => {
+            "Current Bluetooth hardware cannot broadcast discovery signals (use a Bluetooth 5.0+ USB adapter)"
+        }
+        (CapabilityBlockedReason::BleNoHardware, Locale::ZhCn) => {
+            "这台电脑未检测到蓝牙硬件（如需发送，可插上蓝牙 5.0+ USB 适配器）"
+        }
+        (CapabilityBlockedReason::BleNoHardware, Locale::EnUs) => {
+            "No Bluetooth hardware detected (plug in a Bluetooth 5.0+ USB adapter to send)"
+        }
+        (CapabilityBlockedReason::BleUnknown, Locale::ZhCn) => {
+            "无法确认蓝牙状态，请检查 Windows 蓝牙设置"
+        }
+        (CapabilityBlockedReason::BleUnknown, Locale::EnUs) => {
+            "Could not verify Bluetooth status; check Windows Bluetooth settings"
+        }
+    }
+}
+
+/// Format plain-language `(receive_line, send_line)` summary strings for top-level CLI/Markdown views.
+pub fn format_capabilities_summary_lines(
+    caps: &TransferCapabilities,
+    locale: Locale,
+) -> (String, String) {
+    let receive_line = match (caps.can_receive, caps.receive_blocked_reason, locale) {
+        (true, _, Locale::ZhCn) => "✅ 接收文件：可用".to_string(),
+        (true, _, Locale::EnUs) => "✅ Receive: Available".to_string(),
+        (false, Some(reason), Locale::ZhCn) => format!(
+            "❌ 接收文件：不可用（{}）",
+            capability_blocked_reason_text(reason, locale)
+        ),
+        (false, Some(reason), Locale::EnUs) => format!(
+            "❌ Receive: Unavailable ({})",
+            capability_blocked_reason_text(reason, locale)
+        ),
+        (false, None, Locale::ZhCn) => "❌ 接收文件：不可用".to_string(),
+        (false, None, Locale::EnUs) => "❌ Receive: Unavailable".to_string(),
+    };
+
+    let send_line = match (caps.can_send, caps.send_blocked_reason, locale) {
+        (true, _, Locale::ZhCn) => "✅ 发送文件：可用".to_string(),
+        (true, _, Locale::EnUs) => "✅ Send: Available".to_string(),
+        (false, Some(reason), Locale::ZhCn) => format!(
+            "❌ 发送文件：不可用（{}）",
+            capability_blocked_reason_text(reason, locale)
+        ),
+        (false, Some(reason), Locale::EnUs) => format!(
+            "❌ Send: Unavailable ({})",
+            capability_blocked_reason_text(reason, locale)
+        ),
+        (false, None, Locale::ZhCn) => "❌ 发送文件：不可用".to_string(),
+        (false, None, Locale::EnUs) => "❌ Send: Unavailable".to_string(),
+    };
+
+    (receive_line, send_line)
+}
+
+/// Format plain-language recommended USB adapter summary without dumping raw VID/PID lists.
 pub fn format_tier1_usb_specs_text(locale: Locale) -> String {
     let mut parts = Vec::new();
     for spec in recommended_tier1_usb_specs() {
-        let vid_pids = spec.known_vid_pids.join(", ");
         let models = spec.example_models.join(" / ");
         match locale {
             Locale::ZhCn => parts.push(format!(
-                "{}（{}；设备标识：{}；常见型号如 {}）",
-                spec.chipset, spec.wifi_generation, vid_pids, models
+                "{}（{}；常见型号如 {}）",
+                spec.chipset, spec.wifi_generation, models
             )),
             Locale::EnUs => parts.push(format!(
-                "{} ({}; USB IDs: {}; example models: {})",
-                spec.chipset, spec.wifi_generation, vid_pids, models
+                "{} ({}; example models: {})",
+                spec.chipset, spec.wifi_generation, models
             )),
         }
     }
@@ -202,38 +352,38 @@ pub fn guidance_win10_upgrade_hint(build: u32, locale: Locale) -> GuidanceItem {
     }
 }
 
-pub fn guidance_tier1_ready(chipset: &str, hwid: &str, locale: Locale) -> GuidanceItem {
+pub fn guidance_tier1_ready(chipset: &str, _hwid: &str, locale: Locale) -> GuidanceItem {
     match locale {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier1DedicatedUsbReady,
             severity: Severity::Info,
-            what_happened: format!("已检测到推荐的独立 USB 无线网卡：{chipset}（{hwid}）。"),
+            what_happened: format!("已检测到推荐的独立 USB 无线网卡：{chipset}。"),
             why: "该 USB 无线网卡专用于隔空投送直连，不会占用电脑原有的 Wi-Fi 连接，可边上网边高速收发文件。".into(),
             how_to_fix: "直接点击「开启隔空投送」即可开始使用。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier1DedicatedUsbReady,
             severity: Severity::Info,
-            what_happened: format!("Detected a recommended dedicated USB wireless adapter: {chipset} ({hwid})."),
+            what_happened: format!("Detected a recommended dedicated USB wireless adapter: {chipset}."),
             why: "This USB adapter handles AirDrop direct transfers independently without interrupting your existing Wi-Fi connection.".into(),
             how_to_fix: "Click \"Enable AirDrop\" to start sending and receiving files right away.".into(),
         },
     }
 }
 
-pub fn guidance_tier1_needs_modeswitch(hwid: &str, locale: Locale) -> GuidanceItem {
+pub fn guidance_tier1_needs_modeswitch(_hwid: &str, locale: Locale) -> GuidanceItem {
     match locale {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier1NeedsModeSwitch,
             severity: Severity::Warning,
-            what_happened: format!("检测到兼容 USB 无线网卡当前处于「虚拟驱动光盘」模式（{hwid}）。"),
+            what_happened: "检测到兼容 USB 无线网卡当前处于「虚拟驱动光盘」模式。".into(),
             why: "部分 USB 无线网卡首次插入电脑时会先显示为自带驱动的虚拟光盘，弹出光盘后才会切换为正常无线网卡。".into(),
             how_to_fix: "请在「此电脑」中右键弹出该虚拟光盘，或点击切模按钮完成切换，然后重新检测。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier1NeedsModeSwitch,
             severity: Severity::Warning,
-            what_happened: format!("Detected a compatible USB wireless adapter currently in virtual driver CD-ROM mode ({hwid})."),
+            what_happened: "Detected a compatible USB wireless adapter currently in virtual driver CD-ROM mode.".into(),
             why: "Some USB wireless adapters initially appear as a built-in driver disc until switched into normal Wi-Fi adapter mode.".into(),
             how_to_fix: "Eject the virtual driver disc in File Explorer or run JustDrop's USB mode switch, then re-run hardware detection.".into(),
         },
@@ -242,7 +392,7 @@ pub fn guidance_tier1_needs_modeswitch(hwid: &str, locale: Locale) -> GuidanceIt
 
 pub fn guidance_tier1_bringup_incomplete(
     chipset: &str,
-    hwid: &str,
+    _hwid: &str,
     locale: Locale,
 ) -> GuidanceItem {
     let specs = format_tier1_usb_specs_text(locale);
@@ -250,23 +400,23 @@ pub fn guidance_tier1_bringup_incomplete(
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier3ExperimentalAdapter,
             severity: Severity::Warning,
-            what_happened: format!("检测到 USB 无线网卡 {chipset}（{hwid}），但其 BB/RF/PLL 射频适配尚未完成。"),
-            why: "该芯片当前仅包含实验性寄存器框架，真机空口调谐与射频校准尚未完成，默认不可用于正式隔空投送（如需实验室调试可设置环境变量 JUSTDROP_EXPERIMENTAL_RADIO=1）。".into(),
-            how_to_fix: format!("如需立即获得稳定、零断网的隔空投送体验，推荐使用已完成完整适配的 Tier 1 USB 网卡（优先 Realtek RTL8812BU）：{specs}。"),
+            what_happened: format!("检测到 USB 无线网卡 {chipset}，但该型号的稳定性调优尚未完成。"),
+            why: "为确保日常传文件稳定不断线，默认不会将尚未完成全部测试验证的型号直接启用。".into(),
+            how_to_fix: format!("如需立即获得稳定、不断网的体验，推荐更换即插即用的独立 USB 无线网卡：{specs}。"),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier3ExperimentalAdapter,
             severity: Severity::Warning,
-            what_happened: format!("Detected USB wireless adapter {chipset} ({hwid}), but its BB/RF/PLL radio bringup is incomplete."),
-            why: "This chipset currently lacks complete over-the-air RF PLL tuning and calibration, so JustDrop refuses to report it as production-ready (set JUSTDROP_EXPERIMENTAL_RADIO=1 only for lab testing).".into(),
-            how_to_fix: format!("For reliable, zero-interruption AirDrop today, use a fully implemented Tier 1 USB adapter (prefer Realtek RTL8812BU): {specs}."),
+            what_happened: format!("Detected USB wireless adapter {chipset}, whose compatibility tuning is not yet complete."),
+            why: "To keep daily transfers reliable, adapters still undergoing full validation are not enabled by default.".into(),
+            how_to_fix: format!("For a reliable, uninterrupted experience today, use a recommended plug-and-play USB wireless adapter: {specs}."),
         },
     }
 }
 
 pub fn guidance_tier2_cataloged_unimplemented(
     chipset: &str,
-    hwid: &str,
+    _hwid: &str,
     locale: Locale,
 ) -> GuidanceItem {
     let specs = format_tier1_usb_specs_text(locale);
@@ -274,34 +424,34 @@ pub fn guidance_tier2_cataloged_unimplemented(
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier2BuiltInOnDemand,
             severity: Severity::Warning,
-            what_happened: format!("检测到已收录的内置无线网卡：{chipset}（{hwid}），但该型号尚无可用的内置 PCIe 无线电驱动实现。"),
-            why: "当前版本的 built-in PCIe 无线电后端仅对 Realtek RTL8852CE（10EC:C852，已实机验证）及实验性 RTL8821AE 完成射频实现；对未实现驱动的 Intel/MediaTek 或仍在 bringup 的 Realtek 型号执行 regproxy 接管会导致断网且无法收发 AWDL 帧，因此诊断器已阻止启用内置接管。".into(),
-            how_to_fix: format!("请接入一块即插即用的 Tier 1 独立 USB 无线网卡（完全不中断现有 Wi-Fi）：{specs}。"),
+            what_happened: format!("检测到内置无线网卡 {chipset}，但该型号的直连适配尚未完成。"),
+            why: "当前版本的内置无线直连仅支持部分已验证完成的无线芯片；若强行启用未完成适配的型号会导致断网且无法传输，因此已自动跳过。".into(),
+            how_to_fix: format!("无需拆机更换内置网卡，建议直接接入即插即用的独立 USB 无线网卡（完全不影响原有 Wi-Fi）：{specs}。"),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier2BuiltInOnDemand,
             severity: Severity::Warning,
-            what_happened: format!("Detected cataloged built-in wireless adapter {chipset} ({hwid}), which does not yet have a production PCIe radio backend."),
-            why: "The current built-in PCIe backend only has complete RF bringup for Realtek RTL8852CE (10EC:C852, hardware-verified) and experimental RTL8821AE; taking over unimplemented Intel/MediaTek or incomplete Realtek adapters would disconnect Wi-Fi without working AWDL air TX/RX.".into(),
-            how_to_fix: format!("Plug in a plug-and-play Tier 1 dedicated USB Wi-Fi adapter (zero impact on your built-in Wi-Fi): {specs}."),
+            what_happened: format!("Detected built-in wireless adapter {chipset}, which is not yet supported for direct wireless transfers."),
+            why: "Direct wireless takeover currently supports only validated built-in adapters; enabling unverified adapters would drop Wi-Fi without working transfers.".into(),
+            how_to_fix: format!("No hardware replacement needed—simply plug in a recommended dedicated USB wireless adapter (keeps your existing Wi-Fi uninterrupted): {specs}."),
         },
     }
 }
 
-pub fn guidance_adapter_disabled(chipset: &str, hwid: &str, locale: Locale) -> GuidanceItem {
+pub fn guidance_adapter_disabled(chipset: &str, _hwid: &str, locale: Locale) -> GuidanceItem {
     match locale {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::NoWirelessAdapterFound,
             severity: Severity::Warning,
-            what_happened: format!("检测到兼容无线网卡 {chipset}（{hwid}），但该设备在 Windows 设备管理器中已被禁用。"),
-            why: "处于禁用状态或存在设备错误的无线网卡无法启动 AWDL 无线电，不能计为就绪。".into(),
+            what_happened: format!("检测到兼容无线网卡 {chipset}，但该设备在 Windows 设备管理器中已被禁用。"),
+            why: "处于禁用状态或存在设备错误的无线网卡无法建立无线直连。".into(),
             how_to_fix: "请打开 Windows「设备管理器 → 网络适配器 / 通用串行总线设备」，右键启用该无线网卡后重新运行检测。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::NoWirelessAdapterFound,
             severity: Severity::Warning,
-            what_happened: format!("Detected compatible wireless adapter {chipset} ({hwid}), but it is currently disabled in Windows Device Manager."),
-            why: "Disabled or errored devices cannot run the AWDL radio backend and do not count as ready.".into(),
+            what_happened: format!("Detected compatible wireless adapter {chipset}, but it is currently disabled in Windows Device Manager."),
+            why: "Disabled or errored wireless adapters cannot establish direct wireless transfers.".into(),
             how_to_fix: "Open Windows Device Manager, re-enable the adapter, and re-run hardware detection.".into(),
         },
     }
@@ -309,7 +459,7 @@ pub fn guidance_adapter_disabled(chipset: &str, hwid: &str, locale: Locale) -> G
 
 pub fn guidance_tier2_builtin(
     chipset: &str,
-    hwid: &str,
+    _hwid: &str,
     m1_strict: bool,
     locale: Locale,
 ) -> GuidanceItem {
@@ -326,7 +476,7 @@ pub fn guidance_tier2_builtin(
             GuidanceItem {
                 code: GuidanceCode::Tier2BuiltInOnDemand,
                 severity: if m1_strict { Severity::Warning } else { Severity::Info },
-                what_happened: format!("已检测到支持的内置无线网卡：{chipset}（{hwid}）。"),
+                what_happened: format!("已检测到支持的内置无线网卡：{chipset}。"),
                 why: "开启隔空投送时将临时借用内置无线网卡进行直连传输（此时原 Wi-Fi 会短暂暂停），关闭或闲置后会自动恢复原 Wi-Fi 连接。".into(),
                 how_to_fix: how,
             }
@@ -343,7 +493,7 @@ pub fn guidance_tier2_builtin(
             GuidanceItem {
                 code: GuidanceCode::Tier2BuiltInOnDemand,
                 severity: if m1_strict { Severity::Warning } else { Severity::Info },
-                what_happened: format!("Detected a supported built-in wireless adapter: {chipset} ({hwid})."),
+                what_happened: format!("Detected a supported built-in wireless adapter: {chipset}."),
                 why: "While AirDrop is active, JustDrop temporarily borrows your built-in Wi-Fi card for direct transfers and automatically restores your normal Wi-Fi when stopped or idle.".into(),
                 how_to_fix: how,
             }
@@ -351,20 +501,20 @@ pub fn guidance_tier2_builtin(
     }
 }
 
-pub fn guidance_tier3_experimental(chipset: &str, hwid: &str, locale: Locale) -> GuidanceItem {
+pub fn guidance_tier3_experimental(chipset: &str, _hwid: &str, locale: Locale) -> GuidanceItem {
     let specs = format_tier1_usb_specs_text(locale);
     match locale {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier3ExperimentalAdapter,
             severity: Severity::Warning,
-            what_happened: format!("检测到处于实验性支持范围的内置无线网卡：{chipset}（{hwid}）。"),
+            what_happened: format!("检测到处于实验性支持范围的内置无线网卡：{chipset}。"),
             why: "该型号网卡尚未完成全部机型兼容性验证，为避免影响日常上网，默认不自动启用。".into(),
             how_to_fix: format!("如需稳定且不断网的体验，推荐使用独立 USB 无线网卡：{specs}；也可以在「设置 → 高级」中手动开启实验性网卡支持。"),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier3ExperimentalAdapter,
             severity: Severity::Warning,
-            what_happened: format!("Detected a built-in wireless adapter with experimental support: {chipset} ({hwid})."),
+            what_happened: format!("Detected a built-in wireless adapter with experimental support: {chipset}."),
             why: "This adapter model has not yet completed full compatibility verification across all PCs, so it is not enabled automatically by default.".into(),
             how_to_fix: format!("For stable, uninterrupted transfers, use a recommended dedicated USB wireless adapter: {specs}. Alternatively, turn on experimental adapter support in Settings → Advanced."),
         },
@@ -373,7 +523,7 @@ pub fn guidance_tier3_experimental(chipset: &str, hwid: &str, locale: Locale) ->
 
 pub fn guidance_tier4_unsupported(
     chipset: &str,
-    hwid: &str,
+    _hwid: &str,
     reason: UnsupportedReason,
     locale: Locale,
 ) -> GuidanceItem {
@@ -397,10 +547,10 @@ pub fn guidance_tier4_unsupported(
             GuidanceItem {
                 code: GuidanceCode::Tier4UnsupportedAdapter,
                 severity: Severity::Error,
-                what_happened: format!("当前电脑的无线网卡暂不支持直连：{chipset}（{hwid}）。"),
+                what_happened: format!("当前电脑的无线网卡暂不支持直连：{chipset}。"),
                 why: why.into(),
                 how_to_fix: format!(
-                    "无需拆机更换内置网卡，只需插入一块即插即用的独立 USB 无线网卡（不影响原 Wi-Fi 上网）。参考技术规格：{specs}。"
+                    "无需拆机更换内置网卡，只需插入一块即插即用的独立 USB 无线网卡（不影响原 Wi-Fi 上网）。推荐参考：{specs}。"
                 ),
             }
         }
@@ -422,10 +572,10 @@ pub fn guidance_tier4_unsupported(
             GuidanceItem {
                 code: GuidanceCode::Tier4UnsupportedAdapter,
                 severity: Severity::Error,
-                what_happened: format!("Your current wireless adapter is not supported: {chipset} ({hwid})."),
+                what_happened: format!("Your current wireless adapter is not supported: {chipset}."),
                 why: why.into(),
                 how_to_fix: format!(
-                    "No hardware replacement is needed—just plug in a dedicated USB Wi-Fi adapter (your existing Wi-Fi stays unaffected). Reference technical specs: {specs}."
+                    "No hardware replacement is needed—just plug in a dedicated USB Wi-Fi adapter (your existing Wi-Fi stays unaffected). Recommended: {specs}."
                 ),
             }
         }
@@ -441,7 +591,7 @@ pub fn guidance_no_wireless_adapter(locale: Locale) -> GuidanceItem {
             what_happened: "未检测到可用的无线网卡。".into(),
             why: "与 iPhone / Mac 建立隔空投送连接需要支持 5 GHz 无线直连的无线网卡，无法仅通过有线网口完成。".into(),
             how_to_fix: format!(
-                "请插入一块兼容的独立 USB 无线网卡后重新检测。参考技术规格：{specs}。"
+                "请插入一块兼容的独立 USB 无线网卡后重新检测。推荐参考：{specs}。"
             ),
         },
         Locale::EnUs => GuidanceItem {
@@ -450,86 +600,234 @@ pub fn guidance_no_wireless_adapter(locale: Locale) -> GuidanceItem {
             what_happened: "No wireless network adapter was found on this PC.".into(),
             why: "Apple AirDrop requires a compatible 5 GHz wireless adapter for direct peer-to-peer transfers and cannot run over Ethernet alone.".into(),
             how_to_fix: format!(
-                "Plug in a compatible dedicated USB wireless adapter and re-run detection. Reference technical specs: {specs}."
+                "Plug in a compatible dedicated USB wireless adapter and re-run detection. Recommended: {specs}."
             ),
         },
     }
 }
 
+/// Builds the single plain-language Bluetooth guidance item corresponding to `root_cause`.
+/// Returns `None` when Bluetooth is ready (`BleRootCause::Ok`).
+pub fn guidance_ble_for_root_cause(
+    root_cause: BleRootCause,
+    can_receive: bool,
+    pnp_name: Option<&str>,
+    problem_code: Option<u32>,
+    locale: Locale,
+) -> Option<GuidanceItem> {
+    let capability_tail_zh = if can_receive {
+        "当前仍可正常接收文件，但暂不能主动发送文件。"
+    } else {
+        "无线连接就绪后仍将无法主动发现附近设备来发送文件。"
+    };
+    let capability_tail_en = if can_receive {
+        "You can still receive files normally, but outgoing transfers are unavailable."
+    } else {
+        "Outgoing transfers to nearby Apple devices will also remain unavailable once Wi-Fi is ready."
+    };
+    let send_why_zh =
+        "向附近的 iPhone、iPad 或 Mac 主动发送文件时，需要先通过电脑蓝牙唤醒对方设备。";
+    let send_why_en =
+        "Sending files to a nearby iPhone, iPad, or Mac requires Bluetooth on this PC to wake and discover the other device.";
+
+    let item = match root_cause {
+        BleRootCause::Ok => return None,
+        BleRootCause::ServiceDisabledByPolicy => match locale {
+            Locale::ZhCn => GuidanceItem {
+                code: GuidanceCode::BleServiceDisabledByPolicy,
+                severity: Severity::Warning,
+                what_happened: format!(
+                    "Windows「蓝牙支持服务」已被管理员或系统策略禁用，{capability_tail_zh}"
+                ),
+                why: format!(
+                    "{send_why_zh} 由于系统策略禁止启动该服务，本程序无法自动开启它。"
+                ),
+                how_to_fix: "请以管理员身份打开 Windows「服务 (services.msc)」，找到「蓝牙支持服务」，将启动类型从“禁用”改为“手动”或“自动”并点击启动（或联系 IT 管理员调整策略）。".into(),
+            },
+            Locale::EnUs => GuidanceItem {
+                code: GuidanceCode::BleServiceDisabledByPolicy,
+                severity: Severity::Warning,
+                what_happened: format!(
+                    "The Windows Bluetooth Support Service is disabled by system policy or an administrator; {capability_tail_en}"
+                ),
+                why: format!(
+                    "{send_why_en} Because system policy forbids starting this service, JustDrop cannot start it automatically."
+                ),
+                how_to_fix: "Open Windows Services (`services.msc`) as Administrator, change \"Bluetooth Support Service\" Startup type from Disabled to Manual or Automatic, and click Start (or contact your IT administrator).".into(),
+            },
+        },
+        BleRootCause::ServiceStopped => match locale {
+            Locale::ZhCn => GuidanceItem {
+                code: GuidanceCode::BleServiceStopped,
+                severity: Severity::Warning,
+                what_happened: format!(
+                    "已检测到蓝牙硬件，但 Windows「蓝牙支持服务」当前未运行，{capability_tail_zh}"
+                ),
+                why: send_why_zh.into(),
+                how_to_fix: "点击本页的「启动蓝牙服务」按钮即可尝试恢复；若未启动，也可以在 Windows「服务」中手动启动「蓝牙支持服务」后重新检测。".into(),
+            },
+            Locale::EnUs => GuidanceItem {
+                code: GuidanceCode::BleServiceStopped,
+                severity: Severity::Warning,
+                what_happened: format!(
+                    "Bluetooth hardware is present, but the Windows Bluetooth Support Service is currently stopped; {capability_tail_en}"
+                ),
+                why: send_why_en.into(),
+                how_to_fix: "Click \"Start Bluetooth Service\" on this page, or start \"Bluetooth Support Service\" in Windows Services and re-run detection.".into(),
+            },
+        },
+        BleRootCause::DriverMissing => {
+            let dev_desc = pnp_name
+                .map(|n| format!("（{n}）"))
+                .unwrap_or_default();
+            let dev_desc_en = pnp_name
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            let code_note_zh = problem_code
+                .map(|c| format!("（设备错误代码 {c}）"))
+                .unwrap_or_default();
+            let code_note_en = problem_code
+                .map(|c| format!(" (error code {c})"))
+                .unwrap_or_default();
+            match locale {
+                Locale::ZhCn => GuidanceItem {
+                    code: GuidanceCode::BleDriverMissing,
+                    severity: Severity::Warning,
+                    what_happened: format!(
+                        "检测到蓝牙设备{dev_desc}，但蓝牙驱动程序未安装或未能正常启动{code_note_zh}，{capability_tail_zh}"
+                    ),
+                    why: format!("{send_why_zh} 当前蓝牙设备没有正常运行的驱动。"),
+                    how_to_fix: "请打开「Windows 更新 → 高级选项 → 可选更新」安装蓝牙驱动，或到电脑/主板官网下载蓝牙驱动程序安装后重新检测。".into(),
+                },
+                Locale::EnUs => GuidanceItem {
+                    code: GuidanceCode::BleDriverMissing,
+                    severity: Severity::Warning,
+                    what_happened: format!(
+                        "Bluetooth hardware{dev_desc_en} was found, but its driver is missing or failed to start{code_note_en}; {capability_tail_en}"
+                    ),
+                    why: format!("{send_why_en} No working driver is loaded for this Bluetooth device."),
+                    how_to_fix: "Install Bluetooth drivers from Windows Update → Optional updates or your PC/motherboard vendor's support page, then re-run detection.".into(),
+                },
+            }
+        }
+        BleRootCause::DeviceDisabled => {
+            let dev_desc_zh = pnp_name.map(|n| format!("（{n}）")).unwrap_or_default();
+            let dev_desc_en = pnp_name.map(|n| format!(" ({n})")).unwrap_or_default();
+            match locale {
+                Locale::ZhCn => GuidanceItem {
+                    code: GuidanceCode::BleDeviceDisabled,
+                    severity: Severity::Warning,
+                    what_happened: format!(
+                        "本机蓝牙设备{dev_desc_zh}在 Windows 设备管理器中已被禁用，{capability_tail_zh}"
+                    ),
+                    why: send_why_zh.into(),
+                    how_to_fix: "请打开 Windows「设备管理器 → 蓝牙」，右键蓝牙适配器选择「启用设备」，然后重新检测。".into(),
+                },
+                Locale::EnUs => GuidanceItem {
+                    code: GuidanceCode::BleDeviceDisabled,
+                    severity: Severity::Warning,
+                    what_happened: format!(
+                        "The Bluetooth device{dev_desc_en} is disabled in Windows Device Manager; {capability_tail_en}"
+                    ),
+                    why: send_why_en.into(),
+                    how_to_fix: "Open Windows Device Manager → Bluetooth, right-click the adapter and choose Enable device, then re-run detection.".into(),
+                },
+            }
+        }
+        BleRootCause::RadioOff => match locale {
+            Locale::ZhCn => GuidanceItem {
+                code: GuidanceCode::BleRadioOff,
+                severity: Severity::Warning,
+                what_happened: format!("本机蓝牙开关当前已关闭，{capability_tail_zh}"),
+                why: send_why_zh.into(),
+                how_to_fix: "请打开 Windows「设置 → 蓝牙和其他设备」开启蓝牙开关，然后点击重新检测。".into(),
+            },
+            Locale::EnUs => GuidanceItem {
+                code: GuidanceCode::BleRadioOff,
+                severity: Severity::Warning,
+                what_happened: format!("Bluetooth is currently turned off; {capability_tail_en}"),
+                why: send_why_en.into(),
+                how_to_fix: "Open Windows Settings → Bluetooth & devices, turn Bluetooth on, and re-run detection.".into(),
+            },
+        },
+        BleRootCause::NoPeripheralRole => match locale {
+            Locale::ZhCn => GuidanceItem {
+                code: GuidanceCode::BlePeripheralUnsupported,
+                severity: Severity::Warning,
+                what_happened: format!("当前蓝牙硬件不支持发起设备发现与唤醒，{capability_tail_zh}"),
+                why: "向 Apple 设备主动发起传输需要较新的蓝牙硬件广播功能；旧款蓝牙适配器可能仅支持连接耳机/键鼠。".into(),
+                how_to_fix: "可尝试更新蓝牙官方驱动，或插上一枚常见的蓝牙 5.0+ USB 适配器；如果只需从 iPhone / Mac 接收文件则无需额外操作。".into(),
+            },
+            Locale::EnUs => GuidanceItem {
+                code: GuidanceCode::BlePeripheralUnsupported,
+                severity: Severity::Warning,
+                what_happened: format!("Your Bluetooth adapter does not support discovery broadcasting; {capability_tail_en}"),
+                why: "Waking nearby Apple devices for outgoing transfers requires modern Bluetooth advertising support that some older adapters lack.".into(),
+                how_to_fix: "Update your Bluetooth driver or attach a Bluetooth 5.0+ USB adapter; receiving files from iPhone or Mac requires no extra action.".into(),
+            },
+        },
+        BleRootCause::NoHardware => match locale {
+            Locale::ZhCn => GuidanceItem {
+                code: GuidanceCode::BleAdapterMissing,
+                severity: Severity::Warning,
+                what_happened: format!("这台电脑未检测到蓝牙硬件，{capability_tail_zh}"),
+                why: "缺少蓝牙模块时，电脑无法主动向附近的 iPhone、iPad 或 Mac 发出隔空投送唤醒信号。".into(),
+                how_to_fix: if can_receive {
+                    "如果只需从 iPhone / Mac 接收文件，现在就可以直接使用；如需主动向苹果设备发送文件，请插上一枚常见的蓝牙 5.0+ USB 适配器（或检查台式机主板蓝牙天线/接口是否接好）。".into()
+                } else {
+                    "如需向 iPhone / Mac 主动发送文件，建议插上一枚常见的蓝牙 5.0+ USB 适配器；如果只需接收文件，仅配齐无线网卡即可。".into()
+                },
+            },
+            Locale::EnUs => GuidanceItem {
+                code: GuidanceCode::BleAdapterMissing,
+                severity: Severity::Warning,
+                what_happened: format!("No Bluetooth hardware was detected on this PC; {capability_tail_en}"),
+                why: "Without Bluetooth hardware, this PC cannot send wake signals to discover nearby Apple devices.".into(),
+                how_to_fix: if can_receive {
+                    "If you only receive files from iPhone or Mac, no extra hardware is needed; plug in a Bluetooth 5.0+ USB adapter if you also want to send files.".into()
+                } else {
+                    "Plug in a Bluetooth 5.0+ USB adapter if you want to send files to Apple devices; receiving only requires a compatible Wi-Fi adapter.".into()
+                },
+            },
+        },
+        BleRootCause::Unknown => match locale {
+            Locale::ZhCn => GuidanceItem {
+                code: GuidanceCode::BleStatusUnknown,
+                severity: Severity::Warning,
+                what_happened: format!("未能确认这台电脑的蓝牙是否可用，{capability_tail_zh}"),
+                why: send_why_zh.into(),
+                how_to_fix: "请打开 Windows「设置 → 蓝牙和其他设备」确认蓝牙是否正常开启；若电脑没有内置蓝牙，也可插上一枚蓝牙 5.0+ USB 适配器后重新检测。".into(),
+            },
+            Locale::EnUs => GuidanceItem {
+                code: GuidanceCode::BleStatusUnknown,
+                severity: Severity::Warning,
+                what_happened: format!("Could not confirm Bluetooth availability on this PC; {capability_tail_en}"),
+                why: send_why_en.into(),
+                how_to_fix: "Open Windows Settings → Bluetooth & devices to check that Bluetooth works, or plug in a Bluetooth 5.0+ USB adapter and re-run detection.".into(),
+            },
+        },
+    };
+    Some(item)
+}
+
 pub fn guidance_ble_radio_off(locale: Locale) -> GuidanceItem {
-    match locale {
-        Locale::ZhCn => GuidanceItem {
-            code: GuidanceCode::BleRadioOff,
-            severity: Severity::Warning,
-            what_happened: "本机蓝牙当前已关闭，目前仅能接收文件。".into(),
-            why: "向附近的 iPhone、iPad 或 Mac 主动发送文件时，需要先通过低功耗蓝牙唤醒对方设备。".into(),
-            how_to_fix: "请打开 Windows「设置 → 蓝牙和其他设备」开启蓝牙，然后点击重新检测即可启用发送功能。".into(),
-        },
-        Locale::EnUs => GuidanceItem {
-            code: GuidanceCode::BleRadioOff,
-            severity: Severity::Warning,
-            what_happened: "Bluetooth is currently turned off; JustDrop can only receive files.".into(),
-            why: "Sending files to a nearby iPhone, iPad, or Mac requires Bluetooth to wake the other device.".into(),
-            how_to_fix: "Open Windows Settings → Bluetooth & devices, turn Bluetooth on, and re-run detection to enable sending.".into(),
-        },
-    }
+    guidance_ble_for_root_cause(BleRootCause::RadioOff, true, None, None, locale)
+        .expect("RadioOff always produces guidance")
 }
 
 pub fn guidance_ble_peripheral_unsupported(locale: Locale) -> GuidanceItem {
-    match locale {
-        Locale::ZhCn => GuidanceItem {
-            code: GuidanceCode::BlePeripheralUnsupported,
-            severity: Severity::Warning,
-            what_happened: "当前蓝牙硬件不支持低功耗蓝牙广播功能，目前仅可接收文件。".into(),
-            why: "向 Apple 设备主动发起传输时，需要本机蓝牙发出唤醒信号；旧款蓝牙适配器可能不支持此特性。".into(),
-            how_to_fix: "可尝试更新蓝牙官方驱动，或使用支持低功耗蓝牙广播的蓝牙 5.0+ USB 适配器；如果只需从 iPhone/Mac 接收文件则可直接使用。".into(),
-        },
-        Locale::EnUs => GuidanceItem {
-            code: GuidanceCode::BlePeripheralUnsupported,
-            severity: Severity::Warning,
-            what_happened: "Your Bluetooth adapter does not support Bluetooth Low Energy broadcasting; only receiving is available.".into(),
-            why: "Waking nearby Apple devices for outgoing transfers requires Bluetooth wake-signal broadcasting, which some older adapters lack.".into(),
-            how_to_fix: "Update your Bluetooth driver or attach a modern Bluetooth 5.0+ USB adapter; receiving files from iPhone or Mac still works as-is.".into(),
-        },
-    }
+    guidance_ble_for_root_cause(BleRootCause::NoPeripheralRole, true, None, None, locale)
+        .expect("NoPeripheralRole always produces guidance")
 }
 
 pub fn guidance_ble_missing(locale: Locale) -> GuidanceItem {
-    match locale {
-        Locale::ZhCn => GuidanceItem {
-            code: GuidanceCode::BleAdapterMissing,
-            severity: Severity::Warning,
-            what_happened: "未检测到支持低功耗蓝牙的蓝牙模块，当前仅可接收文件。".into(),
-            why: "缺少蓝牙模块时无法主动发送唤醒信号来发现附近的 Apple 设备。".into(),
-            how_to_fix: "请检查电脑蓝牙开关或驱动状态，或插上一枚常见的蓝牙 5.0+ USB 适配器。".into(),
-        },
-        Locale::EnUs => GuidanceItem {
-            code: GuidanceCode::BleAdapterMissing,
-            severity: Severity::Warning,
-            what_happened: "No Bluetooth Low Energy adapter was detected; only receiving is available.".into(),
-            why: "Without Bluetooth, JustDrop cannot broadcast wake signals to discover nearby Apple devices for sending.".into(),
-            how_to_fix: "Check that Bluetooth is enabled in Device Manager/BIOS, or plug in a Bluetooth 5.0+ USB adapter.".into(),
-        },
-    }
+    guidance_ble_for_root_cause(BleRootCause::NoHardware, true, None, None, locale)
+        .expect("NoHardware always produces guidance")
 }
 
 pub fn guidance_ble_service_stopped(locale: Locale) -> GuidanceItem {
-    match locale {
-        Locale::ZhCn => GuidanceItem {
-            code: GuidanceCode::BleServiceStopped,
-            severity: Severity::Warning,
-            what_happened: "Windows 蓝牙支持服务未运行，当前仅可接收文件。".into(),
-            why: "蓝牙支持服务停止后，JustDrop 无法调用系统蓝牙发出唤醒信号，从而无法主动发现附近的 Apple 设备。".into(),
-            how_to_fix: "请在 Windows「服务」中启动「蓝牙支持服务（Bluetooth Support Service）」并设为手动或自动启动，然后重新检测。".into(),
-        },
-        Locale::EnUs => GuidanceItem {
-            code: GuidanceCode::BleServiceStopped,
-            severity: Severity::Warning,
-            what_happened: "The Windows Bluetooth Support Service is not running; only receiving is available.".into(),
-            why: "While the Bluetooth service is stopped, JustDrop cannot wake nearby Apple devices for outgoing transfers.".into(),
-            how_to_fix: "Start \"Bluetooth Support Service\" in Windows Services and re-run detection.".into(),
-        },
-    }
+    guidance_ble_for_root_cause(BleRootCause::ServiceStopped, true, None, None, locale)
+        .expect("ServiceStopped always produces guidance")
 }
 
 pub fn guidance_conflicting_virtual_adapters(names: &[String], locale: Locale) -> GuidanceItem {

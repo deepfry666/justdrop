@@ -4,8 +4,11 @@ use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, Ha
 use crate::error::DiagError;
 use crate::probe::{
     classify_virtual_adapter_conflict_with_context, current_utc_timestamp, dedup_raw_adapters,
-    is_virtual_wireless_miniport, BleCapabilities, HostMetadata, OsInfo, RawAdapter,
+    format_ble_no_adapter_error, is_bluetooth_compatible_id, is_virtual_wireless_miniport,
+    select_best_bluetooth_pnp_device, BleCapabilities, BluetoothPnpRawCandidate,
+    BluetoothPnpStatus, BluetoothServiceStartType, HostMetadata, OsInfo, RawAdapter,
     RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
+    BLUETOOTH_CLASS_GUID_STR,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -14,12 +17,13 @@ use std::os::windows::ffi::OsStringExt;
 use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Devices::Bluetooth::BluetoothAdapter;
-use windows::Devices::Radios::RadioState;
+use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-    SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, DIGCF_DEVICEINTERFACE,
-    DIGCF_PRESENT, GUID_DEVCLASS_NET, GUID_DEVCLASS_USB, HDEVINFO, SETUP_DI_GET_CLASS_DEVS_FLAGS,
-    SETUP_DI_REGISTRY_PROPERTY, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_MFG,
+    SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, DIGCF_ALLCLASSES,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, GUID_DEVCLASS_NET, GUID_DEVCLASS_USB, HDEVINFO,
+    SETUP_DI_GET_CLASS_DEVS_FLAGS, SETUP_DI_REGISTRY_PROPERTY, SPDRP_CLASSGUID,
+    SPDRP_COMPATIBLEIDS, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_MFG,
     SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Properties::{
@@ -48,8 +52,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
-    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_BOOT_START,
+    SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_PAUSED, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_SYSTEM_START,
 };
 use windows::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -780,37 +786,148 @@ fn get_devprop_string(
     }
 }
 
+fn finalize_ble_capabilities(mut caps: BleCapabilities) -> BleCapabilities {
+    caps.root_cause = Some(caps.classify_root_cause());
+    caps
+}
+
+fn radio_state_to_str(state: RadioState) -> &'static str {
+    match state {
+        RadioState::On => "on",
+        RadioState::Off => "off",
+        RadioState::Disabled => "disabled",
+        _ => "unknown",
+    }
+}
+
+fn probe_bluetooth_radio_state_fallback() -> Option<String> {
+    let radios = Radio::GetRadiosAsync().ok()?.join().ok()?;
+    let mut best: Option<&'static str> = None;
+    for radio in radios {
+        if radio.Kind().ok() != Some(RadioKind::Bluetooth) {
+            continue;
+        }
+        let state = radio
+            .State()
+            .ok()
+            .map(radio_state_to_str)
+            .unwrap_or("unknown");
+        best = match (best, state) {
+            (_, "on") => Some("on"),
+            (Some("on"), _) => Some("on"),
+            (None | Some("unknown"), "off" | "disabled") => Some(state),
+            (Some("disabled"), "off") => Some("off"),
+            (Some(prev), _) => Some(prev),
+            (None, _) => Some(state),
+        };
+    }
+    best.map(ToOwned::to_owned)
+}
+
+fn probe_bluetooth_pnp_device() -> Option<BluetoothPnpStatus> {
+    // SAFETY: Read-only enumeration of all present PnP devices (`DIGCF_ALLCLASSES | DIGCF_PRESENT`)
+    // so driverless/unknown USB Bluetooth radios (`USB\Class_E0&SubClass_01&Prot_01`) are seen
+    // alongside standard `{e0cbf06c-...}` Bluetooth class devices without admin privileges.
+    let dev_info =
+        unsafe { SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT) }.ok()?;
+    let _guard = DevInfoGuard(dev_info);
+
+    let mut candidates = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut dev_data = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dev_data.cbSize` is initialized and `dev_info` is a valid device info set.
+        let ok = unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) };
+        if ok.is_err() {
+            break;
+        }
+        index += 1;
+
+        let class_guid = get_reg_sz(dev_info, &dev_data, SPDRP_CLASSGUID);
+        let hardware_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_HARDWAREID);
+        let compatible_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_COMPATIBLEIDS);
+
+        let is_bt_class = class_guid.as_deref().is_some_and(|g| {
+            g.trim()
+                .trim_matches(|c| c == '{' || c == '}')
+                .eq_ignore_ascii_case(BLUETOOTH_CLASS_GUID_STR)
+        });
+        let is_bt_compat = hardware_ids
+            .iter()
+            .chain(compatible_ids.iter())
+            .any(|id| is_bluetooth_compatible_id(id));
+
+        if !is_bt_class && !is_bt_compat {
+            continue;
+        }
+
+        let device_name = get_reg_sz(dev_info, &dev_data, SPDRP_FRIENDLYNAME)
+            .or_else(|| get_reg_sz(dev_info, &dev_data, SPDRP_DEVICEDESC));
+        let status_flags = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_DevNodeStatus);
+        let problem_code = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_ProblemCode);
+
+        candidates.push(BluetoothPnpRawCandidate {
+            device_name,
+            class_guid,
+            hardware_ids,
+            compatible_ids,
+            status_flags,
+            problem_code,
+        });
+    }
+
+    Some(select_best_bluetooth_pnp_device(&candidates))
+}
+
 fn probe_ble_capabilities() -> BleCapabilities {
-    let bluetooth_service_running = query_bluetooth_service_running();
+    let (bluetooth_service_running, bluetooth_service_start_type, bluetooth_service_state) =
+        query_bluetooth_service_info();
+    let pnp_device = probe_bluetooth_pnp_device();
 
     // Ensure a process-lifetime COM MTA exists before calling WinRT `FactoryCache` APIs.
     if let Err(err) = ensure_com_mta() {
-        return BleCapabilities {
+        return finalize_ble_capabilities(BleCapabilities {
             bluetooth_service_running,
+            bluetooth_service_start_type,
+            bluetooth_service_state,
+            pnp_device,
             probe_error: Some(format!("WinRT COM MTA unavailable: {err}")),
             ..BleCapabilities::default()
-        };
+        });
     }
 
     let async_op = match BluetoothAdapter::GetDefaultAsync() {
         Ok(op) => op,
         Err(err) => {
-            return BleCapabilities {
+            let radio_state = probe_bluetooth_radio_state_fallback();
+            return finalize_ble_capabilities(BleCapabilities {
                 bluetooth_service_running,
+                bluetooth_service_start_type,
+                bluetooth_service_state,
+                pnp_device,
+                radio_state,
                 probe_error: Some(format!("WinRT BluetoothAdapter unavailable: {err}")),
                 ..BleCapabilities::default()
-            };
+            });
         }
     };
 
     let adapter = match async_op.join() {
         Ok(adapter) => adapter,
         Err(err) => {
-            return BleCapabilities {
+            let radio_state = probe_bluetooth_radio_state_fallback();
+            return finalize_ble_capabilities(BleCapabilities {
                 bluetooth_service_running,
-                probe_error: Some(format!("No default Bluetooth adapter: {err}")),
+                bluetooth_service_start_type,
+                bluetooth_service_state,
+                pnp_device,
+                radio_state,
+                probe_error: Some(format_ble_no_adapter_error(err.code().0, &err.message())),
                 ..BleCapabilities::default()
-            };
+            });
         }
     };
 
@@ -820,14 +937,20 @@ fn probe_ble_capabilities() -> BleCapabilities {
         adapter.IsAdvertisementOffloadSupported().unwrap_or(false);
     let adapter_name = adapter.DeviceId().ok().map(|s| s.to_string());
 
-    let is_radio_on = adapter
+    let adapter_radio_state = adapter
         .GetRadioAsync()
         .ok()
         .and_then(|op| op.join().ok())
         .and_then(|radio| radio.State().ok())
-        .is_some_and(|state| state == RadioState::On);
+        .map(|state| radio_state_to_str(state).to_string());
 
-    BleCapabilities {
+    let radio_state = match adapter_radio_state.as_deref() {
+        Some("unknown") | None => probe_bluetooth_radio_state_fallback().or(adapter_radio_state),
+        Some(_) => adapter_radio_state,
+    };
+    let is_radio_on = radio_state.as_deref() == Some("on");
+
+    finalize_ble_capabilities(BleCapabilities {
         adapter_present: true,
         adapter_name,
         is_low_energy_supported,
@@ -835,8 +958,13 @@ fn probe_ble_capabilities() -> BleCapabilities {
         is_advertisement_offload_supported,
         is_radio_on,
         bluetooth_service_running,
+        bluetooth_service_start_type,
+        bluetooth_service_state,
+        pnp_device,
+        radio_state,
+        root_cause: None,
         probe_error: None,
-    }
+    })
 }
 
 fn get_devprop_u32(
@@ -879,8 +1007,97 @@ fn query_service_running(service_name: PCWSTR) -> Option<bool> {
     Some(status.dwCurrentState == SERVICE_RUNNING)
 }
 
-fn query_bluetooth_service_running() -> Option<bool> {
-    query_service_running(w!("bthserv"))
+fn query_bluetooth_service_info() -> (
+    Option<bool>,
+    Option<BluetoothServiceStartType>,
+    Option<String>,
+) {
+    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT`).
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+        return (None, None, None);
+    };
+    let _scm_guard = ScHandleGuard(scm);
+
+    // Prefer `SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG`, falling back to `SERVICE_QUERY_STATUS`
+    // if an unusually hardened ACL blocks config inspection.
+    let (svc, can_query_config) = match unsafe {
+        OpenServiceW(
+            scm,
+            w!("bthserv"),
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+        )
+    } {
+        Ok(h) => (h, true),
+        Err(_) => match unsafe { OpenServiceW(scm, w!("bthserv"), SERVICE_QUERY_STATUS) } {
+            Ok(h) => (h, false),
+            Err(_) => return (None, None, None),
+        },
+    };
+    let _svc_guard = ScHandleGuard(svc);
+
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: Valid `SERVICE_STATUS` out pointer.
+    let (running, state_str) = if unsafe { QueryServiceStatus(svc, &mut status) }.is_ok() {
+        let state = match status.dwCurrentState {
+            SERVICE_RUNNING => "running",
+            SERVICE_STOPPED => "stopped",
+            SERVICE_START_PENDING => "start_pending",
+            SERVICE_STOP_PENDING => "stop_pending",
+            SERVICE_PAUSED => "paused",
+            _ => "unknown",
+        };
+        (
+            Some(status.dwCurrentState == SERVICE_RUNNING),
+            Some(state.to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
+    let start_type = if can_query_config {
+        query_service_start_type(svc)
+    } else {
+        None
+    };
+
+    (running, start_type, state_str)
+}
+
+fn query_service_start_type(svc: SC_HANDLE) -> Option<BluetoothServiceStartType> {
+    let mut needed = 0u32;
+    // SAFETY: Measure required `QUERY_SERVICE_CONFIGW` buffer size.
+    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
+    if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() || needed > 64 * 1024 {
+        return None;
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let cap = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes for `QUERY_SERVICE_CONFIGW`.
+    if unsafe {
+        QueryServiceConfigW(
+            svc,
+            Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
+            cap,
+            &mut needed,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+
+    // SAFETY: `QueryServiceConfigW` succeeded and populated `QUERY_SERVICE_CONFIGW` at `buf`.
+    let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+    Some(match cfg.dwStartType {
+        SERVICE_AUTO_START | SERVICE_BOOT_START | SERVICE_SYSTEM_START => {
+            BluetoothServiceStartType::Auto
+        }
+        SERVICE_DEMAND_START => BluetoothServiceStartType::Manual,
+        SERVICE_DISABLED => BluetoothServiceStartType::Disabled,
+        _ => BluetoothServiceStartType::Unknown,
+    })
 }
 
 fn is_justdrop_radio_session_active() -> bool {

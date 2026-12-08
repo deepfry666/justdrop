@@ -210,7 +210,7 @@
   <data name="CompatBleUnsupported" xml:space="preserve"><value>Unsupported</value></data>
   <data name="CompatBleRadioOn" xml:space="preserve"><value>On</value></data>
   <data name="CompatBleRadioOff" xml:space="preserve"><value>Off</value></data>
-  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>Bluetooth LE Discovery</value></data>
+  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>Bluetooth Wake-up Broadcast</value></data>
   <data name="CompatBleOffloadLabel" xml:space="preserve"><value>Background Advertising</value></data>
   <data name="CompatBleCanSend" xml:space="preserve"><value>Bluetooth is ready to discover and wake nearby Apple devices.</value></data>
   <data name="CompatBleReceiveOnly" xml:space="preserve"><value>Bluetooth is off or does not support waking nearby devices; receive-only mode.</value></data>
@@ -481,4 +481,56 @@
   <data name="TransferSendingStatus" xml:space="preserve"><value>Sending</value></data>
   <data name="TransferThumbnailAutomation" xml:space="preserve"><value>Incoming photo preview</value></data>
   <data name="TransferWaitingForRecipient" xml:space="preserve"><value>Waiting for recipient…</value></data>
+  <data name="CompatVerdictExperimentalAvailable" xml:space="preserve"><value>Experimental Support Available (Opt-In)</value></data>
+  <data name="CompatCapabilitySummaryHeading.Text" xml:space="preserve"><value>Transfer Capabilities</value></data>
+  <data name="CompatCapabilityReceiveLabel.Text" xml:space="preserve"><value>Receive Files</value></data>
+  <data name="CompatCapabilitySendLabel.Text" xml:space="preserve"><value>Send Files</value></data>
+  <data name="CompatCapabilityAvailable" xml:space="preserve"><value>Available</value></data>
+  <data name="CompatCapabilityUnavailable" xml:space="preserve"><value>Unavailable</value></data>
+  <data name="CompatCapReceiveReadyDetail" xml:space="preserve"><value>Ready to receive AirDrop transfers from iPhone, iPad, or Mac</value></data>
+  <data name="CompatCapSendReadyDetail" xml:space="preserve"><value>Ready to discover and send files to nearby Apple devices</value></data>
+  <data name="CompatCapReceiveBlockedFallback" xml:space="preserve"><value>Direct wireless connection is not ready yet</value></data>
+  <data name="CompatCapSendBlockedFallback" xml:space="preserve"><value>Bluetooth is not ready yet</value></data>
+  <data name="CompatCapReasonUnsupportedOs" xml:space="preserve"><value>Requires 64-bit Windows 10 (2004) or later</value></data>
+  <data name="CompatCapReasonNoWifi" xml:space="preserve"><value>No compatible Wi-Fi adapter ready; plug in a recommended USB adapter</value></data>
+  <data name="CompatCapReasonExperimentalOptIn" xml:space="preserve"><value>Enable experimental support above or plug in a dedicated USB adapter</value></data>
+  <data name="CompatCapReasonModeswitch" xml:space="preserve"><value>USB wireless adapter is in virtual CD-ROM mode; switch modes first</value></data>
+  <data name="CompatCapReasonBlePolicyDisabled" xml:space="preserve"><value>Windows Bluetooth Support Service is disabled by system policy</value></data>
+  <data name="CompatCapReasonBleServiceStopped" xml:space="preserve"><value>Windows Bluetooth Support Service is stopped; click Start below to recover</value></data>
+  <data name="CompatCapReasonBleDriverMissing" xml:space="preserve"><value>Bluetooth hardware detected, but its driver is missing or failed to start</value></data>
+  <data name="CompatCapReasonBleDeviceDisabled" xml:space="preserve"><value>Bluetooth hardware is disabled in Device Manager</value></data>
+  <data name="CompatCapReasonBleRadioOff" xml:space="preserve"><value>Bluetooth switch is turned off</value></data>
+  <data name="CompatCapReasonBleNoPeripheral" xml:space="preserve"><value>Current Bluetooth hardware cannot broadcast discovery signals</value></data>
+  <data name="CompatCapReasonBleNoHardware" xml:space="preserve"><value>No Bluetooth hardware detected (plug in a Bluetooth 5.0+ USB adapter to send)</value></data>
+  <data name="CompatCapReasonBleUnknown" xml:space="preserve"><value>Could not verify Bluetooth status; check Windows Bluetooth settings</value></data>
+  <data name="CompatStartBluetoothServiceBtn" xml:space="preserve"><value>Start Bluetooth Service</value></data>
+  <data name="CompatBleStatusServiceStopped" xml:space="preserve"><value>Service Stopped</value></data>
+  <data name="CompatBleStatusPolicyDisabled" xml:space="preserve"><value>Policy Disabled</value></data>
+  <data name="CompatBleStatusDriverMissing" xml:space="preserve"><value>Driver Missing</value></data>
+  <data name="CompatBleStatusDeviceDisabled" xml:space="preserve"><value>Device Disabled</value></data>
+  <data name="CompatBleStatusUnsupported" xml:space="preserve"><value>Unsupported</value></data>
+  <data name="CompatBleStatusNoHardware" xml:space="preserve"><value>No Hardware</value></data>
+  <data name="CompatBleStatusUnknown" xml:space="preserve"><value>Unknown</value></data>
+  <data name="CompatBleSummaryOk" xml:space="preserve"><value>Bluetooth is ready to discover and wake nearby Apple devices.</value></data>
+  <data name="CompatBleSummaryServiceDisabled" xml:space="preserve"><value>The Windows Bluetooth Support Service is disabled by system policy; sending files is unavailable.</value></data>
+  <data name="CompatBleSummaryServiceStopped" xml:space="preserve"><value>Bluetooth hardware is present, but the Windows Bluetooth Support Service is currently stopped.</value></data>
+  <data name="CompatBleSummaryDriverMissing" xml:space="preserve"><value>Bluetooth hardware was detected, but its driver is missing or failed to start.</value></data>
+  <data name="CompatBleSummaryDeviceDisabled" xml:space="preserve"><value>The Bluetooth adapter is disabled in Windows Device Manager.</value></data>
+  <data name="CompatBleSummaryRadioOff" xml:space="preserve"><value>Bluetooth is currently turned off, so outgoing transfers are unavailable.</value></data>
+  <data name="CompatBleSummaryNoPeripheral" xml:space="preserve"><value>Your Bluetooth hardware does not support broadcasting wake signals to Apple devices.</value></data>
+  <data name="CompatBleSummaryNoHardware" xml:space="preserve"><value>No Bluetooth hardware was detected on this PC; sending files to Apple devices is unavailable.</value></data>
+  <data name="CompatBleSummaryUnknown" xml:space="preserve"><value>Could not confirm Bluetooth availability; currently limited to receiving files.</value></data>
+  <data name="CompatBleTipPolicyDisabled" xml:space="preserve"><value>Open Windows Services (services.msc) as Administrator, change "Bluetooth Support Service" Startup type to Manual or Automatic, and click Start (or contact IT).</value></data>
+  <data name="CompatBleTipDriverMissing" xml:space="preserve"><value>Install Bluetooth drivers via Windows Update → Optional updates or your PC/motherboard vendor website.</value></data>
+  <data name="CompatBleTipDeviceDisabled" xml:space="preserve"><value>Open Windows Device Manager → Bluetooth, right-click the adapter, and choose Enable device.</value></data>
+  <data name="CompatBleTipNoPeripheral" xml:space="preserve"><value>Update your Bluetooth driver or attach a Bluetooth 5.0+ USB adapter; receiving files requires no action.</value></data>
+  <data name="CompatBleTipNoHardware" xml:space="preserve"><value>Receiving files works without Bluetooth; plug in a Bluetooth 5.0+ USB adapter if you also want to send files.</value></data>
+  <data name="CompatBleTipUnknown" xml:space="preserve"><value>Check Windows Settings → Bluetooth &amp; devices, or plug in a Bluetooth 5.0+ USB adapter.</value></data>
+  <data name="CompatBleStartSuccessTitle" xml:space="preserve"><value>Bluetooth Service Started</value></data>
+  <data name="CompatBleStartSuccessMessage" xml:space="preserve"><value>The Windows Bluetooth Support Service started and diagnostics have been refreshed.</value></data>
+  <data name="CompatBleStartAlreadyRunningMessage" xml:space="preserve"><value>The Windows Bluetooth Support Service is already running and diagnostics have been refreshed.</value></data>
+  <data name="CompatBleStartDisabledTitle" xml:space="preserve"><value>Cannot Start Bluetooth Service</value></data>
+  <data name="CompatBleStartDisabledMessage" xml:space="preserve"><value>The Windows Bluetooth Support Service is set to Disabled by an administrator or system policy and was not modified. Adjust its Startup type in Services (services.msc) as Administrator and retry.</value></data>
+  <data name="CompatBleStartFailedTitle" xml:space="preserve"><value>Failed to Start Bluetooth Service</value></data>
+  <data name="CompatBleStartFailedMessage" xml:space="preserve"><value>Could not start the Windows Bluetooth Support Service. Check your Bluetooth hardware or start it in Services (services.msc) and retry.</value></data>
 </root>

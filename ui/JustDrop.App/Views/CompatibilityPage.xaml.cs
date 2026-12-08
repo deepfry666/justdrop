@@ -109,6 +109,11 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         ViewModel?.ClearExportFeedback();
     }
 
+    private void OnBleActionInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearBleActionFeedback();
+    }
+
     private void ApplyLocalizedText()
     {
         var loc = ViewModel.Loc;
@@ -118,9 +123,14 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         ExportBtn.Content = loc.Get("CompatExportBtn.Content");
         OpenExportFolderBtn.Content = loc.Get("CompatOpenExportFolderBtn");
         VerdictTitle.Text = loc.Get("CompatVerdictTitle.Text");
+        StartBluetoothServiceTopBtn.Content = loc.Get("CompatStartBluetoothServiceBtn");
+        StartBluetoothServiceCardBtn.Content = loc.Get("CompatStartBluetoothServiceBtn");
         OpenBluetoothSettingsTopBtn.Content = loc.Get("CompatOpenBluetoothSettingsBtn");
         OpenBluetoothSettingsCardBtn.Content = loc.Get("CompatOpenBluetoothSettingsBtn");
         ExperimentalTier3ToggleLabel.Text = loc.Get("CompatExperimentalTier3ToggleLabel.Text");
+        CapabilitySummaryHeading.Text = loc.Get("CompatCapabilitySummaryHeading.Text");
+        CapabilityReceiveLabel.Text = loc.Get("CompatCapabilityReceiveLabel.Text");
+        CapabilitySendLabel.Text = loc.Get("CompatCapabilitySendLabel.Text");
         WifiSummaryHeading.Text = loc.Get("CompatWifiSummaryTitle");
         BleTitle.Text = loc.Get("CompatBleTitle.Text");
         GuidanceTitle.Text = loc.Get("CompatGuidanceTitle.Text");
@@ -136,6 +146,8 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         AutomationProperties.SetName(ExportBtn, loc.Get("CompatExportBtn.Content"));
         AutomationProperties.SetName(OpenExportFolderBtn, loc.Get("CompatOpenExportFolderBtn"));
         AutomationProperties.SetName(DiagnosticsProgressBar, loc.Get("CompatProgressAutomation"));
+        AutomationProperties.SetName(StartBluetoothServiceTopBtn, loc.Get("CompatStartBluetoothServiceBtn"));
+        AutomationProperties.SetName(StartBluetoothServiceCardBtn, loc.Get("CompatStartBluetoothServiceBtn"));
         AutomationProperties.SetName(OpenBluetoothSettingsTopBtn, loc.Get("CompatOpenBluetoothSettingsBtn"));
         AutomationProperties.SetName(OpenBluetoothSettingsCardBtn, loc.Get("CompatOpenBluetoothSettingsBtn"));
         AutomationProperties.SetName(CompatExperimentalTier3Toggle, loc.Get("CompatExperimentalTier3ToggleLabel.Text"));

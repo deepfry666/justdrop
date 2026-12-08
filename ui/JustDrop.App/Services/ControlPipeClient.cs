@@ -51,7 +51,7 @@ public sealed class ControlPipeClient : IDisposable
     }
 
     // ========================================================================
-    // All 28 Allowlisted Control Plane v1 RPC Methods
+    // All 29 Allowlisted Control Plane v1 RPC Methods
     // ========================================================================
 
     public Task<RpcCallResult<ServiceStatus>> GetStatusAsync(CancellationToken ct = default) =>
@@ -60,10 +60,16 @@ public sealed class ControlPipeClient : IDisposable
     public Task<RpcCallResult<DiagnosticsRpcResult>> RunDiagnosticsAsync(
         bool m1UsbOnly = false,
         string? locale = null,
-        CancellationToken ct = default) =>
+        CancellationToken ct = default,
+        bool allowExperimentalTier3 = false) =>
         CallAsync<DiagnosticsRpcResult>(
             RpcMethods.RunDiagnostics,
-            new RunDiagnosticsParams { M1UsbOnly = m1UsbOnly, Locale = locale ?? _localization.CurrentLocale },
+            new RunDiagnosticsParams
+            {
+                M1UsbOnly = m1UsbOnly,
+                AllowExperimentalTier3 = allowExperimentalTier3,
+                Locale = locale ?? _localization.CurrentLocale,
+            },
             SlowCallTimeout,
             ct);
 
@@ -299,6 +305,14 @@ public sealed class ControlPipeClient : IDisposable
             RpcMethods.SetAutoAcceptOwnDevices,
             new SetAutoAcceptOwnDevicesParams { Enabled = enabled },
             DefaultCallTimeout,
+            ct);
+
+    public Task<RpcCallResult<StartBluetoothServiceResult>> StartBluetoothServiceAsync(
+        CancellationToken ct = default) =>
+        CallAsync<StartBluetoothServiceResult>(
+            RpcMethods.StartBluetoothService,
+            null,
+            SlowCallTimeout,
             ct);
 
     // ========================================================================

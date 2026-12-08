@@ -61,8 +61,9 @@ pub use ipc::{
     RunDiagnosticsParams, SendFilesParams, SendUrlsParams, SequencedServiceEvent, ServiceEvent,
     SetAutoAcceptOwnDevicesParams, SetAutoAcceptOwnDevicesResult, SetAutoReleasePolicyParams,
     SetDeviceNameParams, SetDeviceNameResult, SetReceiveDirectoryParams, SetVisibilityParams,
-    SignInIdentityParams, TransferIdParams, WaitEventsParams, WaitEventsResult, read_rpc_frame,
-    serve_rpc_stream, serve_rpc_stream_until_shutdown, write_rpc_frame,
+    SignInIdentityParams, StartBluetoothServiceResult, TransferIdParams, WaitEventsParams,
+    WaitEventsResult, read_rpc_frame, serve_rpc_stream, serve_rpc_stream_until_shutdown,
+    write_rpc_frame,
 };
 pub use runtime::{
     ActiveOutboundTransferGuard, DEFAULT_STALE_INCOMING_TIMEOUT, DiagnosticsRpcResult,
@@ -108,6 +109,7 @@ pub use watchdog::{
     verify_pcie_firmware_present,
 };
 pub use windows_service::{
+    BluetoothServiceStarter, MockBluetoothServiceStarter, OsBluetoothServiceStarter,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SUSPEND_ACK_TIMEOUT_MS,
     ServiceStartType, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME, WindowsServiceConfig,
     map_win32_power_event, run_as_windows_service,

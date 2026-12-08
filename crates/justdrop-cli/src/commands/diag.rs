@@ -421,6 +421,7 @@ fn collect_pii_json_strings<'a>(
             } else if path.ends_with(".friendly_name")
                 || path.ends_with(".description")
                 || path == "ble.adapter_name"
+                || path == "ble.pnp_device.device_name"
                 || path == "ble.probe_error"
             {
                 out.push((s.as_str(), JsonFieldKind::HardwareLabel));
@@ -552,7 +553,8 @@ fn verify_zero_pii_leaked(report: &DiagnosticReport, files: &[&Path]) -> Result<
     Ok(())
 }
 
-fn render_human_report(
+/// Formats a human-readable diagnostic report with top-level capability summary and BLE root cause.
+pub fn render_human_report(
     report: &DiagnosticReport,
     locale: Locale,
     exported: Option<&ExportedBundleSummary>,
@@ -560,9 +562,11 @@ fn render_human_report(
     let zh = matches!(locale, Locale::ZhCn);
     let badge = report.verdict_badge(locale);
     let mode_lbl = i18n::radio_mode_label(report.recommended_mode, locale);
+    let (recv_line, send_line) =
+        i18n::format_capabilities_summary_lines(&report.capabilities, locale);
     let mut out = if zh {
         format!(
-            "=== JustDrop 硬件兼容性诊断 ===\n总体结论: {badge} ({:?})\n操作系统: {} {} ({})\n推荐模式: {mode_lbl}\n\n[无线网卡列表]\n",
+            "=== JustDrop 硬件兼容性诊断 ===\n总体结论: {badge} ({:?})\n  {recv_line}\n  {send_line}\n操作系统: {} {} ({})\n推荐模式: {mode_lbl}\n\n[无线网卡列表]\n",
             report.verdict,
             report.os.product_name,
             report.os.version_summary(),
@@ -570,7 +574,7 @@ fn render_human_report(
         )
     } else {
         format!(
-            "=== JustDrop Hardware Compatibility Diagnostics ===\nOverall Verdict:  {badge} ({:?})\nOperating System: {} {} ({})\nRecommended Mode: {mode_lbl}\n\n[Wireless Adapters]\n",
+            "=== JustDrop Hardware Compatibility Diagnostics ===\nOverall Verdict:  {badge} ({:?})\n  {recv_line}\n  {send_line}\nOperating System: {} {} ({})\nRecommended Mode: {mode_lbl}\n\n[Wireless Adapters]\n",
             report.verdict,
             report.os.product_name,
             report.os.version_summary(),
@@ -624,16 +628,40 @@ fn render_human_report(
         b.can_initiate_send(),
     ]
     .map(|v| yn(v, locale));
+    let root_cause_lbl = i18n::ble_root_cause_label(report.ble_root_cause, locale);
     if zh {
         let _ = writeln!(
             out,
-            "\n[蓝牙 LE 能力]\n  适配器存在: {ap} | BLE: {le} | 外设广播(Peripheral): {pr} | 硬件卸载: {ao} | 蓝牙已开启: {ro} | 可主动发起发送: {cs}"
+            "\n[蓝牙 LE 能力]\n  诊断结论: {root_cause_lbl}\n  适配器存在: {ap} | BLE: {le} | 外设广播(Peripheral): {pr} | 硬件卸载: {ao} | 蓝牙已开启: {ro} | 可主动发起发送: {cs}"
         );
     } else {
         let _ = writeln!(
             out,
-            "\n[Bluetooth LE Capabilities]\n  Adapter: {ap} | BLE: {le} | Peripheral Role: {pr} | Offload: {ao} | Radio On: {ro} | Can Initiate Send: {cs}"
+            "\n[Bluetooth LE Capabilities]\n  Root Cause: {root_cause_lbl}\n  Adapter: {ap} | BLE: {le} | Peripheral Role: {pr} | Offload: {ao} | Radio On: {ro} | Can Initiate Send: {cs}"
         );
+    }
+    if let Some(start_type) = b.bluetooth_service_start_type {
+        let state = b.bluetooth_service_state.as_deref().unwrap_or("unknown");
+        if zh {
+            let _ = writeln!(out, "  蓝牙服务配置: {start_type:?} (状态: {state})");
+        } else {
+            let _ = writeln!(out, "  Bluetooth Service: {start_type:?} (state: {state})");
+        }
+    }
+    if let Some(pnp) = &b.pnp_device {
+        let pnp_present = yn(pnp.device_present, locale);
+        let code = pnp
+            .problem_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        if zh {
+            let _ = writeln!(out, "  PnP 蓝牙硬件: {pnp_present} (problem_code: {code})");
+        } else {
+            let _ = writeln!(
+                out,
+                "  Bluetooth PnP Device: {pnp_present} (problem_code: {code})"
+            );
+        }
     }
     if let Some(err) = &b.probe_error {
         let lbl = if zh { "探测说明" } else { "Probe Note" };

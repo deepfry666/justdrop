@@ -32,13 +32,14 @@ use justdrop_service::{
     RpcError, RpcMethod, SendFilesResult, ServiceConfig, ServiceError, ServiceErrorCode,
     ServiceEvent, ServiceRuntime, ServiceStartType, ServiceStatus, ServiceVisibilityMode,
     SetAutoAcceptOwnDevicesResult, SetDeviceNameResult, SetReceiveDirectoryResult,
-    SignOutIdentityResult, TransferActionResult, VisibilityConfig, VisibilityController,
-    VisibilityStatusResult, WifiRestorer, WindowsServiceConfig, build_peer_identity_claim,
-    build_peer_identity_claim_with_anchors, build_peer_identity_claim_with_tls_and_anchors,
-    expected_pcie_firmware_rel_path, map_win32_power_event, normalize_pci_bind_hardware_id,
-    resolve_service_identity_dir, rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown,
-    validate_airdrop_url, validate_control_pipe_sddl, validate_device_name,
-    validate_pci_hardware_id, validate_user_owned_path, verify_pcie_firmware_present,
+    SignOutIdentityResult, StartBluetoothServiceResult, TransferActionResult, VisibilityConfig,
+    VisibilityController, VisibilityStatusResult, WifiRestorer, WindowsServiceConfig,
+    build_peer_identity_claim, build_peer_identity_claim_with_anchors,
+    build_peer_identity_claim_with_tls_and_anchors, expected_pcie_firmware_rel_path,
+    map_win32_power_event, normalize_pci_bind_hardware_id, resolve_service_identity_dir,
+    rewrite_link_local_scope_id, serve_rpc_stream_until_shutdown, validate_airdrop_url,
+    validate_control_pipe_sddl, validate_device_name, validate_pci_hardware_id,
+    validate_user_owned_path, verify_pcie_firmware_present,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -68,7 +69,7 @@ fn ready_ble() -> BleCapabilities {
         is_advertisement_offload_supported: true,
         is_radio_on: true,
         bluetooth_service_running: Some(true),
-        probe_error: None,
+        ..BleCapabilities::default()
     }
 }
 
@@ -656,8 +657,8 @@ fn dirty_crash_marker_triggers_automatic_startup_recovery() {
 
 #[tokio::test]
 async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
-    // Verify all 28 documented allowlisted methods parse cleanly.
-    assert_eq!(ALLOWED_RPC_METHODS.len(), 28);
+    // Verify all 29 documented allowlisted methods parse cleanly.
+    assert_eq!(ALLOWED_RPC_METHODS.len(), 29);
     for expected_method in [
         "GetStatus",
         "RunDiagnostics",
@@ -687,6 +688,7 @@ async fn rpc_allowlist_and_full_service_runtime_roundtrip() {
         "RegisterOwnDevice",
         "RemoveOwnDevice",
         "SetAutoAcceptOwnDevices",
+        "StartBluetoothService",
     ] {
         assert!(
             ALLOWED_RPC_METHODS.contains(&expected_method),
@@ -6172,4 +6174,95 @@ async fn review43_contacts_only_discover_dpapi_scope_locale_phone_and_usb_disabl
         RadioLifecycleState::Idle,
         "RunningUsb must transition to Idle even if restore_wifi cleanup returns an error"
     );
+}
+
+#[tokio::test]
+async fn start_bluetooth_service_rpc_respects_policy_and_rejects_arbitrary_params() {
+    use justdrop_diag::OverallVerdict;
+    use justdrop_service::{MockBluetoothServiceStarter, RunDiagnosticsParams};
+
+    // 1. Successful start via mock starter (both Null and `{}` empty params accepted)
+    let tmp = TempDir::new().unwrap();
+    let cfg = ServiceConfig::with_data_dir(tmp.path());
+    let mut tier3_snap = tier2_pcie_snapshot();
+    tier3_snap.adapters[0].friendly_name = "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC".into();
+    tier3_snap.adapters[0].hardware_ids = vec![r"PCI\VEN_10EC&DEV_8821".into()];
+    let rt = ServiceRuntime::with_all_backends(
+        cfg,
+        Arc::new(MockProbe::new(tier3_snap)),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+        Arc::new(InMemorySecretStore::new()),
+        None,
+        None,
+        Arc::new(MockBluetoothServiceStarter::started()),
+    )
+    .unwrap();
+
+    let started: StartBluetoothServiceResult =
+        rpc_ok(&rt, RpcMethod::StartBluetoothService, Value::Null).await;
+    assert!(started.started);
+    assert!(!started.disabled_by_policy);
+
+    let started_empty: StartBluetoothServiceResult =
+        rpc_ok(&rt, RpcMethod::StartBluetoothService, serde_json::json!({})).await;
+    assert!(started_empty.started);
+
+    // 2. Arbitrary parameters (such as a custom service name) MUST be rejected!
+    let bad_resp = rpc_call(
+        &rt,
+        RpcMethod::StartBluetoothService,
+        serde_json::json!({ "service": "spooler" }),
+    )
+    .await;
+    assert!(!bad_resp.ok);
+    assert_eq!(
+        bad_resp.error.unwrap().code,
+        ServiceErrorCode::InvalidParams
+    );
+
+    // 3. `RunDiagnostics` honors `allow_experimental_tier3` flag
+    let default_diag: DiagnosticsRpcResult = rpc_ok(
+        &rt,
+        RpcMethod::RunDiagnostics,
+        serde_json::to_value(RunDiagnosticsParams::default()).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        default_diag.report.verdict,
+        OverallVerdict::ExperimentalAvailable
+    );
+    let optin_diag: DiagnosticsRpcResult = rpc_ok(
+        &rt,
+        RpcMethod::RunDiagnostics,
+        serde_json::to_value(RunDiagnosticsParams {
+            m1_usb_only: false,
+            allow_experimental_tier3: true,
+            locale: Some("zh-CN".into()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(optin_diag.report.verdict, OverallVerdict::Ready);
+
+    // 4. `SERVICE_DISABLED` policy returns `disabled_by_policy = true` cleanly without modifying policy
+    let tmp2 = TempDir::new().unwrap();
+    let cfg2 = ServiceConfig::with_data_dir(tmp2.path());
+    let rt_disabled = ServiceRuntime::with_all_backends(
+        cfg2,
+        Arc::new(MockProbe::new(tier1_usb_snapshot())),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+        Arc::new(InMemorySecretStore::new()),
+        None,
+        None,
+        Arc::new(MockBluetoothServiceStarter::disabled_by_policy()),
+    )
+    .unwrap();
+    let blocked: StartBluetoothServiceResult =
+        rpc_ok(&rt_disabled, RpcMethod::StartBluetoothService, Value::Null).await;
+    assert!(!blocked.started);
+    assert!(blocked.disabled_by_policy);
 }

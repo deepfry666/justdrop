@@ -67,6 +67,7 @@ public static class RpcMethods
     public const string RegisterOwnDevice = "RegisterOwnDevice";
     public const string RemoveOwnDevice = "RemoveOwnDevice";
     public const string SetAutoAcceptOwnDevices = "SetAutoAcceptOwnDevices";
+    public const string StartBluetoothService = "StartBluetoothService";
 
     public static readonly IReadOnlyList<string> Allowlist = new[]
     {
@@ -98,6 +99,7 @@ public static class RpcMethods
         RegisterOwnDevice,
         RemoveOwnDevice,
         SetAutoAcceptOwnDevices,
+        StartBluetoothService,
     };
 }
 
@@ -345,6 +347,9 @@ public sealed class RunDiagnosticsParams
     [JsonPropertyName("m1_usb_only")]
     public bool M1UsbOnly { get; set; }
 
+    [JsonPropertyName("allow_experimental_tier3")]
+    public bool AllowExperimentalTier3 { get; set; }
+
     [JsonPropertyName("locale")]
     public string? Locale { get; set; }
 }
@@ -587,6 +592,24 @@ public sealed class SetAutoAcceptOwnDevicesResult
     public bool AutoAcceptOwnDevices { get; set; }
 }
 
+public sealed class StartBluetoothServiceResult
+{
+    [JsonPropertyName("started")]
+    public bool Started { get; set; }
+
+    [JsonPropertyName("already_running")]
+    public bool AlreadyRunning { get; set; }
+
+    [JsonPropertyName("disabled_by_policy")]
+    public bool DisabledByPolicy { get; set; }
+
+    [JsonPropertyName("service_state")]
+    public string ServiceState { get; set; } = string.Empty;
+
+    [JsonPropertyName("detail")]
+    public string Detail { get; set; } = string.Empty;
+}
+
 public sealed class WaitEventsParams
 {
     [JsonPropertyName("since_seq")]
@@ -825,6 +848,12 @@ public sealed class DiagnosticReport
     [JsonPropertyName("ble")]
     public BleCapabilities Ble { get; set; } = new();
 
+    [JsonPropertyName("ble_root_cause")]
+    public string BleRootCause { get; set; } = "unknown";
+
+    [JsonPropertyName("capabilities")]
+    public TransferCapabilities Capabilities { get; set; } = new();
+
     [JsonPropertyName("conflicting_virtual_adapters")]
     public List<VirtualAdapterConflict> ConflictingVirtualAdapters { get; set; } = new();
 
@@ -939,6 +968,45 @@ public sealed class EvaluatedAdapter
     };
 }
 
+public sealed class TransferCapabilities
+{
+    [JsonPropertyName("can_receive")]
+    public bool CanReceive { get; set; }
+
+    [JsonPropertyName("can_send")]
+    public bool CanSend { get; set; }
+
+    [JsonPropertyName("receive_blocked_reason")]
+    public string? ReceiveBlockedReason { get; set; }
+
+    [JsonPropertyName("send_blocked_reason")]
+    public string? SendBlockedReason { get; set; }
+}
+
+public sealed class BluetoothPnpStatus
+{
+    [JsonPropertyName("device_present")]
+    public bool DevicePresent { get; set; }
+
+    [JsonPropertyName("device_name")]
+    public string? DeviceName { get; set; }
+
+    [JsonPropertyName("status_flags")]
+    public uint? StatusFlags { get; set; }
+
+    [JsonPropertyName("problem_code")]
+    public uint? ProblemCode { get; set; }
+
+    [JsonPropertyName("is_started")]
+    public bool IsStarted { get; set; }
+
+    [JsonPropertyName("is_disabled")]
+    public bool IsDisabled { get; set; }
+
+    [JsonPropertyName("is_driver_missing")]
+    public bool IsDriverMissing { get; set; }
+}
+
 public sealed class BleCapabilities
 {
     [JsonPropertyName("adapter_present")]
@@ -961,6 +1029,21 @@ public sealed class BleCapabilities
 
     [JsonPropertyName("bluetooth_service_running")]
     public bool? BluetoothServiceRunning { get; set; }
+
+    [JsonPropertyName("bluetooth_service_start_type")]
+    public string? BluetoothServiceStartType { get; set; }
+
+    [JsonPropertyName("bluetooth_service_state")]
+    public string? BluetoothServiceState { get; set; }
+
+    [JsonPropertyName("pnp_device")]
+    public BluetoothPnpStatus? PnpDevice { get; set; }
+
+    [JsonPropertyName("radio_state")]
+    public string? RadioState { get; set; }
+
+    [JsonPropertyName("root_cause")]
+    public string? RootCause { get; set; }
 
     [JsonPropertyName("probe_error")]
     public string? ProbeError { get; set; }
