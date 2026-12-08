@@ -210,7 +210,7 @@
   <data name="CompatBleUnsupported" xml:space="preserve"><value>不支持</value></data>
   <data name="CompatBleRadioOn" xml:space="preserve"><value>已开启</value></data>
   <data name="CompatBleRadioOff" xml:space="preserve"><value>未开启</value></data>
-  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>低功耗蓝牙发现</value></data>
+  <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>蓝牙唤醒广播</value></data>
   <data name="CompatBleOffloadLabel" xml:space="preserve"><value>后台省电广播</value></data>
   <data name="CompatBleCanSend" xml:space="preserve"><value>蓝牙工作正常，可主动搜索并唤醒附近的苹果设备。</value></data>
   <data name="CompatBleReceiveOnly" xml:space="preserve"><value>蓝牙未开启或硬件不支持主动发现，目前仅支持接收他人投送。</value></data>
@@ -481,4 +481,56 @@
   <data name="TransferSendingStatus" xml:space="preserve"><value>正在发送</value></data>
   <data name="TransferThumbnailAutomation" xml:space="preserve"><value>来件图片预览</value></data>
   <data name="TransferWaitingForRecipient" xml:space="preserve"><value>等待对方接受…</value></data>
+  <data name="CompatVerdictExperimentalAvailable" xml:space="preserve"><value>可手动开启实验性支持</value></data>
+  <data name="CompatCapabilitySummaryHeading.Text" xml:space="preserve"><value>收发能力概览</value></data>
+  <data name="CompatCapabilityReceiveLabel.Text" xml:space="preserve"><value>接收文件</value></data>
+  <data name="CompatCapabilitySendLabel.Text" xml:space="preserve"><value>发送文件</value></data>
+  <data name="CompatCapabilityAvailable" xml:space="preserve"><value>可用</value></data>
+  <data name="CompatCapabilityUnavailable" xml:space="preserve"><value>暂不可用</value></data>
+  <data name="CompatCapReceiveReadyDetail" xml:space="preserve"><value>可正常接收来自 iPhone、iPad 或 Mac 的隔空投送文件</value></data>
+  <data name="CompatCapSendReadyDetail" xml:space="preserve"><value>可主动搜索并发送文件给附近的 Apple 设备</value></data>
+  <data name="CompatCapReceiveBlockedFallback" xml:space="preserve"><value>当前无线直连环境尚未就绪</value></data>
+  <data name="CompatCapSendBlockedFallback" xml:space="preserve"><value>当前蓝牙环境尚未就绪</value></data>
+  <data name="CompatCapReasonUnsupportedOs" xml:space="preserve"><value>系统版本低于 Windows 10 (2004) 64 位要求</value></data>
+  <data name="CompatCapReasonNoWifi" xml:space="preserve"><value>暂未检测到可用的兼容无线网卡，建议接入独立 USB 网卡</value></data>
+  <data name="CompatCapReasonExperimentalOptIn" xml:space="preserve"><value>请在上方开启实验性支持，或接入推荐的独立 USB 无线网卡</value></data>
+  <data name="CompatCapReasonModeswitch" xml:space="preserve"><value>USB 无线网卡正处于虚拟光盘模式，需切换后使用</value></data>
+  <data name="CompatCapReasonBlePolicyDisabled" xml:space="preserve"><value>Windows 蓝牙支持服务已被系统策略设为禁用</value></data>
+  <data name="CompatCapReasonBleServiceStopped" xml:space="preserve"><value>Windows 蓝牙支持服务未启动，可点击下方按钮尝试启动</value></data>
+  <data name="CompatCapReasonBleDriverMissing" xml:space="preserve"><value>检测到蓝牙硬件，但缺少驱动程序或驱动启动失败</value></data>
+  <data name="CompatCapReasonBleDeviceDisabled" xml:space="preserve"><value>蓝牙硬件已在设备管理器中被禁用</value></data>
+  <data name="CompatCapReasonBleRadioOff" xml:space="preserve"><value>本机蓝牙开关当前已关闭</value></data>
+  <data name="CompatCapReasonBleNoPeripheral" xml:space="preserve"><value>当前蓝牙硬件不支持发起设备发现与唤醒</value></data>
+  <data name="CompatCapReasonBleNoHardware" xml:space="preserve"><value>未检测到蓝牙硬件（接入蓝牙 5.0+ USB 适配器后即可发送）</value></data>
+  <data name="CompatCapReasonBleUnknown" xml:space="preserve"><value>未能确认蓝牙状态，请打开 Windows 蓝牙设置检查</value></data>
+  <data name="CompatStartBluetoothServiceBtn" xml:space="preserve"><value>启动蓝牙服务</value></data>
+  <data name="CompatBleStatusServiceStopped" xml:space="preserve"><value>服务未启动</value></data>
+  <data name="CompatBleStatusPolicyDisabled" xml:space="preserve"><value>策略已禁用</value></data>
+  <data name="CompatBleStatusDriverMissing" xml:space="preserve"><value>缺少驱动</value></data>
+  <data name="CompatBleStatusDeviceDisabled" xml:space="preserve"><value>设备已禁用</value></data>
+  <data name="CompatBleStatusUnsupported" xml:space="preserve"><value>硬件不支持</value></data>
+  <data name="CompatBleStatusNoHardware" xml:space="preserve"><value>无蓝牙硬件</value></data>
+  <data name="CompatBleStatusUnknown" xml:space="preserve"><value>状态未知</value></data>
+  <data name="CompatBleSummaryOk" xml:space="preserve"><value>蓝牙工作正常，可主动发现并唤醒附近的苹果设备。</value></data>
+  <data name="CompatBleSummaryServiceDisabled" xml:space="preserve"><value>Windows「蓝牙支持服务」已被系统策略禁用，当前无法主动发送文件。</value></data>
+  <data name="CompatBleSummaryServiceStopped" xml:space="preserve"><value>已检测到蓝牙硬件，但 Windows「蓝牙支持服务」当前未运行。</value></data>
+  <data name="CompatBleSummaryDriverMissing" xml:space="preserve"><value>检测到蓝牙设备，但驱动程序未安装或未能正常启动。</value></data>
+  <data name="CompatBleSummaryDeviceDisabled" xml:space="preserve"><value>蓝牙硬件已在 Windows 设备管理器中被禁用。</value></data>
+  <data name="CompatBleSummaryRadioOff" xml:space="preserve"><value>本机蓝牙开关当前已关闭，无法主动发现并发送文件。</value></data>
+  <data name="CompatBleSummaryNoPeripheral" xml:space="preserve"><value>当前蓝牙硬件不支持向苹果设备发射唤醒信号。</value></data>
+  <data name="CompatBleSummaryNoHardware" xml:space="preserve"><value>这台电脑未检测到蓝牙硬件，暂不能主动向苹果设备发送文件。</value></data>
+  <data name="CompatBleSummaryUnknown" xml:space="preserve"><value>暂时无法确认本机蓝牙状态，目前仅支持接收文件。</value></data>
+  <data name="CompatBleTipPolicyDisabled" xml:space="preserve"><value>请以管理员身份在 Windows「服务 (services.msc)」中将「蓝牙支持服务」启动类型改为手动或自动并启动（或联系管理员）。</value></data>
+  <data name="CompatBleTipDriverMissing" xml:space="preserve"><value>请通过「Windows 更新 → 可选更新」或主板/电脑厂商官网安装蓝牙驱动程序。</value></data>
+  <data name="CompatBleTipDeviceDisabled" xml:space="preserve"><value>请打开 Windows「设备管理器 → 蓝牙」，右键蓝牙设备选择「启用设备」。</value></data>
+  <data name="CompatBleTipNoPeripheral" xml:space="preserve"><value>可更新蓝牙驱动或插上一枚蓝牙 5.0+ USB 适配器；只需接收文件则无需处理。</value></data>
+  <data name="CompatBleTipNoHardware" xml:space="preserve"><value>无需蓝牙也可接收 iPhone/Mac 发来的文件；如需发送，请插上一枚蓝牙 5.0+ USB 适配器。</value></data>
+  <data name="CompatBleTipUnknown" xml:space="preserve"><value>请在 Windows「设置 → 蓝牙和其他设备」中检查开关状态，或插上蓝牙 5.0+ USB 适配器。</value></data>
+  <data name="CompatBleStartSuccessTitle" xml:space="preserve"><value>蓝牙服务已启动</value></data>
+  <data name="CompatBleStartSuccessMessage" xml:space="preserve"><value>Windows「蓝牙支持服务」已成功启动，并已刷新兼容性检测结果。</value></data>
+  <data name="CompatBleStartAlreadyRunningMessage" xml:space="preserve"><value>Windows「蓝牙支持服务」已在运行中，并已刷新检测结果。</value></data>
+  <data name="CompatBleStartDisabledTitle" xml:space="preserve"><value>无法自动启动蓝牙服务</value></data>
+  <data name="CompatBleStartDisabledMessage" xml:space="preserve"><value>Windows「蓝牙支持服务」当前被管理员或系统策略设为“禁用”，基于安全策略不会自动修改。请以管理员身份在「服务 (services.msc)」中调整启动类型后再试。</value></data>
+  <data name="CompatBleStartFailedTitle" xml:space="preserve"><value>启动蓝牙服务失败</value></data>
+  <data name="CompatBleStartFailedMessage" xml:space="preserve"><value>未能启动 Windows「蓝牙支持服务」。请检查本机蓝牙硬件开关或打开「服务 (services.msc)」手动启动后重试。</value></data>
 </root>

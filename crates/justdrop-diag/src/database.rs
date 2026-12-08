@@ -355,51 +355,32 @@ pub struct RecommendedUsbSpec {
     pub notes_zh: String,
 }
 
-/// Return the list of non-commercial Tier 1 USB hardware specifications.
+/// Return the list of production-ready Tier 1 USB hardware specifications (no commercial links).
 pub fn recommended_tier1_usb_specs() -> Vec<RecommendedUsbSpec> {
-    vec![
-        RecommendedUsbSpec {
-            chipset: "Realtek RTL8812BU".into(),
-            wifi_generation: "Wi-Fi 5 (802.11ac, USB 3.0)".into(),
-            reference_vid_pid: "VID_0BDA&PID_B812".into(),
-            known_vid_pids: vec![
-                "VID_0BDA&PID_B812".into(),
-                "VID_2357&PID_012D".into(),
-                "VID_2357&PID_012E".into(),
-                "VID_2357&PID_0138".into(),
-                "VID_0B05&PID_184C".into(),
-                "VID_7392&PID_B822".into(),
-                "VID_0846&PID_9055".into(),
-            ],
-            example_models: vec![
-                "TP-Link Archer T3U".into(),
-                "TP-Link Archer T3U Plus".into(),
-                "TP-Link Archer T3U Nano".into(),
-                "ASUS USB-AC53 Nano".into(),
-                "Edimax EW-7822ULC".into(),
-                "Netgear A6150".into(),
-            ],
-            notes_en: "Recommended ready-to-use dedicated USB 3.0 adapter with complete BB/RF/PLL support; uses Microsoft-signed WinUSB with zero impact on built-in Wi-Fi.".into(),
-            notes_zh: "当前首选即插即用独立 USB 3.0 适配器（完整 BB/RF/PLL 支持）；基于微软签名 WinUSB，完全不影响本机 Wi-Fi 上网。".into(),
-        },
-        RecommendedUsbSpec {
-            chipset: "Realtek RTL8912AU".into(),
-            wifi_generation: "Wi-Fi 6 / 6E (802.11ax, USB 3.0 — Experimental Bringup)".into(),
-            reference_vid_pid: "VID_0BDA&PID_8912".into(),
-            known_vid_pids: vec![
-                "VID_0BDA&PID_8912".into(),
-                "VID_2357&PID_0146".into(),
-                "VID_2357&PID_0141".into(),
-                "VID_35BC&PID_0108".into(),
-            ],
-            example_models: vec![
-                "TP-Link BE6500UA".into(),
-                "TP-Link Archer TXE (RTL8912AU)".into(),
-            ],
-            notes_en: "Cataloged USB 3.0 Wi-Fi 6/6E hardware target; BB/RF/PLL bringup is still experimental (requires JUSTDROP_EXPERIMENTAL_RADIO=1). Prefer RTL8812BU for production use today.".into(),
-            notes_zh: "已收录的 USB 3.0 Wi-Fi 6/6E 目标硬件；BB/RF/PLL 仍在实验性适配中（需 JUSTDROP_EXPERIMENTAL_RADIO=1），当前正式使用请优先选择 RTL8812BU。".into(),
-        },
-    ]
+    vec![RecommendedUsbSpec {
+        chipset: "Realtek RTL8812BU".into(),
+        wifi_generation: "Wi-Fi 5 (802.11ac, USB 3.0)".into(),
+        reference_vid_pid: "VID_0BDA&PID_B812".into(),
+        known_vid_pids: vec![
+            "VID_0BDA&PID_B812".into(),
+            "VID_2357&PID_012D".into(),
+            "VID_2357&PID_012E".into(),
+            "VID_2357&PID_0138".into(),
+            "VID_0B05&PID_184C".into(),
+            "VID_7392&PID_B822".into(),
+            "VID_0846&PID_9055".into(),
+        ],
+        example_models: vec![
+            "TP-Link Archer T3U".into(),
+            "TP-Link Archer T3U Plus".into(),
+            "TP-Link Archer T3U Nano".into(),
+            "ASUS USB-AC53 Nano".into(),
+            "Edimax EW-7822ULC".into(),
+            "Netgear A6150".into(),
+        ],
+        notes_en: "Recommended plug-and-play dedicated USB 3.0 wireless adapter with full direct-transfer support; keeps your built-in Wi-Fi connection uninterrupted.".into(),
+        notes_zh: "当前首选的即插即用独立 USB 3.0 无线网卡，完整支持隔空投送高速直连，完全不影响本机原有 Wi-Fi 上网。".into(),
+    }]
 }
 
 /// Complete built-in hardware compatibility catalog matching `docs/COMPATIBILITY.md`.

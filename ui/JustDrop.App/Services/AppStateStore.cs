@@ -720,9 +720,14 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
         return new List<PeerInfo>();
     }
 
-    public async Task<DiagnosticsRpcResult?> RunDiagnosticsAsync(bool m1UsbOnly = false, CancellationToken ct = default)
+    public async Task<DiagnosticsRpcResult?> RunDiagnosticsAsync(
+        bool m1UsbOnly = false,
+        CancellationToken ct = default,
+        bool allowExperimentalTier3 = false)
     {
-        var result = await _rpc.RunDiagnosticsAsync(m1UsbOnly, _localization.CurrentLocale, ct).ConfigureAwait(false);
+        var result = await _rpc
+            .RunDiagnosticsAsync(m1UsbOnly, _localization.CurrentLocale, ct, allowExperimentalTier3)
+            .ConfigureAwait(false);
         if (result.Success && result.Value is not null)
         {
             DispatchToUi(() =>
@@ -735,6 +740,14 @@ public sealed partial class AppStateStore : ObservableObject, IDisposable
 
         DispatchToUi(() => LastError = result.Error);
         return null;
+    }
+
+    public async Task<RpcCallResult<StartBluetoothServiceResult>> StartBluetoothServiceAsync(
+        CancellationToken ct = default)
+    {
+        var result = await _rpc.StartBluetoothServiceAsync(ct).ConfigureAwait(false);
+        DispatchToUi(() => LastError = result.Success ? null : result.Error);
+        return result;
     }
 
     public async Task<ExportedDiagnosticsResult?> ExportRedactedDiagnosticsAsync(string? outputDir = null, CancellationToken ct = default)

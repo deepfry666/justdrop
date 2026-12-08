@@ -118,6 +118,8 @@ define_rpc_methods! {
     RemoveOwnDevice,
     /// Enable or disable automatic acceptance for cryptographically verified own Apple devices.
     SetAutoAcceptOwnDevices,
+    /// Attempt to start the Windows Bluetooth Support Service (`bthserv`) without altering admin policy.
+    StartBluetoothService,
 }
 
 /// Versioned JSON-RPC v1 request sent over `\\.\pipe\JustDrop.Control.v1`.
@@ -327,6 +329,9 @@ pub struct RunDiagnosticsParams {
     /// When `true`, enforce strict M1 USB-only adapter evaluation.
     #[serde(default)]
     pub m1_usb_only: bool,
+    /// When `true`, allow implemented Tier 3 experimental adapters (e.g. RTL8821AE) in evaluation.
+    #[serde(default)]
+    pub allow_experimental_tier3: bool,
     /// Optional locale (`"zh-CN"` or `"en-US"`).
     #[serde(default)]
     pub locale: Option<String>,
@@ -466,6 +471,21 @@ pub struct SetDeviceNameParams {
 pub struct SetDeviceNameResult {
     /// Validated, trimmed device name now active and persisted.
     pub device_name: String,
+}
+
+/// Response payload for `StartBluetoothService` (strictly scoped to `bthserv`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBluetoothServiceResult {
+    /// Whether `bthserv` is running after handling the request.
+    pub started: bool,
+    /// Whether `bthserv` was already running before handling the request.
+    pub already_running: bool,
+    /// Whether `bthserv` startup is blocked by `SERVICE_DISABLED` policy (never altered).
+    pub disabled_by_policy: bool,
+    /// Observed Windows service state (`"running"`, `"stopped"`, `"start_pending"`, `"unknown"`).
+    pub service_state: String,
+    /// Safe human-readable diagnostic summary.
+    pub detail: String,
 }
 
 /// Parameters for `SendUrls`.

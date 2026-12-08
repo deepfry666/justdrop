@@ -3,7 +3,7 @@
 
 use crate::acl::CONTROL_PIPE_SDDL;
 use crate::error::Result;
-use crate::ipc::CONTROL_PIPE_PATH;
+use crate::ipc::{CONTROL_PIPE_PATH, StartBluetoothServiceResult};
 use crate::runtime::PowerEvent;
 use serde::{Deserialize, Serialize};
 
@@ -446,6 +446,294 @@ pub mod scm {
         rt.shutdown_timeout(std::time::Duration::from_secs(3));
         result
     }
+}
+
+/// Abstraction over starting the Windows Bluetooth Support Service (`bthserv`).
+///
+/// Always targets strictly `bthserv` with no arbitrary service-name input, and never modifies
+/// `SERVICE_DISABLED` administrator policy.
+pub trait BluetoothServiceStarter: Send + Sync {
+    /// Attempts to start the Windows Bluetooth Support Service (`bthserv`).
+    fn start_bthserv(&self) -> Result<StartBluetoothServiceResult>;
+}
+
+/// Real Windows Service Control Manager implementation of [`BluetoothServiceStarter`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsBluetoothServiceStarter;
+
+impl BluetoothServiceStarter for OsBluetoothServiceStarter {
+    fn start_bthserv(&self) -> Result<StartBluetoothServiceResult> {
+        start_bluetooth_support_service_impl()
+    }
+}
+
+/// Deterministic mock [`BluetoothServiceStarter`] for non-Windows hosts and integration tests.
+#[derive(Debug, Clone)]
+pub struct MockBluetoothServiceStarter {
+    /// Simulated outcome returned by `start_bthserv`.
+    pub outcome: std::result::Result<StartBluetoothServiceResult, String>,
+}
+
+impl MockBluetoothServiceStarter {
+    /// Creates a mock starter simulating `bthserv` started cleanly.
+    pub fn started() -> Self {
+        Self {
+            outcome: Ok(StartBluetoothServiceResult {
+                started: true,
+                already_running: false,
+                disabled_by_policy: false,
+                service_state: "running".to_string(),
+                detail: "Bluetooth Support Service started cleanly.".to_string(),
+            }),
+        }
+    }
+
+    /// Creates a mock starter simulating `bthserv` blocked by `SERVICE_DISABLED` policy.
+    pub fn disabled_by_policy() -> Self {
+        Self {
+            outcome: Ok(StartBluetoothServiceResult {
+                started: false,
+                already_running: false,
+                disabled_by_policy: true,
+                service_state: "stopped".to_string(),
+                detail: "Bluetooth Support Service is disabled by policy and was not modified."
+                    .to_string(),
+            }),
+        }
+    }
+}
+
+impl BluetoothServiceStarter for MockBluetoothServiceStarter {
+    fn start_bthserv(&self) -> Result<StartBluetoothServiceResult> {
+        self.outcome
+            .clone()
+            .map_err(|reason| crate::error::ServiceError::WindowsService { reason })
+    }
+}
+
+#[cfg(not(windows))]
+fn start_bluetooth_support_service_impl() -> Result<StartBluetoothServiceResult> {
+    Err(crate::error::ServiceError::WindowsService {
+        reason: "Starting Windows Bluetooth Support Service is only available on Windows."
+            .to_string(),
+    })
+}
+
+#[cfg(windows)]
+fn start_bluetooth_support_service_impl() -> Result<StartBluetoothServiceResult> {
+    use crate::error::ServiceError;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED, WIN32_ERROR,
+    };
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+        QueryServiceConfigW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_DISABLED,
+        SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        StartServiceW,
+    };
+    use windows::core::w;
+
+    struct ScGuard(SC_HANDLE);
+    impl Drop for ScGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is a valid owned SCM or service handle.
+                unsafe {
+                    let _ = CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn state_to_str(state: u32) -> &'static str {
+        if state == SERVICE_RUNNING.0 {
+            "running"
+        } else if state == SERVICE_STOPPED.0 {
+            "stopped"
+        } else if state == SERVICE_START_PENDING.0 {
+            "start_pending"
+        } else if state == SERVICE_STOP_PENDING.0 {
+            "stop_pending"
+        } else if state == SERVICE_PAUSED.0 {
+            "paused"
+        } else {
+            "unknown"
+        }
+    }
+
+    fn query_status(svc: SC_HANDLE) -> Option<SERVICE_STATUS> {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: Valid `SERVICE_STATUS` output pointer for open service handle.
+        unsafe { QueryServiceStatus(svc, &mut status) }
+            .ok()
+            .map(|()| status)
+    }
+
+    fn query_start_type(svc: SC_HANDLE) -> Option<u32> {
+        let mut needed = 0u32;
+        // SAFETY: Probe buffer size for `QueryServiceConfigW`.
+        let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
+        if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() || needed > 64 * 1024 {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let cap = (buf.len() * std::mem::size_of::<u64>()) as u32;
+        // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes.
+        if unsafe {
+            QueryServiceConfigW(
+                svc,
+                Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
+                cap,
+                &mut needed,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        // SAFETY: `QueryServiceConfigW` initialized `QUERY_SERVICE_CONFIGW` at `buf`.
+        let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+        Some(cfg.dwStartType.0)
+    }
+
+    // SAFETY: Open local SCM database with connect access only.
+    let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.map_err(|err| {
+        ServiceError::WindowsService {
+            reason: format!("OpenSCManagerW failed: {err}"),
+        }
+    })?;
+    let _scm_guard = ScGuard(scm);
+
+    // Strictly target only the fixed Windows Bluetooth Support Service (`bthserv`).
+    let (svc, has_start_perm, open_err) = match unsafe {
+        OpenServiceW(
+            scm,
+            w!("bthserv"),
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START,
+        )
+    } {
+        Ok(h) => (h, true, None),
+        Err(err) => {
+            match unsafe {
+                OpenServiceW(
+                    scm,
+                    w!("bthserv"),
+                    SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+                )
+            } {
+                Ok(h) => (h, false, Some(err)),
+                Err(ro_err) => {
+                    return Err(ServiceError::WindowsService {
+                        reason: format!("OpenServiceW(bthserv) failed: {ro_err}"),
+                    });
+                }
+            }
+        }
+    };
+    let _svc_guard = ScGuard(svc);
+
+    let status_before = query_status(svc);
+    let state_before = status_before
+        .map(|s| state_to_str(s.dwCurrentState.0))
+        .unwrap_or("unknown");
+
+    // Never override `SERVICE_DISABLED` administrator/policy configuration.
+    if query_start_type(svc) == Some(SERVICE_DISABLED.0) {
+        return Ok(StartBluetoothServiceResult {
+            started: false,
+            already_running: false,
+            disabled_by_policy: true,
+            service_state: state_before.to_string(),
+            detail: "Windows Bluetooth Support Service (bthserv) is disabled by system policy and was not modified."
+                .to_string(),
+        });
+    }
+
+    if state_before == "running" {
+        return Ok(StartBluetoothServiceResult {
+            started: true,
+            already_running: true,
+            disabled_by_policy: false,
+            service_state: "running".to_string(),
+            detail: "Windows Bluetooth Support Service is already running.".to_string(),
+        });
+    }
+
+    if !has_start_perm {
+        return Err(ServiceError::WindowsService {
+            reason: format!(
+                "insufficient permissions to start bthserv: {}",
+                open_err.map(|e| e.to_string()).unwrap_or_default()
+            ),
+        });
+    }
+
+    // SAFETY: Fixed handle to `bthserv` with `SERVICE_START`; no arbitrary arguments passed.
+    if let Err(err) = unsafe { StartServiceW(svc, None) } {
+        match WIN32_ERROR::from_error(&err) {
+            Some(ERROR_SERVICE_ALREADY_RUNNING) => {
+                return Ok(StartBluetoothServiceResult {
+                    started: true,
+                    already_running: true,
+                    disabled_by_policy: false,
+                    service_state: "running".to_string(),
+                    detail: "Windows Bluetooth Support Service is already running.".to_string(),
+                });
+            }
+            Some(ERROR_SERVICE_DISABLED) => {
+                return Ok(StartBluetoothServiceResult {
+                    started: false,
+                    already_running: false,
+                    disabled_by_policy: true,
+                    service_state: state_before.to_string(),
+                    detail: "Windows Bluetooth Support Service (bthserv) is disabled by system policy and was not modified."
+                        .to_string(),
+                });
+            }
+            _ => {
+                return Err(ServiceError::WindowsService {
+                    reason: format!("StartServiceW(bthserv) failed: {err}"),
+                });
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_state = "start_pending";
+    loop {
+        if let Some(st) = query_status(svc) {
+            final_state = state_to_str(st.dwCurrentState.0);
+            if st.dwCurrentState == SERVICE_RUNNING {
+                return Ok(StartBluetoothServiceResult {
+                    started: true,
+                    already_running: false,
+                    disabled_by_policy: false,
+                    service_state: "running".to_string(),
+                    detail: "Windows Bluetooth Support Service started.".to_string(),
+                });
+            }
+            if st.dwCurrentState != SERVICE_START_PENDING {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    Ok(StartBluetoothServiceResult {
+        started: false,
+        already_running: false,
+        disabled_by_policy: false,
+        service_state: final_state.to_string(),
+        detail: format!(
+            "Windows Bluetooth Support Service did not reach running state (state={final_state})."
+        ),
+    })
 }
 
 /// Starts the Windows SCM host on Windows.

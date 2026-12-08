@@ -5,7 +5,7 @@ use crate::database::{
 };
 use crate::i18n::{self, Locale};
 use crate::probe::{
-    is_virtual_wireless_miniport, BleCapabilities, HostMetadata, OsInfo, RawAdapter,
+    is_virtual_wireless_miniport, BleCapabilities, BleRootCause, HostMetadata, OsInfo, RawAdapter,
     RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub enum OverallVerdict {
     Ready,
     /// OS and wireless adapter are ready, but Bluetooth is off or lacks BLE peripheral advertising.
     ReceiveOnly,
+    /// A built-in wireless adapter has experimental opt-in support available in Settings.
+    ExperimentalAvailable,
     /// OS is supported, but no immediately usable compatible wireless adapter is present.
     NeedsCompatibleAdapter,
     /// Operating system version, platform, or architecture is unsupported.
@@ -49,6 +51,10 @@ pub enum GuidanceCode {
     BlePeripheralUnsupported,
     BleAdapterMissing,
     BleServiceStopped,
+    BleServiceDisabledByPolicy,
+    BleDriverMissing,
+    BleDeviceDisabled,
+    BleStatusUnknown,
     ConflictingVirtualAdapter,
     MissingLockMemoryPrivilege,
 }
@@ -72,9 +78,55 @@ pub enum NextAction {
     EnableBuiltInOnDemand,
     EnableExperimentalBuiltIn,
     TurnOnBluetooth,
+    StartBluetoothService,
     CleanConflictingVirtualAdapters,
     AcquireTier1UsbAdapter,
     UpgradeWindows,
+}
+
+/// Reason why file receiving or outgoing AirDrop sending is currently unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityBlockedReason {
+    /// Operating system version or architecture is below minimum requirements.
+    UnsupportedOs,
+    /// No compatible wireless adapter is currently usable.
+    NoCompatibleWifiAdapter,
+    /// Compatible built-in adapter exists, but experimental opt-in must be enabled first.
+    ExperimentalOptInRequired,
+    /// A USB wireless adapter is still in virtual CD-ROM mode and must be switched first.
+    ModeswitchRequired,
+    /// Windows Bluetooth Support Service is disabled by system policy or administrator.
+    BleServiceDisabledByPolicy,
+    /// Windows Bluetooth Support Service is stopped.
+    BleServiceStopped,
+    /// A Bluetooth radio was detected, but its driver is missing or failed to install.
+    BleDriverMissing,
+    /// The Bluetooth adapter is disabled in Windows Device Manager.
+    BleDeviceDisabled,
+    /// Bluetooth is turned off in Windows Settings or via hardware switch.
+    BleRadioOff,
+    /// Bluetooth adapter does not support peripheral advertising required for sending.
+    BleNoPeripheralRole,
+    /// No Bluetooth hardware was detected on this PC.
+    BleNoHardware,
+    /// Bluetooth status could not be determined.
+    BleUnknown,
+}
+
+/// Separate send and receive readiness derived from Wi-Fi adapter + Bluetooth capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferCapabilities {
+    /// Whether this PC can receive AirDrop transfers (requires supported OS + usable Wi-Fi adapter).
+    pub can_receive: bool,
+    /// Whether this PC can initiate outgoing AirDrop transfers (requires receive readiness + BLE peripheral advertising).
+    pub can_send: bool,
+    /// Machine-readable reason why receiving is blocked (`None` when `can_receive == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_blocked_reason: Option<CapabilityBlockedReason>,
+    /// Machine-readable reason why sending is blocked (`None` when `can_send == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_blocked_reason: Option<CapabilityBlockedReason>,
 }
 
 /// Localized action button entry.
@@ -177,6 +229,10 @@ pub struct DiagnosticReport {
     pub os: OsInfo,
     pub adapters: Vec<EvaluatedAdapter>,
     pub ble: BleCapabilities,
+    #[serde(default)]
+    pub ble_root_cause: BleRootCause,
+    #[serde(default)]
+    pub capabilities: TransferCapabilities,
     pub conflicting_virtual_adapters: Vec<VirtualAdapterConflict>,
     pub security: SecurityEnvironment,
     pub host: HostMetadata,
@@ -259,15 +315,31 @@ impl DiagnosticReport {
             RadioMode::Unsupported
         };
 
+        let ble_root_cause = snapshot.ble.classify_root_cause();
+        let mut ble = snapshot.ble.clone();
+        ble.root_cause = Some(ble_root_cause);
+
         let verdict = if !snapshot.os.is_supported() {
             OverallVerdict::UnsupportedOs
         } else if !usable_adapter {
-            OverallVerdict::NeedsCompatibleAdapter
-        } else if snapshot.ble.can_initiate_send() {
+            if !modeswitch_required && has_enabled_tier3 {
+                OverallVerdict::ExperimentalAvailable
+            } else {
+                OverallVerdict::NeedsCompatibleAdapter
+            }
+        } else if ble_root_cause == BleRootCause::Ok {
             OverallVerdict::Ready
         } else {
             OverallVerdict::ReceiveOnly
         };
+
+        let capabilities = compute_transfer_capabilities(
+            snapshot.os.is_supported(),
+            usable_adapter,
+            modeswitch_required,
+            has_enabled_tier3,
+            ble_root_cause,
+        );
 
         let mut next_actions = Vec::new();
         if !snapshot.os.is_supported() {
@@ -289,14 +361,14 @@ impl DiagnosticReport {
             next_actions.push(NextAction::AcquireTier1UsbAdapter);
         }
 
-        if snapshot.os.is_supported()
-            && usable_adapter
-            && snapshot.ble.adapter_present
-            && snapshot.ble.is_low_energy_supported
-            && snapshot.ble.is_peripheral_role_supported
-            && !snapshot.ble.is_radio_on
-        {
-            next_actions.push(NextAction::TurnOnBluetooth);
+        if snapshot.os.is_supported() && (usable_adapter || has_enabled_tier3) {
+            match ble_root_cause {
+                BleRootCause::RadioOff => next_actions.push(NextAction::TurnOnBluetooth),
+                BleRootCause::ServiceStopped => {
+                    next_actions.push(NextAction::StartBluetoothService);
+                }
+                _ => {}
+            }
         }
 
         let conflicting_virtual_adapters: Vec<VirtualAdapterConflict> = snapshot
@@ -337,7 +409,9 @@ impl DiagnosticReport {
             m1_strict_mode: !options.allow_builtin_tier2,
             os: snapshot.os.clone(),
             adapters,
-            ble: snapshot.ble.clone(),
+            ble,
+            ble_root_cause,
+            capabilities,
             conflicting_virtual_adapters,
             security: snapshot.security.clone(),
             host: snapshot.host.clone(),
@@ -461,17 +535,20 @@ impl DiagnosticReport {
             items.push(i18n::guidance_no_wireless_adapter(locale));
         }
 
-        // 3. Bluetooth LE checks
+        // 3. Bluetooth root-cause check (exactly ONE plain-language guidance item)
         if self.os.is_supported() {
-            if self.ble.bluetooth_service_running == Some(false) {
-                items.push(i18n::guidance_ble_service_stopped(locale));
-            }
-            if !self.ble.adapter_present || !self.ble.is_low_energy_supported {
-                items.push(i18n::guidance_ble_missing(locale));
-            } else if !self.ble.is_peripheral_role_supported {
-                items.push(i18n::guidance_ble_peripheral_unsupported(locale));
-            } else if !self.ble.is_radio_on {
-                items.push(i18n::guidance_ble_radio_off(locale));
+            let root_cause = self.ble.classify_root_cause();
+            if let Some(ble_guidance) = i18n::guidance_ble_for_root_cause(
+                root_cause,
+                self.capabilities.can_receive,
+                self.ble
+                    .pnp_device
+                    .as_ref()
+                    .and_then(|p| p.device_name.as_deref()),
+                self.ble.pnp_device.as_ref().and_then(|p| p.problem_code),
+                locale,
+            ) {
+                items.push(ble_guidance);
             }
         }
 
@@ -504,6 +581,64 @@ const fn is_implemented_validation(status: ValidationStatus) -> bool {
         status,
         ValidationStatus::HardwareVerified | ValidationStatus::BringupReady
     )
+}
+
+const fn ble_blocked_reason(root_cause: BleRootCause) -> Option<CapabilityBlockedReason> {
+    match root_cause {
+        BleRootCause::Ok => None,
+        BleRootCause::ServiceDisabledByPolicy => {
+            Some(CapabilityBlockedReason::BleServiceDisabledByPolicy)
+        }
+        BleRootCause::ServiceStopped => Some(CapabilityBlockedReason::BleServiceStopped),
+        BleRootCause::DriverMissing => Some(CapabilityBlockedReason::BleDriverMissing),
+        BleRootCause::DeviceDisabled => Some(CapabilityBlockedReason::BleDeviceDisabled),
+        BleRootCause::RadioOff => Some(CapabilityBlockedReason::BleRadioOff),
+        BleRootCause::NoPeripheralRole => Some(CapabilityBlockedReason::BleNoPeripheralRole),
+        BleRootCause::NoHardware => Some(CapabilityBlockedReason::BleNoHardware),
+        BleRootCause::Unknown => Some(CapabilityBlockedReason::BleUnknown),
+    }
+}
+
+fn compute_transfer_capabilities(
+    os_supported: bool,
+    usable_adapter: bool,
+    modeswitch_required: bool,
+    has_enabled_tier3: bool,
+    ble_root_cause: BleRootCause,
+) -> TransferCapabilities {
+    if !os_supported {
+        return TransferCapabilities {
+            can_receive: false,
+            can_send: false,
+            receive_blocked_reason: Some(CapabilityBlockedReason::UnsupportedOs),
+            send_blocked_reason: Some(CapabilityBlockedReason::UnsupportedOs),
+        };
+    }
+
+    if !usable_adapter {
+        let wifi_reason = if !modeswitch_required && has_enabled_tier3 {
+            CapabilityBlockedReason::ExperimentalOptInRequired
+        } else if modeswitch_required {
+            CapabilityBlockedReason::ModeswitchRequired
+        } else {
+            CapabilityBlockedReason::NoCompatibleWifiAdapter
+        };
+        let send_reason = ble_blocked_reason(ble_root_cause).unwrap_or(wifi_reason);
+        return TransferCapabilities {
+            can_receive: false,
+            can_send: false,
+            receive_blocked_reason: Some(wifi_reason),
+            send_blocked_reason: Some(send_reason),
+        };
+    }
+
+    let send_block = ble_blocked_reason(ble_root_cause);
+    TransferCapabilities {
+        can_receive: true,
+        can_send: send_block.is_none(),
+        receive_blocked_reason: None,
+        send_blocked_reason: send_block,
+    }
 }
 
 const fn is_actionable_adapter(adapter: &EvaluatedAdapter) -> bool {

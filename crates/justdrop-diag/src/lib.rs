@@ -28,19 +28,22 @@ pub use error::DiagError;
 pub use i18n::Locale;
 pub use probe::{
     classify_virtual_adapter_conflict, classify_virtual_adapter_conflict_with_context,
-    dedup_raw_adapters, is_benign_vpn_virtual_adapter, is_justdrop_own_awdl_adapter,
-    is_virtual_wireless_miniport, BleCapabilities, ConflictKind, HostMetadata, MockProbe,
+    dedup_raw_adapters, evaluate_bluetooth_pnp_candidate, format_ble_no_adapter_error,
+    is_benign_vpn_virtual_adapter, is_bluetooth_compatible_id, is_bluetooth_virtual_or_child_id,
+    is_driver_missing_problem_code, is_justdrop_own_awdl_adapter, is_virtual_wireless_miniport,
+    select_best_bluetooth_pnp_device, BleCapabilities, BleRootCause, BluetoothPnpRawCandidate,
+    BluetoothPnpStatus, BluetoothServiceStartType, ConflictKind, HostMetadata, MockProbe,
     NativeProbe, OsInfo, RawAdapter, RawSystemSnapshot, SecurityEnvironment, SystemProbe,
-    TelemetrySnapshot, VirtualAdapterConflict, MIN_SUPPORTED_WINDOWS_BUILD,
-    RECOMMENDED_WINDOWS_11_BUILD,
+    TelemetrySnapshot, VirtualAdapterConflict, BLUETOOTH_CLASS_GUID_STR,
+    MIN_SUPPORTED_WINDOWS_BUILD, RECOMMENDED_WINDOWS_11_BUILD,
 };
 pub use redact::{
     redact_report, BundlePaths, RedactedAdapter, RedactedDiagnosticReport, RedactionSession,
     RedactionSummary, MAX_RECENT_ERROR_LINES,
 };
 pub use report::{
-    DiagnosticReport, EvalOptions, EvaluatedAdapter, GuidanceCode, GuidanceItem, LocalizedAction,
-    NextAction, OverallVerdict, Severity,
+    CapabilityBlockedReason, DiagnosticReport, EvalOptions, EvaluatedAdapter, GuidanceCode,
+    GuidanceItem, LocalizedAction, NextAction, OverallVerdict, Severity, TransferCapabilities,
 };
 
 /// Run a complete diagnostic check using the provided [`SystemProbe`] and default [`EvalOptions`].

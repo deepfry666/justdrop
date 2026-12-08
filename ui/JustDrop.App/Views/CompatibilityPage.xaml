@@ -81,6 +81,22 @@
                 Title="{x:Bind ViewModel.EffectiveErrorTitle, Mode=OneWay}"
                 Message="{x:Bind ViewModel.EffectiveErrorDetail, Mode=OneWay}" />
 
+            <!-- Bluetooth Service Action Feedback -->
+            <InfoBar
+                Severity="Success"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.HasBleActionSuccessFeedback, Mode=OneWay}"
+                Title="{x:Bind ViewModel.BleActionFeedbackTitle, Mode=OneWay}"
+                Message="{x:Bind ViewModel.BleActionFeedbackMessage, Mode=OneWay}"
+                Closed="OnBleActionInfoBarClosed" />
+            <InfoBar
+                Severity="Warning"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.HasBleActionWarningFeedback, Mode=OneWay}"
+                Title="{x:Bind ViewModel.BleActionFeedbackTitle, Mode=OneWay}"
+                Message="{x:Bind ViewModel.BleActionFeedbackMessage, Mode=OneWay}"
+                Closed="OnBleActionInfoBarClosed" />
+
             <!-- Hero Plain-Language Verdict Card -->
             <Border Style="{StaticResource JustDropHeroCardBorderStyle}">
                 <Grid ColumnSpacing="16">
@@ -148,6 +164,12 @@
                                 Style="{StaticResource JustDropPrimaryButtonStyle}"
                                 Command="{x:Bind ViewModel.EnableRecommendedRadioCommand}"
                                 AutomationProperties.Name="{x:Bind ViewModel.PrimaryActionLabel, Mode=OneWay}" />
+                            <Button
+                                x:Name="StartBluetoothServiceTopBtn"
+                                Visibility="{x:Bind ViewModel.ShowStartBluetoothServiceAction, Mode=OneWay}"
+                                IsEnabled="{x:Bind ViewModel.CanRunActions, Mode=OneWay}"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Command="{x:Bind ViewModel.StartBluetoothServiceCommand}" />
                             <Button
                                 x:Name="OpenBluetoothSettingsTopBtn"
                                 Visibility="{x:Bind ViewModel.ShowBluetoothSettingsAction, Mode=OneWay}"
@@ -226,6 +248,140 @@
                 </StackPanel>
             </Border>
 
+            <!-- Transfer Capability Summary (Receive & Send at a Glance) -->
+            <Border
+                Visibility="{x:Bind ViewModel.HasReport, Mode=OneWay}"
+                Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="10">
+                    <TextBlock
+                        x:Name="CapabilitySummaryHeading"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="14"
+                        FontWeight="SemiBold" />
+
+                    <Grid ColumnSpacing="10" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <!-- Row 0: Receive -->
+                        <FontIcon
+                            Grid.Row="0"
+                            Grid.Column="0"
+                            Visibility="{x:Bind ViewModel.CanReceive, Mode=OneWay}"
+                            Glyph="&#xE73E;"
+                            FontSize="15"
+                            Foreground="{ThemeResource JustDropStatusReadyBrush}"
+                            VerticalAlignment="Center" />
+                        <FontIcon
+                            Grid.Row="0"
+                            Grid.Column="0"
+                            Visibility="{x:Bind ViewModel.CannotReceive, Mode=OneWay}"
+                            Glyph="&#xE711;"
+                            FontSize="15"
+                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="CapabilityReceiveLabel"
+                            Grid.Row="0"
+                            Grid.Column="1"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13.5"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            Grid.Row="0"
+                            Grid.Column="2"
+                            Visibility="{x:Bind ViewModel.CanReceive, Mode=OneWay}"
+                            Text="{x:Bind ViewModel.ReceiveStatusText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource JustDropStatusReadyBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            Grid.Row="0"
+                            Grid.Column="2"
+                            Visibility="{x:Bind ViewModel.CannotReceive, Mode=OneWay}"
+                            Text="{x:Bind ViewModel.ReceiveStatusText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            Grid.Row="0"
+                            Grid.Column="3"
+                            Text="{x:Bind ViewModel.ReceiveDetailText, Mode=OneWay}"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            FontSize="12.5"
+                            TextWrapping="Wrap"
+                            VerticalAlignment="Center" />
+
+                        <!-- Row 1: Send -->
+                        <FontIcon
+                            Grid.Row="1"
+                            Grid.Column="0"
+                            Visibility="{x:Bind ViewModel.CanSend, Mode=OneWay}"
+                            Glyph="&#xE73E;"
+                            FontSize="15"
+                            Foreground="{ThemeResource JustDropStatusReadyBrush}"
+                            VerticalAlignment="Center" />
+                        <FontIcon
+                            Grid.Row="1"
+                            Grid.Column="0"
+                            Visibility="{x:Bind ViewModel.CannotSend, Mode=OneWay}"
+                            Glyph="&#xE711;"
+                            FontSize="15"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="CapabilitySendLabel"
+                            Grid.Row="1"
+                            Grid.Column="1"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13.5"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            Grid.Row="1"
+                            Grid.Column="2"
+                            Visibility="{x:Bind ViewModel.CanSend, Mode=OneWay}"
+                            Text="{x:Bind ViewModel.SendStatusText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource JustDropStatusReadyBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            Grid.Row="1"
+                            Grid.Column="2"
+                            Visibility="{x:Bind ViewModel.CannotSend, Mode=OneWay}"
+                            Text="{x:Bind ViewModel.SendStatusText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            Grid.Row="1"
+                            Grid.Column="3"
+                            Text="{x:Bind ViewModel.SendDetailText, Mode=OneWay}"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            FontSize="12.5"
+                            TextWrapping="Wrap"
+                            VerticalAlignment="Center" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
             <!-- Plain-Language At-a-Glance Wi-Fi & Bluetooth Summary -->
             <Grid
                 Visibility="{x:Bind ViewModel.HasReport, Mode=OneWay}"
@@ -281,6 +437,20 @@
                             Style="{StaticResource JustDropTabularCaptionStyle}"
                             FontSize="13"
                             TextWrapping="Wrap" />
+                        <TextBlock
+                            Visibility="{x:Bind ViewModel.HasBleActionTip, Mode=OneWay}"
+                            Text="{x:Bind ViewModel.BleActionTipText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextWrapping="Wrap" />
+                        <Button
+                            x:Name="StartBluetoothServiceCardBtn"
+                            Visibility="{x:Bind ViewModel.ShowStartBluetoothServiceAction, Mode=OneWay}"
+                            IsEnabled="{x:Bind ViewModel.CanRunActions, Mode=OneWay}"
+                            Margin="0,4,0,0"
+                            Style="{StaticResource JustDropSecondaryButtonStyle}"
+                            Command="{x:Bind ViewModel.StartBluetoothServiceCommand}" />
                         <Button
                             x:Name="OpenBluetoothSettingsCardBtn"
                             Visibility="{x:Bind ViewModel.ShowBluetoothSettingsAction, Mode=OneWay}"

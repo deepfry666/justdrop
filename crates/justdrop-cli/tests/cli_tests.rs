@@ -318,12 +318,12 @@ fn diag_allow_experimental_tier3_flag_parses_and_enables_tier3_readiness() {
         other => panic!("expected Command::Diag, got {other:?}"),
     }
 
-    // Without --allow-experimental-tier3, Tier 3 reports needs_compatible_adapter.
+    // Without --allow-experimental-tier3, implemented Tier 3 reports experimental_available.
     let out3 = run_justdrop(&["diag", "--mock-tier", "3", "--lang", "en-US", "--json"]);
     let j3: Value = serde_json::from_str(&assert_success_stdout(&out3, "diag --mock-tier 3"))
         .expect("valid JSON");
     assert_eq!(j3["best_tier"], "tier3");
-    assert_eq!(j3["verdict"], "needs_compatible_adapter");
+    assert_eq!(j3["verdict"], "experimental_available");
 
     // With --allow-experimental-tier3, Tier 3 opts into ready verdict.
     let out3_exp = run_justdrop(&[
@@ -1436,7 +1436,7 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
             is_advertisement_offload_supported: true,
             is_radio_on: true,
             bluetooth_service_running: Some(true),
-            probe_error: None,
+            ..BleCapabilities::default()
         },
         conflicting_virtual_adapters: Vec::new(),
         security: SecurityEnvironment {
@@ -1724,7 +1724,7 @@ async fn sc12_sc13_sc15_cli_rpc_subcommands_identity_peers_enable_disable_auto_r
             is_advertisement_offload_supported: true,
             is_radio_on: true,
             bluetooth_service_running: Some(true),
-            probe_error: None,
+            ..BleCapabilities::default()
         },
         conflicting_virtual_adapters: Vec::new(),
         security: SecurityEnvironment {
@@ -2446,4 +2446,57 @@ fn bench_percentile_math_and_repeat_cli_bounds() {
 
     assert!(Cli::try_parse_from(["justdrop", "bench", "--repeat", "0"]).is_err());
     assert!(Cli::try_parse_from(["justdrop", "bench", "--repeat", "501"]).is_err());
+}
+
+#[test]
+fn diag_cli_human_and_bundle_show_top_capabilities_and_ble_root_cause() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::diag::{DiagArgs, render_human_report, run as run_diag};
+    use justdrop_diag::{
+        BleCapabilities, BluetoothPnpStatus, BluetoothServiceStartType, Locale, MockProbe,
+        redact_report, run_diagnostics,
+    };
+
+    let mut probe = MockProbe::tier1_ready();
+    probe.snapshot_mut().ble = BleCapabilities {
+        adapter_present: false,
+        adapter_name: None,
+        is_low_energy_supported: false,
+        is_peripheral_role_supported: false,
+        is_advertisement_offload_supported: false,
+        is_radio_on: false,
+        bluetooth_service_running: Some(false),
+        bluetooth_service_start_type: Some(BluetoothServiceStartType::Manual),
+        bluetooth_service_state: Some("stopped".into()),
+        pnp_device: Some(BluetoothPnpStatus::default()),
+        radio_state: None,
+        root_cause: None,
+        probe_error: Some("no default Bluetooth adapter".into()),
+    };
+
+    let report = run_diagnostics(&probe).unwrap();
+    let human_zh = render_human_report(&report, Locale::ZhCn, None);
+    assert!(human_zh.contains("✅ 接收文件：可用"));
+    assert!(human_zh.contains("❌ 发送文件：不可用"));
+    assert!(human_zh.contains("诊断结论: 未检测到蓝牙硬件"));
+    let cap_pos = human_zh.find("✅ 接收文件：可用").unwrap();
+    let adapter_pos = human_zh.find("[无线网卡列表]").unwrap();
+    assert!(cap_pos < adapter_pos);
+
+    let redacted = redact_report(&report, Locale::EnUs);
+    let md = redacted.to_markdown(Locale::EnUs);
+    assert!(md.contains("✅ Receive: Available"));
+    assert!(md.contains("❌ Send: Unavailable"));
+
+    // Tier 3 mock via CLI shows ExperimentalAvailable + capability summary
+    let cli_out = run_diag(&DiagArgs {
+        lang: LangArg::ZhCn,
+        json: false,
+        mock_tier: Some(3),
+        allow_experimental_tier3: false,
+        export_redacted: None,
+    })
+    .unwrap();
+    assert!(cli_out.contains("可手动开启实验性支持"));
+    assert!(cli_out.contains("❌ 接收文件：不可用"));
 }

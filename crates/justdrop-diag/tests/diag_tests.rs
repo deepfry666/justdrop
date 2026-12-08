@@ -1,13 +1,15 @@
 use justdrop_diag::{
     classify_adapter, classify_virtual_adapter_conflict,
-    classify_virtual_adapter_conflict_with_context, is_benign_vpn_virtual_adapter,
-    is_justdrop_own_awdl_adapter, is_known_usb_wifi_or_modeswitch, redact_report, run_diagnostics,
-    run_diagnostics_with_options, BleCapabilities, BusType, ConflictKind, DiagnosticReport,
-    EvalOptions, GuidanceCode, HardwareId, HostMetadata, Locale, MatchKind, MilestoneStage,
-    MockProbe, NativeProbe, NextAction, OsInfo, OverallVerdict, RadioMode, RawAdapter,
-    RawSystemSnapshot, RedactedDiagnosticReport, RedactionSession, SecurityEnvironment,
+    classify_virtual_adapter_conflict_with_context, format_ble_no_adapter_error,
+    is_benign_vpn_virtual_adapter, is_justdrop_own_awdl_adapter, is_known_usb_wifi_or_modeswitch,
+    recommended_tier1_usb_specs, redact_report, run_diagnostics, run_diagnostics_with_options,
+    select_best_bluetooth_pnp_device, BleCapabilities, BleRootCause, BluetoothPnpRawCandidate,
+    BluetoothPnpStatus, BluetoothServiceStartType, BusType, CapabilityBlockedReason, ConflictKind,
+    DiagnosticReport, EvalOptions, GuidanceCode, HardwareId, HostMetadata, Locale, MatchKind,
+    MilestoneStage, MockProbe, NativeProbe, NextAction, OsInfo, OverallVerdict, RadioMode,
+    RawAdapter, RawSystemSnapshot, RedactedDiagnosticReport, RedactionSession, SecurityEnvironment,
     SupportTier, TelemetrySnapshot, UnsupportedReason, ValidationStatus, VirtualAdapterConflict,
-    ADAPTER_CATALOG, MAX_RECENT_ERROR_LINES,
+    ADAPTER_CATALOG, BLUETOOTH_CLASS_GUID_STR, MAX_RECENT_ERROR_LINES,
 };
 use tempfile::tempdir;
 
@@ -63,7 +65,7 @@ fn sample_snapshot(
             is_advertisement_offload_supported: true,
             is_radio_on: true,
             bluetooth_service_running: Some(true),
-            probe_error: None,
+            ..BleCapabilities::default()
         },
         conflicting_virtual_adapters: vec![],
         security: SecurityEnvironment::default(),
@@ -537,7 +539,7 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
     let report_t3_default = run_diagnostics(&probe_t3_rtl8821ae).unwrap();
     assert_eq!(
         report_t3_default.verdict,
-        OverallVerdict::NeedsCompatibleAdapter
+        OverallVerdict::ExperimentalAvailable
     );
     assert_eq!(
         report_t3_default.recommended_mode,
@@ -591,7 +593,7 @@ fn verdict_tier4_includes_bilingual_3part_guidance_and_non_commercial_usb_specs(
     let report = run_diagnostics(&MockProbe::tier4_qualcomm_only()).unwrap();
     assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
     assert_eq!(report.best_tier, Some(SupportTier::Tier4));
-    assert_eq!(report.recommended_usb_specs.len(), 2);
+    assert_eq!(report.recommended_usb_specs.len(), 1);
 
     for locale in [Locale::ZhCn, Locale::EnUs] {
         let items = report.guidance(locale);
@@ -605,16 +607,31 @@ fn verdict_tier4_includes_bilingual_3part_guidance_and_non_commercial_usb_specs(
         assert!(!t4.why.is_empty());
         assert!(!t4.how_to_fix.is_empty());
 
-        // Must include technical USB specs (chipsets + VID/PID)
-        assert!(t4.how_to_fix.contains("RTL8912AU"));
+        // Structured catalog still includes VID/PID metadata for tooling, while recommending
+        // only the production-ready RTL8812BU dongle in user-facing guidance without raw VID/PIDs.
+        let usb_specs = recommended_tier1_usb_specs();
+        assert_eq!(usb_specs.len(), 1);
+        assert_eq!(usb_specs[0].chipset, "Realtek RTL8812BU");
+        assert!(!usb_specs[0].known_vid_pids.is_empty());
+
         assert!(t4.how_to_fix.contains("RTL8812BU"));
-        assert!(t4.how_to_fix.contains("VID_0BDA&PID_8912"));
-        assert!(t4.how_to_fix.contains("VID_2357&PID_012E"));
+        assert!(t4.how_to_fix.contains("TP-Link Archer T3U"));
+        assert!(!t4.how_to_fix.contains("RTL8912AU"));
+        assert!(!t4.how_to_fix.contains("VID_"));
+        assert!(!t4.how_to_fix.contains("PID_"));
 
         // Must NOT contain any raw Win32 hex error codes or commercial affiliate URLs
         let combined = format!("{} {} {}", t4.what_happened, t4.why, t4.how_to_fix).to_lowercase();
         for forbidden in [
-            "0x800", "http://", "https://", "amazon", "amzn.to", "taobao", "jd.com",
+            "0x800",
+            "http://",
+            "https://",
+            "amazon",
+            "amzn.to",
+            "taobao",
+            "jd.com",
+            "bb/rf/pll",
+            "justdrop_experimental_radio",
         ] {
             assert!(
                 !combined.contains(forbidden),
@@ -1163,7 +1180,7 @@ fn wifi_direct_virtual_adapters_are_filtered_from_diagnostic_report() {
         "Generic Bluetooth Adapter",
     );
     let report = DiagnosticReport::evaluate(&snap);
-    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report.verdict, OverallVerdict::ExperimentalAvailable);
     assert_eq!(report.adapters.len(), 1);
     assert_eq!(
         report.adapters[0].friendly_name,
@@ -1220,7 +1237,7 @@ fn classify_rtl8821ae_as_tier3_experimental_bringup_ready() {
         allow_experimental_tier3: false,
     };
     let report = DiagnosticReport::evaluate_with_options(&snap, opts_default);
-    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report.verdict, OverallVerdict::ExperimentalAvailable);
     assert_eq!(report.best_tier, Some(SupportTier::Tier3));
     assert_eq!(report.recommended_mode, RadioMode::ExperimentalBuiltIn);
     let actions = &report.next_actions;
@@ -1265,9 +1282,20 @@ fn i18n_user_facing_strings_contain_no_internal_engineering_jargon() {
         "WinRT",
         "bthserv",
         "Peripheral Role",
+        "BLE",
+        "AWDL",
+        "VID_",
+        "PID_",
+        "VID/PID",
+        "JUSTDROP_EXPERIMENTAL_RADIO",
+        "BB/RF/PLL",
     ];
 
     let mut texts = Vec::new();
+    for spec in recommended_tier1_usb_specs() {
+        texts.push(spec.notes_en);
+        texts.push(spec.notes_zh);
+    }
     for locale in [Locale::ZhCn, Locale::EnUs] {
         for tier in [
             SupportTier::Tier1,
@@ -1296,6 +1324,7 @@ fn i18n_user_facing_strings_contain_no_internal_engineering_jargon() {
         for verdict in [
             OverallVerdict::Ready,
             OverallVerdict::ReceiveOnly,
+            OverallVerdict::ExperimentalAvailable,
             OverallVerdict::NeedsCompatibleAdapter,
             OverallVerdict::UnsupportedOs,
         ] {
@@ -1307,11 +1336,50 @@ fn i18n_user_facing_strings_contain_no_internal_engineering_jargon() {
             NextAction::EnableBuiltInOnDemand,
             NextAction::EnableExperimentalBuiltIn,
             NextAction::TurnOnBluetooth,
+            NextAction::StartBluetoothService,
             NextAction::CleanConflictingVirtualAdapters,
             NextAction::AcquireTier1UsbAdapter,
             NextAction::UpgradeWindows,
         ] {
             texts.push(i18n::next_action_label(action, locale).to_string());
+        }
+        for cause in [
+            BleRootCause::Ok,
+            BleRootCause::ServiceDisabledByPolicy,
+            BleRootCause::ServiceStopped,
+            BleRootCause::DriverMissing,
+            BleRootCause::DeviceDisabled,
+            BleRootCause::RadioOff,
+            BleRootCause::NoPeripheralRole,
+            BleRootCause::NoHardware,
+            BleRootCause::Unknown,
+        ] {
+            texts.push(i18n::ble_root_cause_label(cause, locale).to_string());
+            for can_receive in [true, false] {
+                if let Some(g) =
+                    i18n::guidance_ble_for_root_cause(cause, can_receive, None, Some(28), locale)
+                {
+                    texts.push(g.what_happened);
+                    texts.push(g.why);
+                    texts.push(g.how_to_fix);
+                }
+            }
+        }
+        for reason in [
+            CapabilityBlockedReason::UnsupportedOs,
+            CapabilityBlockedReason::NoCompatibleWifiAdapter,
+            CapabilityBlockedReason::ExperimentalOptInRequired,
+            CapabilityBlockedReason::ModeswitchRequired,
+            CapabilityBlockedReason::BleServiceDisabledByPolicy,
+            CapabilityBlockedReason::BleServiceStopped,
+            CapabilityBlockedReason::BleDriverMissing,
+            CapabilityBlockedReason::BleDeviceDisabled,
+            CapabilityBlockedReason::BleRadioOff,
+            CapabilityBlockedReason::BleNoPeripheralRole,
+            CapabilityBlockedReason::BleNoHardware,
+            CapabilityBlockedReason::BleUnknown,
+        ] {
+            texts.push(i18n::capability_blocked_reason_text(reason, locale).to_string());
         }
 
         let items = vec![
@@ -1319,9 +1387,16 @@ fn i18n_user_facing_strings_contain_no_internal_engineering_jargon() {
             i18n::guidance_win10_upgrade_hint(19045, locale),
             i18n::guidance_tier1_ready("RTL8812BU", "USB\\VID_2357&PID_012E", locale),
             i18n::guidance_tier1_needs_modeswitch("USB\\VID_0BDA&PID_1A2B", locale),
+            i18n::guidance_tier1_bringup_incomplete("RTL8912AU", "USB\\VID_0BDA&PID_8912", locale),
             i18n::guidance_tier2_builtin("AX210", "PCI\\VEN_8086&DEV_2725", false, locale),
             i18n::guidance_tier2_builtin("AX210", "PCI\\VEN_8086&DEV_2725", true, locale),
+            i18n::guidance_tier2_cataloged_unimplemented(
+                "MT7922",
+                "PCI\\VEN_14C3&DEV_7922",
+                locale,
+            ),
             i18n::guidance_tier3_experimental("BE200", "PCI\\VEN_8086&DEV_272B", locale),
+            i18n::guidance_adapter_disabled("RTL8812BU", "USB\\VID_2357&PID_012E", locale),
             i18n::guidance_tier4_unsupported(
                 "Qualcomm",
                 "PCI\\VEN_17CB&DEV_1107",
@@ -1581,4 +1656,392 @@ fn redaction_handles_spaces_in_windows_usernames_subpaths_and_unquoted_tracing_f
     assert!(!scrubbed3.contains("Doe"));
     assert!(scrubbed3.contains(r"home=C:\Users\[USER-1]"));
     assert!(scrubbed3.contains("unchanged_path=justdrop::awdl::dead::beef"));
+}
+
+// =============================================================================
+// 7. Bluetooth Root-Cause Classification, Capabilities & Verdict Wording
+// =============================================================================
+
+#[test]
+fn format_ble_no_adapter_error_strips_misleading_success_hresult() {
+    assert_eq!(
+        format_ble_no_adapter_error(0, "操作成功完成。 (0x00000000)"),
+        "no default Bluetooth adapter"
+    );
+    assert_eq!(
+        format_ble_no_adapter_error(0, ""),
+        "no default Bluetooth adapter"
+    );
+    assert_eq!(
+        format_ble_no_adapter_error(-2147023838, "The service cannot be started"),
+        "no default Bluetooth adapter: The service cannot be started (0x80070422)"
+    );
+}
+
+#[test]
+fn pnp_bluetooth_candidate_matching_filters_virtual_and_prefers_started() {
+    // Child / virtual BT endpoints must not count as physical BT controller hardware.
+    let virtual_only = vec![BluetoothPnpRawCandidate {
+        device_name: Some("Microsoft Bluetooth Enumerator".into()),
+        class_guid: Some(format!("{{{BLUETOOTH_CLASS_GUID_STR}}}")),
+        hardware_ids: vec![r"BTH\MS_BTHBRB".into()],
+        compatible_ids: vec![],
+        status_flags: Some(0x0180_200A),
+        problem_code: Some(0),
+    }];
+    assert!(!select_best_bluetooth_pnp_device(&virtual_only).device_present);
+
+    // Driverless USB Bluetooth radio under "Other devices" matches compatible ID `Prot_01`.
+    let missing_driver = vec![BluetoothPnpRawCandidate {
+        device_name: Some("Generic Bluetooth Radio".into()),
+        class_guid: Some("{4d36e97e-e325-11ce-bfc1-08002be10318}".into()),
+        hardware_ids: vec![r"USB\VID_0BDA&PID_C821".into()],
+        compatible_ids: vec![r"USB\Class_E0&SubClass_01&Prot_01".into()],
+        status_flags: Some(0x0180_2400),
+        problem_code: Some(28),
+    }];
+    let missing_res = select_best_bluetooth_pnp_device(&missing_driver);
+    assert!(missing_res.device_present);
+    assert!(missing_res.is_driver_missing);
+    assert!(!missing_res.is_disabled);
+    assert_eq!(missing_res.problem_code, Some(28));
+
+    // When both a disabled adapter (code 22) and a working USB BT radio exist, prefer started one.
+    let mixed = vec![
+        BluetoothPnpRawCandidate {
+            device_name: Some("Intel(R) Wireless Bluetooth(R)".into()),
+            class_guid: Some(format!("{{{BLUETOOTH_CLASS_GUID_STR}}}")),
+            hardware_ids: vec![r"USB\VID_8087&PID_0029".into()],
+            compatible_ids: vec![],
+            status_flags: Some(0x0180_2400),
+            problem_code: Some(22),
+        },
+        BluetoothPnpRawCandidate {
+            device_name: Some("TP-Link UB500".into()),
+            class_guid: Some(format!("{{{BLUETOOTH_CLASS_GUID_STR}}}")),
+            hardware_ids: vec![r"USB\VID_2357&PID_0604".into()],
+            compatible_ids: vec![],
+            status_flags: Some(0x0180_200A),
+            problem_code: Some(0),
+        },
+    ];
+    let mixed_res = select_best_bluetooth_pnp_device(&mixed);
+    assert!(mixed_res.device_present);
+    assert!(mixed_res.is_started);
+    assert!(!mixed_res.is_disabled);
+    assert_eq!(mixed_res.device_name.as_deref(), Some("TP-Link UB500"));
+}
+
+#[test]
+fn ble_root_cause_classification_covers_all_nine_variants_and_single_guidance() {
+    let base_ble = BleCapabilities {
+        adapter_present: false,
+        adapter_name: None,
+        is_low_energy_supported: false,
+        is_peripheral_role_supported: false,
+        is_advertisement_offload_supported: false,
+        is_radio_on: false,
+        bluetooth_service_running: Some(false),
+        bluetooth_service_start_type: Some(BluetoothServiceStartType::Manual),
+        bluetooth_service_state: Some("stopped".into()),
+        pnp_device: Some(BluetoothPnpStatus {
+            device_present: true,
+            device_name: Some("Intel(R) Wireless Bluetooth(R)".into()),
+            status_flags: Some(0x0180_200A),
+            problem_code: Some(0),
+            is_started: true,
+            is_disabled: false,
+            is_driver_missing: false,
+        }),
+        radio_state: None,
+        root_cause: None,
+        probe_error: Some("no default Bluetooth adapter".into()),
+    };
+
+    let cases: Vec<(BleCapabilities, BleRootCause, GuidanceCode)> = vec![
+        // 1. Service disabled by admin policy
+        (
+            BleCapabilities {
+                bluetooth_service_start_type: Some(BluetoothServiceStartType::Disabled),
+                ..base_ble.clone()
+            },
+            BleRootCause::ServiceDisabledByPolicy,
+            GuidanceCode::BleServiceDisabledByPolicy,
+        ),
+        // 2. Hardware present + driver OK, bthserv stopped
+        (
+            base_ble.clone(),
+            BleRootCause::ServiceStopped,
+            GuidanceCode::BleServiceStopped,
+        ),
+        // 3. Hardware present with missing driver (Code 28) takes precedence over stopped bthserv
+        (
+            BleCapabilities {
+                pnp_device: Some(BluetoothPnpStatus {
+                    device_present: true,
+                    device_name: Some("USB Bluetooth Radio".into()),
+                    status_flags: Some(0x0180_2400),
+                    problem_code: Some(28),
+                    is_started: false,
+                    is_disabled: false,
+                    is_driver_missing: true,
+                }),
+                ..base_ble.clone()
+            },
+            BleRootCause::DriverMissing,
+            GuidanceCode::BleDriverMissing,
+        ),
+        // 4. Hardware disabled in Device Manager (Code 22) takes precedence over stopped bthserv
+        (
+            BleCapabilities {
+                pnp_device: Some(BluetoothPnpStatus {
+                    device_present: true,
+                    device_name: Some("Intel(R) Wireless Bluetooth(R)".into()),
+                    status_flags: Some(0x0180_2400),
+                    problem_code: Some(22),
+                    is_started: false,
+                    is_disabled: true,
+                    is_driver_missing: false,
+                }),
+                ..base_ble.clone()
+            },
+            BleRootCause::DeviceDisabled,
+            GuidanceCode::BleDeviceDisabled,
+        ),
+        // 5. Radio off (both when GetDefaultAsync returns off radio or GetRadiosAsync fallback catches off)
+        (
+            BleCapabilities {
+                bluetooth_service_running: Some(true),
+                bluetooth_service_state: Some("running".into()),
+                radio_state: Some("off".into()),
+                ..base_ble.clone()
+            },
+            BleRootCause::RadioOff,
+            GuidanceCode::BleRadioOff,
+        ),
+        // 6. Legacy BT dongle lacking Peripheral role
+        (
+            BleCapabilities {
+                adapter_present: true,
+                is_low_energy_supported: true,
+                is_peripheral_role_supported: false,
+                is_radio_on: true,
+                bluetooth_service_running: Some(true),
+                bluetooth_service_start_type: Some(BluetoothServiceStartType::Auto),
+                bluetooth_service_state: Some("running".into()),
+                radio_state: Some("on".into()),
+                probe_error: None,
+                ..base_ble.clone()
+            },
+            BleRootCause::NoPeripheralRole,
+            GuidanceCode::BlePeripheralUnsupported,
+        ),
+        // 7. No Bluetooth hardware on PC even if bthserv is Stopped/Manual
+        (
+            BleCapabilities {
+                pnp_device: Some(BluetoothPnpStatus::default()),
+                ..base_ble.clone()
+            },
+            BleRootCause::NoHardware,
+            GuidanceCode::BleAdapterMissing,
+        ),
+        // 8. PnP present + bthserv running, but WinRT returned no adapter and radio_state is unknown
+        (
+            BleCapabilities {
+                bluetooth_service_running: Some(true),
+                bluetooth_service_state: Some("running".into()),
+                probe_error: Some("WinRT BluetoothAdapter unavailable: RPC error".into()),
+                ..base_ble
+            },
+            BleRootCause::Unknown,
+            GuidanceCode::BleStatusUnknown,
+        ),
+    ];
+
+    // 9. Ready baseline
+    let mut ready_probe = MockProbe::tier1_ready();
+    let ready_report = run_diagnostics(&ready_probe).unwrap();
+    assert_eq!(ready_report.ble_root_cause, BleRootCause::Ok);
+    assert!(ready_report.capabilities.can_receive);
+    assert!(ready_report.capabilities.can_send);
+    assert!(ready_report
+        .guidance(Locale::ZhCn)
+        .iter()
+        .all(|g| !matches!(
+            g.code,
+            GuidanceCode::BleRadioOff
+                | GuidanceCode::BlePeripheralUnsupported
+                | GuidanceCode::BleAdapterMissing
+                | GuidanceCode::BleServiceStopped
+                | GuidanceCode::BleServiceDisabledByPolicy
+                | GuidanceCode::BleDriverMissing
+                | GuidanceCode::BleDeviceDisabled
+                | GuidanceCode::BleStatusUnknown
+        )));
+
+    let ble_guidance_codes = |report: &DiagnosticReport, locale: Locale| -> Vec<GuidanceCode> {
+        report
+            .guidance(locale)
+            .into_iter()
+            .filter(|g| {
+                matches!(
+                    g.code,
+                    GuidanceCode::BleRadioOff
+                        | GuidanceCode::BlePeripheralUnsupported
+                        | GuidanceCode::BleAdapterMissing
+                        | GuidanceCode::BleServiceStopped
+                        | GuidanceCode::BleServiceDisabledByPolicy
+                        | GuidanceCode::BleDriverMissing
+                        | GuidanceCode::BleDeviceDisabled
+                        | GuidanceCode::BleStatusUnknown
+                )
+            })
+            .map(|g| g.code)
+            .collect()
+    };
+
+    for (ble_case, expected_cause, expected_code) in cases {
+        assert_eq!(ble_case.classify_root_cause(), expected_cause);
+        ready_probe.snapshot_mut().ble = ble_case;
+        let report = run_diagnostics(&ready_probe).unwrap();
+        assert_eq!(report.verdict, OverallVerdict::ReceiveOnly);
+        assert_eq!(report.ble_root_cause, expected_cause);
+        assert!(report.capabilities.can_receive);
+        assert!(!report.capabilities.can_send);
+        assert_eq!(
+            ble_guidance_codes(&report, Locale::ZhCn),
+            vec![expected_code],
+            "must emit exactly ONE BLE guidance item for {expected_cause:?}"
+        );
+        assert_eq!(
+            ble_guidance_codes(&report, Locale::EnUs),
+            vec![expected_code],
+            "must emit exactly ONE English BLE guidance item for {expected_cause:?}"
+        );
+        if expected_cause == BleRootCause::ServiceStopped {
+            assert!(report
+                .next_actions
+                .contains(&NextAction::StartBluetoothService));
+        }
+        if expected_cause == BleRootCause::RadioOff {
+            assert!(report.next_actions.contains(&NextAction::TurnOnBluetooth));
+        }
+    }
+}
+
+#[test]
+fn real_world_office_pc_rtl8821ae_no_bluetooth_hardware_regression() {
+    // Reproduces the exact real-world Windows 10 22H2 + Realtek RTL8821AE + no BT desktop:
+    // Windows sets bthserv=Manual/Stopped and SetupAPI finds 0 BT hardware devices.
+    let mut snap = sample_snapshot(
+        "2026-12-08T00:00:00Z",
+        19045,
+        "22H2",
+        vec![sample_adapter(
+            "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+            &["PCI\\VEN_10EC&DEV_8821"],
+            BusType::Pci,
+            Some("Realtek Semiconductor Corp."),
+            Some("2024.0.10.221"),
+        )],
+        "unused",
+    );
+    snap.ble = BleCapabilities {
+        adapter_present: false,
+        adapter_name: None,
+        is_low_energy_supported: false,
+        is_peripheral_role_supported: false,
+        is_advertisement_offload_supported: false,
+        is_radio_on: false,
+        bluetooth_service_running: Some(false),
+        bluetooth_service_start_type: Some(BluetoothServiceStartType::Manual),
+        bluetooth_service_state: Some("stopped".into()),
+        pnp_device: Some(BluetoothPnpStatus::default()),
+        radio_state: None,
+        root_cause: None,
+        probe_error: Some(format_ble_no_adapter_error(
+            0,
+            "操作成功完成。 (0x00000000)",
+        )),
+    };
+
+    // Default (experimental Tier 3 off):
+    let default_report = DiagnosticReport::evaluate(&snap);
+    assert_eq!(
+        default_report.verdict,
+        OverallVerdict::ExperimentalAvailable
+    );
+    assert_eq!(default_report.ble_root_cause, BleRootCause::NoHardware);
+    assert!(!default_report.capabilities.can_receive);
+    assert!(!default_report.capabilities.can_send);
+    assert_eq!(
+        default_report.capabilities.receive_blocked_reason,
+        Some(CapabilityBlockedReason::ExperimentalOptInRequired)
+    );
+    assert_eq!(
+        default_report.capabilities.send_blocked_reason,
+        Some(CapabilityBlockedReason::BleNoHardware)
+    );
+    assert_eq!(
+        default_report.ble.probe_error.as_deref(),
+        Some("no default Bluetooth adapter")
+    );
+    let zh_items = default_report.guidance(Locale::ZhCn);
+    let ble_items: Vec<_> = zh_items
+        .iter()
+        .filter(|g| {
+            matches!(
+                g.code,
+                GuidanceCode::BleAdapterMissing | GuidanceCode::BleServiceStopped
+            )
+        })
+        .collect();
+    assert_eq!(ble_items.len(), 1);
+    assert_eq!(ble_items[0].code, GuidanceCode::BleAdapterMissing);
+    // Must NOT falsely promise "当前仍可正常接收" before experimental opt-in is enabled.
+    assert!(!ble_items[0].what_happened.contains("当前仍可正常接收"));
+
+    // Opt-in enabled (allow_experimental_tier3 = true):
+    let optin_report =
+        DiagnosticReport::evaluate_with_options(&snap, EvalOptions::with_experimental());
+    assert_eq!(optin_report.verdict, OverallVerdict::ReceiveOnly);
+    assert_eq!(optin_report.ble_root_cause, BleRootCause::NoHardware);
+    assert!(optin_report.capabilities.can_receive);
+    assert!(!optin_report.capabilities.can_send);
+    assert_eq!(optin_report.capabilities.receive_blocked_reason, None);
+    assert_eq!(
+        optin_report.capabilities.send_blocked_reason,
+        Some(CapabilityBlockedReason::BleNoHardware)
+    );
+    let redacted = redact_report(&optin_report, Locale::ZhCn);
+    let md = redacted.to_markdown(Locale::ZhCn);
+    let cap_pos = md
+        .find("✅ 接收文件：可用")
+        .expect("capability summary must appear in Markdown");
+    let adapter_pos = md.find("## 无线网卡清单").unwrap();
+    assert!(
+        cap_pos < adapter_pos,
+        "capability summary must appear at the very top before adapter table:\n{md}"
+    );
+}
+
+#[test]
+fn legacy_diagnostic_json_without_new_fields_deserializes_cleanly() {
+    let legacy_ble = r#"{
+        "adapter_present": false,
+        "is_low_energy_supported": false,
+        "is_peripheral_role_supported": false,
+        "is_advertisement_offload_supported": false,
+        "is_radio_on": false,
+        "bluetooth_service_running": false,
+        "probe_error": "no default Bluetooth adapter"
+    }"#;
+    let parsed_ble: BleCapabilities = serde_json::from_str(legacy_ble).unwrap();
+    assert!(parsed_ble.pnp_device.is_none());
+    assert!(parsed_ble.bluetooth_service_start_type.is_none());
+    assert!(parsed_ble.root_cause.is_none());
+    assert_eq!(
+        parsed_ble.classify_root_cause(),
+        BleRootCause::ServiceStopped
+    );
 }

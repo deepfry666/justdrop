@@ -86,7 +86,69 @@ pub struct RawAdapter {
     pub connected_ssid: Option<String>,
 }
 
-/// Bluetooth Low Energy capability snapshot (WinRT `BluetoothAdapter` + radio state).
+/// Windows Bluetooth Support Service (`bthserv`) startup configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BluetoothServiceStartType {
+    /// Service starts automatically at boot/trigger (`Auto` / `Boot` / `System`).
+    Auto,
+    /// Service starts manually on demand (`Manual` / trigger-start).
+    Manual,
+    /// Service has been explicitly disabled by system policy or administrator.
+    Disabled,
+    /// Startup configuration could not be queried.
+    #[default]
+    Unknown,
+}
+
+/// Snapshot of the local Bluetooth radio PnP device node in Windows Device Manager.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BluetoothPnpStatus {
+    /// Whether at least one physical/host Bluetooth radio device was found in SetupAPI.
+    pub device_present: bool,
+    /// Friendly name or description of the detected Bluetooth device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Raw SetupAPI `DEVPKEY_Device_DevNodeStatus` bitmask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_flags: Option<u32>,
+    /// Raw SetupAPI `DEVPKEY_Device_ProblemCode` value (`0` = no problem, `22` = disabled, `28` = no driver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_code: Option<u32>,
+    /// Whether `DN_STARTED` is set and the device is active.
+    pub is_started: bool,
+    /// Whether the device is disabled in Device Manager (`CM_PROB_DISABLED` / problem code `22`).
+    pub is_disabled: bool,
+    /// Whether the driver is missing or failed to load (e.g., problem code `28` or unknown device with BT USB compatible ID).
+    pub is_driver_missing: bool,
+}
+
+/// Diagnosed root cause explaining why Bluetooth Low Energy sending is ready or unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BleRootCause {
+    /// Bluetooth adapter, driver, service, radio switch, and peripheral advertising are all ready.
+    Ok,
+    /// Windows Bluetooth Support Service (`bthserv`) is set to `Disabled` by system policy or administrator.
+    ServiceDisabledByPolicy,
+    /// Bluetooth hardware and driver are present, but Windows Bluetooth Support Service is currently stopped.
+    ServiceStopped,
+    /// A Bluetooth radio device was detected, but its driver is missing or failed to install.
+    DriverMissing,
+    /// The Bluetooth adapter is disabled in Windows Device Manager.
+    DeviceDisabled,
+    /// The Bluetooth adapter is present, but the Bluetooth toggle / radio switch is turned off.
+    RadioOff,
+    /// The Bluetooth hardware does not support Low Energy Peripheral advertising required for AirDrop wakeup.
+    NoPeripheralRole,
+    /// No Bluetooth hardware was detected on this PC.
+    NoHardware,
+    /// Bluetooth is unavailable for an unclassified reason.
+    #[default]
+    Unknown,
+}
+
+/// Bluetooth Low Energy capability snapshot (WinRT `BluetoothAdapter` + radio + PnP + service state).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BleCapabilities {
     pub adapter_present: bool,
@@ -98,6 +160,16 @@ pub struct BleCapabilities {
     pub is_radio_on: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bluetooth_service_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth_service_start_type: Option<BluetoothServiceStartType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth_service_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pnp_device: Option<BluetoothPnpStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<BleRootCause>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe_error: Option<String>,
 }
@@ -110,6 +182,83 @@ impl BleCapabilities {
             && self.is_peripheral_role_supported
             && self.is_radio_on
             && self.bluetooth_service_running != Some(false)
+    }
+
+    /// Classifies the single plain-language root cause for Bluetooth availability from all probed signals.
+    pub fn classify_root_cause(&self) -> BleRootCause {
+        if self.can_initiate_send() {
+            return BleRootCause::Ok;
+        }
+
+        if !self.adapter_present {
+            if let Some(pnp) = self.pnp_device.as_ref() {
+                if !pnp.device_present {
+                    return BleRootCause::NoHardware;
+                }
+                if pnp.is_disabled {
+                    return BleRootCause::DeviceDisabled;
+                }
+                if pnp.is_driver_missing {
+                    return BleRootCause::DriverMissing;
+                }
+                if self.bluetooth_service_start_type == Some(BluetoothServiceStartType::Disabled) {
+                    return BleRootCause::ServiceDisabledByPolicy;
+                }
+                if self.bluetooth_service_running == Some(false) {
+                    return BleRootCause::ServiceStopped;
+                }
+                if matches!(self.radio_state.as_deref(), Some("off") | Some("disabled")) {
+                    return BleRootCause::RadioOff;
+                }
+                return BleRootCause::Unknown;
+            }
+
+            if self.bluetooth_service_start_type == Some(BluetoothServiceStartType::Disabled) {
+                return BleRootCause::ServiceDisabledByPolicy;
+            }
+            if self.bluetooth_service_running == Some(false) {
+                return BleRootCause::ServiceStopped;
+            }
+            if matches!(self.radio_state.as_deref(), Some("off") | Some("disabled")) {
+                return BleRootCause::RadioOff;
+            }
+            let is_no_default_adapter = self.probe_error.as_deref().is_none_or(|err| {
+                err.to_ascii_lowercase()
+                    .contains("no default bluetooth adapter")
+            });
+            return if is_no_default_adapter {
+                BleRootCause::NoHardware
+            } else {
+                BleRootCause::Unknown
+            };
+        }
+
+        if self.bluetooth_service_start_type == Some(BluetoothServiceStartType::Disabled) {
+            return BleRootCause::ServiceDisabledByPolicy;
+        }
+        if self.bluetooth_service_running == Some(false) {
+            return BleRootCause::ServiceStopped;
+        }
+        if self.pnp_device.as_ref().is_some_and(|p| p.is_disabled) {
+            return BleRootCause::DeviceDisabled;
+        }
+        if self
+            .pnp_device
+            .as_ref()
+            .is_some_and(|p| p.is_driver_missing)
+        {
+            return BleRootCause::DriverMissing;
+        }
+        if !self.is_low_energy_supported || !self.is_peripheral_role_supported {
+            return BleRootCause::NoPeripheralRole;
+        }
+        if !self.is_radio_on
+            || matches!(self.radio_state.as_deref(), Some("off") | Some("disabled"))
+        {
+            return BleRootCause::RadioOff;
+        }
+
+        BleRootCause::Unknown
     }
 }
 
@@ -404,6 +553,19 @@ impl MockProbe {
                 is_advertisement_offload_supported: true,
                 is_radio_on: true,
                 bluetooth_service_running: Some(true),
+                bluetooth_service_start_type: Some(BluetoothServiceStartType::Auto),
+                bluetooth_service_state: Some("running".into()),
+                pnp_device: Some(BluetoothPnpStatus {
+                    device_present: true,
+                    device_name: Some("Intel(R) Wireless Bluetooth(R)".into()),
+                    status_flags: Some(0x0180_200A),
+                    problem_code: Some(0),
+                    is_started: true,
+                    is_disabled: false,
+                    is_driver_missing: false,
+                }),
+                radio_state: Some("on".into()),
+                root_cause: Some(BleRootCause::Ok),
                 probe_error: None,
             },
             conflicting_virtual_adapters: vec![],
@@ -634,4 +796,163 @@ pub(crate) fn format_unix_secs_rfc3339(secs: u64) -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Raw SetupAPI candidate collected during Bluetooth controller enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothPnpRawCandidate {
+    /// Friendly name or description reported by SetupAPI.
+    pub device_name: Option<String>,
+    /// Normalized SetupAPI `SPDRP_CLASSGUID` string (if present).
+    pub class_guid: Option<String>,
+    /// Multi-string `SPDRP_HARDWAREID` entries.
+    pub hardware_ids: Vec<String>,
+    /// Multi-string `SPDRP_COMPATIBLEIDS` entries.
+    pub compatible_ids: Vec<String>,
+    /// `DEVPKEY_Device_DevNodeStatus` bitmask.
+    pub status_flags: Option<u32>,
+    /// `DEVPKEY_Device_ProblemCode` value.
+    pub problem_code: Option<u32>,
+}
+
+/// Windows Bluetooth device setup class GUID (`{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}`).
+pub const BLUETOOTH_CLASS_GUID_STR: &str = "e0cbf06c-cd8b-4647-bb8a-263b43f0f974";
+
+const DN_STARTED_MASK: u32 = 0x0000_0008;
+const CM_PROB_DISABLED_CODE: u32 = 22;
+
+/// Formats a WinRT `BluetoothAdapter::GetDefaultAsync().join()` failure without appending a
+/// spurious OS-localized `"0x00000000"` ("The operation completed successfully") suffix when
+/// WinRT returns `S_OK` (`0`) with a null adapter handle.
+pub fn format_ble_no_adapter_error(hresult: i32, detail: &str) -> String {
+    let trimmed = detail.trim();
+    if hresult == 0 || trimmed.is_empty() || trimmed.contains("0x00000000") {
+        "no default Bluetooth adapter".to_string()
+    } else {
+        let hex = format!("0x{hresult:08X}");
+        if trimmed.contains(&hex) {
+            format!("no default Bluetooth adapter: {trimmed}")
+        } else {
+            format!("no default Bluetooth adapter: {trimmed} ({hex})")
+        }
+    }
+}
+
+/// Returns `true` when an ID represents a child enumerator or software endpoint rather than
+/// the host Bluetooth radio hardware itself.
+pub fn is_bluetooth_virtual_or_child_id(id: &str) -> bool {
+    let upper = id.trim().to_ascii_uppercase();
+    upper.starts_with("BTH\\")
+        || upper.starts_with("BTHENUM\\")
+        || upper.starts_with("BTHLE\\")
+        || upper.starts_with("BTHLEDEVICE\\")
+        || upper.starts_with("SWD\\")
+        || upper.starts_with("ROOT\\")
+}
+
+/// Returns `true` when a hardware ID or compatible ID identifies a USB/PCIe Bluetooth radio.
+pub fn is_bluetooth_compatible_id(id: &str) -> bool {
+    let upper = id.trim().to_ascii_uppercase();
+    upper.contains("USB\\CLASS_E0&SUBCLASS_01&PROT_01")
+        || upper.contains("USB\\CLASS_E0&SUBCLASS_01&PROT_04")
+        || upper.contains("PCI\\CC_0D11")
+}
+
+/// Returns `true` when a Windows Configuration Manager problem code indicates missing or failed driver load.
+pub fn is_driver_missing_problem_code(code: u32) -> bool {
+    matches!(code, 1 | 18 | 28 | 39 | 48 | 52)
+}
+
+fn normalized_guid_eq(raw: &str, canonical_hex: &str) -> bool {
+    let cleaned = raw.trim().trim_matches(|c| c == '{' || c == '}');
+    cleaned.eq_ignore_ascii_case(canonical_hex)
+}
+
+/// Evaluates a single SetupAPI candidate into `(priority_rank, BluetoothPnpStatus)` if it represents
+/// a physical/host Bluetooth radio device.
+pub fn evaluate_bluetooth_pnp_candidate(
+    candidate: &BluetoothPnpRawCandidate,
+) -> Option<(u8, BluetoothPnpStatus)> {
+    let in_bt_class = candidate
+        .class_guid
+        .as_deref()
+        .is_some_and(|g| normalized_guid_eq(g, BLUETOOTH_CLASS_GUID_STR));
+    let has_bt_compat = candidate
+        .hardware_ids
+        .iter()
+        .chain(candidate.compatible_ids.iter())
+        .any(|id| is_bluetooth_compatible_id(id));
+
+    if !in_bt_class && !has_bt_compat {
+        return None;
+    }
+
+    if !candidate.hardware_ids.is_empty()
+        && candidate
+            .hardware_ids
+            .iter()
+            .all(|id| is_bluetooth_virtual_or_child_id(id))
+    {
+        return None;
+    }
+
+    let is_disabled = candidate.problem_code == Some(CM_PROB_DISABLED_CODE);
+    let is_started = !is_disabled
+        && candidate
+            .status_flags
+            .is_some_and(|flags| (flags & DN_STARTED_MASK) != 0);
+    let is_driver_missing = !is_disabled
+        && (candidate
+            .problem_code
+            .is_some_and(is_driver_missing_problem_code)
+            || (!in_bt_class && has_bt_compat && !is_started));
+
+    let priority = if is_started && !is_disabled && !is_driver_missing {
+        5
+    } else if in_bt_class && !is_disabled && !is_driver_missing {
+        4
+    } else if is_driver_missing {
+        3
+    } else if is_disabled {
+        2
+    } else {
+        1
+    };
+
+    Some((
+        priority,
+        BluetoothPnpStatus {
+            device_present: true,
+            device_name: candidate
+                .device_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            status_flags: candidate.status_flags,
+            problem_code: candidate.problem_code,
+            is_started,
+            is_disabled,
+            is_driver_missing,
+        },
+    ))
+}
+
+/// Selects the most relevant physical/host Bluetooth PnP status from SetupAPI candidates.
+/// Returns `device_present = false` when no candidate matches a physical Bluetooth controller.
+pub fn select_best_bluetooth_pnp_device(
+    candidates: &[BluetoothPnpRawCandidate],
+) -> BluetoothPnpStatus {
+    candidates
+        .iter()
+        .filter_map(evaluate_bluetooth_pnp_candidate)
+        .max_by_key(|(priority, status)| {
+            (
+                *priority,
+                status.device_name.is_some(),
+                status.problem_code.is_some(),
+            )
+        })
+        .map(|(_, status)| status)
+        .unwrap_or_default()
 }
