@@ -677,7 +677,22 @@ fn bench_loopback_multi_size_json_and_telemetry_log_summarizer() {
     assert_eq!(sizes[0]["succeeded"], 2);
     assert_eq!(sizes[0]["failed"], 0);
     assert!(sizes[0]["avg_mb_s"].as_f64().unwrap_or(0.0) > 0.0);
-    assert!(sizes[0]["p95_mb_s"].as_f64().unwrap_or(0.0) >= sizes[0]["min_mb_s"].as_f64().unwrap());
+    let min0 = sizes[0]["min_mb_s"].as_f64().unwrap();
+    let p50_0 = sizes[0]["p50_mb_s"].as_f64().unwrap();
+    let p95_0 = sizes[0]["p95_mb_s"].as_f64().unwrap();
+    let max0 = sizes[0]["max_mb_s"].as_f64().unwrap();
+    assert!(
+        min0 <= p50_0 && p50_0 <= p95_0 && p95_0 <= max0,
+        "expected min <= p50 <= p95 <= max, got {min0} / {p50_0} / {p95_0} / {max0}"
+    );
+    assert!(
+        sizes[0]["min_elapsed_ms"].as_u64().unwrap()
+            <= sizes[0]["p50_elapsed_ms"].as_u64().unwrap()
+    );
+    assert!(
+        sizes[0]["p50_elapsed_ms"].as_u64().unwrap()
+            <= sizes[0]["p95_elapsed_ms"].as_u64().unwrap()
+    );
 
     assert_eq!(sizes[1]["size_label"], "256K");
     assert_eq!(sizes[1]["succeeded"], 2);
@@ -2209,4 +2224,226 @@ async fn review43_send_verbatim_drive_prefix_and_contacts_country_code_roundtrip
 
     drop(session);
     let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bench_live_soak_percentiles_and_partial_failure_metrics() {
+    use justdrop_cli::commands::bench::{BenchArgs, BenchMode, run_live_with_session};
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, ControlRpcResponse, SendFilesResult, SequencedServiceEvent,
+        ServiceEvent, WaitEventsResult, serve_rpc_stream,
+    };
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+
+    #[derive(Default)]
+    struct SoakMockState {
+        attempt: usize,
+        next_tid: u64,
+        next_seq: u64,
+        poll_by_tid: std::collections::HashMap<u64, usize>,
+        completed_tids: std::collections::HashSet<u64>,
+    }
+    let state = Arc::new(Mutex::new(SoakMockState::default()));
+    let state_srv = Arc::clone(&state);
+
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let state = Arc::clone(&state_srv);
+            async move {
+                match req.method.as_str() {
+                    "GetStatus" => ControlRpcResponse::ok(req.id, &serde_json::json!({})),
+                    "SendFiles" => {
+                        let target = req.params["target"].as_str().unwrap_or("").to_string();
+                        let mut g = state.lock().unwrap();
+                        g.attempt += 1;
+                        if g.attempt == 3 {
+                            return ControlRpcResponse::ok(
+                                req.id,
+                                &SendFilesResult {
+                                    target,
+                                    outcome: justdrop_core::SendOutcome::Declined,
+                                    transfer_id: None,
+                                },
+                            );
+                        }
+                        g.next_tid += 1;
+                        let tid = g.next_tid;
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &SendFilesResult {
+                                target,
+                                outcome: justdrop_core::SendOutcome::Queued,
+                                transfer_id: Some(tid),
+                            },
+                        )
+                    }
+                    "WaitEvents" => {
+                        let since_seq = req.params["since_seq"].as_u64().unwrap_or(0);
+                        let (active_tid, poll_idx) = {
+                            let mut g = state.lock().unwrap();
+                            if g.next_tid == 0 || g.completed_tids.contains(&g.next_tid) {
+                                (None, 0)
+                            } else {
+                                let tid = g.next_tid;
+                                let cnt = g.poll_by_tid.entry(tid).or_insert(0);
+                                *cnt += 1;
+                                (Some(tid), *cnt)
+                            }
+                        };
+                        let mut events = Vec::new();
+                        if let Some(tid) = active_tid {
+                            let total = 128 * 1024u64;
+                            if poll_idx == 1 {
+                                let mut g = state.lock().unwrap();
+                                g.next_seq += 1;
+                                let seq = g.next_seq;
+                                events.push(SequencedServiceEvent {
+                                    seq,
+                                    event: ServiceEvent::TransferProgress {
+                                        transfer_id: tid,
+                                        bytes_transferred: 32 * 1024,
+                                        total_bytes: total,
+                                    },
+                                });
+                            } else {
+                                let delay_ms = match tid {
+                                    1 => 20,
+                                    2 => 30,
+                                    3 => 45,
+                                    _ => 60,
+                                };
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                let mut g = state.lock().unwrap();
+                                g.next_seq += 1;
+                                let seq = g.next_seq;
+                                g.completed_tids.insert(tid);
+                                events.push(SequencedServiceEvent {
+                                    seq,
+                                    event: ServiceEvent::TransferCompleted {
+                                        transfer_id: tid,
+                                        committed_paths: vec![],
+                                        total_bytes: total,
+                                    },
+                                });
+                            }
+                        }
+                        let latest_seq = {
+                            let g = state.lock().unwrap();
+                            g.next_seq
+                        };
+                        let filtered: Vec<SequencedServiceEvent> =
+                            events.into_iter().filter(|e| e.seq > since_seq).collect();
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &WaitEventsResult {
+                                instance_id: "soak-mock".into(),
+                                latest_seq,
+                                events: filtered,
+                            },
+                        )
+                    }
+                    other => ControlRpcResponse::err(
+                        req.id,
+                        &justdrop_service::ServiceError::MethodNotAllowed {
+                            method: other.to_string(),
+                        },
+                    ),
+                }
+            }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+    let args = BenchArgs {
+        mode: BenchMode::Live,
+        peer: Some("[fe80::1%12]:8771".to_string()),
+        sizes: Some("128K".to_string()),
+        repeat: 5,
+        log_paths: vec![],
+        timeout_secs: 15,
+        temp_dir: Some(tmp.path().to_path_buf()),
+        pipe: CONTROL_PIPE_PATH.to_string(),
+        json: true,
+    };
+
+    let report = run_live_with_session(&args, &mut session)
+        .await
+        .expect("live soak report must still be returned on partial failures");
+    drop(session);
+    let _ = server_task.await;
+
+    assert!(!report.passed);
+    assert_eq!(report.sizes.len(), 1);
+    let s = &report.sizes[0];
+    assert_eq!(s.repeat, 5);
+    assert_eq!(s.succeeded, 4);
+    assert_eq!(s.failed, 1);
+    assert!(s.min_mb_s > 0.0);
+    assert!(s.min_mb_s <= s.p50_mb_s && s.p50_mb_s <= s.p95_mb_s && s.p95_mb_s <= s.max_mb_s);
+    assert!(s.min_elapsed_ms <= s.p50_elapsed_ms && s.p50_elapsed_ms <= s.p95_elapsed_ms);
+
+    let dp_p50 = s
+        .p50_data_phase_mb_s
+        .expect("expected p50_data_phase_mb_s across multi-poll soak runs");
+    let dp_p95 = s
+        .p95_data_phase_mb_s
+        .expect("expected p95_data_phase_mb_s across multi-poll soak runs");
+    assert!(dp_p50 > 0.0 && dp_p50 <= dp_p95);
+
+    let json_text = serde_json::to_string_pretty(&report).expect("serialize soak BenchReport");
+    let parsed: Value = serde_json::from_str(&json_text).expect("parse serialized BenchReport");
+    assert_eq!(parsed["passed"], false);
+    assert_eq!(parsed["sizes"][0]["succeeded"], 4);
+    assert_eq!(parsed["sizes"][0]["failed"], 1);
+    assert!(parsed["sizes"][0]["p50_mb_s"].as_f64().is_some());
+    assert!(parsed["sizes"][0]["p50_elapsed_ms"].as_u64().is_some());
+    assert!(parsed["sizes"][0]["p50_data_phase_mb_s"].as_f64().is_some());
+    assert!(parsed["sizes"][0]["p95_data_phase_mb_s"].as_f64().is_some());
+}
+
+#[test]
+fn bench_percentile_math_and_repeat_cli_bounds() {
+    use clap::Parser;
+    use justdrop_cli::commands::bench::{percentile_f64, percentile_u64};
+    use justdrop_cli::{Cli, Command};
+
+    assert_eq!(percentile_f64(&[], 50.0), 0.0);
+    assert_eq!(percentile_f64(&[12.5], 50.0), 12.5);
+    assert_eq!(percentile_f64(&[10.0, 20.0], 50.0), 10.0);
+    assert_eq!(percentile_f64(&[10.0, 20.0], 95.0), 20.0);
+    assert_eq!(percentile_f64(&[1.0, 2.0, 3.0, 4.0, 5.0], 50.0), 3.0);
+    assert_eq!(percentile_f64(&[1.0, 2.0, 3.0, 4.0, 5.0], 95.0), 5.0);
+
+    let fifty_f64: Vec<f64> = (1..=50).map(|v| v as f64).collect();
+    let fifty_u64: Vec<u64> = (1..=50).collect();
+    assert_eq!(percentile_f64(&fifty_f64, 50.0), 25.0);
+    assert_eq!(percentile_f64(&fifty_f64, 95.0), 48.0);
+    assert_eq!(percentile_u64(&fifty_u64, 50.0), 25);
+    assert_eq!(percentile_u64(&fifty_u64, 95.0), 48);
+
+    let cli_50 = Cli::try_parse_from([
+        "justdrop", "bench", "--mode", "live", "--peer", "p", "--repeat", "50",
+    ])
+    .expect("--repeat 50 must parse");
+    match cli_50.command {
+        Command::Bench(b) => assert_eq!(b.repeat, 50),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cli_500 = Cli::try_parse_from([
+        "justdrop", "bench", "--mode", "live", "--peer", "p", "--repeat", "500",
+    ])
+    .expect("--repeat 500 must parse");
+    match cli_500.command {
+        Command::Bench(b) => assert_eq!(b.repeat, 500),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    assert!(Cli::try_parse_from(["justdrop", "bench", "--repeat", "0"]).is_err());
+    assert!(Cli::try_parse_from(["justdrop", "bench", "--repeat", "501"]).is_err());
 }

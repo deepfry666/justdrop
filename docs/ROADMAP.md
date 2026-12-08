@@ -34,7 +34,7 @@ flowchart LR
 - [x] 实现安全接收层与服务基座：`cpio` 路径穿越消毒、隔离暂存原子落盘、`Zone.Identifier` (MotW) 写入，以及 `justdrop-service` SDDL ACL 管道、10 分钟可见性自动回落、`awdl0` 防火墙隔离与 `restore-wifi` 看门狗
 - [x] 升级 `justdrop-radio-usb` 至 BSD-3-Clause 硬件 Bringup 就绪状态（`RTL8812BU` / `RTL8822BU` 与 `RTL8912AU` / `RTL8922AU` 完整上下电、eFuse、5 GHz 信道调谐、AWDL 过滤、TX/RX 聚合解包与批量发送）并扩展 `justdrop-cli`（新增 `bench` 基准与遥测分析器、`set-device-name`、`send-url`、`auto-release`、`contacts`）
 - [x] 建立 GitHub Actions 无硬件 CI（`.github/workflows/ci.yml`：跨平台 `fmt` / `clippy` / 单元测试 / Mock Radio + AirDrop 环回端到端测试 / Windows Named Pipe 冒烟 / `regproxy` C++17 ABI 测试 / 开源许可证与二进制合规审计）
-- [ ] **Tier 1 USB 实体卡压测（待实机回归）**：跑通首批 Tier 1 USB 无线网卡（`RTL8812BU` / `RTL8912AU`）与真机 iPhone / Mac 双向 1 GB 大文件与多图 / Live Photo 传输（目标：无丢包、稳定 ≥ 20 MB/s、本机 Wi-Fi 零中断）
+- [ ] **Tier 1 USB 实体卡压测（待实机回归）**：跑通首批 Tier 1 USB 无线网卡（`RTL8812BU` / `RTL8912AU`）与真机 iPhone / Mac 双向 1 GB 大文件与多图 / Live Photo 传输（目标：无丢包、稳定 ≥ 20 MB/s、本机 Wi-Fi 零中断；验收流程见 [`docs/HW_ACCEPTANCE.md`](HW_ACCEPTANCE.md)）
 
 **M1 验收标准**：核心软件链路、BSD-3-Clause USB 驱动 Bringup 代码及无硬件环回/基准测试均已闭环；剩余实体 USB 网卡 1 GB 真机压测回归。
 
@@ -66,17 +66,17 @@ flowchart LR
 - [x] 扩展内置 Realtek `rtw89` PCIe 芯片矩阵：新增 **Realtek `RTL8852BE` (`10EC:B852`, Wi-Fi 6)** 与升级 **`RTL8922AE` (`10EC:8922`, Wi-Fi 7)** 表驱动 BSD-3-Clause `ChipProfile` 后端（均已同步至 `justdrop-diag` Tier 2 与 `COMPATIBILITY_MATRIX.md`，处于 Bringup 就绪状态）
 - [x] 实现独立应急恢复程序 `justdrop-restore-wifi.exe`（支持 `--quiet` / `--dry-run` / `--json` / `--oem-script` 双语输出，与开始菜单快捷方式、服务看门狗及卸载首步全链路联动）
 - [x] 完成端到端 Apple ID「仅限联系人」闭环：`justdrop-identity`（Windows DPAPI 零明文密码、常量时间联系人哈希与证书校验）全面接入 `justdrop-service` 真实 `PeerIdentityClaim` 校验、BLE 2 字节联系人短哈希广播以及 `SignInIdentity` / `ListContacts` / `AddContact` / `RemoveContact` / `RegisterOwnDevice` / `RemoveOwnDevice` 控制面与桌面 UI
-- [ ] **`RTL8852BE` / `RTL8922AE` 实机 Bringup 回归**：在真实 `RTL8852BE` 与 `RTL8922AE` Windows 设备上完成实机收发与回退验证
+- [ ] **`RTL8852BE` / `RTL8922AE` 实机 Bringup 回归**：在真实 `RTL8852BE` 与 `RTL8922AE` Windows 设备上完成实机收发与回退验证（验收流程见 [`docs/HW_ACCEPTANCE.md`](HW_ACCEPTANCE.md)）
 - [ ] **独立 GPL-2.0 内置网卡插件仓库（按社区需求扩展）**：严格按 [docs/LICENSING.md](LICENSING.md) 进程隔离策略，评估为 Intel AX200–AX211 / MediaTek MT7902–MT7925 提供独立 GPL-2.0 无线电进程插件
 
 ---
 
 ## M4：v1.0 正式版与长期低成本维护体系（压测工具与签名流水线就绪 · 待压测与证书签发）
 - [x] 实现轻量自动更新器（`crates/justdrop-service/src/updater.rs` + `justdrop check-update`）：支持 `stable` / `preview` 通道、SemVer 版本比较、安装前强制 SHA-256 校验与**仅空闲时允许安装**保护，配合 `.github/workflows/release.yml` 自动生成 `update-manifest.json`、`SHA256SUMS.txt` 并同步至中国镜像
-- [x] 实现 `justdrop bench` 环回与真机吞吐基准测试及无线电/服务日志遥测分析器（`rpq_tx_fail`、`tx_wp_stale_reclaimed`、VHT80/MCS 阶梯、A-MPDU 统计与 `--json` 回归对比）
+- [x] 实现 `justdrop bench` 环回与真机吞吐基准测试及无线电/服务日志遥测分析器（`rpq_tx_fail`、`tx_wp_stale_reclaimed`、VHT80/MCS 阶梯、A-MPDU 统计与 `--json` 回归对比），并配套一键实机验收套件与跨版本回归对比器（[`scripts/hw-acceptance.ps1`](../scripts/hw-acceptance.ps1)、[`scripts/compare-hw-reports.py`](../scripts/compare-hw-reports.py)、[`docs/HW_ACCEPTANCE.md`](HW_ACCEPTANCE.md)）
 - [x] 接入可选 SignPath OSS Authenticode 代码签名流水线（`.github/workflows/release.yml` Secret 门控，无密钥时安全跳过不破坏预览版）并完善 [`docs/CODE_SIGNING.md`](CODE_SIGNING.md)
 - [x] 完善标准化 GitHub Issue / PR 模板、第三方合规声明自动化脚本、品牌视觉与图标体系、故障知识库（[`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md)）与硬件兼容矩阵自动生成脚本（[`scripts/generate-compat-matrix.py`](../scripts/generate-compat-matrix.py) → [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md)）
-- [ ] **全链路真机稳定性压测**：使用 `justdrop bench --mode live` 完成连续 50 次大文件收发、睡眠/休眠唤醒恢复、多显示器 DPI 切换、多用户会话隔离与空载内存实测（目标 ≤ 35 MB）
+- [ ] **全链路真机稳定性压测**：通过 [`docs/HW_ACCEPTANCE.md`](HW_ACCEPTANCE.md)（`scripts/hw-acceptance.ps1` + `justdrop bench --mode live`）完成连续 50 次大文件收发、睡眠/休眠唤醒恢复、多显示器 DPI 切换、多用户会话隔离与空载内存实测（目标 ≤ 35 MB，详见 **v0.2 Beta 准出门禁对照表**）
 - [ ] **SignPath OSS 正式证书签发**：提交 SignPath Foundation 审批并配置 `SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID`，为正式版消除 Windows SmartScreen 警告
 
 ---

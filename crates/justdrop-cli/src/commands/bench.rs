@@ -74,8 +74,8 @@ pub struct BenchArgs {
     #[arg(long, value_name = "SIZES")]
     pub sizes: Option<String>,
 
-    /// Number of transfer iterations per payload size (default: 3).
-    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=100))]
+    /// Number of transfer iterations per payload size (default: 3, max: 500).
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=500))]
     pub repeat: u32,
 
     /// Optional `justdrop-service` / `justdrop-radio-pcie` log file or directory to summarize
@@ -164,6 +164,9 @@ pub struct SizeBenchSummary {
     pub failed: usize,
     /// Minimum wall-clock throughput in MiB/s across successful iterations.
     pub min_mb_s: f64,
+    /// 50th-percentile (median) wall-clock throughput in MiB/s across successful iterations.
+    #[serde(default)]
+    pub p50_mb_s: f64,
     /// Arithmetic mean wall-clock throughput in MiB/s across successful iterations.
     pub avg_mb_s: f64,
     /// 95th-percentile wall-clock throughput in MiB/s across successful iterations.
@@ -172,6 +175,9 @@ pub struct SizeBenchSummary {
     pub max_mb_s: f64,
     /// Minimum elapsed time in milliseconds across successful iterations.
     pub min_elapsed_ms: u64,
+    /// 50th-percentile (median) elapsed time in milliseconds across successful iterations.
+    #[serde(default)]
+    pub p50_elapsed_ms: u64,
     /// Average elapsed time in milliseconds across successful iterations.
     pub avg_elapsed_ms: f64,
     /// 95th-percentile elapsed time in milliseconds across successful iterations.
@@ -179,6 +185,12 @@ pub struct SizeBenchSummary {
     /// Average data-phase throughput in MiB/s when live progress samples were observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avg_data_phase_mb_s: Option<f64>,
+    /// 50th-percentile (median) data-phase throughput in MiB/s when live progress samples were observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_data_phase_mb_s: Option<f64>,
+    /// 95th-percentile data-phase throughput in MiB/s when live progress samples were observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_data_phase_mb_s: Option<f64>,
     /// Per-iteration detailed records.
     pub runs: Vec<BenchRunRecord>,
 }
@@ -353,10 +365,32 @@ pub async fn run(args: &BenchArgs) -> Result<String> {
     };
 
     if !report.passed {
-        return Err(CliError::BenchFailed(rendered));
+        // Print the full JSON/human report to stdout even when the benchmark failed so automated
+        // soak callers retain partial iteration records, percentiles, and telemetry while still
+        // receiving a non-zero exit code.
+        println!("{rendered}");
+        return Err(CliError::BenchFailed(format_failure_summary(&report)));
     }
 
     Ok(rendered)
+}
+
+fn format_failure_summary(report: &BenchReport) -> String {
+    let total_attempted: usize = report.sizes.iter().map(|s| s.runs.len()).sum();
+    let total_failed: usize = report.sizes.iter().map(|s| s.failed).sum();
+    let awdl_failed = report.awdl_mock.as_ref().is_some_and(|a| !a.passed);
+    if awdl_failed && total_failed == 0 {
+        return "AWDL MockAirMedium self-check failed".to_string();
+    }
+    if awdl_failed {
+        return format!(
+            "AWDL MockAirMedium self-check failed and {total_failed}/{total_attempted} transfer iteration(s) failed"
+        );
+    }
+    if total_failed > 0 {
+        return format!("{total_failed}/{total_attempted} transfer iteration(s) failed");
+    }
+    "benchmark did not produce any successful iterations".to_string()
 }
 
 /// Parses a single human-readable byte size (e.g. `"64K"`, `"1M"`, `"100M"`, `"1G"`, `"4096B"`).
@@ -800,6 +834,10 @@ where
         let repeat = args.repeat as usize;
         let mut runs = Vec::with_capacity(repeat);
         for iter in 1..=repeat {
+            eprintln!(
+                "[justdrop bench live] [{iter}/{repeat}] {} — waiting for transfer/Accept...",
+                spec.label
+            );
             let run_record = run_live_iteration(
                 session,
                 &peer,
@@ -810,6 +848,22 @@ where
                 Duration::from_secs(args.timeout_secs),
             )
             .await?;
+            if run_record.ok {
+                eprintln!(
+                    "[justdrop bench live] [{iter}/{repeat}] {} OK ({:.2} MB/s, {} ms)",
+                    spec.label, run_record.throughput_mb_s, run_record.elapsed_ms
+                );
+            } else {
+                let err_detail = run_record
+                    .error
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "unknown error".to_string());
+                eprintln!(
+                    "[justdrop bench live] [{iter}/{repeat}] {} FAIL ({} ms): {err_detail}",
+                    spec.label, run_record.elapsed_ms
+                );
+            }
             runs.push(run_record);
         }
 
@@ -1120,7 +1174,7 @@ fn aggregate_size_summary(
         .map(|r| r.throughput_mb_s)
         .collect();
     let mut elapsed: Vec<u64> = runs.iter().filter(|r| r.ok).map(|r| r.elapsed_ms).collect();
-    let data_speeds: Vec<f64> = runs
+    let mut data_speeds: Vec<f64> = runs
         .iter()
         .filter(|r| r.ok)
         .filter_map(|r| r.data_phase_mb_s)
@@ -1128,11 +1182,13 @@ fn aggregate_size_summary(
 
     speeds.sort_by(|a, b| a.total_cmp(b));
     elapsed.sort_unstable();
+    data_speeds.sort_by(|a, b| a.total_cmp(b));
 
     let succeeded = speeds.len();
     let failed = runs.len().saturating_sub(succeeded);
     let min_mb_s = speeds.first().copied().unwrap_or(0.0);
     let max_mb_s = speeds.last().copied().unwrap_or(0.0);
+    let p50_mb_s = percentile_f64(&speeds, 50.0);
     let avg_mb_s = if succeeded > 0 {
         speeds.iter().sum::<f64>() / (succeeded as f64)
     } else {
@@ -1141,6 +1197,7 @@ fn aggregate_size_summary(
     let p95_mb_s = percentile_f64(&speeds, 95.0);
 
     let min_elapsed_ms = elapsed.first().copied().unwrap_or(0);
+    let p50_elapsed_ms = percentile_u64(&elapsed, 50.0);
     let avg_elapsed_ms = if succeeded > 0 {
         (elapsed.iter().sum::<u64>() as f64) / (succeeded as f64)
     } else {
@@ -1152,6 +1209,8 @@ fn aggregate_size_summary(
     } else {
         Some(data_speeds.iter().sum::<f64>() / (data_speeds.len() as f64))
     };
+    let p50_data_phase_mb_s = (!data_speeds.is_empty()).then(|| percentile_f64(&data_speeds, 50.0));
+    let p95_data_phase_mb_s = (!data_speeds.is_empty()).then(|| percentile_f64(&data_speeds, 95.0));
 
     SizeBenchSummary {
         size_label: spec.label.clone(),
@@ -1160,13 +1219,17 @@ fn aggregate_size_summary(
         succeeded,
         failed,
         min_mb_s,
+        p50_mb_s,
         avg_mb_s,
         p95_mb_s,
         max_mb_s,
         min_elapsed_ms,
+        p50_elapsed_ms,
         avg_elapsed_ms,
         p95_elapsed_ms,
         avg_data_phase_mb_s,
+        p50_data_phase_mb_s,
+        p95_data_phase_mb_s,
         runs,
     }
 }
@@ -1692,29 +1755,40 @@ fn render_human_report(report: &BenchReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "  {:<8} {:>8}  {:>9} {:>9} {:>9}  {:>9} {:>9}",
-        "Size", "Pass", "Min MB/s", "Avg MB/s", "P95 MB/s", "Avg ms", "P95 ms"
+        "  {:<8} {:>8}  {:>9} {:>9} {:>9} {:>9}  {:>9} {:>9}",
+        "Size", "Pass", "Min MB/s", "P50 MB/s", "Avg MB/s", "P95 MB/s", "Avg ms", "P95 ms"
     );
-    let _ = writeln!(out, "  {}", "-".repeat(72));
+    let _ = writeln!(out, "  {}", "-".repeat(82));
     for s in &report.sizes {
         let _ = writeln!(
             out,
-            "  {:<8} {:>3}/{:<4}  {:>9.2} {:>9.2} {:>9.2}  {:>9.1} {:>9}",
+            "  {:<8} {:>3}/{:<4}  {:>9.2} {:>9.2} {:>9.2} {:>9.2}  {:>9.1} {:>9}",
             s.size_label,
             s.succeeded,
             s.repeat,
             s.min_mb_s,
+            s.p50_mb_s,
             s.avg_mb_s,
             s.p95_mb_s,
             s.avg_elapsed_ms,
             s.p95_elapsed_ms
         );
         if let Some(dp) = s.avg_data_phase_mb_s {
-            let _ = writeln!(
-                out,
-                "           data-phase avg (excluding /Ask prompt): {:.2} MB/s",
-                dp
-            );
+            match (s.p50_data_phase_mb_s, s.p95_data_phase_mb_s) {
+                (Some(p50), Some(p95)) => {
+                    let _ = writeln!(
+                        out,
+                        "           data-phase (excluding /Ask prompt): avg={dp:.2} MB/s p50={p50:.2} MB/s p95={p95:.2} MB/s"
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "           data-phase avg (excluding /Ask prompt): {:.2} MB/s",
+                        dp
+                    );
+                }
+            }
         }
         for r in s.runs.iter().filter(|r| !r.ok) {
             if let Some(err) = &r.error {
