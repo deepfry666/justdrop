@@ -41,7 +41,8 @@ pub use secret_store::{
     validate_secret_key,
 };
 pub use session::{
-    CertificateRotation, DEFAULT_BLE_ROTATION_PERIOD_SECS, DEFAULT_RENEWAL_WINDOW_SECS,
-    IdentityManager, IdentityStatus, SESSION_SECRET_KEY, VerifiedSessionInput, redact_account_hint,
-    session_key_for_user_sid, unix_now,
+    CONTACTS_SECRET_KEY, CertificateRotation, DEFAULT_BLE_ROTATION_PERIOD_SECS,
+    DEFAULT_RENEWAL_WINDOW_SECS, IdentityManager, IdentityStatus, SESSION_SECRET_KEY,
+    VerifiedSessionInput, contacts_key_for_user_sid, redact_account_hint, session_key_for_user_sid,
+    unix_now,
 };

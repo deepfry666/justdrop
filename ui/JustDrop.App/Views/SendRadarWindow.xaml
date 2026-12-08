@@ -7,15 +7,21 @@
     Title="JustDrop">
 
     <!-- Edge-to-edge native Windows 11 Acrylic radar popup with DWM rounded corners & shadow -->
-    <Grid x:Name="RootGrid" Background="{ThemeResource JustDropOverlaySurfaceBrush}">
+    <Grid
+        x:Name="RootGrid"
+        Background="{ThemeResource JustDropOverlaySurfaceBrush}"
+        AllowDrop="True"
+        DragOver="OnRadarDragOver"
+        Drop="OnRadarDrop">
         <Border
             x:Name="RadarContent"
             BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
             BorderThickness="0,1,0,0"
             Padding="16,16,16,14">
 
-            <Grid RowSpacing="12">
+            <Grid RowSpacing="10">
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -91,15 +97,17 @@
 
                 <!-- Payload Section: Selected Files / Folder OR Send Link Input -->
                 <StackPanel Grid.Row="1" Spacing="8">
-                    <!-- Files / Folder Mode Summary Chip -->
+                    <!-- Files / Folder Mode Summary Chip (supports adding & reselecting files) -->
                     <Border
                         Visibility="{x:Bind ViewModel.IsFileMode, Mode=OneWay}"
                         Style="{StaticResource JustDropNestedCardStyle}"
-                        Padding="12,9">
-                        <Grid ColumnSpacing="8">
+                        Padding="12,8">
+                        <Grid ColumnSpacing="6">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
@@ -121,24 +129,42 @@
                                 Grid.Column="2"
                                 Style="{StaticResource JustDropSubtleButtonStyle}"
                                 Padding="6,4"
-                                Click="OnPickFolderClicked"
-                                ToolTipService.ToolTip="{x:Bind ViewModel.SendFolderBtnLabel, Mode=OneWay}"
-                                AutomationProperties.Name="{x:Bind ViewModel.PickFolderAutomationName, Mode=OneWay}">
-                                <FontIcon Glyph="&#xE8B7;" FontSize="13" />
+                                Click="OnAddFilesClicked"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.AddFilesBtnLabel, Mode=OneWay}"
+                                AutomationProperties.Name="{x:Bind ViewModel.AddFilesAutomationName, Mode=OneWay}">
+                                <FontIcon Glyph="&#xE710;" FontSize="12.5" />
                             </Button>
                             <Button
                                 Grid.Column="3"
                                 Style="{StaticResource JustDropSubtleButtonStyle}"
                                 Padding="6,4"
+                                Click="OnPickFilesClicked"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.SendFilesModeLabel, Mode=OneWay}"
+                                AutomationProperties.Name="{x:Bind ViewModel.PickFilesAutomationName, Mode=OneWay}">
+                                <FontIcon Glyph="&#xE8A5;" FontSize="12.5" />
+                            </Button>
+                            <Button
+                                Grid.Column="4"
+                                Style="{StaticResource JustDropSubtleButtonStyle}"
+                                Padding="6,4"
+                                Click="OnPickFolderClicked"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.SendFolderBtnLabel, Mode=OneWay}"
+                                AutomationProperties.Name="{x:Bind ViewModel.PickFolderAutomationName, Mode=OneWay}">
+                                <FontIcon Glyph="&#xE8B7;" FontSize="12.5" />
+                            </Button>
+                            <Button
+                                Grid.Column="5"
+                                Style="{StaticResource JustDropSubtleButtonStyle}"
+                                Padding="6,4"
                                 Click="OnSwitchToLinkModeClicked"
                                 ToolTipService.ToolTip="{x:Bind ViewModel.SendLinkModeLabel, Mode=OneWay}"
                                 AutomationProperties.Name="{x:Bind ViewModel.SwitchLinkAutomationName, Mode=OneWay}">
-                                <FontIcon Glyph="&#xE71B;" FontSize="13" />
+                                <FontIcon Glyph="&#xE71B;" FontSize="12.5" />
                             </Button>
                         </Grid>
                     </Border>
 
-                    <!-- Link Mode Input Card -->
+                    <!-- Link Mode Input Card (supports Enter to send & share text extraction) -->
                     <Border
                         Visibility="{x:Bind ViewModel.IsLinkMode, Mode=OneWay}"
                         Style="{StaticResource JustDropNestedCardStyle}"
@@ -158,6 +184,7 @@
                                     PlaceholderText="{x:Bind ViewModel.UrlPlaceholderText, Mode=OneWay}"
                                     FontSize="12"
                                     CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                    KeyDown="OnUrlInputKeyDown"
                                     AutomationProperties.Name="{x:Bind ViewModel.UrlInputAutomationName, Mode=OneWay}" />
                                 <Button
                                     Grid.Column="1"
@@ -198,11 +225,76 @@
                     </Border>
                 </StackPanel>
 
-                <!-- Live Discovered Apple Devices (Accurate iPhone / iPad / Mac Icons + Smooth Fade-In) -->
+                <!-- Local State Banners: AirDrop Off (with One-Click Enable) / Receive-Only / Sending Status -->
+                <StackPanel Grid.Row="2" Spacing="6">
+                    <Border
+                        Visibility="{x:Bind ViewModel.ShowEnableAirDropBanner, Mode=OneWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                        Padding="12,10">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock
+                                Text="{x:Bind ViewModel.AirDropOffHintText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="12"
+                                TextWrapping="Wrap"
+                                VerticalAlignment="Center" />
+                            <Button
+                                Grid.Column="1"
+                                Style="{StaticResource JustDropPrimaryButtonStyle}"
+                                Padding="12,6"
+                                FontSize="12"
+                                Content="{x:Bind ViewModel.EnableAirDropBtnLabel, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.EnableAirDropNowCommand}"
+                                VerticalAlignment="Center"
+                                AutomationProperties.Name="{x:Bind ViewModel.EnableAirDropAutomationName, Mode=OneWay}" />
+                        </Grid>
+                    </Border>
+
+                    <Border
+                        Visibility="{x:Bind ViewModel.ShowReceiveOnlyWarning, Mode=OneWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        Background="{ThemeResource JustDropStatusWarningSubtleBrush}"
+                        Padding="10,8">
+                        <TextBlock
+                            Text="{x:Bind ViewModel.ReceiveOnlyHintText, Mode=OneWay}"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="11.5"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}"
+                            TextWrapping="Wrap" />
+                    </Border>
+
+                    <Border
+                        Visibility="{x:Bind ViewModel.HasStatusHint, Mode=OneWay}"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                        Padding="10,7">
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <ProgressRing
+                                Width="14"
+                                Height="14"
+                                IsActive="{x:Bind ViewModel.IsSending, Mode=OneWay}"
+                                Visibility="{x:Bind ViewModel.IsSending, Mode=OneWay}" />
+                            <TextBlock
+                                Text="{x:Bind ViewModel.StatusHintText, Mode=OneWay}"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="12"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Live Discovered Apple Devices (Incremental Diff, Zero Flicker) -->
                 <ListView
                     x:Name="PeersListView"
-                    Grid.Row="2"
+                    Grid.Row="3"
                     ItemsSource="{x:Bind ViewModel.DiscoveredPeers}"
+                    IsEnabled="{x:Bind ViewModel.CanSendToPeer, Mode=OneWay}"
                     IsItemClickEnabled="True"
                     SelectionMode="None"
                     ItemClick="OnPeerItemClicked"
@@ -266,11 +358,11 @@
                     </ListView.ItemTemplate>
                 </ListView>
 
-                <!-- Quiet Hint / Status Banner When No Device Is Discovered -->
+                <!-- Quiet Hint When No Device Is Discovered -->
                 <Border
                     x:Name="FiveSecondHintBanner"
-                    Grid.Row="3"
-                    Visibility="{x:Bind ViewModel.IsHintBannerVisible, Mode=OneWay}"
+                    Grid.Row="4"
+                    Visibility="{x:Bind ViewModel.ShowNoDevicesBanner, Mode=OneWay}"
                     CornerRadius="{StaticResource JustDropControlCornerRadius}"
                     Background="{ThemeResource JustDropStatusWarningSubtleBrush}"
                     Padding="12,9">
@@ -296,7 +388,7 @@
                 </Border>
 
                 <!-- Action Buttons -->
-                <Grid Grid.Row="4" ColumnSpacing="8">
+                <Grid Grid.Row="5" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />

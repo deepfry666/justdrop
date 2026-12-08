@@ -98,6 +98,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Go toolchain (modern Windows installer)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+          cache-dependency-path: installer/setup/go.sum
+
       - name: Verify binary hygiene (.dll / .bin / .exe / .sys)
         shell: pwsh
         run: |
@@ -423,7 +430,7 @@ jobs:
             "bin\justdrop-restore-wifi.exe",
             "bin\justdrop-radio-usb.exe",
             "bin\justdrop-radio-pcie.exe",
-            "bin\justdrop_shell_ext.dll",
+            "bin\JustDrop.ShellExt.dll",
             "app\JustDrop.App.exe"
           )
           $stagedRelPaths = @()
@@ -524,7 +531,17 @@ jobs:
           }
           Write-Host "Verified and staged $($stagedRelPaths.Count) SignPath Authenticode-signed JustDrop binaries."
 
-      - name: Build Inno Setup x64 installer (required) & portable ZIP
+      - name: Run modern Go installer unit tests
+        shell: pwsh
+        working-directory: installer/setup
+        run: |
+          $ErrorActionPreference = "Stop"
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit code $LASTEXITCODE" }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
+
+      - name: Build modern Go x64 installer (required) & portable ZIP
         id: package
         shell: pwsh
         run: |
@@ -545,50 +562,39 @@ jobs:
           Compress-Archive -Path "dist\stage\*" -DestinationPath $portableZip -Force
           Write-Host "Built portable archive: $portableZip"
 
-          # Locate or install Inno Setup 6 compiler (iscc) — HARD FAILURE if unavailable (Issue #13)
-          $iscc = $null
-          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
-          if ($null -ne $cmd) {
-            $iscc = $cmd.Source
-          } else {
-            $candidates = @(
-              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
-            )
-            foreach ($cand in $candidates) {
-              if (Test-Path -LiteralPath $cand) {
-                $iscc = $cand
-                break
-              }
+          # Pack single-file modern Chinese Windows x64 installer (with embedded UAC manifest & icon)
+          $repoAbs = (Get-Location).Path
+          $stageAbs = Join-Path $repoAbs "dist\stage"
+          $iconAbs = Join-Path $repoAbs "assets\brand\justdrop-logo-512.png"
+          $destInstaller = Join-Path $outDir "JustDrop-Setup-$version-x64.exe"
+          $destInstallerAbs = Join-Path $repoAbs $destInstaller
+
+          Push-Location "installer\setup"
+          try {
+            Write-Host "Packing modern Go Windows x64 installer ($version)..."
+            & go run ./cmd/pack-installer `
+              -stage $stageAbs `
+              -repo $repoAbs `
+              -out $destInstallerAbs `
+              -version $version `
+              -arch amd64 `
+              -icon $iconAbs
+            if ($LASTEXITCODE -ne 0) {
+              throw "pack-installer failed with exit code $LASTEXITCODE"
             }
-          }
-          if ($null -eq $iscc) {
-            choco install innosetup -y --no-progress
-            if (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") {
-              $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-            }
-          }
-          if ($null -eq $iscc) {
-            throw "Inno Setup 6 (iscc) is required for Windows releases; refusing silent ZIP-only fallback."
+          } finally {
+            Pop-Location
           }
 
-          Write-Host "Compiling Inno Setup installer using: $iscc"
-          & $iscc "/DMyAppVersion=$version" "/DStageDir=..\dist\stage" "/DRequireRegProxy=1" "installer\justdrop-setup.iss"
-          if ($LASTEXITCODE -ne 0) {
-            throw "ISCC failed with exit code $LASTEXITCODE"
+          if (-not (Test-Path -LiteralPath $destInstaller) -or (Get-Item -LiteralPath $destInstaller).Length -le 0) {
+            throw "Expected modern Go installer output not found or empty: $destInstaller"
           }
-          $installerExe = "dist\installer\JustDrop-Setup-$version-x64.exe"
-          if (-not (Test-Path -LiteralPath $installerExe)) {
-            throw "Expected Inno Setup output not found: $installerExe"
-          }
-          $destInstaller = Join-Path $outDir "JustDrop-Setup-$version-x64.exe"
-          Copy-Item -LiteralPath $installerExe -Destination $destInstaller -Force
           $primaryArtifact = $destInstaller
-          Write-Host "Built Inno Setup installer: $destInstaller"
+          Write-Host "Built modern Windows x64 installer: $destInstaller"
 
           "primary_artifact=$primaryArtifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Optional SignPath Authenticode signing (Inno Setup installer)
+      - name: Optional SignPath Authenticode signing (Windows x64 installer)
         shell: pwsh
         env:
           JD_VERSION: ${{ steps.meta.outputs.version }}
@@ -625,7 +631,7 @@ jobs:
             ProjectSlug               = $project
             SigningPolicySlug         = $policy
             ArtifactConfigurationSlug = $artifactCfg
-            Description               = "JustDrop $($env:JD_VERSION) Inno Setup x64 installer (run ${{ github.run_id }})"
+            Description               = "JustDrop $($env:JD_VERSION) Windows x64 installer (run ${{ github.run_id }})"
             Artifact                  = (Get-Item -LiteralPath $installer)
           }
           $submitResp = Invoke-WebRequest -Uri "$apiBase/SigningRequests" -Method Post -Headers $headers -Form $form

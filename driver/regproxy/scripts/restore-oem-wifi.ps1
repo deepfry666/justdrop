@@ -1,4 +1,4 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     One-click emergency restore back to the original Windows OEM Wi-Fi driver,
@@ -258,11 +258,22 @@ foreach ($oemInf in $regproxyInfs) {
 # 4. Re-bind original OEM Wi-Fi driver INF (if recorded and still present)
 # ---------------------------------------------------------------------------
 $restoredByInf = $false
+$anyRebootRequired = $false
+$rollbackInstanceId = if ($null -ne $rollback -and ($rollback.PSObject.Properties.Name -contains 'instanceId')) {
+    [string]$rollback.instanceId
+} else {
+    ''
+}
+$rollbackMatchedHwid = if ($null -ne $rollback -and ($rollback.PSObject.Properties.Name -contains 'matchedHardwareId')) {
+    [string]$rollback.matchedHardwareId
+} else {
+    ''
+}
 if ($null -ne $rollback -and
     ($rollback.PSObject.Properties.Name -contains 'originalInfFullPath') -and
     -not [string]::IsNullOrWhiteSpace($rollback.originalInfFullPath) -and
     (Test-Path -LiteralPath $rollback.originalInfFullPath) -and
-    (Test-MatchesTargetFilter -DeviceId $rollback.instanceId -HardwareIds @([string]$rollback.matchedHardwareId) -FilterBase $normalizedFilterHwid)) {
+    (Test-MatchesTargetFilter -DeviceId $rollbackInstanceId -HardwareIds @($rollbackMatchedHwid) -FilterBase $normalizedFilterHwid)) {
 
     # Try most specific OEM-matched hardware ID first (e.g. SUBSYS ID for OEM INFs),
     # then fall back to fullHardwareId and base matchedHardwareId.
@@ -288,7 +299,11 @@ if ($null -ne $rollback -and
         )
         if ($ok) {
             $restoredByInf = $true
-            Write-Host "[restore] Original OEM INF bound successfully using $hwidArg."
+            if ($rebootRequired) {
+                $anyRebootRequired = $true
+                Write-Warning "[restore] Windows reported a system restart is required to finish activating the OEM Wi-Fi driver."
+            }
+            Write-Host "[restore] Original OEM INF bound successfully using $hwidArg (rebootRequired=$rebootRequired)."
             break
         } else {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
@@ -301,20 +316,35 @@ Write-Host "[restore] Triggering Windows PnP device rescan..."
 & pnputil.exe /scan-devices 2>&1 | Out-Host
 Start-Sleep -Milliseconds 400
 
+$wifiIncludeRegex = 'Wi-Fi|WiFi|WLAN|Wireless|无线|802\.11|8852|8922|8821|8822|AX10|AX20|AX21|BE200|BE202|MT79|RZ616|RZ608|RZ717|Killer'
+$wifiExcludeRegex = 'Ethernet|以太网|GbE|2\.5GbE|10GbE|Gigabit|TAP|Wintun|awdl0'
+
 # Ensure target PCIe Wi-Fi device and disabled Wi-Fi net adapters are enabled (NEVER touch Ethernet).
-if ($null -ne $rollback -and
-    ($rollback.PSObject.Properties.Name -contains 'instanceId') -and
-    -not [string]::IsNullOrWhiteSpace($rollback.instanceId) -and
-    (Test-MatchesTargetFilter -DeviceId $rollback.instanceId -HardwareIds @([string]$rollback.matchedHardwareId) -FilterBase $normalizedFilterHwid)) {
-    Enable-PnpDevice -InstanceId $rollback.instanceId -Confirm:$false -ErrorAction SilentlyContinue
+if (-not [string]::IsNullOrWhiteSpace($rollbackInstanceId) -and
+    (Test-MatchesTargetFilter -DeviceId $rollbackInstanceId -HardwareIds @($rollbackMatchedHwid) -FilterBase $normalizedFilterHwid)) {
+    Enable-PnpDevice -InstanceId $rollbackInstanceId -Confirm:$false -ErrorAction SilentlyContinue
 }
 Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-    $_.InterfaceDescription -match 'Wi-Fi|Wireless|8852|8922|8821|AX20|AX21|MT79' -and
-    $_.InterfaceDescription -notmatch 'Ethernet|GbE|2\.5GbE|10GbE|Gigabit' -and
+    ($_.InterfaceDescription -match $wifiIncludeRegex -or $_.Name -match 'Wi-Fi|WiFi|WLAN|无线') -and
+    $_.InterfaceDescription -notmatch $wifiExcludeRegex -and
     $_.Status -eq 'Disabled'
 } | ForEach-Object {
     Write-Host "[restore] Re-enabling Wi-Fi adapter: $($_.Name) ($($_.InterfaceDescription))"
     Enable-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue
+}
+
+# Wait briefly (up to 4s) for Windows WLAN NetAdapter to come back online after PnP re-bind.
+$wifiAdapters = @()
+for ($attempt = 0; $attempt -lt 8; $attempt++) {
+    $wifiAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($_.InterfaceDescription -match $wifiIncludeRegex -or $_.Name -match 'Wi-Fi|WiFi|WLAN|无线') -and
+            $_.InterfaceDescription -notmatch $wifiExcludeRegex
+        })
+    if ($wifiAdapters.Count -gt 0 -and ($wifiAdapters | Where-Object { $_.Status -in @('Up', 'Disconnected') })) {
+        break
+    }
+    Start-Sleep -Milliseconds 500
 }
 
 # ---------------------------------------------------------------------------
@@ -381,8 +411,8 @@ if (Test-Path -LiteralPath $CrashMarkerPath) {
 # Report resulting Wi-Fi adapter status
 $wifiAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
     Where-Object {
-        $_.InterfaceDescription -match 'Wi-Fi|Wireless|8852|8922|8821|AX20|AX21|MT79' -and
-        $_.InterfaceDescription -notmatch 'Ethernet|GbE|2\.5GbE|10GbE|Gigabit'
+        ($_.InterfaceDescription -match $wifiIncludeRegex -or $_.Name -match 'Wi-Fi|WiFi|WLAN|无线') -and
+        $_.InterfaceDescription -notmatch $wifiExcludeRegex
     })
 
 Write-Host ""
@@ -392,5 +422,10 @@ if ($wifiAdapters.Count -gt 0) {
 } else {
     Write-Warning "[restore] No Wi-Fi NetAdapter visible yet; Windows may still be initializing the OEM driver (or reboot if prompted)."
 }
-Write-Host "[restore] Emergency OEM Wi-Fi restoration complete (restoredByInf=$restoredByInf)."
+if ($anyRebootRequired) {
+    Write-Output "JUSTDROP_REBOOT_REQUIRED=true"
+} else {
+    Write-Output "JUSTDROP_REBOOT_REQUIRED=false"
+}
+Write-Host "[restore] Emergency OEM Wi-Fi restoration complete (restoredByInf=$restoredByInf, rebootRequired=$anyRebootRequired)."
 exit 0

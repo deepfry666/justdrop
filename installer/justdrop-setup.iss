@@ -94,12 +94,12 @@ chinesesimplified.StatusRestoreWifi=正在恢复 Windows 原厂 Wi-Fi 并清理 
 chinesesimplified.StatusRemoveService=正在停止并移除 JustDropService 系统服务...
 chinesesimplified.StatusUnregisterShellExt=正在注销 Windows 资源管理器右键菜单...
 chinesesimplified.DisclaimerNotice=JustDrop 为独立开源项目（MIT），与 Apple Inc.、Microsoft Corporation 及各无线网卡厂商无任何关联。
-chinesesimplified.ErrUntrustedProgramData=拒绝安装：已存在的目录「%1」由非受信任账户拥有或包含符号链接/重解析点（错误码 %2）。请以管理员身份手动删除该目录后重新运行安装程序。
-chinesesimplified.ErrHardenProgramDataAcl=无法加固目录「%1」的访问权限（退出码 %2）。JustDropService 可能会因此拒绝启动。
+chinesesimplified.ErrUntrustedProgramData=出于安全保护，拒绝继续安装：已存在的目录「%1」归属于非信任账户或包含符号链接/挂载点（错误码 %2）。请以管理员身份手动移除该目录后重新运行安装程序。
+chinesesimplified.ErrHardenProgramDataAcl=无法加固目录「%1」的安全权限（退出码 %2），JustDropService 后台服务可能会因此拒绝启动。
 chinesesimplified.ErrServiceRegister=无法注册 %1 系统服务（退出码 %2）。
 chinesesimplified.ErrServiceConfigure=无法配置 %1 系统服务（退出码 %2）。
-chinesesimplified.ErrServiceStart=无法启动 %1 系统服务（退出码 %2）。请检查 %%ProgramData%%\JustDrop\logs\justdrop-service.log。
-chinesesimplified.WarnShellExtFallback=Windows 11 一级右键菜单（Sparse MSIX）注册返回退出码 %1，已自动回退为经典资源管理器右键菜单。未签名预览版如需一级菜单，请开启 Windows 开发者模式或参阅 docs/TROUBLESHOOTING.md。
+chinesesimplified.ErrServiceStart=无法启动 %1 系统服务（退出码 %2），请查看日志文件「%3」获取详细信息。
+chinesesimplified.WarnShellExtFallback=Windows 11 一级右键菜单（Sparse MSIX）未能自动注册（退出码 %1），已自动回退为经典资源管理器右键菜单。未签名预览版如需一级菜单，请开启 Windows 开发者模式或参阅 docs/TROUBLESHOOTING.md。
 chinesesimplified.UninstallRestoreWifiFailed=警告：卸载前自动恢复 Windows 原厂 Wi-Fi 失败（退出码 %1）。为避免无线网卡停留在 regproxy 绑定状态导致断网，卸载已安全中止，并保留恢复工具与回滚记录（%2）。请先从开始菜单运行「JustDrop — 恢复 Windows Wi-Fi」确认 Wi-Fi 恢复正常后，再重新卸载。
 
 ; --- English ---
@@ -127,7 +127,7 @@ english.ErrUntrustedProgramData=Refusing to install: pre-existing "%1" is owned 
 english.ErrHardenProgramDataAcl=Failed to harden ACL on "%1" (exit code %2). JustDropService may refuse to start.
 english.ErrServiceRegister=Failed to register %1 Windows Service (exit code %2).
 english.ErrServiceConfigure=Failed to configure %1 Windows Service (exit code %2).
-english.ErrServiceStart=Failed to start %1 Windows Service (exit code %2). Check %%ProgramData%%\JustDrop\logs\justdrop-service.log.
+english.ErrServiceStart=Failed to start %1 Windows Service (exit code %2). Check "%3".
 english.WarnShellExtFallback=Windows 11 top-level context menu (Sparse MSIX) registration returned exit code %1. JustDrop automatically registered the classic File Explorer context menu fallback instead. Unsigned preview builds require Windows Developer Mode for the Win11 top-level menu; see docs/TROUBLESHOOTING.md.
 english.UninstallRestoreWifiFailed=Warning: Automatic Windows OEM Wi-Fi restoration failed before uninstall (exit code %1). To prevent your Wi-Fi adapter from staying bound to regproxy without internet, uninstall has been safely aborted and recovery tools plus rollback metadata (%2) have been preserved. Run "JustDrop — Restore Windows Wi-Fi" from the Start Menu until Wi-Fi is restored, then retry uninstall.
 
@@ -345,6 +345,9 @@ begin
   RegWriteStringValue(HKEY_LOCAL_MACHINE,
     'Software\Classes\*\shell\JustDropSend',
     'MultiSelectModel', 'Player');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\*\shell\JustDropSend',
+    'NeverDefault', '');
 
   RegWriteStringValue(HKEY_LOCAL_MACHINE,
     'Software\Classes\Directory\shell\JustDropSend',
@@ -352,6 +355,9 @@ begin
   RegWriteStringValue(HKEY_LOCAL_MACHINE,
     'Software\Classes\Directory\shell\JustDropSend',
     'MultiSelectModel', 'Player');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\Directory\shell\JustDropSend',
+    'NeverDefault', '');
 
   RegWriteStringValue(HKEY_LOCAL_MACHINE,
     'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
@@ -359,6 +365,9 @@ begin
   RegWriteStringValue(HKEY_LOCAL_MACHINE,
     'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
     'MultiSelectModel', 'Player');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE,
+    'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
+    'NeverDefault', '');
 
   Log('Registered classic File Explorer context menu fallback pointing to ' + DllPath);
 end;
@@ -471,7 +480,7 @@ end;
 
 procedure RegisterAndStartJustDropService();
 var
-  SvcBin, SvcArgs, ScVerb, ErrMsgKey: String;
+  SvcBin, SvcArgs, ScVerb, ErrMsgKey, LogPath: String;
   QueryCode, ResultCode: Integer;
 begin
   // Issue #13: Invoke sc.exe directly with separate `option=` and value arguments so
@@ -503,7 +512,8 @@ begin
   if not Exec('sc.exe', 'start {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or ((ResultCode <> 0) and (ResultCode <> 1056)) then
   begin
     Log('ERROR: sc.exe start failed (exit=' + IntToStr(ResultCode) + ')');
-    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrServiceStart'), ['{#MyServiceName}', IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
+    LogPath := ExpandConstant('{commonappdata}\JustDrop\logs\justdrop-service.log');
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ErrServiceStart'), ['{#MyServiceName}', IntToStr(ResultCode), LogPath]), mbError, MB_OK, IDOK);
   end;
 end;
 

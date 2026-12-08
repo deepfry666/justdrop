@@ -228,34 +228,50 @@ fn matches_self_identifiers(self_identifiers: &[ContactHash], candidates: &[Cont
     matched
 }
 
-/// Evaluates an incoming peer claim against `mode` and the optional local identity session.
+/// Evaluates an incoming peer claim against `mode`, the optional local Apple ID session,
+/// and optional standalone locally configured trusted contacts.
 ///
 /// Decision rules:
 /// - [`VisibilityMode::Off`] -> always `Reject(VisibilityOff)`.
 /// - [`VisibilityMode::Everyone`] -> `AutoAcceptOwnDevice` ONLY when local session is active
 ///   (non-expired), `auto_accept_own_devices` is enabled, and the peer provides valid
-///   cryptographic own-device proof; otherwise `RequireUserPrompt`.
+///   cryptographic own-device mTLS proof; otherwise `RequireUserPrompt` (annotating
+///   `matched_contact_id` when a verified contact hash matches either the session or local
+///   trusted contact book).
 /// - [`VisibilityMode::ContactsOnly`] ->
-///   - `Reject(IdentitySignedOut)` when signed out;
-///   - `Reject(IdentityExpired)` when local session/certificate is expired;
-///   - `Reject(UnverifiedPeerIdentity)` when peer lacks cryptographic certificate proof
-///     (explicitly blocking spoofed device names);
-///   - `AutoAcceptOwnDevice` when cryptographic own-device proof matches and
+///   - When signed out with NO standalone local trusted contacts -> `Reject(IdentitySignedOut)`;
+///   - When signed out WITH standalone local trusted contacts -> requires valid cryptographic
+///     proof (Apple-CA-verified CMS `SenderRecordData` or mTLS) matching a local contact and
+///     returns `RequireUserPrompt { matched_contact_id: Some(..), is_verified_own_device: false }`
+///     (or `Reject(UnverifiedPeerIdentity)` / `Reject(UnknownSender)`);
+///   - When signed in with expired session -> `Reject(IdentityExpired)`;
+///   - When peer lacks cryptographic proof -> `Reject(UnverifiedPeerIdentity)` (blocking spoofed
+///     display names);
+///   - `AutoAcceptOwnDevice` when cryptographic own-device mTLS proof matches and
 ///     `auto_accept_own_devices` is enabled (or `RequireUserPrompt` with
 ///     `is_verified_own_device = true` if auto-accept is disabled);
-///   - `RequireUserPrompt` when a verified contact hash matches [`ContactBook`];
+///   - `RequireUserPrompt` when a verified contact hash matches session or local [`ContactBook`];
 ///   - `Reject(UnknownSender)` otherwise.
 pub(crate) fn evaluate_incoming_peer(
     mode: VisibilityMode,
     session: Option<ActivePolicyContext<'_>>,
+    local_contacts: Option<&ContactBook>,
     claim: &PeerIdentityClaim,
 ) -> AccessDecision {
+    let active_local = local_contacts.filter(|book| book.contact_count() > 0);
     match mode {
         VisibilityMode::Off => AccessDecision::Reject(RejectReason::VisibilityOff),
         VisibilityMode::Everyone => {
             let Some(ctx) = session else {
+                let matched_contact_id = if claim.has_cryptographic_proof() {
+                    active_local.and_then(|book| {
+                        book.find_matching_contact_id(&claim.verified_contact_hashes)
+                    })
+                } else {
+                    None
+                };
                 return AccessDecision::RequireUserPrompt {
-                    matched_contact_id: None,
+                    matched_contact_id,
                     is_verified_own_device: false,
                 };
             };
@@ -297,7 +313,12 @@ pub(crate) fn evaluate_incoming_peer(
 
             let matched_contact_id = ctx
                 .contact_book
-                .find_matching_contact_id(&claim.verified_contact_hashes);
+                .find_matching_contact_id(&claim.verified_contact_hashes)
+                .or_else(|| {
+                    active_local.and_then(|book| {
+                        book.find_matching_contact_id(&claim.verified_contact_hashes)
+                    })
+                });
             AccessDecision::RequireUserPrompt {
                 matched_contact_id,
                 is_verified_own_device: false,
@@ -305,7 +326,21 @@ pub(crate) fn evaluate_incoming_peer(
         }
         VisibilityMode::ContactsOnly => {
             let Some(ctx) = session else {
-                return AccessDecision::Reject(RejectReason::IdentitySignedOut);
+                let Some(local) = active_local else {
+                    return AccessDecision::Reject(RejectReason::IdentitySignedOut);
+                };
+                if !claim.has_cryptographic_proof() {
+                    return AccessDecision::Reject(RejectReason::UnverifiedPeerIdentity);
+                }
+                if let Some(contact_id) =
+                    local.find_matching_contact_id(&claim.verified_contact_hashes)
+                {
+                    return AccessDecision::RequireUserPrompt {
+                        matched_contact_id: Some(contact_id),
+                        is_verified_own_device: false,
+                    };
+                }
+                return AccessDecision::Reject(RejectReason::UnknownSender);
             };
             if ctx.is_expired {
                 return AccessDecision::Reject(RejectReason::IdentityExpired);
@@ -349,6 +384,11 @@ pub(crate) fn evaluate_incoming_peer(
             if let Some(contact_id) = ctx
                 .contact_book
                 .find_matching_contact_id(&claim.verified_contact_hashes)
+                .or_else(|| {
+                    active_local.and_then(|book| {
+                        book.find_matching_contact_id(&claim.verified_contact_hashes)
+                    })
+                })
             {
                 return AccessDecision::RequireUserPrompt {
                     matched_contact_id: Some(contact_id),

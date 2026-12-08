@@ -40,9 +40,9 @@ pub struct ReceiveLimits {
     pub max_file_bytes: u64,
     /// Maximum directory nesting depth (number of path components).
     pub max_path_depth: usize,
-    /// Maximum UTF-16 code unit length of a normalized relative path.
+    /// Maximum UTF-16 code-unit length of a normalized relative path.
     pub max_path_len: usize,
-    /// Maximum UTF-16 code unit length of any single path component.
+    /// Maximum UTF-16 code-unit length of any single path component.
     pub max_component_len: usize,
 }
 
@@ -181,7 +181,7 @@ pub fn validate_cpio_entry_mode(mode: u32, nlink: u32) -> Result<SafeEntryKind> 
 /// - Empty path, `.`, `..`, empty path segments (`a//b`), leading/trailing slashes.
 /// - NUL (`\0`) bytes.
 /// - Rooted paths (`/`), UNC/network prefixes (`\\`, `//`), backslash separators (`\`),
-///   or Windows drive-letter prefixes (`C:foo`, `C:/foo`).
+///   or Windows drive-letter prefixes (`C:foo`, `C:/foo`, `./C:/foo`).
 /// - Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`, etc.).
 /// - Depth or UTF-16 length limits exceeding [`ReceiveLimits`].
 ///
@@ -221,15 +221,8 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
         });
     }
 
-    // Reject Windows drive-letter prefix (e.g. "C:foo" or "C:/foo").
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(CoreError::PathTraversal {
-            reason: "Windows drive-letter prefix".to_string(),
-        });
-    }
-
-    // Strip a single standard AirDrop/cpio `./` prefix (e.g., `./IMG_0001.HEIC`).
+    // Strip a single standard AirDrop/cpio `./` prefix (e.g., `./IMG_0001.HEIC`) BEFORE
+    // checking Windows drive-letter prefixes so `./C:/foo` is rejected identically to `C:/foo`.
     let stripped = raw.strip_prefix("./").unwrap_or(raw);
     if stripped.is_empty() || stripped == "." {
         return Err(CoreError::PathTraversal {
@@ -239,6 +232,12 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
     if stripped.starts_with('/') || stripped.ends_with('/') {
         return Err(CoreError::PathTraversal {
             reason: "leading or trailing slash".to_string(),
+        });
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(CoreError::PathTraversal {
+            reason: "Windows drive-letter prefix".to_string(),
         });
     }
 
@@ -339,6 +338,69 @@ pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<Str
     }
 
     Ok(sanitized)
+}
+
+/// Strictly sanitizes a single untrusted path component by rejecting control/bidi characters,
+/// replacing Windows-forbidden punctuation (`: < > " | ? *`) with `_`, and trimming trailing
+/// dots and ASCII spaces.
+pub fn sanitize_component_for_windows(component: &str, limits: &ReceiveLimits) -> Result<String> {
+    if component.is_empty() {
+        return Err(CoreError::PathTraversal {
+            reason: "empty path component".to_string(),
+        });
+    }
+    if component == "." || component == ".." {
+        return Err(CoreError::PathTraversal {
+            reason: "dot-segment traversal component".to_string(),
+        });
+    }
+
+    for ch in component.chars() {
+        if ch == '\0' || ch.is_control() {
+            return Err(CoreError::InvalidFilename {
+                reason: "control character in component".to_string(),
+            });
+        }
+        if is_bidi_override(ch) {
+            return Err(CoreError::InvalidFilename {
+                reason: "Unicode bidirectional override/isolate character in component".to_string(),
+            });
+        }
+        if ch == '/' || ch == '\\' {
+            return Err(CoreError::PathTraversal {
+                reason: "path separator in component".to_string(),
+            });
+        }
+    }
+
+    if is_windows_reserved_device_name(component) {
+        return Err(CoreError::ReservedDeviceName {
+            component: component.escape_default().to_string(),
+        });
+    }
+
+    let replaced: String = component
+        .chars()
+        .map(|ch| match ch {
+            ':' | '<' | '>' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = replaced.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(CoreError::InvalidFilename {
+            reason: "component becomes empty or dot-segment after stripping trailing dots/spaces"
+                .to_string(),
+        });
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        return Err(CoreError::ReservedDeviceName {
+            component: trimmed.escape_default().to_string(),
+        });
+    }
+
+    validate_component(trimmed, limits)?;
+    Ok(trimmed.to_string())
 }
 
 /// Strictly validates a single path component against cross-platform Windows-safe filename rules

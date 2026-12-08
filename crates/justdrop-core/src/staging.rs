@@ -42,6 +42,23 @@ pub const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
 /// Windows Overlay Filter / CompactOS reparse tag (`IO_REPARSE_TAG_WOF`).
 pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 
+pub use crate::motw::format_windows_extended_path;
+
+/// Returns `true` when `reparse_tag` identifies a Windows Cloud Files / OneDrive
+/// placeholder or sync root (`IO_REPARSE_TAG_CLOUD`..`CLOUD_F` or `IO_REPARSE_TAG_ONEDRIVE`).
+pub const fn is_windows_cloud_reparse_tag(reparse_tag: u32) -> bool {
+    ((reparse_tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD)
+        || reparse_tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
+/// Returns `true` when `reparse_tag` MUST be rejected on non-root paths (fail closed).
+pub const fn is_disallowed_windows_reparse_tag(reparse_tag: u32) -> bool {
+    matches!(
+        classify_windows_reparse_tag(reparse_tag, false),
+        ReparseTagDisposition::Reject
+    )
+}
+
 /// Prefix for JustDrop isolated staging temporary directories.
 pub const STAGING_DIR_PREFIX: &str = ".justdrop-staging-";
 /// Prefix for legacy/fallback JustDrop intake temporary directories.
@@ -170,6 +187,9 @@ pub(crate) fn is_disallowed_reparse_or_symlink(
     meta: &fs::Metadata,
     is_root_dir: bool,
 ) -> Result<bool> {
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -197,7 +217,7 @@ pub(crate) fn is_disallowed_reparse_or_symlink(
     #[cfg(not(windows))]
     {
         let _ = (path, is_root_dir);
-        Ok(meta.file_type().is_symlink())
+        Ok(false)
     }
 }
 
@@ -727,6 +747,7 @@ impl IsolatedStaging {
                 this.motw.pre_commit_stamp(&staged_file)?;
             }
 
+            let need_post_commit_stamp = !this.motw.pre_commit_is_sufficient();
             let units = group_top_level_units(this.staging_dir.path(), &this.top_level_order);
             let mut committed_paths = Vec::with_capacity(this.top_level_order.len());
             let mut committed_files = Vec::with_capacity(this.staged_files.len());
@@ -742,8 +763,10 @@ impl IsolatedStaging {
                         verify_no_reparse_or_symlink(&this.dest_root, &final_top)?;
                         let mut files_for_top = Vec::new();
                         collect_regular_files(&this.dest_root, &final_top, &mut files_for_top)?;
-                        for file_path in &files_for_top {
-                            this.motw.stamp_file(file_path)?;
+                        if need_post_commit_stamp {
+                            for file_path in &files_for_top {
+                                this.motw.stamp_file(file_path)?;
+                            }
                         }
                         committed_paths.push(final_top);
                         committed_files.extend(files_for_top);
@@ -768,8 +791,10 @@ impl IsolatedStaging {
                             verify_no_reparse_or_symlink(&this.dest_root, final_top)?;
                             let mut files_for_top = Vec::new();
                             collect_regular_files(&this.dest_root, final_top, &mut files_for_top)?;
-                            for file_path in &files_for_top {
-                                this.motw.stamp_file(file_path)?;
+                            if need_post_commit_stamp {
+                                for file_path in &files_for_top {
+                                    this.motw.stamp_file(file_path)?;
+                                }
                             }
                             committed_paths.push(final_top.clone());
                             committed_files.extend(files_for_top);
@@ -1187,11 +1212,11 @@ fn file_link_count(_: &Path, _: &fs::Metadata) -> Result<u64> {
 /// applying `\\?\` extended-length path prefixes so >260-character paths succeed.
 #[cfg(windows)]
 fn move_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::PCWSTR;
 
+    use std::os::windows::ffi::OsStrExt;
     let from_ext = crate::motw::to_windows_extended_path(from);
     let to_ext = crate::motw::to_windows_extended_path(to);
     let from_wide: Vec<u16> = from_ext.encode_wide().chain(std::iter::once(0)).collect();
@@ -1213,6 +1238,8 @@ fn move_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
             let win_err = hr & 0xFFFF;
             if win_err == ERROR_ALREADY_EXISTS.0 || win_err == ERROR_FILE_EXISTS.0 {
                 Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            } else if win_err != 0 {
+                Err(io::Error::from_raw_os_error(win_err as i32))
             } else {
                 Err(io::Error::other(format!(
                     "Windows atomic no-clobber MoveFileExW failed (Win32 error {win_err} / 0x{hr:08x}): {err}"

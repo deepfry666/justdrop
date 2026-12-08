@@ -61,7 +61,7 @@ pub use error::{CoreError, ErrorCode, ErrorSummary, Result};
 pub use motw::{
     FILE_NAMED_STREAMS_FLAG, MOTW_ZONE_CONTENT, MotwStampRecord, MotwWriter, RecordingMotwWriter,
     default_motw_writer, format_windows_extended_path, fs_flags_support_named_streams,
-    volume_supports_ads, zone_identifier_path,
+    is_ads_unsupported_win32_error, volume_supports_ads, zone_identifier_path,
 };
 #[cfg(windows)]
 pub use motw::{WindowsMotwWriter, to_windows_extended_path};
@@ -78,14 +78,16 @@ pub use security::{
     CPIO_MODE_BLOCKDEV, CPIO_MODE_CHARDEV, CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR,
     CPIO_MODE_SOCKET, CPIO_MODE_SYMLINK, CPIO_MODE_TYPE_MASK, LivePhotoPair, ReceiveLimits,
     SafeEntryKind, SafeRelPath, collision_name, collision_name_for_kind, detect_live_photo_pairs,
-    is_bidi_override, is_windows_reserved_device_name, sanitize_component, sanitize_relative_path,
-    validate_component, validate_cpio_entry_mode,
+    is_bidi_override, is_windows_reserved_device_name, sanitize_component,
+    sanitize_component_for_windows, sanitize_relative_path, validate_component,
+    validate_cpio_entry_mode,
 };
 pub use staging::{
     CommitOutcome, INTAKE_DIR_PREFIX, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK,
     IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE,
     IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF, IsolatedStaging, RECOVERY_QUARANTINE_DIR_NAME,
     ReparseTagDisposition, STAGING_DIR_PREFIX, StagedFileWriter, classify_windows_reparse_tag,
+    is_disallowed_windows_reparse_tag, is_windows_cloud_reparse_tag,
     preserve_staging_dir_to_recovery, prune_stale_staging_dirs, verify_no_reparse_or_symlink,
 };
 

@@ -6,15 +6,16 @@
     xmlns:controls="using:JustDrop.App.Controls"
     xmlns:vm="using:JustDrop.App.ViewModels">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,16,12">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,8">
         <StackPanel
             x:Name="ContentStack"
             Spacing="14"
-            MaxWidth="860"
-            HorizontalAlignment="Stretch">
+            MaxWidth="1160"
+            HorizontalAlignment="Stretch"
+            SizeChanged="OnLayoutSizeChanged">
 
-            <!-- Native Page Header -->
-            <StackPanel Spacing="4" Margin="0,0,0,4">
+            <!-- Compact Modern Header -->
+            <StackPanel Spacing="3" Margin="0,0,0,2">
                 <TextBlock
                     x:Name="PageTitleText"
                     x:Uid="OverviewTitle"
@@ -26,7 +27,75 @@
                     FontSize="13" />
             </StackPanel>
 
-            <!-- Native WinUI 3 InfoBar for 3-Part User-Friendly Errors + PCIe Authorization Actions -->
+            <!-- Gentle First-Run Onboarding Guide Banner -->
+            <Border
+                Visibility="{x:Bind ViewModel.ShowOnboardingCard, Mode=OneWay}"
+                CornerRadius="{StaticResource JustDropHeroCardCornerRadius}"
+                Background="{ThemeResource JustDropHeroTintBrush}"
+                BorderBrush="{ThemeResource JustDropDropZoneBorderBrush}"
+                BorderThickness="1"
+                Padding="16,12">
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border
+                        Width="36"
+                        Height="36"
+                        CornerRadius="18"
+                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                        VerticalAlignment="Center">
+                        <FontIcon
+                            Glyph="&#xE945;"
+                            FontSize="16"
+                            Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                        <TextBlock
+                            x:Name="OnboardingTitleText"
+                            FontFamily="{StaticResource JustDropFontFamily}"
+                            FontSize="13.5"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            x:Name="OnboardingDescText"
+                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Button
+                        x:Name="OnboardingEnableBtn"
+                        Grid.Column="2"
+                        VerticalAlignment="Center"
+                        Style="{StaticResource JustDropPrimaryButtonStyle}"
+                        Command="{x:Bind ViewModel.QuickStartEnableCommand}" />
+
+                    <Button
+                        x:Name="OnboardingDismissBtn"
+                        Grid.Column="3"
+                        VerticalAlignment="Center"
+                        Style="{StaticResource JustDropSubtleButtonStyle}"
+                        Padding="6"
+                        Command="{x:Bind ViewModel.DismissOnboardingCommand}">
+                        <FontIcon Glyph="&#xE711;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Button>
+                </Grid>
+            </Border>
+
+            <!-- Informational Notice (e.g., missing file or failed item clicked) -->
+            <InfoBar
+                x:Name="NoticeInfoBar"
+                Severity="Informational"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.HasNoticeBanner, Mode=OneWay}"
+                Message="{x:Bind ViewModel.NoticeBannerMessage, Mode=OneWay}"
+                Closed="OnNoticeInfoBarClosed" />
+
+            <!-- 3-Part User-Friendly Error Banner -->
             <InfoBar
                 Severity="Error"
                 IsClosable="False"
@@ -57,342 +126,386 @@
                 </InfoBar.Content>
             </InfoBar>
 
-            <!-- Hero Radio Status Card (USB / PCIe / Idle) -->
-            <Border Style="{StaticResource JustDropHeroCardBorderStyle}">
-                <Grid ColumnSpacing="16">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+            <!-- Responsive 2-Column Single-Screen Body (Side-by-side on wide windows, stacked on narrow) -->
+            <Grid x:Name="MainColumnsGrid" ColumnSpacing="16" RowSpacing="14">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="LeftColumnDef" Width="1.08*" />
+                    <ColumnDefinition x:Name="RightColumnDef" Width="0.92*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
 
-                    <!-- Brand Emblem with Ambient Breathing Status Ring -->
-                    <Grid Width="48" Height="48" VerticalAlignment="Center">
-                        <Ellipse
-                            x:Name="HeroStatusHalo"
-                            Width="44"
-                            Height="44"
-                            Opacity="0"
-                            Stroke="{ThemeResource JustDropBrandAccentBrush}"
-                            StrokeThickness="2"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center" />
-                        <Border
-                            Width="46"
-                            Height="46"
-                            CornerRadius="23"
-                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
-                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1">
-                            <PathIcon
-                                Width="22"
-                                Height="22"
-                                Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
-                                Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                        </Border>
-                    </Grid>
+                <!-- Left Column: Status + Visibility + Large Drop Zone -->
+                <StackPanel
+                    x:Name="LeftColumnStack"
+                    Grid.Row="0"
+                    Grid.Column="0"
+                    Spacing="14">
 
-                    <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
-                        <TextBlock
-                            x:Name="RadioCardTitle"
-                            x:Uid="OverviewRadioCardTitle"
-                            Style="{StaticResource JustDropTabularCaptionStyle}" />
-                        <TextBlock
-                            Text="{x:Bind ViewModel.RadioStatusLabel, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="17"
-                            FontWeight="SemiBold"
-                            TextWrapping="Wrap" />
-                        <TextBlock
-                            Text="{x:Bind ViewModel.ActiveAdapterDetail, Mode=OneWay}"
-                            Typography.NumeralAlignment="Tabular"
-                            Style="{StaticResource JustDropTabularCaptionStyle}" />
-                        <TextBlock
-                            x:Name="PcieNoticeText"
-                            x:Uid="OverviewEnablePcieNotice"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="11"
-                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                            TextWrapping="Wrap"
-                            Margin="0,2,0,0" />
-                    </StackPanel>
+                    <!-- Modern Hero Status & Master Switch Card -->
+                    <Border Style="{StaticResource JustDropHeroCardBorderStyle}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
 
-                    <ToggleSwitch
-                        x:Name="MainRadioSwitch"
-                        x:Uid="OverviewAirDropSwitch"
-                        Grid.Column="2"
-                        MinWidth="0"
-                        VerticalAlignment="Center"
-                        IsOn="{x:Bind ViewModel.IsAirDropEnabled, Mode=OneWay}"
-                        Toggled="OnRadioSwitchToggled" />
-                </Grid>
-            </Border>
-
-            <!-- Receiving Visibility Card with Spring-Animated Segmented Pill -->
-            <Border Style="{StaticResource JustDropCardBorderStyle}">
-                <StackPanel Spacing="12">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <FontIcon
-                                Glyph="&#xE701;"
-                                FontSize="15"
-                                Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                            <TextBlock
-                                x:Name="VisibilityCardTitle"
-                                x:Uid="OverviewVisibilityCardTitle"
-                                FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="14"
-                                FontWeight="SemiBold" />
-                        </StackPanel>
-
-                        <Border
-                            Grid.Column="1"
-                            Visibility="{x:Bind ViewModel.IsCountdownVisible, Mode=OneWay}"
-                            CornerRadius="{StaticResource JustDropPillCornerRadius}"
-                            Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
-                            Padding="10,3">
-                            <TextBlock
-                                Text="{x:Bind ViewModel.CountdownText, Mode=OneWay}"
-                                Typography.NumeralAlignment="Tabular"
-                                Style="{StaticResource JustDropTabularCaptionStyle}"
-                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                                FontWeight="SemiBold" />
-                        </Border>
-                    </Grid>
-
-                    <controls:SegmentedVisibilityControl
-                        x:Name="VisibilitySegment"
-                        SelectedIndex="{x:Bind ViewModel.SelectedVisibilityIndex, Mode=OneWay}"
-                        AnimationsEnabled="{x:Bind ViewModel.AreAnimationsEnabled, Mode=OneWay}"
-                        SelectionRequested="OnVisibilitySelectionRequested" />
-                </StackPanel>
-            </Border>
-
-            <!-- Interactive Drag-and-Drop Send Zone with Spring Drag-Over Feedback -->
-            <Border
-                x:Name="DropZoneBorder"
-                CornerRadius="{StaticResource JustDropHeroCardCornerRadius}"
-                Background="{ThemeResource JustDropDropZoneBackgroundBrush}"
-                BorderBrush="{ThemeResource JustDropDropZoneBorderBrush}"
-                BorderThickness="1.5"
-                Padding="26,24"
-                AllowDrop="True"
-                DragEnter="OnDropZoneDragEnter"
-                DragOver="OnDropZoneDragOver"
-                DragLeave="OnDropZoneDragLeave"
-                Drop="OnDropZoneDrop">
-                <StackPanel Spacing="8" HorizontalAlignment="Center">
-                    <Border
-                        x:Name="DropZoneIconBadge"
-                        Width="48"
-                        Height="48"
-                        CornerRadius="24"
-                        HorizontalAlignment="Center"
-                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
-                        <FontIcon
-                            Glyph="&#xE898;"
-                            FontSize="20"
-                            Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                    </Border>
-                    <TextBlock
-                        x:Name="DropZoneTitle"
-                        x:Uid="OverviewDropZoneTitle"
-                        FontFamily="{StaticResource JustDropFontFamily}"
-                        FontSize="15"
-                        FontWeight="SemiBold"
-                        TextAlignment="Center" />
-                    <TextBlock
-                        x:Name="DropZoneSubtitle"
-                        x:Uid="OverviewDropZoneSubtitle"
-                        Style="{StaticResource JustDropTabularCaptionStyle}"
-                        TextAlignment="Center" />
-                    <StackPanel
-                        Orientation="Horizontal"
-                        Spacing="8"
-                        HorizontalAlignment="Center"
-                        Margin="0,6,0,0">
-                        <Button
-                            x:Name="BrowseFilesButton"
-                            x:Uid="OverviewDropZoneBrowseBtn"
-                            Style="{StaticResource JustDropPrimaryButtonStyle}"
-                            Click="OnBrowseFilesClicked" />
-                        <Button
-                            x:Name="BrowseFolderButton"
-                            x:Uid="OverviewDropZoneFolderBtn"
-                            Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Click="OnBrowseFolderClicked" />
-                        <Button
-                            x:Name="SendLinkButton"
-                            x:Uid="OverviewDropZoneLinkBtn"
-                            Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Click="OnSendLinkClicked" />
-                    </StackPanel>
-                </StackPanel>
-            </Border>
-
-            <!-- Persisted Transfer History (up to 100 entries, virtualized Fluent List) -->
-            <Border Style="{StaticResource JustDropCardBorderStyle}">
-                <StackPanel Spacing="10">
-                    <Grid ColumnSpacing="8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <FontIcon
-                                Glyph="&#xE81C;"
-                                FontSize="15"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock
-                                x:Name="RecentTitle"
-                                x:Uid="OverviewRecentTransfersTitle"
-                                FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="14"
-                                FontWeight="SemiBold"
-                                VerticalAlignment="Center" />
-                        </StackPanel>
-                        <Button
-                            x:Name="OpenFolderButton"
-                            x:Uid="OverviewOpenFolderBtn"
-                            Grid.Column="1"
-                            Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Command="{x:Bind ViewModel.OpenSaveFolderCommand}" />
-                        <Border
-                            Grid.Column="2"
-                            Width="1"
-                            Height="18"
-                            Margin="4,0"
-                            VerticalAlignment="Center"
-                            Visibility="{x:Bind ViewModel.HasRecentTransfers, Mode=OneWay}"
-                            Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
-                        <Button
-                            x:Name="ClearHistoryButton"
-                            x:Uid="OverviewClearHistoryBtn"
-                            Grid.Column="3"
-                            Visibility="{x:Bind ViewModel.HasRecentTransfers, Mode=OneWay}"
-                            Style="{StaticResource JustDropSubtleButtonStyle}"
-                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                            Padding="10,7"
-                            Click="OnClearHistoryClicked" />
-                    </Grid>
-
-                    <TextBlock
-                        x:Name="RecentEmptyText"
-                        x:Uid="OverviewRecentTransfersEmpty"
-                        Visibility="{x:Bind ViewModel.HasNoRecentTransfers, Mode=OneWay}"
-                        Style="{StaticResource JustDropTabularCaptionStyle}"
-                        FontSize="13"
-                        Margin="0,4" />
-
-                    <ListView
-                        x:Name="RecentTransfersListView"
-                        MaxHeight="360"
-                        ItemsSource="{x:Bind ViewModel.RecentTransferItems}"
-                        IsItemClickEnabled="True"
-                        SelectionMode="None"
-                        ItemClick="OnRecentTransferClicked">
-                        <ListView.ItemContainerStyle>
-                            <Style TargetType="ListViewItem">
-                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                <Setter Property="Padding" Value="0,3" />
-                                <Setter Property="MinHeight" Value="0" />
-                            </Style>
-                        </ListView.ItemContainerStyle>
-                        <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="vm:TransferHistoryDisplayItem">
+                            <!-- Brand Emblem with Smooth Breathing Ring -->
+                            <Grid Width="52" Height="52" VerticalAlignment="Center">
+                                <Ellipse
+                                    x:Name="HeroStatusHalo"
+                                    Width="48"
+                                    Height="48"
+                                    Opacity="0"
+                                    Stroke="{ThemeResource JustDropBrandAccentBrush}"
+                                    StrokeThickness="2"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
                                 <Border
-                                    Padding="12,10"
-                                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                                    Background="{ThemeResource JustDropSubtleSurfaceBrush}">
-                                    <Grid ColumnSpacing="12">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-
-                                        <Grid Width="34" Height="34" VerticalAlignment="Center">
-                                            <Border
-                                                Visibility="{x:Bind Succeeded}"
-                                                Width="34"
-                                                Height="34"
-                                                CornerRadius="17"
-                                                Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
-                                                <FontIcon
-                                                    Glyph="{x:Bind DeviceFontGlyph}"
-                                                    FontSize="15"
-                                                    Foreground="{ThemeResource JustDropBrandAccentBrush}" />
-                                            </Border>
-                                            <Border
-                                                Visibility="{x:Bind IsFailed}"
-                                                Width="34"
-                                                Height="34"
-                                                CornerRadius="17"
-                                                Background="{ThemeResource JustDropStatusErrorSubtleBrush}">
-                                                <FontIcon
-                                                    Glyph="&#xEA39;"
-                                                    FontSize="15"
-                                                    Foreground="{ThemeResource JustDropStatusErrorBrush}" />
-                                            </Border>
-                                        </Grid>
-
-                                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                                <TextBlock
-                                                    Text="{x:Bind PeerName}"
-                                                    FontFamily="{StaticResource JustDropFontFamily}"
-                                                    FontSize="13"
-                                                    FontWeight="SemiBold"
-                                                    TextTrimming="CharacterEllipsis"
-                                                    VerticalAlignment="Center" />
-                                                <Border
-                                                    Visibility="{x:Bind IsFailed}"
-                                                    CornerRadius="{StaticResource JustDropPillCornerRadius}"
-                                                    Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
-                                                    Padding="7,1"
-                                                    VerticalAlignment="Center">
-                                                    <TextBlock
-                                                        Text="{x:Bind FailedBadgeText}"
-                                                        FontFamily="{StaticResource JustDropFontFamily}"
-                                                        FontSize="10.5"
-                                                        FontWeight="SemiBold"
-                                                        Foreground="{ThemeResource JustDropStatusErrorBrush}" />
-                                                </Border>
-                                            </StackPanel>
-                                            <TextBlock
-                                                Text="{x:Bind Summary}"
-                                                Style="{StaticResource JustDropTabularCaptionStyle}"
-                                                TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
-
-                                        <FontIcon
-                                            Grid.Column="2"
-                                            Glyph="{x:Bind DirectionGlyph}"
-                                            FontSize="12"
-                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                            VerticalAlignment="Center" />
-
-                                        <TextBlock
-                                            Grid.Column="3"
-                                            Text="{x:Bind CompletedAtDisplay}"
-                                            Typography.NumeralAlignment="Tabular"
-                                            Style="{StaticResource JustDropTabularCaptionStyle}"
-                                            VerticalAlignment="Center" />
-                                    </Grid>
+                                    Width="48"
+                                    Height="48"
+                                    CornerRadius="24"
+                                    Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                    <PathIcon
+                                        Width="23"
+                                        Height="23"
+                                        Data="M4.2,7.8 A10.5,10.5 0 0 1 19.8,7.8 L18.5,9.0 A8.7,8.7 0 0 0 5.5,9.0 Z M7.0,10.3 A7.0,7.0 0 0 1 17.0,10.3 L15.7,11.5 A5.2,5.2 0 0 0 8.3,11.5 Z M12,9.8 C12,9.8 17.2,15.0 17.2,17.8 C17.2,20.7 14.9,23.0 12,23.0 C9.1,23.0 6.8,20.7 6.8,17.8 C6.8,15.0 12,9.8 12,9.8 Z"
+                                        Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                                 </Border>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
+                            </Grid>
+
+                            <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                                <TextBlock
+                                    x:Name="RadioCardTitle"
+                                    x:Uid="OverviewRadioCardTitle"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.RadioStatusLabel, Mode=OneWay}"
+                                    FontFamily="{StaticResource JustDropFontFamily}"
+                                    FontSize="18"
+                                    FontWeight="SemiBold"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.ActiveDeviceDetail, Mode=OneWay}"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    x:Name="PcieNoticeText"
+                                    x:Uid="OverviewEnablePcieNotice"
+                                    Visibility="{x:Bind ViewModel.ShowBuiltInWifiNotice, Mode=OneWay}"
+                                    FontFamily="{StaticResource JustDropFontFamily}"
+                                    FontSize="11.5"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                    TextWrapping="Wrap"
+                                    Margin="0,2,0,0" />
+                            </StackPanel>
+
+                            <ToggleSwitch
+                                x:Name="MainRadioSwitch"
+                                Grid.Column="2"
+                                MinWidth="0"
+                                VerticalAlignment="Center"
+                                IsOn="{x:Bind ViewModel.IsAirDropEnabled, Mode=OneWay}"
+                                Toggled="OnRadioSwitchToggled" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Receiving Visibility Card -->
+                    <Border Style="{StaticResource JustDropCardBorderStyle}">
+                        <StackPanel Spacing="10">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <FontIcon
+                                        Glyph="&#xE701;"
+                                        FontSize="15"
+                                        Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                                    <TextBlock
+                                        x:Name="VisibilityCardTitle"
+                                        x:Uid="OverviewVisibilityCardTitle"
+                                        FontFamily="{StaticResource JustDropFontFamily}"
+                                        FontSize="14"
+                                        FontWeight="SemiBold" />
+                                </StackPanel>
+
+                                <Border
+                                    Grid.Column="1"
+                                    Visibility="{x:Bind ViewModel.IsCountdownVisible, Mode=OneWay}"
+                                    CornerRadius="{StaticResource JustDropPillCornerRadius}"
+                                    Background="{ThemeResource JustDropStatusActiveSubtleBrush}"
+                                    Padding="10,3">
+                                    <TextBlock
+                                        Text="{x:Bind ViewModel.CountdownText, Mode=OneWay}"
+                                        Typography.NumeralAlignment="Tabular"
+                                        Style="{StaticResource JustDropTabularCaptionStyle}"
+                                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                        FontWeight="SemiBold" />
+                                </Border>
+                            </Grid>
+
+                            <controls:SegmentedVisibilityControl
+                                x:Name="VisibilitySegment"
+                                SelectedIndex="{x:Bind ViewModel.SelectedVisibilityIndex, Mode=OneWay}"
+                                AnimationsEnabled="{x:Bind ViewModel.AreAnimationsEnabled, Mode=OneWay}"
+                                SelectionRequested="OnVisibilitySelectionRequested" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Modern Interactive Drag-and-Drop Send Zone -->
+                    <Border
+                        x:Name="DropZoneBorder"
+                        Style="{StaticResource JustDropDropZoneBorderStyle}"
+                        MinHeight="208"
+                        AllowDrop="True"
+                        DragEnter="OnDropZoneDragEnter"
+                        DragOver="OnDropZoneDragOver"
+                        DragLeave="OnDropZoneDragLeave"
+                        Drop="OnDropZoneDrop">
+                        <StackPanel Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Border
+                                x:Name="DropZoneIconBadge"
+                                Width="52"
+                                Height="52"
+                                CornerRadius="26"
+                                HorizontalAlignment="Center"
+                                Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                                <FontIcon
+                                    Glyph="&#xE898;"
+                                    FontSize="22"
+                                    Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                            </Border>
+                            <TextBlock
+                                x:Name="DropZoneTitle"
+                                x:Uid="OverviewDropZoneTitle"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="15.5"
+                                FontWeight="SemiBold"
+                                TextAlignment="Center" />
+                            <TextBlock
+                                x:Name="DropZoneSubtitle"
+                                x:Uid="OverviewDropZoneSubtitle"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                TextAlignment="Center"
+                                TextWrapping="Wrap" />
+                            <StackPanel
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                HorizontalAlignment="Center"
+                                Margin="0,6,0,0">
+                                <Button
+                                    x:Name="BrowseFilesButton"
+                                    x:Uid="OverviewDropZoneBrowseBtn"
+                                    Style="{StaticResource JustDropPrimaryButtonStyle}"
+                                    Click="OnBrowseFilesClicked" />
+                                <Button
+                                    x:Name="BrowseFolderButton"
+                                    x:Uid="OverviewDropZoneFolderBtn"
+                                    Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                    Click="OnBrowseFolderClicked" />
+                                <Button
+                                    x:Name="SendLinkButton"
+                                    x:Uid="OverviewDropZoneLinkBtn"
+                                    Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                    Click="OnSendLinkClicked" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
-            </Border>
+
+                <!-- Right Column: Recent Transfers Panel -->
+                <Border
+                    x:Name="RecentTransfersCard"
+                    Grid.Row="0"
+                    Grid.Column="1"
+                    Style="{StaticResource JustDropCardBorderStyle}"
+                    VerticalAlignment="Stretch">
+                    <Grid RowSpacing="10">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Grid Grid.Row="0" ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon
+                                    Glyph="&#xE81C;"
+                                    FontSize="15"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock
+                                    x:Name="RecentTitle"
+                                    x:Uid="OverviewRecentTransfersTitle"
+                                    FontFamily="{StaticResource JustDropFontFamily}"
+                                    FontSize="14"
+                                    FontWeight="SemiBold"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+
+                            <Button
+                                x:Name="ClearHistoryButton"
+                                x:Uid="OverviewClearHistoryBtn"
+                                Grid.Column="1"
+                                Visibility="{x:Bind ViewModel.HasRecentTransfers, Mode=OneWay}"
+                                Style="{StaticResource JustDropSubtleButtonStyle}"
+                                Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                Padding="10,6"
+                                Click="OnClearHistoryClicked" />
+
+                            <Button
+                                x:Name="OpenFolderButton"
+                                x:Uid="OverviewOpenFolderBtn"
+                                Grid.Column="2"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Padding="10,6"
+                                Command="{x:Bind ViewModel.OpenSaveFolderCommand}" />
+                        </Grid>
+
+                        <Grid Grid.Row="1">
+                            <StackPanel
+                                Visibility="{x:Bind ViewModel.HasNoRecentTransfers, Mode=OneWay}"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Spacing="8"
+                                Padding="16,40">
+                                <FontIcon
+                                    Glyph="&#xE896;"
+                                    FontSize="28"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                <TextBlock
+                                    x:Name="RecentEmptyText"
+                                    x:Uid="OverviewRecentTransfersEmpty"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                    FontSize="13"
+                                    TextAlignment="Center"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <ListView
+                                x:Name="RecentTransfersListView"
+                                Visibility="{x:Bind ViewModel.HasRecentTransfers, Mode=OneWay}"
+                                MaxHeight="440"
+                                ItemsSource="{x:Bind ViewModel.RecentTransferItems}"
+                                IsItemClickEnabled="True"
+                                SelectionMode="None"
+                                ItemClick="OnRecentTransferClicked">
+                                <ListView.ItemContainerStyle>
+                                    <Style TargetType="ListViewItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Padding" Value="0,3" />
+                                        <Setter Property="MinHeight" Value="0" />
+                                    </Style>
+                                </ListView.ItemContainerStyle>
+                                <ListView.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:TransferHistoryDisplayItem">
+                                        <Border
+                                            Padding="12,10"
+                                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                            Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                                            <Grid ColumnSpacing="10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+
+                                                <Grid VerticalAlignment="Center">
+                                                    <Border
+                                                        Visibility="{x:Bind Succeeded}"
+                                                        Width="34"
+                                                        Height="34"
+                                                        CornerRadius="17"
+                                                        Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
+                                                        <FontIcon
+                                                            Glyph="{x:Bind DeviceFontGlyph}"
+                                                            FontSize="15"
+                                                            Foreground="{ThemeResource JustDropBrandAccentBrush}" />
+                                                    </Border>
+                                                    <Border
+                                                        Visibility="{x:Bind IsFailed}"
+                                                        Width="34"
+                                                        Height="34"
+                                                        CornerRadius="17"
+                                                        Background="{ThemeResource JustDropStatusErrorSubtleBrush}">
+                                                        <FontIcon
+                                                            Glyph="&#xEA39;"
+                                                            FontSize="15"
+                                                            Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                                                    </Border>
+                                                </Grid>
+
+                                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                                        <TextBlock
+                                                            Text="{x:Bind PeerName}"
+                                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                                            FontSize="13"
+                                                            FontWeight="SemiBold"
+                                                            TextTrimming="CharacterEllipsis"
+                                                            VerticalAlignment="Center" />
+                                                        <Border
+                                                            Visibility="{x:Bind IsFailed}"
+                                                            CornerRadius="{StaticResource JustDropPillCornerRadius}"
+                                                            Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
+                                                            Padding="7,1"
+                                                            VerticalAlignment="Center">
+                                                            <TextBlock
+                                                                Text="{x:Bind FailedBadgeText}"
+                                                                FontFamily="{StaticResource JustDropFontFamily}"
+                                                                FontSize="10.5"
+                                                                FontWeight="SemiBold"
+                                                                Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                                                        </Border>
+                                                    </StackPanel>
+                                                    <TextBlock
+                                                        Text="{x:Bind Summary}"
+                                                        Style="{StaticResource JustDropTabularCaptionStyle}"
+                                                        TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock
+                                                        Visibility="{x:Bind IsFailed}"
+                                                        Text="{x:Bind FailureDisplayText}"
+                                                        FontFamily="{StaticResource JustDropFontFamily}"
+                                                        FontSize="11.5"
+                                                        Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                                        TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+
+                                                <FontIcon
+                                                    Grid.Column="2"
+                                                    Glyph="{x:Bind DirectionGlyph}"
+                                                    FontSize="12"
+                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                    VerticalAlignment="Center" />
+
+                                                <TextBlock
+                                                    Grid.Column="3"
+                                                    Text="{x:Bind CompletedAtDisplay}"
+                                                    Typography.NumeralAlignment="Tabular"
+                                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                                    VerticalAlignment="Center" />
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                        </Grid>
+                    </Grid>
+                </Border>
+            </Grid>
         </StackPanel>
     </ScrollViewer>
 </Page>

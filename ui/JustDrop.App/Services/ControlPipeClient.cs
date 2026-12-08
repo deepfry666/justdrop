@@ -243,12 +243,26 @@ public sealed class ControlPipeClient : IDisposable
         string label,
         string identifier,
         string kind,
+        string? defaultCountryCode = null,
         CancellationToken ct = default) =>
         CallAsync<TrustedContactDto>(
             RpcMethods.AddContact,
-            new AddContactParams { Label = label, Identifier = identifier, Kind = kind },
+            new AddContactParams
+            {
+                Label = label,
+                Identifier = identifier,
+                Kind = kind,
+                DefaultCountryCode = defaultCountryCode,
+            },
             DefaultCallTimeout,
             ct);
+
+    public Task<RpcCallResult<TrustedContactDto>> AddContactAsync(
+        string label,
+        string identifier,
+        string kind,
+        CancellationToken ct) =>
+        AddContactAsync(label, identifier, kind, defaultCountryCode: null, ct);
 
     public Task<RpcCallResult<RemoveContactResult>> RemoveContactAsync(
         string hashHex,

@@ -8,17 +8,19 @@ use justdrop_core::upstream::owly_airdrop::proto::messages::{AskFile, Offer};
 use justdrop_core::{
     APPLE_COMPANY_ID, Advert, BleAction, BleAdvertRotator, BleAdvertiser, CPIO_MODE_BLOCKDEV,
     CPIO_MODE_CHARDEV, CPIO_MODE_DIR, CPIO_MODE_FIFO, CPIO_MODE_REGULAR, CPIO_MODE_SOCKET,
-    CPIO_MODE_SYMLINK, ErrorCode, FILE_NAMED_STREAMS_FLAG, INTAKE_DIR_PREFIX, IO_REPARSE_TAG_CLOUD,
-    IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE,
-    IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF, IsolatedStaging, MOTW_ZONE_CONTENT,
-    MockBleAdvertiser, ReceiveLimits, RecordingMotwWriter, ReparseTagDisposition,
-    STAGING_DIR_PREFIX, SafeEntryKind, VisibilityMode, WINTUN_0_14_1_AMD64_SHA256,
-    WINTUN_0_14_1_ARM64_SHA256, WINTUN_0_14_1_SHA256, build_anonymous_advert, build_contact_advert,
-    classify_windows_reparse_tag, collision_name_for_kind, compute_rotating_ble_tag,
-    encode_airdrop_manufacturer_data, format_windows_extended_path, fs_flags_support_named_streams,
-    prune_stale_staging_dirs, resolve_expected_wintun_sha256_for_arch, sanitize_relative_path,
-    select_contact_hash_window, validate_ask_offer, validate_component, validate_cpio_entry_mode,
-    validate_link_local_scope, verify_dll_sha256, zone_identifier_path,
+    CPIO_MODE_SYMLINK, DEFAULT_ASK_TIMEOUT, ErrorCode, FILE_NAMED_STREAMS_FLAG, INTAKE_DIR_PREFIX,
+    IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_ONEDRIVE, IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF, IsolatedStaging,
+    MOTW_ZONE_CONTENT, MockBleAdvertiser, ReceiveLimits, RecordingMotwWriter,
+    ReparseTagDisposition, STAGING_DIR_PREFIX, SafeEntryKind, VisibilityMode,
+    WINTUN_0_14_1_AMD64_SHA256, WINTUN_0_14_1_ARM64_SHA256, WINTUN_0_14_1_SHA256,
+    build_anonymous_advert, build_contact_advert, classify_windows_reparse_tag,
+    collision_name_for_kind, compute_rotating_ble_tag, encode_airdrop_manufacturer_data,
+    format_windows_extended_path, fs_flags_support_named_streams, is_ads_unsupported_win32_error,
+    is_disallowed_windows_reparse_tag, is_windows_cloud_reparse_tag, prune_stale_staging_dirs,
+    resolve_expected_wintun_sha256_for_arch, sanitize_component_for_windows,
+    sanitize_relative_path, select_contact_hash_window, validate_ask_offer, validate_component,
+    validate_cpio_entry_mode, validate_link_local_scope, verify_dll_sha256, zone_identifier_path,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -60,6 +62,70 @@ fn rejects_traversal_rooted_unc_and_drive_paths() {
             ErrorCode::PathTraversal,
             "expected PathTraversal for {raw:?}, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn sanitizes_apple_windows_illegal_chars_while_strict_validator_rejects_ads() {
+    let limits = ReceiveLimits::default();
+    // Strict `validate_component` MUST continue rejecting `:` (ADS), `< > " | ? *`, and trailing dot/space.
+    let strict_ads = [
+        "a:ads:$DATA",
+        "photo.jpg:Zone.Identifier",
+        "foo:bar",
+        ":stream",
+    ];
+    for raw in strict_ads {
+        let err = validate_component(raw, &limits).expect_err(&format!(
+            "validate_component must reject ADS component: {raw:?}"
+        ));
+        assert_eq!(err.code(), ErrorCode::AlternateDataStream);
+    }
+
+    // `sanitize_relative_path` safely replaces Apple/macOS Windows-illegal characters
+    // (`: < > " | ? *`) with `_` so whole batches are not rejected.
+    let cases = [
+        (
+            "截屏 2026-04-01 12:30:00.png",
+            "截屏 2026-04-01 12_30_00.png",
+        ),
+        ("photo.jpg:Zone.Identifier", "photo.jpg_Zone.Identifier"),
+        ("folder/report<1>:final?.pdf", "folder/report_1__final_.pdf"),
+        ("a|b\"c*d>e.txt", "a_b_c_d_e.txt"),
+    ];
+    for (raw, expected) in cases {
+        let safe = sanitize_relative_path(raw, &limits)
+            .unwrap_or_else(|e| panic!("sanitize_relative_path should clean {raw:?}: {e}"));
+        assert_eq!(safe.to_string(), expected);
+        // Resulting component must satisfy strict validation!
+        for comp in safe.components() {
+            assert!(validate_component(comp, &limits).is_ok());
+        }
+    }
+
+    // Drive prefixes must stay rejected even behind a leading `./` prefix.
+    for drive_path in ["C:/foo", "C:foo", "./C:/foo", "./D:bar.txt"] {
+        let err = sanitize_relative_path(drive_path, &limits).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathTraversal);
+    }
+
+    // `sanitize_component_for_windows` strictly trims trailing dots/spaces and rejects
+    // degenerate all-dot/space names and reserved names hidden behind trailing dots/spaces.
+    assert_eq!(
+        sanitize_component_for_windows("file.txt.", &limits).unwrap(),
+        "file.txt"
+    );
+    assert_eq!(
+        sanitize_component_for_windows("file.txt   ", &limits).unwrap(),
+        "file.txt"
+    );
+    for bad in ["...", "   "] {
+        let err = sanitize_component_for_windows(bad, &limits).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidFilename);
+    }
+    for reserved in ["CON.", "CON ", "NUL...", "AUX .txt"] {
+        let err = sanitize_component_for_windows(reserved, &limits).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ReservedDeviceName);
     }
 }
 
@@ -173,7 +239,8 @@ fn sanitizes_macos_windows_incompatible_chars_while_rejecting_nul_and_strict_val
         ErrorCode::InvalidFilename
     );
 
-    // `validate_component` remains strict for service-confined paths.
+    // `validate_component` remains strict for service-confined paths, and
+    // `sanitize_component_for_windows` continues rejecting control/bidi overrides.
     for raw in [
         "file.",
         "file ",
@@ -202,6 +269,23 @@ fn sanitizes_macos_windows_incompatible_chars_while_rejecting_nul_and_strict_val
             ErrorCode::InvalidFilename,
             "expected InvalidFilename for {raw:?}, got {err:?}"
         );
+    }
+
+    for strict_ctrl_or_bidi in [
+        "a\0b.txt",
+        "a\nb.txt",
+        "a\rb.txt",
+        "a\x1fb.txt",
+        "a\x7fb.txt",
+        "photo\u{202E}gpj.exe",
+        "doc\u{202A}test.pdf",
+        "doc\u{2066}test.pdf",
+        "doc\u{061C}test.pdf",
+    ] {
+        let err = sanitize_component_for_windows(strict_ctrl_or_bidi, &limits).expect_err(
+            &format!("sanitize_component_for_windows must reject {strict_ctrl_or_bidi:?}"),
+        );
+        assert_eq!(err.code(), ErrorCode::InvalidFilename);
     }
 
     // CI-11: `sanitize_relative_path` deterministically replaces invalid Windows chars,
@@ -658,6 +742,77 @@ fn quarantine_ingest_uses_zero_copy_same_volume_move_with_motw_and_quotas() {
         fs::read(noclob.staging_path().join("Dup.txt")).unwrap(),
         b"original"
     );
+}
+
+#[test]
+fn utf16_chinese_filename_limits_and_windows_long_path_prefix() {
+    let limits = ReceiveLimits::default();
+    // 100 Chinese chars = 300 UTF-8 bytes (> 200 bytes!) but only 104 UTF-16 code units (<= 200).
+    let chinese_name = format!("{}.jpg", "照片".repeat(50));
+    assert!(chinese_name.len() > 255);
+    assert!(chinese_name.encode_utf16().count() <= 200);
+    assert!(
+        sanitize_relative_path(&chinese_name, &limits).is_ok(),
+        "104-char Chinese filename must be accepted using UTF-16 code unit counting"
+    );
+
+    // 201 Chinese chars exceeds 200 UTF-16 code units -> rejected.
+    let too_long_chinese = "图".repeat(201);
+    assert_eq!(
+        sanitize_relative_path(&too_long_chinese, &limits)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    // Windows drive and UNC paths receive `\\?\` / `\\?\UNC\` extended-length prefixes.
+    assert_eq!(
+        format_windows_extended_path(r"C:\Users\Alice\Downloads\photo.jpg"),
+        r"\\?\C:\Users\Alice\Downloads\photo.jpg"
+    );
+    let long_drive = format!(r"C:\Users\Alice\{}\photo.jpg", "目录\\".repeat(85));
+    let extended = format_windows_extended_path(&long_drive);
+    assert!(extended.starts_with(r"\\?\C:\Users\Alice\"));
+    assert_eq!(format_windows_extended_path(&extended), extended);
+
+    let long_unc = format!(r"\\fileserver\share\{}\photo.jpg", "中文目录\\".repeat(55));
+    let extended_unc = format_windows_extended_path(&long_unc);
+    assert!(extended_unc.starts_with(r"\\?\UNC\fileserver\share\"));
+}
+
+#[test]
+fn windows_reparse_tags_allow_onedrive_and_reject_symlinks_and_junctions() {
+    // OneDrive / Windows Cloud Files tags must be allowed.
+    for offset in 0u32..=0xF {
+        let cloud_tag = IO_REPARSE_TAG_CLOUD | (offset << 12);
+        assert!(is_windows_cloud_reparse_tag(cloud_tag));
+        assert!(!is_disallowed_windows_reparse_tag(cloud_tag));
+    }
+    assert!(is_windows_cloud_reparse_tag(IO_REPARSE_TAG_ONEDRIVE));
+    assert!(!is_disallowed_windows_reparse_tag(IO_REPARSE_TAG_ONEDRIVE));
+
+    // Symlinks, mount points / junctions, and unknown tags MUST be rejected (fail closed).
+    for bad in [
+        IO_REPARSE_TAG_SYMLINK,
+        IO_REPARSE_TAG_MOUNT_POINT,
+        0x8000_001B, // AppExecLink
+        0xA000_001D, // LX symlink
+        0x1234_5678, // Unknown
+    ] {
+        assert!(!is_windows_cloud_reparse_tag(bad));
+        assert!(is_disallowed_windows_reparse_tag(bad));
+    }
+
+    // Non-ADS filesystem Win32 error codes trigger graceful fallback; access denied / disk full do not.
+    for non_ads in [1, 50, 123, 282] {
+        assert!(is_ads_unsupported_win32_error(non_ads));
+    }
+    for fatal in [5, 32, 112] {
+        assert!(!is_ads_unsupported_win32_error(fatal));
+    }
+
+    // Default /Ask timeout upgraded from 15s to 60s.
+    assert_eq!(DEFAULT_ASK_TIMEOUT, Duration::from_secs(60));
 }
 
 #[test]

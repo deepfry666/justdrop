@@ -52,6 +52,7 @@ public sealed class ActiveTransferState
     public List<string> CommittedPaths { get; set; } = new();
     public List<string> Urls { get; set; } = new();
     public string? ThumbnailPath { get; set; }
+    public string? ThumbnailBase64 { get; set; }
     public ulong BytesTransferred { get; set; }
     public ulong TotalBytes { get; set; }
     public double BytesPerSecond { get; set; }
@@ -59,9 +60,14 @@ public sealed class ActiveTransferState
     public DateTimeOffset StartedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset LastUpdatedUtc { get; set; } = DateTimeOffset.UtcNow;
     public string? FailureReason { get; set; }
+    public bool HasServerTransferId { get; set; } = true;
+    public bool CancelRequestedBeforeAssigned { get; set; }
+    public bool HistoryRecorded { get; set; }
 
     public bool IsUrlTransfer => Urls.Count > 0;
     public string? PrimaryUrl => Urls.FirstOrDefault();
+    public bool IsAwaitingTransferStart =>
+        Stage == TransferCardStage.InProgress && BytesTransferred == 0 && BytesPerSecond <= 0;
 
     public double ProgressPercent =>
         TotalBytes == 0 ? 0.0 : Math.Clamp((double)BytesTransferred / TotalBytes * 100.0, 0.0, 100.0);
@@ -125,6 +131,9 @@ public sealed class TransferHistoryItem
     [JsonPropertyName("succeeded")]
     public bool Succeeded { get; set; }
 
+    [JsonPropertyName("failure_reason")]
+    public string? FailureReason { get; set; }
+
     [JsonPropertyName("primary_path")]
     public string? PrimaryPath { get; set; }
 
@@ -136,6 +145,17 @@ public sealed class TransferHistoryItem
 
     [JsonIgnore]
     public bool IsUrlItem => !string.IsNullOrWhiteSpace(PrimaryUrl);
+
+    [JsonIgnore]
+    public bool IsFailed => !Succeeded;
+
+    [JsonIgnore]
+    public bool HasFailureDetail => !Succeeded && !string.IsNullOrWhiteSpace(FailureReason);
+
+    [JsonIgnore]
+    public string FailureDisplayText => string.IsNullOrWhiteSpace(FailureReason)
+        ? Services.LocalizationService.GetCurrentOrFallback("TransferFailedTitle", "Transfer failed")
+        : FailureReason;
 
     [JsonIgnore]
     public string CompletedAtDisplay
@@ -173,4 +193,8 @@ public sealed class UserFriendlyError
     public string WhatHappened { get; init; } = string.Empty;
     public string Why { get; init; } = string.Empty;
     public string HowToFix { get; init; } = string.Empty;
+    public RpcError? SourceRpcError { get; init; }
+    public string? WhatKey { get; init; }
+    public string? WhyKey { get; init; }
+    public string? FixKey { get; init; }
 }

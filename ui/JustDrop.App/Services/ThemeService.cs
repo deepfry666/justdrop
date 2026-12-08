@@ -166,8 +166,9 @@ public sealed class ThemeService
 
         foreach (var dict in Application.Current.Resources.MergedDictionaries)
         {
-            UpdateThemeAccent(dict, "Light", lightAccent, subtleAlpha: 0x1A, dropBgAlpha: 0x0A, dropBorderAlpha: 0x4D);
-            UpdateThemeAccent(dict, "Dark", darkAccent, subtleAlpha: 0x26, dropBgAlpha: 0x14, dropBorderAlpha: 0x66);
+            UpdateThemeAccent(dict, "Light", lightAccent, subtleAlpha: 0x18, dropBgAlpha: 0x08, dropActiveBgAlpha: 0x1A, dropBorderAlpha: 0x44, radarAlpha: 0x66, heroTintAlpha: 0x0B);
+            UpdateThemeAccent(dict, "Dark", darkAccent, subtleAlpha: 0x24, dropBgAlpha: 0x12, dropActiveBgAlpha: 0x28, dropBorderAlpha: 0x55, radarAlpha: 0x80, heroTintAlpha: 0x16);
+            UpdateThemeAccent(dict, "Default", darkAccent, subtleAlpha: 0x24, dropBgAlpha: 0x12, dropActiveBgAlpha: 0x28, dropBorderAlpha: 0x55, radarAlpha: 0x80, heroTintAlpha: 0x16);
         }
     }
 
@@ -177,7 +178,10 @@ public sealed class ThemeService
         Color accent,
         byte subtleAlpha,
         byte dropBgAlpha,
-        byte dropBorderAlpha)
+        byte dropActiveBgAlpha,
+        byte dropBorderAlpha,
+        byte radarAlpha,
+        byte heroTintAlpha)
     {
         if (!dict.ThemeDictionaries.TryGetValue(themeKey, out var obj) || obj is not ResourceDictionary themeDict)
             return;
@@ -185,6 +189,10 @@ public sealed class ThemeService
         if (themeDict.TryGetValue("JustDropBrandAccentBrush", out var brandObj) && brandObj is SolidColorBrush brandBrush)
         {
             brandBrush.Color = accent;
+        }
+        if (themeDict.TryGetValue("JustDropBrandAccentHoverBrush", out var hoverObj) && hoverObj is SolidColorBrush hoverBrush)
+        {
+            hoverBrush.Color = accent;
         }
         if (themeDict.TryGetValue("JustDropStatusActiveBrush", out var activeObj) && activeObj is SolidColorBrush activeBrush)
         {
@@ -198,9 +206,25 @@ public sealed class ThemeService
         {
             dropBgBrush.Color = Color.FromArgb(dropBgAlpha, accent.R, accent.G, accent.B);
         }
+        if (themeDict.TryGetValue("JustDropDropZoneActiveBackgroundBrush", out var dropActiveBgObj) && dropActiveBgObj is SolidColorBrush dropActiveBgBrush)
+        {
+            dropActiveBgBrush.Color = Color.FromArgb(dropActiveBgAlpha, accent.R, accent.G, accent.B);
+        }
         if (themeDict.TryGetValue("JustDropDropZoneBorderBrush", out var dropBorderObj) && dropBorderObj is SolidColorBrush dropBorderBrush)
         {
             dropBorderBrush.Color = Color.FromArgb(dropBorderAlpha, accent.R, accent.G, accent.B);
+        }
+        if (themeDict.TryGetValue("JustDropDropZoneActiveBorderBrush", out var dropActiveBorderObj) && dropActiveBorderObj is SolidColorBrush dropActiveBorderBrush)
+        {
+            dropActiveBorderBrush.Color = accent;
+        }
+        if (themeDict.TryGetValue("JustDropRadarRingBrush", out var radarObj) && radarObj is SolidColorBrush radarBrush)
+        {
+            radarBrush.Color = Color.FromArgb(radarAlpha, accent.R, accent.G, accent.B);
+        }
+        if (themeDict.TryGetValue("JustDropHeroTintBrush", out var heroObj) && heroObj is SolidColorBrush heroBrush)
+        {
+            heroBrush.Color = Color.FromArgb(heroTintAlpha, accent.R, accent.G, accent.B);
         }
     }
 

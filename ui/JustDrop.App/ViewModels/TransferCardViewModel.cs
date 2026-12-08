@@ -15,13 +15,16 @@ using Windows.Storage.Streams;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for the 3-stage ephemeral screen-edge <c>TransferCardWindow</c>:
-/// Stage 1 Incoming Offer, Stage 2 Active Progress Capsule (tabular numerals + accessible Cancel),
-/// Stage 3 Completed Toast (incoming Open Folder / Copy Image or Open in Browser / Copy Link),
-/// and Stage 4 Failed Notice with manual Close.
+/// ViewModel for the 4-stage ephemeral screen-edge <c>TransferCardWindow</c>:
+/// Stage 1 Incoming Offer (real byte size, Base64/path photo preview, stuck-accept error surfacing),
+/// Stage 2 Active Progress Capsule (indeterminate waiting state, filename, %, rate/ETA, always-visible Cancel),
+/// Stage 3 Completed Toast (strictly separating Incoming vs Outgoing actions, actual save folder, multi-URL open),
+/// and Stage 4 Failed Notice (scrollable error reason with explicit Close).
 /// </summary>
 public sealed partial class TransferCardViewModel : ObservableObject, IDisposable
 {
+    private const int MaxMultiUrlsToOpen = 10;
+
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
     private bool _disposed;
@@ -46,16 +49,20 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
     public bool IsFailed => Transfer?.Stage == TransferCardStage.Failed;
     public bool CanRespondToOffer => !IsAccepting;
 
-    public bool IsIncoming => Transfer?.Direction == TransferDirection.Incoming;
     public bool IsUrlTransfer => Transfer?.IsUrlTransfer == true;
+    public bool IsIncoming => Transfer?.Direction == TransferDirection.Incoming;
+    public bool IsOutgoing => Transfer?.Direction == TransferDirection.Outgoing;
 
-    // Gate receiver-only actions strictly to completed incoming transfers (UP-12)
+    // Strictly show received-content actions ONLY for completed Incoming transfers
     public bool ShowUrlActions => IsCompleted && IsIncoming && IsUrlTransfer;
     public bool ShowFileActions => IsCompleted && IsIncoming && !IsUrlTransfer;
     public bool HasCompletedActions => ShowUrlActions || ShowFileActions;
 
     public bool ShowCopyImageButton =>
         ShowFileActions && _store.Settings.AutoCopyImageToClipboard && Transfer?.FirstImagePath is not null;
+
+    public bool IsProgressIndeterminate =>
+        IsInProgress && (Transfer is null || Transfer.IsAwaitingTransferStart || Transfer.TotalBytes == 0);
 
     public string CompletedBadgeGlyph => IsUrlTransfer ? "\uE71B" : "\uE73E";
 
@@ -102,55 +109,65 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
                     : Loc.Format("TransferUrlSummaryMultiFmt", firstUrl, Transfer.Urls.Count);
             }
 
-            var first = Transfer.FileNames.FirstOrDefault() ?? "AirDrop";
-            if (Transfer.TotalBytes == 0 && Transfer.FileNames.Count <= 1)
-                return first;
+            var first = Transfer.FileNames.FirstOrDefault() ?? Loc.Get("TransferGenericItemName");
+            if (Transfer.TotalBytes > 0)
+            {
+                var sizeText = LocalizationService.FormatBytes(Transfer.TotalBytes);
+                return Transfer.FileNames.Count <= 1
+                    ? Loc.Format("TransferFileSummarySingleFmt", first, sizeText)
+                    : Loc.Format("TransferFileSummaryMultiFmt", first, Transfer.FileNames.Count, sizeText);
+            }
 
-            var sizeText = LocalizationService.FormatBytes(Transfer.TotalBytes);
             return Transfer.FileNames.Count <= 1
-                ? Loc.Format("TransferFileSummarySingleFmt", first, sizeText)
-                : Loc.Format("TransferFileSummaryMultiFmt", first, Transfer.FileNames.Count, sizeText);
+                ? first
+                : Loc.Format("TransferFileSummaryNoSizeMultiFmt", first, Transfer.FileNames.Count);
         }
     }
 
-    public bool IsProgressIndeterminate =>
-        IsInProgress
-        && (Transfer is null
-            || Transfer.TotalBytes == 0
-            || (Transfer.BytesTransferred == 0 && Transfer.BytesPerSecond <= 0));
+    public double ProgressPercent => Transfer?.ProgressPercent ?? 0.0;
 
-    public bool HasTransferMetrics =>
-        Transfer is { TotalBytes: > 0, BytesPerSecond: > 0 };
-
-    public bool ShowProgressStatusHint => !HasTransferMetrics;
-
-    public string ProgressStatusHintText
+    public string ProgressStatusLine
     {
         get
         {
             if (Transfer is null)
                 return Loc.Get("TransferPreparingStatus");
-            if (Transfer.Direction == TransferDirection.Outgoing)
+
+            if (Transfer.IsAwaitingTransferStart)
             {
-                return Transfer.IsUrlTransfer
-                    ? Loc.Get("TransferSendingLinkStatus")
-                    : Loc.Get("TransferWaitingForRecipient");
+                if (Transfer.Direction == TransferDirection.Outgoing)
+                {
+                    return Transfer.IsUrlTransfer
+                        ? Loc.Get("TransferSendingLinkStatus")
+                        : Loc.Get("TransferWaitingAccept");
+                }
+                return Loc.Get("TransferConnecting");
             }
-            return Loc.Get("TransferPreparingStatus");
+
+            if (Transfer.BytesPerSecond <= 0)
+            {
+                return Transfer.Direction == TransferDirection.Outgoing
+                    ? Loc.Get("TransferSendingStatus")
+                    : Loc.Get("TransferReceivingStatus");
+            }
+
+            var rate = LocalizationService.FormatTransferRate(Transfer.BytesPerSecond);
+            if (Transfer.TotalBytes == 0)
+            {
+                return rate;
+            }
+
+            var pct = (int)Math.Round(Transfer.ProgressPercent);
+            if (Transfer.EstimatedRemaining is { } eta
+                && eta.TotalSeconds >= 0.5
+                && Transfer.TotalBytes > Transfer.BytesTransferred)
+            {
+                return $"{pct}% · {rate} · {Loc.FormatEta(eta)}";
+            }
+
+            return $"{pct}% · {rate}";
         }
     }
-
-    public double ProgressPercent => Transfer?.ProgressPercent ?? 0.0;
-    public string RateText => HasTransferMetrics
-        ? LocalizationService.FormatTransferRate(Transfer!.BytesPerSecond)
-        : string.Empty;
-
-    public string EtaText =>
-        HasTransferMetrics && Transfer?.EstimatedRemaining is { } eta && eta.TotalSeconds >= 0.5
-            ? Loc.FormatEta(eta)
-            : string.Empty;
-
-    public bool HasEtaText => HasTransferMetrics && !string.IsNullOrWhiteSpace(EtaText);
 
     public string CompletedSavedText
     {
@@ -158,11 +175,18 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
         {
             if (Transfer is null)
                 return Loc.Format("TransferCompletedSavedFmt", _store.Settings.SaveDirectory);
+            if (Transfer.Direction == TransferDirection.Outgoing)
+            {
+                return Transfer.IsUrlTransfer
+                    ? Loc.Get("TransferSentCompleted")
+                    : $"{Loc.Get("TransferSentCompleted")} · {FileSummaryText}";
+            }
             if (Transfer.IsUrlTransfer)
                 return FileSummaryText;
-            if (Transfer.Direction == TransferDirection.Outgoing)
-                return Loc.Get("TransferSentCompleted");
-            return Loc.Format("TransferCompletedSavedFmt", _store.Settings.SaveDirectory);
+
+            var actualDir = Path.GetDirectoryName(Transfer.CommittedPaths.FirstOrDefault());
+            var displayDir = !string.IsNullOrWhiteSpace(actualDir) ? actualDir : _store.Settings.SaveDirectory;
+            return Loc.Format("TransferCompletedSavedFmt", displayDir);
         }
     }
 
@@ -184,7 +208,9 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
     public string CloseLabel => Loc.Get("TransferBtnClose");
     public string OpenFolderLabel => Loc.Get("TransferBtnOpenFolder");
     public string CopyImageLabel => CopiedBadgeVisible ? Loc.Get("TransferCopiedToast") : Loc.Get("TransferBtnCopyImage");
-    public string OpenBrowserLabel => Loc.Get("TransferBtnOpenBrowser");
+    public string OpenBrowserLabel => Transfer is { Urls.Count: > 1 }
+        ? Loc.Format("TransferBtnOpenAllBrowserFmt", Transfer.Urls.Count)
+        : Loc.Get("TransferBtnOpenBrowser");
     public string CopyLinkLabel => CopiedBadgeVisible ? Loc.Get("TransferCopiedToast") : Loc.Get("TransferBtnCopyLink");
 
     public string ThumbnailAutomationName => Loc.Get("TransferThumbnailAutomation");
@@ -211,6 +237,12 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
         CopiedBadgeVisible = false;
         IsAccepting = false;
         OnPropertyChanged(string.Empty);
+    }
+
+    private void OnLanguageChanged(object? sender, string locale)
+    {
+        if (!_disposed)
+            OnPropertyChanged(string.Empty);
     }
 
     [RelayCommand]
@@ -257,20 +289,28 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
     private async Task DeclineAsync()
     {
         if (Transfer is null || IsAccepting) return;
-        await _store.DeclineTransferAsync(Transfer.TransferId);
-        _windows.CloseTransferCard();
+        var targetId = Transfer.TransferId;
+        await _store.DeclineTransferAsync(targetId);
+        if (_store.ActiveTransfer is null || _store.ActiveTransfer.TransferId == targetId)
+        {
+            _windows.CloseTransferCard();
+        }
     }
 
     [RelayCommand]
     private async Task CancelAsync()
     {
         if (Transfer is null) return;
-        await _store.CancelTransferAsync(Transfer.TransferId);
-        _windows.CloseTransferCard();
+        var targetId = Transfer.TransferId;
+        await _store.CancelTransferAsync(targetId);
+        if (_store.ActiveTransfer is null || _store.ActiveTransfer.TransferId == targetId)
+        {
+            _windows.CloseTransferCard();
+        }
     }
 
     [RelayCommand]
-    private void Dismiss()
+    private void CloseCard()
     {
         _windows.CloseTransferCard();
     }
@@ -285,12 +325,17 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
     [RelayCommand]
     private void OpenInBrowser()
     {
-        var primaryUrl = Transfer?.PrimaryUrl;
-        if (string.IsNullOrWhiteSpace(primaryUrl))
+        if (Transfer is null || Transfer.Urls.Count == 0)
             return;
 
-        // Strictly enforces http:// or https:// scheme validation before Process.Start.
-        if (_store.OpenValidatedUrl(primaryUrl))
+        var openedAny = false;
+        foreach (var url in Transfer.Urls.Take(MaxMultiUrlsToOpen))
+        {
+            if (_store.OpenValidatedUrl(url))
+                openedAny = true;
+        }
+
+        if (openedAny)
         {
             _windows.CloseTransferCard();
         }
@@ -342,12 +387,6 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
         {
             // Ignore clipboard contention errors
         }
-    }
-
-    private void OnLanguageChanged(object? sender, string locale)
-    {
-        if (!_disposed)
-            OnPropertyChanged(string.Empty);
     }
 
     public void Dispose()

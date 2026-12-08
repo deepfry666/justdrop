@@ -16,7 +16,7 @@
             x:Name="CardBorder"
             BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
             BorderThickness="0,1,0,0"
-            Padding="16,14">
+            Padding="16,13">
 
             <Grid>
                 <!-- Stage 1: Incoming Offer -->
@@ -66,7 +66,7 @@
                                 TextTrimming="CharacterEllipsis" />
                         </StackPanel>
 
-                        <!-- Photo Thumbnail Preview -->
+                        <!-- Photo Thumbnail Preview (supports Base64 payload or file path) -->
                         <Border
                             x:Name="ThumbnailPreviewBorder"
                             Grid.Column="2"
@@ -108,11 +108,11 @@
                     </Grid>
                 </Grid>
 
-                <!-- Stage 2: Active Transfer Compact Progress Capsule -->
+                <!-- Stage 2: Active Transfer Progress (Waiting state, filename, %, rate/ETA, always-visible Cancel) -->
                 <Grid
                     x:Name="StageProgressPanel"
                     Visibility="{x:Bind ViewModel.IsInProgress, Mode=OneWay}"
-                    RowSpacing="10"
+                    RowSpacing="8"
                     VerticalAlignment="Center">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -140,7 +140,7 @@
                                 Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                         </Border>
 
-                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                             <TextBlock
                                 Text="{x:Bind ViewModel.HeaderText, Mode=OneWay}"
                                 FontFamily="{StaticResource JustDropFontFamily}"
@@ -148,35 +148,22 @@
                                 FontWeight="SemiBold"
                                 TextTrimming="CharacterEllipsis" />
                             <TextBlock
-                                Visibility="{x:Bind ViewModel.ShowProgressStatusHint, Mode=OneWay}"
-                                Text="{x:Bind ViewModel.ProgressStatusHintText, Mode=OneWay}"
+                                Text="{x:Bind ViewModel.FileSummaryText, Mode=OneWay}"
                                 Style="{StaticResource JustDropTabularCaptionStyle}"
+                                FontSize="11.5"
                                 TextTrimming="CharacterEllipsis" />
-                            <StackPanel
-                                Visibility="{x:Bind ViewModel.HasTransferMetrics, Mode=OneWay}"
-                                Orientation="Horizontal"
-                                Spacing="6">
-                                <TextBlock
-                                    Text="{x:Bind ViewModel.RateText, Mode=OneWay}"
-                                    Typography.NumeralAlignment="Tabular"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}"
-                                    Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                                    FontWeight="SemiBold" />
-                                <TextBlock
-                                    Visibility="{x:Bind ViewModel.HasEtaText, Mode=OneWay}"
-                                    Text="·"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
-                                <TextBlock
-                                    Visibility="{x:Bind ViewModel.HasEtaText, Mode=OneWay}"
-                                    Text="{x:Bind ViewModel.EtaText, Mode=OneWay}"
-                                    Typography.NumeralAlignment="Tabular"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}" />
-                            </StackPanel>
+                            <TextBlock
+                                Text="{x:Bind ViewModel.ProgressStatusLine, Mode=OneWay}"
+                                Typography.NumeralAlignment="Tabular"
+                                Style="{StaticResource JustDropTabularCaptionStyle}"
+                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
                         </StackPanel>
 
                         <!-- Always-accessible Cancel Button (keyboard, touch, and mouse reachable) -->
                         <Button
-                            x:Name="HoverCancelButton"
+                            x:Name="CancelTransferButton"
                             Grid.Column="2"
                             VerticalAlignment="Center"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
@@ -197,7 +184,7 @@
                         AutomationProperties.Name="{x:Bind ViewModel.ProgressAutomationName, Mode=OneWay}" />
                 </Grid>
 
-                <!-- Stage 3: Completed Toast (Spring Checkmark + Graceful Auto-Fade) -->
+                <!-- Stage 3: Completed Toast (strictly separates Incoming vs Outgoing actions) -->
                 <Grid
                     x:Name="StageCompletedPanel"
                     Visibility="{x:Bind ViewModel.IsCompleted, Mode=OneWay}"
@@ -247,7 +234,7 @@
                             Padding="0"
                             VerticalAlignment="Top"
                             Style="{StaticResource JustDropSubtleButtonStyle}"
-                            Command="{x:Bind ViewModel.DismissCommand}"
+                            Command="{x:Bind ViewModel.CloseCardCommand}"
                             ToolTipService.ToolTip="{x:Bind ViewModel.CloseLabel, Mode=OneWay}"
                             AutomationProperties.Name="{x:Bind ViewModel.CloseAutomationName, Mode=OneWay}">
                             <FontIcon Glyph="&#xE8BB;" FontSize="11" />
@@ -287,7 +274,7 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Stage 4: Failed Transfer Notice with Wrapping Error & Explicit Close -->
+                <!-- Stage 4: Failed Transfer Notice with Scrollable Wrapping Error & Explicit Close -->
                 <Grid
                     x:Name="StageFailedPanel"
                     Visibility="{x:Bind ViewModel.IsFailed, Mode=OneWay}"
@@ -332,7 +319,7 @@
                             Padding="0"
                             VerticalAlignment="Center"
                             Style="{StaticResource JustDropSubtleButtonStyle}"
-                            Command="{x:Bind ViewModel.DismissCommand}"
+                            Command="{x:Bind ViewModel.CloseCardCommand}"
                             ToolTipService.ToolTip="{x:Bind ViewModel.CloseLabel, Mode=OneWay}"
                             AutomationProperties.Name="{x:Bind ViewModel.CloseAutomationName, Mode=OneWay}">
                             <FontIcon Glyph="&#xE8BB;" FontSize="11" />

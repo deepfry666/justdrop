@@ -274,6 +274,9 @@ pub enum ServiceEvent {
         /// Offered URLs when this incoming transfer is a URL share.
         #[serde(default)]
         urls: Vec<String>,
+        /// Optional base64-encoded preview thumbnail (`FileIcon` from `/Ask`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbnail_base64: Option<String>,
     },
     /// Incremental transfer progress update.
     TransferProgress {
@@ -428,6 +431,9 @@ pub struct PendingOfferSummary {
     pub urls: Vec<String>,
     /// Declared total byte size.
     pub total_bytes: u64,
+    /// Optional Base64-encoded preview thumbnail (`FileIcon` from AirDrop `/Ask`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_base64: Option<String>,
 }
 
 /// Parameters for `SetReceiveDirectory` (Issue #15).

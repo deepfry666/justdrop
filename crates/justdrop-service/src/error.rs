@@ -269,15 +269,16 @@ impl ServiceError {
             Self::InvalidStateTransition { from, to, reason } => RpcError {
                 code,
                 message,
-                what_happened_en: format!("Cannot switch radio state from {from} to {to}."),
+                what_happened_en: format!("Cannot switch wireless state from {from} to {to}."),
                 why_en: reason.clone(),
                 how_to_fix_en:
-                    "Wait for the current transition to finish, or run Restore Wi-Fi to reset to Idle."
+                    "Wait for the current transition to finish, or use About → Restore Wi-Fi to reset to Idle."
                         .into(),
-                what_happened_zh: format!("无法将无线电状态从 {from} 切换至 {to}。"),
+                what_happened_zh: format!("无法将无线状态从 {from} 切换至 {to}。"),
                 why_zh: reason.clone(),
-                how_to_fix_zh: "请等待当前状态切换完成，或执行「恢复 Wi-Fi」重置为空闲状态。"
-                    .into(),
+                how_to_fix_zh:
+                    "请等待当前状态切换完成，或前往「关于 → 恢复 Wi-Fi」重置为空闲状态。"
+                        .into(),
             },
             Self::PreflightRejected { verdict, reason } => {
                 build_preflight_rejected_rpc_error(code, message, verdict, reason)
@@ -336,6 +337,57 @@ impl ServiceError {
             Self::Ipc { reason } | Self::Watchdog { reason } => {
                 build_radio_or_ipc_rpc_error(code, message, reason)
             }
+            Self::Io { context, source } => {
+                let lower_ctx = context.to_ascii_lowercase();
+                if lower_ctx.contains("receive_dir") || lower_ctx.contains("receive directory") {
+                    return RpcError {
+                        code,
+                        message: message.clone(),
+                        what_happened_en: "Cannot write to the selected receive folder.".into(),
+                        why_en: format!("Writability check failed during {context}: {source}"),
+                        how_to_fix_en:
+                            "Choose a local folder you have write permission to (for example Downloads) and retry."
+                                .into(),
+                        what_happened_zh: "所选保存目录不可写。".into(),
+                        why_zh: format!("目录可写性检查失败（{context}）：{source}"),
+                        how_to_fix_zh:
+                            "请选择当前用户有写入权限的本地文件夹（例如「下载」目录）后重试。"
+                                .into(),
+                    };
+                }
+                if lower_ctx.contains("disk space")
+                    || source.kind() == std::io::ErrorKind::StorageFull
+                {
+                    return RpcError {
+                        code,
+                        message: message.clone(),
+                        what_happened_en: "Not enough free disk space to prepare this transfer."
+                            .into(),
+                        why_en: format!("{context}: {source}"),
+                        how_to_fix_en:
+                            "Free up disk space on the target drive or send fewer/smaller files at once."
+                                .into(),
+                        what_happened_zh: "磁盘可用空间不足，无法准备此次传输。".into(),
+                        why_zh: format!("{context}：{source}"),
+                        how_to_fix_zh: "请清理目标磁盘空间，或分批发送较少/较小的文件后重试。"
+                            .into(),
+                    };
+                }
+                RpcError {
+                    code,
+                    message: message.clone(),
+                    what_happened_en: "A JustDrop service operation failed.".into(),
+                    why_en: message.clone(),
+                    how_to_fix_en:
+                        "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
+                            .into(),
+                    what_happened_zh: "JustDrop 服务操作执行失败。".into(),
+                    why_zh: message,
+                    how_to_fix_zh:
+                        "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
+                            .into(),
+                }
+            }
             Self::Identity(id_err) => build_identity_rpc_error(code, message, id_err),
             _ => RpcError {
                 code,
@@ -343,12 +395,12 @@ impl ServiceError {
                 what_happened_en: "A JustDrop service operation failed.".into(),
                 why_en: message.clone(),
                 how_to_fix_en:
-                    "Check service logs, try Restore Wi-Fi if networking is affected, or export a redacted diagnostic bundle."
+                    "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
                         .into(),
                 what_happened_zh: "JustDrop 服务操作执行失败。".into(),
                 why_zh: message,
                 how_to_fix_zh:
-                    "请查看服务日志；如网络异常可执行「恢复 Wi-Fi」，或导出脱敏诊断包反馈。"
+                    "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
                         .into(),
             },
         }
@@ -440,27 +492,27 @@ fn build_preflight_rejected_rpc_error(
         let (why_en, why_zh) = match adapter_desc {
             Some(desc) => (
                 format!(
-                    "Detected supported built-in adapter {desc}, but JustDrop does not borrow built-in Wi-Fi until you explicitly authorize PCIe mode."
+                    "Detected supported built-in Wi-Fi adapter {desc}. To avoid unexpected internet interruptions, JustDrop only borrows built-in Wi-Fi after you allow it."
                 ),
                 format!(
-                    "已检测到受支持的内置无线网卡 {desc}，但为避免意外中断当前 Wi-Fi，默认不会自动接管内置网卡。"
+                    "已检测到受支持的内置无线网卡 {desc}，为避免意外中断当前 Wi-Fi，默认不会自动借用内置网卡。"
                 ),
             ),
             None => (
-                "A supported built-in PCIe Wi-Fi adapter was detected, but PCIe takeover has not been authorized yet."
+                "A supported built-in Wi-Fi adapter was detected, but borrowing built-in Wi-Fi has not been allowed yet."
                     .into(),
-                "已检测到受支持的内置 PCIe 无线网卡，但您尚未开启内置网卡按需接管授权。".into(),
+                "已检测到受支持的内置无线网卡，但您尚未开启内置无线网卡按需借用授权。".into(),
             ),
         };
         return RpcError {
             code,
             message,
-            what_happened_en: "Built-in PCIe Wi-Fi takeover is not authorized yet.".into(),
+            what_happened_en: "Built-in Wi-Fi permission is not granted yet.".into(),
             why_en,
-            how_to_fix_en: "Click \"Authorize & Enable Built-in PCIe\" below, enable it in Settings → Receiving & Radio Policy, or plug in a Tier 1 dedicated USB adapter for zero Wi-Fi interruption.".into(),
-            what_happened_zh: "尚未授权接管内置 PCIe 无线网卡，暂未开启 AirDrop。".into(),
+            how_to_fix_en: "Click \"Allow Built-in Wi-Fi & Turn On\" below, turn it on in Settings → Network & Advanced Options, or plug in a dedicated USB Wi-Fi adapter for zero Wi-Fi interruption.".into(),
+            what_happened_zh: "尚未授权使用本机内置无线网卡，暂未开启隔空投送。".into(),
             why_zh,
-            how_to_fix_zh: "请点击下方「授权并开启内置 PCIe 模式」，或在「设置 → 接收与无线电策略」中开启内置网卡按需接管；如需全程不断网，也可接入 Tier 1 独立 USB 无线网卡。".into(),
+            how_to_fix_zh: "请点击下方「授权使用内置 Wi-Fi 并开启」，或在「设置 → 网络与高级选项」中允许临时借用本机内置无线网卡；如需全程不断网，也可接入推荐的独立 USB 无线网卡。".into(),
         };
     }
 
@@ -469,7 +521,7 @@ fn build_preflight_rejected_rpc_error(
         let (why_en, why_zh) = match adapter_desc {
             Some(desc) => (
                 format!(
-                    "USB adapter {desc} is currently in virtual driver CD-ROM mode and must be mode-switched before AWDL takeover."
+                    "USB adapter {desc} is currently in virtual driver CD-ROM mode and must be mode-switched before AirDrop can use it."
                 ),
                 format!(
                     "检测到兼容 USB 无线网卡 {desc} 当前处于虚拟驱动光驱模式，需先切换为无线网卡模式。"
@@ -486,10 +538,10 @@ fn build_preflight_rejected_rpc_error(
             what_happened_en: "USB wireless adapter requires mode-switch before enabling AirDrop."
                 .into(),
             why_en,
-            how_to_fix_en: "Eject the virtual driver CD-ROM in File Explorer (or run USB mode-switch), then refresh Hardware Compatibility.".into(),
-            what_happened_zh: "USB 无线网卡需先退出虚拟光驱模式才能开启 AirDrop。".into(),
+            how_to_fix_en: "Eject the virtual driver CD-ROM in File Explorer (or run USB mode-switch), then recheck in Device Compatibility.".into(),
+            what_happened_zh: "USB 无线网卡需先退出虚拟光驱模式才能开启隔空投送。".into(),
             why_zh,
-            how_to_fix_zh: "请在「此电脑」中右键弹出该虚拟光盘（或执行 USB 切模），然后打开「兼容性检测」刷新识别。".into(),
+            how_to_fix_zh: "请在「此电脑」中右键弹出该虚拟光盘（或执行 USB 切模），然后打开「设备兼容性」重新检测。".into(),
         };
     }
 
@@ -498,16 +550,16 @@ fn build_preflight_rejected_rpc_error(
         let (why_en, why_zh) = match conflicts {
             Some(names) => (
                 format!(
-                    "Residual virtual network adapter(s) ({names}) conflict with JustDrop's awdl0 link-local routing."
+                    "Residual virtual network adapter(s) ({names}) may conflict with JustDrop's direct wireless channel."
                 ),
                 format!(
-                    "检测到残留冲突虚拟网卡（{names}），可能干扰 JustDrop 的 awdl0 本地链路路由。"
+                    "检测到残留冲突虚拟网卡（{names}），可能干扰 JustDrop 的无线直连通道。"
                 ),
             ),
             None => (
-                "Residual virtual network adapters conflict with JustDrop's awdl0 interface."
+                "Residual virtual network adapters may conflict with JustDrop's direct wireless channel."
                     .into(),
-                "检测到残留的虚拟网卡冲突，可能干扰 JustDrop 的 awdl0 本地链路路由。".into(),
+                "检测到残留的虚拟网卡冲突，可能干扰 JustDrop 的无线直连通道。".into(),
             ),
         };
         return RpcError {
@@ -516,10 +568,12 @@ fn build_preflight_rejected_rpc_error(
             what_happened_en: "Conflicting virtual network adapters blocked AirDrop startup."
                 .into(),
             why_en,
-            how_to_fix_en: "Open About → Restore Windows Wi-Fi to clean up residual virtual adapters, then try again.".into(),
-            what_happened_zh: "检测到冲突虚拟网卡，已暂停开启 AirDrop。".into(),
+            how_to_fix_en:
+                "Open About → Restore Wi-Fi to clean up residual virtual adapters, then try again."
+                    .into(),
+            what_happened_zh: "检测到冲突虚拟网卡，已暂停开启隔空投送。".into(),
             why_zh,
-            how_to_fix_zh: "请前往「关于 → 恢复 Windows Wi-Fi」清理残留虚拟网卡后再重试。".into(),
+            how_to_fix_zh: "请前往「关于 → 恢复 Wi-Fi」清理残留虚拟网卡后再重试。".into(),
         };
     }
 
@@ -610,32 +664,32 @@ fn build_preflight_rejected_rpc_error(
     }
 
     if reason.contains(" is Tier3 ") {
-        const WHAT_EN: &str = "Experimental Tier 3 PCIe Wi-Fi mode is not enabled yet.";
-        const WHAT_ZH: &str = "尚未开启 Tier 3 实验性 PCIe 网卡支持，暂未开启 AirDrop。";
+        const WHAT_EN: &str = "Experimental built-in Wi-Fi compatibility mode is not enabled yet.";
+        const WHAT_ZH: &str = "尚未开启实验性内置无线网卡兼容模式，暂未开启隔空投送。";
         const WHY_NONE_EN: &str = concat!(
-            "Detected an experimental Tier 3 built-in wireless adapter, ",
-            "which requires explicit opt-in before takeover.",
+            "Detected a built-in wireless adapter supported via experimental compatibility mode, ",
+            "which requires explicit opt-in before use.",
         );
         const WHY_NONE_ZH: &str =
-            "已检测到 Tier 3 实验性内置无线网卡，需手动开启实验模式授权后方可接管。";
+            "已检测到处于实验兼容阶段的内置无线网卡，为保障现有 Wi-Fi 稳定性，该模式默认关闭。";
         const HOW_EN: &str = concat!(
-            "Open Hardware Compatibility or Settings → Receiving & Radio Policy to opt into ",
-            "experimental Tier 3 PCIe support, or plug in a Tier 1 dedicated USB adapter for ",
-            "zero Wi-Fi interruption.",
+            "Open Device Compatibility or Settings → Network & Advanced Options to turn on ",
+            "experimental built-in Wi-Fi compatibility mode, or plug in a dedicated USB Wi-Fi ",
+            "adapter for zero Wi-Fi interruption.",
         );
         const HOW_ZH: &str = concat!(
-            "请前往「兼容性检测」或「设置 → 接收与无线电策略」手动开启实验性 Tier 3 支持；",
-            "如需全程不断网，推荐接入 Tier 1 独立 USB 无线网卡。",
+            "请前往「设备兼容性」或「设置 → 网络与高级选项」手动开启实验性内置无线网卡兼容模式；",
+            "如需全程不断网，推荐接入独立 USB 无线网卡。",
         );
         let adapter_name = extract_between(reason, "adapter '", "'");
         let (why_en, why_zh) = match adapter_name {
             Some(name) => (
                 format!(
-                    "Detected experimental Tier 3 built-in adapter '{name}', \
+                    "Detected built-in wireless adapter '{name}' in experimental compatibility mode, \
                      which is disabled by default until you explicitly opt in."
                 ),
                 format!(
-                    "已检测到 Tier 3 实验性内置无线网卡（{name}），\
+                    "已检测到处于实验兼容阶段的内置无线网卡（{name}），\
                      为保障现有 Wi-Fi 稳定性，该模式默认关闭。"
                 ),
             ),
@@ -653,14 +707,26 @@ fn build_preflight_rejected_rpc_error(
         };
     }
 
-    let why_zh = if reason == "no compatible wireless adapter detected" {
-        "未检测到支持原生隔空投送（AWDL）的兼容无线网卡。".into()
+    let (why_en, why_zh) = if reason == "no compatible wireless adapter detected" {
+        (
+            "No compatible wireless adapter for AirDrop direct transfers was detected.".into(),
+            "未检测到支持隔空投送直连的兼容无线网卡。".into(),
+        )
     } else if let Some(adapter_name) = extract_between(reason, "adapter '", "'") {
-        format!("当前无线网卡（{adapter_name}）暂不支持原生隔空投送（AWDL）无线电接管。")
+        (
+            format!(
+                "Your wireless adapter ({adapter_name}) does not currently support AirDrop direct transfers."
+            ),
+            format!("当前无线网卡（{adapter_name}）暂不支持隔空投送直连。"),
+        )
     } else {
-        format!(
-            "前置硬件兼容性预检结论为「{}」，当前无线网卡暂无法用于隔空投送。",
-            localize_verdict_zh(verdict)
+        (
+            "Device compatibility check did not find a wireless adapter ready for AirDrop direct transfers."
+                .into(),
+            format!(
+                "设备兼容性检测结论为「{}」，当前无线网卡暂无法用于隔空投送。",
+                localize_verdict_zh(verdict)
+            ),
         )
     };
 
@@ -668,14 +734,14 @@ fn build_preflight_rejected_rpc_error(
         code,
         message,
         what_happened_en: "AirDrop could not be enabled on this computer.".into(),
-        why_en: format!("Preflight check returned {verdict}: {reason}"),
+        why_en,
         how_to_fix_en:
-            "Open Hardware Compatibility to inspect adapter tiers or plug in a recommended Tier 1 USB Wi-Fi adapter."
+            "Open Device Compatibility to inspect adapter support, or plug in a recommended dedicated USB Wi-Fi adapter."
                 .into(),
-        what_happened_zh: "当前无法在此电脑上开启 AirDrop。".into(),
+        what_happened_zh: "当前无法在此电脑上开启隔空投送。".into(),
         why_zh,
         how_to_fix_zh:
-            "请打开「兼容性检测」查看网卡分层状态，或接入推荐的 Tier 1 独立 USB 无线网卡。"
+            "请打开「设备兼容性」查看无线网卡支持状态，或接入推荐的独立 USB 无线网卡。"
                 .into(),
     }
 }
@@ -688,15 +754,15 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
             code,
             message,
             what_happened_en:
-                "Refused to bind built-in PCIe adapter due to an invalid Hardware ID.".into(),
-            why_en: "The reported PCIe Hardware ID failed strict safety validation before invoking driver binding.".into(),
+                "Refused to switch built-in Wi-Fi adapter due to an invalid Hardware ID.".into(),
+            why_en: "The reported built-in adapter Hardware ID failed strict safety validation before invoking driver binding.".into(),
             how_to_fix_en:
-                "Re-run Hardware Compatibility to refresh adapter detection, or use a Tier 1 USB Wi-Fi adapter."
+                "Re-run Device Compatibility to refresh adapter detection, or use a dedicated USB Wi-Fi adapter."
                     .into(),
-            what_happened_zh: "内置 PCIe 无线网卡硬件 ID 校验未通过，已拒绝执行驱动绑定。".into(),
-            why_zh: "系统服务在调用驱动绑定前对 PCIe 硬件 ID 执行了严格安全校验，当前值不符合规范。".into(),
+            what_happened_zh: "内置无线网卡硬件 ID 校验未通过，已拒绝执行驱动绑定。".into(),
+            why_zh: "系统服务在调用驱动绑定前对内置网卡硬件 ID 执行了严格安全校验，当前值不符合规范。".into(),
             how_to_fix_zh:
-                "请重新运行「兼容性检测」刷新网卡信息，或改用推荐的 Tier 1 独立 USB 无线网卡。"
+                "请重新运行「设备兼容性」刷新网卡信息，或改用推荐的独立 USB 无线网卡。"
                     .into(),
         };
     }
@@ -709,29 +775,28 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         let settle_timeout = lower.contains("did not appear");
         let (why_en, why_zh) = if settle_timeout {
             (
-                "JustDrop ran install-regproxy.ps1, but the UMDF 2 regproxy device interface ({8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}) did not come online before timeout. Your original Windows OEM Wi-Fi driver has been automatically rolled back.".into(),
-                "已执行 install-regproxy.ps1 绑定脚本，但 UMDF 2 regproxy 设备接口（{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}）未在超时时间内就绪；系统已自动回滚原厂 Windows Wi-Fi 驱动以保障不断网。".into(),
+                "JustDrop ran the driver binding script, but the JustDrop regproxy device interface ({8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}) did not come online before timeout. Your original Windows Wi-Fi driver has been automatically rolled back.".into(),
+                "已执行驱动绑定脚本，但 JustDrop 驱动接口（{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}）未在超时时间内就绪；系统已自动回滚原厂 Windows Wi-Fi 驱动以保障不断网。".into(),
             )
         } else {
             (
-                "Automatic UMDF 2 regproxy driver binding (install-regproxy.ps1) failed. JustDrop has automatically rolled back to your original Windows OEM Wi-Fi driver.".into(),
-                "自动绑定 UMDF 2 regproxy 驱动（install-regproxy.ps1）执行失败，JustDrop 已自动回滚恢复原厂 Windows Wi-Fi 驱动。".into(),
+                "Automatic JustDrop regproxy driver binding failed. JustDrop has automatically rolled back to your original Windows Wi-Fi driver.".into(),
+                "自动绑定 JustDrop 驱动（regproxy）执行失败，JustDrop 已自动回滚恢复原厂 Windows Wi-Fi 驱动。".into(),
             )
         };
         return RpcError {
             code,
             message,
             what_happened_en:
-                "Failed to bind built-in PCIe Wi-Fi adapter to the JustDrop regproxy driver."
-                    .into(),
+                "Failed to bind built-in Wi-Fi adapter to the JustDrop regproxy driver.".into(),
             why_en,
             how_to_fix_en:
-                "Check C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log for details. If Wi-Fi has not reconnected, run Restore Windows Wi-Fi, or plug in a Tier 1 USB adapter for zero-interruption AirDrop."
+                "Check C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log for details. If Wi-Fi has not reconnected, use About → Restore Wi-Fi, or plug in a dedicated USB Wi-Fi adapter for zero-interruption AirDrop."
                     .into(),
-            what_happened_zh: "内置 PCIe 无线网卡自动绑定 JustDrop 驱动（regproxy）失败。".into(),
+            what_happened_zh: "内置无线网卡自动绑定 JustDrop 驱动（regproxy）失败。".into(),
             why_zh,
             how_to_fix_zh:
-                "请查看 C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log 获取详细日志；若系统 Wi-Fi 尚未重连，可执行「恢复 Windows Wi-Fi」，或接入 Tier 1 独立 USB 网卡获得全程不断网体验。"
+                "请查看 C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log 获取详细日志；若系统 Wi-Fi 尚未重连，请前往「关于 → 恢复 Wi-Fi」，或接入独立 USB 无线网卡获得全程不断网体验。"
                     .into(),
         };
     }
@@ -749,24 +814,24 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
                 let win_rel = rel.replace('/', "\\");
                 (
                     format!(
-                        "Required chipset firmware '{rel}' was not found or failed integrity validation before starting the radio backend (your Windows Wi-Fi was not interrupted)."
+                        "Required chipset firmware '{rel}' was not found or failed integrity validation before starting the wireless component (your Windows Wi-Fi was not interrupted)."
                     ),
                     format!(
-                        "Reinstall JustDrop (Full installation) or place the verified upstream linux-firmware file at C:\\ProgramData\\JustDrop\\firmware\\{win_rel} (with LICENCE.rtlwifi_firmware.txt) and retry."
+                        "Reinstall JustDrop using the official installer or place the verified upstream linux-firmware file at C:\\ProgramData\\JustDrop\\firmware\\{win_rel} (with LICENCE.rtlwifi_firmware.txt) and retry."
                     ),
                     format!(
-                        "在启动无线电后端前未找到所需的 Realtek 固件文件（{rel}），或该文件未通过完整性/安全校验；为保护网络，本次未中断当前 Windows Wi-Fi。"
+                        "在启动无线直连组件前未找到所需的 Realtek 固件文件（{rel}），或该文件未通过完整性/安全校验；为保护网络，本次未中断当前 Windows Wi-Fi。"
                     ),
                     format!(
-                        "请使用官方完整安装包修复安装，或将官方 linux-firmware 仓库中对应版本的固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\{win_rel}（建议同时放置 LICENCE.rtlwifi_firmware.txt）后重试。"
+                        "请使用官方安装包修复安装，或将官方 linux-firmware 仓库中对应版本的固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\{win_rel}（建议同时放置 LICENCE.rtlwifi_firmware.txt）后重试。"
                     ),
                 )
             }
             None => (
-                format!("Radio backend firmware check failed: {reason}"),
-                "Reinstall JustDrop (Full installation) or place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin, rtlwifi\\rtl8821aefw_29.bin, or rtw88\\rtw8822b_fw.bin) and retry.".into(),
-                "JustDrop 出于开源许可与安全校验要求，启动无线电后端前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
-                "请使用官方完整安装包修复安装，或将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin、rtlwifi\\rtl8821aefw_29.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
+                "Required wireless chipset firmware file was missing or failed SHA-256 verification before startup.".into(),
+                "Reinstall JustDrop using the official installer or place the verified Realtek firmware file under C:\\ProgramData\\JustDrop\\firmware\\ (e.g. rtw89\\rtw8852c_fw-1.bin, rtlwifi\\rtl8821aefw_29.bin, or rtw88\\rtw8822b_fw.bin) and retry.".into(),
+                "JustDrop 出于开源许可与安全校验要求，启动无线直连组件前需在本地找到并通过 SHA-256 校验对应的 Realtek 固件文件。".into(),
+                "请使用官方安装包修复安装，或将对应的 Realtek 固件文件放入 C:\\ProgramData\\JustDrop\\firmware\\ 目录（如 rtw89\\rtw8852c_fw-1.bin、rtlwifi\\rtl8821aefw_29.bin 或 rtw88\\rtw8822b_fw.bin）后重试。".into(),
             ),
         };
         return RpcError {
@@ -776,7 +841,7 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
                 "Required wireless chipset firmware is missing or failed verification.".into(),
             why_en,
             how_to_fix_en,
-            what_happened_zh: "缺少无线网卡固件或固件校验未通过，无线电后端未能启动。".into(),
+            what_happened_zh: "缺少无线网卡固件或固件校验未通过，无线直连组件未能启动。".into(),
             why_zh,
             how_to_fix_zh,
         };
@@ -793,13 +858,13 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
             code,
             message,
             what_happened_en:
-                "Built-in PCIe Wi-Fi adapter is not bound to the JustDrop regproxy driver.".into(),
-            why_en: "Your built-in PCIe Wi-Fi card is authorized, but the UMDF 2 regproxy driver package (justdrop_regproxy.dll) is missing from the installation directory or has not been bound yet.".into(),
-            how_to_fix_en: "Reinstall JustDrop using the official Full installer (including the built-in PCIe regproxy component) and retry, or plug in a recommended Tier 1 USB Wi-Fi adapter (RTL8812BU / RTL8912AU) for zero Wi-Fi interruption.".into(),
+                "Built-in Wi-Fi adapter is not bound to the JustDrop regproxy driver.".into(),
+            why_en: "Your built-in Wi-Fi card is authorized, but the JustDrop regproxy driver component (justdrop_regproxy.dll) is missing from the installation directory or has not been bound yet.".into(),
+            how_to_fix_en: "Reinstall JustDrop using the official installer and retry, or plug in a recommended dedicated USB Wi-Fi adapter (RTL8812BU / RTL8912AU) for zero Wi-Fi interruption.".into(),
             what_happened_zh:
-                "内置 PCIe 无线网卡尚未绑定 JustDrop 驱动（regproxy），无法启动隔空投送无线电。".into(),
-            why_zh: "已检测到内置 PCIe 网卡并完成接管授权，但当前安装目录缺少 UMDF 2 regproxy 驱动组件（justdrop_regproxy.dll）或网卡尚未完成绑定。".into(),
-            how_to_fix_zh: "请使用官方完整安装包重新安装（勾选内置 PCIe 网卡驱动代理组件）后重试；如需全程不中断现有 Wi-Fi，也可接入推荐的 Tier 1 独立 USB 无线网卡（RTL8812BU / RTL8912AU）。".into(),
+                "内置无线网卡尚未绑定 JustDrop 驱动（regproxy），无法开启隔空投送。".into(),
+            why_zh: "已检测到内置无线网卡并完成使用授权，但当前安装目录缺少 JustDrop 驱动组件（justdrop_regproxy.dll）或网卡尚未完成绑定。".into(),
+            how_to_fix_zh: "请使用官方安装包重新安装后重试；如需全程不中断现有 Wi-Fi，也可接入推荐的独立 USB 无线网卡（RTL8812BU / RTL8912AU）。".into(),
         };
     }
 
@@ -807,12 +872,13 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         return RpcError {
             code,
             message,
-            what_happened_en: "No Tier 1 USB wireless adapter bound to WinUSB was detected.".into(),
-            why_en: "The USB radio backend could not open a compatible RTL8812BU / RTL8912AU USB adapter via WinUSB.".into(),
-            how_to_fix_en: "Verify the Tier 1 USB adapter is plugged in and bound to WinUSB, then retry enabling AirDrop.".into(),
-            what_happened_zh: "未检测到已绑定 WinUSB 驱动的 Tier 1 USB 无线网卡。".into(),
-            why_zh: "USB 无线电后端未能通过 WinUSB 打开兼容的 RTL8812BU / RTL8912AU 网卡设备。".into(),
-            how_to_fix_zh: "请确认独立 USB 无线网卡已插稳并完成 WinUSB 驱动绑定后，再重新开启 AirDrop。".into(),
+            what_happened_en:
+                "No compatible dedicated USB wireless adapter bound to WinUSB was detected.".into(),
+            why_en: "JustDrop could not open a compatible RTL8812BU / RTL8912AU USB adapter via WinUSB.".into(),
+            how_to_fix_en: "Verify the dedicated USB adapter is plugged in and bound to WinUSB, then retry turning on AirDrop.".into(),
+            what_happened_zh: "未检测到已绑定 WinUSB 驱动的兼容独立 USB 无线网卡。".into(),
+            why_zh: "未能通过 WinUSB 打开兼容的 RTL8812BU / RTL8912AU USB 无线网卡设备。".into(),
+            how_to_fix_zh: "请确认独立 USB 无线网卡已插稳并完成 WinUSB 驱动绑定后，再重新开启隔空投送。".into(),
         };
     }
 
@@ -820,11 +886,11 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         return RpcError {
             code,
             message,
-            what_happened_en: "JustDrop radio backend executable is missing from the installation directory.".into(),
-            why_en: reason.to_string(),
-            how_to_fix_en: "Reinstall JustDrop using the official installer so justdrop-radio-usb.exe and justdrop-radio-pcie.exe are restored.".into(),
-            what_happened_zh: "安装目录中缺少无线电后端可执行文件。".into(),
-            why_zh: "未在服务同级目录找到 justdrop-radio-usb.exe 或 justdrop-radio-pcie.exe，可能是文件被杀毒软件误删或安装不完整。".into(),
+            what_happened_en: "JustDrop wireless component executable is missing from the installation directory.".into(),
+            why_en: "Could not find justdrop-radio-usb.exe or justdrop-radio-pcie.exe next to the service; it may have been removed by security software or an incomplete installation.".into(),
+            how_to_fix_en: "Reinstall JustDrop using the official installer and check that security software has not quarantined JustDrop files.".into(),
+            what_happened_zh: "安装目录中缺少无线直连组件可执行文件。".into(),
+            why_zh: "未在服务同级目录找到 justdrop-radio-usb.exe 或 justdrop-radio-pcie.exe，可能是文件被安全软件误删或安装不完整。".into(),
             how_to_fix_zh: "请重新运行 JustDrop 官方安装包修复安装，并确认安全软件未拦截相关组件。".into(),
         };
     }
@@ -850,12 +916,12 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         return RpcError {
             code,
             message,
-            what_happened_en: "The JustDrop radio backend failed to initialize.".into(),
-            why_en: reason.to_string(),
-            how_to_fix_en: "Check Hardware Compatibility and C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log, or switch to a Tier 1 USB adapter.".into(),
-            what_happened_zh: "无线电后端启动失败，未能建立内部通信通道。".into(),
-            why_zh: "后台无线电进程在初始化硬件驱动或固件阶段提前退出，未就绪接收控制指令。".into(),
-            how_to_fix_zh: "请打开「兼容性检测」确认网卡与驱动绑定状态，或查看 C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log 获取详情。".into(),
+            what_happened_en: "The JustDrop wireless component failed to initialize.".into(),
+            why_en: "The background wireless component exited early while initializing the adapter driver or firmware.".into(),
+            how_to_fix_en: "Check Device Compatibility and C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log, or switch to a dedicated USB Wi-Fi adapter.".into(),
+            what_happened_zh: "无线直连组件启动失败，未能建立内部通信通道。".into(),
+            why_zh: "后台无线组件在初始化硬件驱动或固件阶段提前退出，未就绪接收控制指令。".into(),
+            how_to_fix_zh: "请打开「设备兼容性」确认网卡与驱动状态，或查看 C:\\ProgramData\\JustDrop\\logs\\justdrop-service.log 获取详情。".into(),
         };
     }
 
@@ -865,12 +931,12 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         what_happened_en: "A JustDrop service operation failed.".into(),
         why_en: message.clone(),
         how_to_fix_en:
-            "Check service logs, try Restore Wi-Fi if networking is affected, or export a redacted diagnostic bundle."
+            "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
                 .into(),
         what_happened_zh: "JustDrop 服务操作执行失败。".into(),
         why_zh: message,
         how_to_fix_zh:
-            "请查看服务日志；如网络异常可执行「恢复 Wi-Fi」，或导出脱敏诊断包反馈。"
+            "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
                 .into(),
     }
 }
@@ -887,11 +953,35 @@ mod tests {
         };
         let rpc = err.to_rpc_error();
         assert_eq!(rpc.code, ServiceErrorCode::PreflightRejected);
+        // Machine-readable message preserves keyword matched by AppStateStore.IsPcieAuthorizationRequired.
+        assert!(rpc.message.contains("PCIe takeover is not authorized"));
         assert!(rpc.what_happened_zh.contains("尚未授权"));
         assert!(rpc.why_zh.contains("Realtek RTL8852CE"));
         assert!(!rpc.why_zh.contains("NeedsCompatibleAdapter"));
         assert!(!rpc.why_zh.contains("only built-in"));
-        assert!(rpc.how_to_fix_zh.contains("授权并开启内置 PCIe 模式"));
+        assert!(rpc.how_to_fix_zh.contains("授权使用内置 Wi-Fi 并开启"));
+        assert!(rpc.how_to_fix_zh.contains("设置 → 网络与高级选项"));
+        assert!(rpc.how_to_fix_en.contains("Allow Built-in Wi-Fi & Turn On"));
+        assert!(
+            rpc.how_to_fix_en
+                .contains("Settings → Network & Advanced Options")
+        );
+        for field in [
+            &rpc.what_happened_en,
+            &rpc.why_en,
+            &rpc.how_to_fix_en,
+            &rpc.what_happened_zh,
+            &rpc.why_zh,
+            &rpc.how_to_fix_zh,
+        ] {
+            assert!(!field.contains("Tier 1"), "unexpected jargon in: {field}");
+            assert!(!field.contains("Tier 2"), "unexpected jargon in: {field}");
+            assert!(!field.contains("PCIe"), "unexpected jargon in: {field}");
+            assert!(
+                !field.contains("接收与无线电策略"),
+                "old settings path in: {field}"
+            );
+        }
     }
 
     #[test]
@@ -901,9 +991,13 @@ mod tests {
             reason: "adapter 'Qualcomm FastConnect 7800' (Qualcomm, PCI\\VEN_17CB&DEV_1107) is Tier4 (unsupported for AWDL takeover)".into(),
         };
         let rpc = err.to_rpc_error();
+        assert!(rpc.why_en.contains("Qualcomm FastConnect 7800"));
+        assert!(!rpc.why_en.contains("Tier4"));
         assert!(rpc.why_zh.contains("Qualcomm FastConnect 7800"));
         assert!(!rpc.why_zh.contains("NeedsCompatibleAdapter"));
         assert!(!rpc.why_zh.contains("unsupported for AWDL takeover"));
+        assert!(rpc.how_to_fix_zh.contains("设备兼容性"));
+        assert!(!rpc.how_to_fix_zh.contains("Tier 1"));
     }
 
     #[test]
@@ -916,7 +1010,9 @@ mod tests {
         assert!(rpc.what_happened_zh.contains("regproxy"));
         assert!(rpc.why_zh.contains("justdrop_regproxy.dll"));
         assert!(!rpc.why_zh.contains("exited during startup"));
-        assert!(rpc.how_to_fix_zh.contains("Tier 1"));
+        assert!(rpc.how_to_fix_zh.contains("独立 USB 无线网卡"));
+        assert!(!rpc.how_to_fix_zh.contains("Tier 1"));
+        assert!(!rpc.what_happened_zh.contains("PCIe"));
     }
 
     #[test]
@@ -927,8 +1023,9 @@ mod tests {
         };
         let rpc = err.to_rpc_error();
         assert_eq!(rpc.code, ServiceErrorCode::IpcError);
-        assert!(rpc.what_happened_zh.contains("无线电后端启动失败"));
+        assert!(rpc.what_happened_zh.contains("无线直连组件启动失败"));
         assert!(!rpc.why_zh.contains("failed to connect to RAL pipe"));
+        assert!(rpc.how_to_fix_zh.contains("设备兼容性"));
     }
 
     #[test]
@@ -1022,13 +1119,34 @@ mod tests {
         };
         let rpc = err.to_rpc_error();
         assert_eq!(rpc.code, ServiceErrorCode::PreflightRejected);
-        assert!(rpc.what_happened_en.contains("Tier 3"));
+        // Machine-readable message preserves keyword matched by AppStateStore.IsExperimentalTier3AuthorizationRequired.
+        assert!(rpc.message.contains(" is Tier3 "));
+        assert!(rpc.what_happened_en.contains("compatibility mode"));
         assert!(rpc.why_en.contains("Realtek 8821AE"));
-        assert!(rpc.how_to_fix_en.contains("Tier 3"));
-        assert!(rpc.what_happened_zh.contains("Tier 3"));
+        assert!(
+            rpc.how_to_fix_en
+                .contains("Settings → Network & Advanced Options")
+        );
+        assert!(rpc.what_happened_zh.contains("兼容模式"));
         assert!(rpc.why_zh.contains("Realtek 8821AE"));
         assert!(!rpc.why_zh.contains("unsupported for AWDL takeover"));
-        assert!(rpc.how_to_fix_zh.contains("Tier 3"));
+        assert!(rpc.how_to_fix_zh.contains("设置 → 网络与高级选项"));
+        for field in [
+            &rpc.what_happened_en,
+            &rpc.why_en,
+            &rpc.how_to_fix_en,
+            &rpc.what_happened_zh,
+            &rpc.why_zh,
+            &rpc.how_to_fix_zh,
+        ] {
+            assert!(!field.contains("Tier 1"), "unexpected jargon in: {field}");
+            assert!(!field.contains("Tier 3"), "unexpected jargon in: {field}");
+            assert!(!field.contains("PCIe"), "unexpected jargon in: {field}");
+            assert!(
+                !field.contains("接收与无线电策略"),
+                "old settings path in: {field}"
+            );
+        }
     }
 
     #[test]
@@ -1041,6 +1159,8 @@ mod tests {
         assert_eq!(rpc.code, ServiceErrorCode::WatchdogError);
         assert!(rpc.what_happened_zh.contains("硬件 ID"));
         assert!(!rpc.why_zh.contains("disallowed characters"));
+        assert!(!rpc.what_happened_zh.contains("PCIe"));
+        assert!(!rpc.how_to_fix_zh.contains("Tier 1"));
     }
 
     #[test]
@@ -1055,7 +1175,7 @@ mod tests {
             "transport error during startup must map to radio startup failure, got: {}",
             rpc.what_happened_en
         );
-        assert!(rpc.what_happened_zh.contains("无线电后端启动失败"));
+        assert!(rpc.what_happened_zh.contains("无线直连组件启动失败"));
         assert!(
             !rpc.what_happened_zh.contains("尚未绑定"),
             "must not falsely report regproxy as unbound when transport was already open"

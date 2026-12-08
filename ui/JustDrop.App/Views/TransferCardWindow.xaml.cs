@@ -2,6 +2,7 @@
 
 using System;
 using System.IO;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
@@ -13,20 +14,22 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics;
+using Windows.Storage.Streams;
 using WinRT.Interop;
 
 namespace JustDrop.App.Views;
 
 /// <summary>
 /// Screen-edge ephemeral Fluent 2 Acrylic card with DWM rounded corners, smooth stage crossfades
-/// (Incoming Offer → Compact Progress Capsule → Spring-Popped Completed Toast), smooth hover-reveal
-/// cancel button, and graceful 4-second auto-dismiss fade-out.
+/// (Incoming Offer → Progress Capsule → Completed / Failed Toast), Base64 thumbnail preview,
+/// always-visible cancel action, adaptive failed-card height, and graceful auto-dismiss fade-out.
 /// </summary>
 public sealed partial class TransferCardWindow : Window
 {
     private readonly AppStateStore _store;
     private readonly DispatcherTimer _autoDismissTimer = new();
     private TransferCardStage? _lastStage;
+    private string? _lastThumbnailSignature;
     private bool _isPointerHovering;
     private bool _hasAnimatedIn;
     private bool _isDismissing;
@@ -60,8 +63,8 @@ public sealed partial class TransferCardWindow : Window
         _isDismissing = true;
         _autoDismissTimer.Stop();
         ViewModel.StageLocallyChanged -= OnStageLocallyChanged;
-        ViewModel.Dispose();
         _store.Theme.UnregisterWindow(this);
+        ViewModel.Dispose();
     }
 
     public void BindTransfer(ActiveTransferState transfer)
@@ -84,7 +87,7 @@ public sealed partial class TransferCardWindow : Window
             ScheduleFailedHeightAdjustment(ViewModel.FailureMessageText);
         }
 
-        ScheduleAutoDismissIfTerminal(transfer.Stage, transfer.IsUrlTransfer);
+        ScheduleAutoDismissIfTerminal(transfer.Stage, transfer.IsUrlTransfer && transfer.Direction == TransferDirection.Incoming);
     }
 
     private void OnStageLocallyChanged(object? sender, TransferCardStage stage)
@@ -105,10 +108,10 @@ public sealed partial class TransferCardWindow : Window
             ScheduleFailedHeightAdjustment(ViewModel.FailureMessageText);
         }
 
-        ScheduleAutoDismissIfTerminal(stage, ViewModel.IsUrlTransfer);
+        ScheduleAutoDismissIfTerminal(stage, ViewModel.IsUrlTransfer && ViewModel.IsIncoming);
     }
 
-    private void ScheduleAutoDismissIfTerminal(TransferCardStage stage, bool isUrlTransfer)
+    private void ScheduleAutoDismissIfTerminal(TransferCardStage stage, bool isIncomingUrlTransfer)
     {
         if (stage is not (TransferCardStage.Completed or TransferCardStage.Failed))
             return;
@@ -116,7 +119,7 @@ public sealed partial class TransferCardWindow : Window
         _autoDismissTimer.Interval = stage switch
         {
             TransferCardStage.Failed => TimeSpan.FromSeconds(7),
-            TransferCardStage.Completed when isUrlTransfer => TimeSpan.FromSeconds(8),
+            TransferCardStage.Completed when isIncomingUrlTransfer => TimeSpan.FromSeconds(8),
             _ => TimeSpan.FromSeconds(4),
         };
         if (!_isPointerHovering)
@@ -169,9 +172,6 @@ public sealed partial class TransferCardWindow : Window
         });
     }
 
-    /// <summary>
-    /// Smoothly fades and slides out the transfer card before closing.
-    /// </summary>
     public async Task DismissGracefullyAsync()
     {
         if (_isDismissing || _isClosed)
@@ -244,6 +244,22 @@ public sealed partial class TransferCardWindow : Window
 
     private void UpdateThumbnailPreview(ActiveTransferState transfer)
     {
+        var sig = !string.IsNullOrWhiteSpace(transfer.ThumbnailBase64)
+            ? $"b64:{transfer.TransferId}:{transfer.ThumbnailBase64.Length}"
+            : !string.IsNullOrWhiteSpace(transfer.ThumbnailPath)
+                ? $"path:{transfer.ThumbnailPath}"
+                : null;
+
+        if (string.Equals(sig, _lastThumbnailSignature, StringComparison.Ordinal))
+            return;
+        _lastThumbnailSignature = sig;
+
+        if (!string.IsNullOrWhiteSpace(transfer.ThumbnailBase64))
+        {
+            _ = LoadBase64ThumbnailAsync(transfer.ThumbnailBase64, sig);
+            return;
+        }
+
         if (!string.IsNullOrWhiteSpace(transfer.ThumbnailPath) && File.Exists(transfer.ThumbnailPath))
         {
             OfferThumbnailImage.Source = new BitmapImage(new Uri(transfer.ThumbnailPath));
@@ -251,7 +267,42 @@ public sealed partial class TransferCardWindow : Window
         }
         else
         {
+            OfferThumbnailImage.Source = null;
             ThumbnailPreviewBorder.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private async Task LoadBase64ThumbnailAsync(string base64, string? expectedSignature)
+    {
+        try
+        {
+            var bytes = Convert.FromBase64String(base64);
+            if (bytes.Length == 0 || bytes.Length > 2 * 1024 * 1024)
+            {
+                ThumbnailPreviewBorder.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            using var stream = new InMemoryRandomAccessStream();
+            await stream.WriteAsync(bytes.AsBuffer());
+            stream.Seek(0);
+
+            var bitmap = new BitmapImage();
+            await bitmap.SetSourceAsync(stream);
+
+            if (!_isClosed && string.Equals(_lastThumbnailSignature, expectedSignature, StringComparison.Ordinal))
+            {
+                OfferThumbnailImage.Source = bitmap;
+                ThumbnailPreviewBorder.Visibility = Visibility.Visible;
+            }
+        }
+        catch
+        {
+            if (!_isClosed)
+            {
+                OfferThumbnailImage.Source = null;
+                ThumbnailPreviewBorder.Visibility = Visibility.Collapsed;
+            }
         }
     }
 

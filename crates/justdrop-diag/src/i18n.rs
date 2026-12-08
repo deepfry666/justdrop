@@ -34,15 +34,15 @@ impl Locale {
     }
 }
 
-/// Localized hardware tier label matching `docs/COMPATIBILITY.md` §2.
+/// Localized hardware compatibility level label.
 pub const fn tier_label(tier: SupportTier, locale: Locale) -> &'static str {
     match (tier, locale) {
-        (SupportTier::Tier1, Locale::ZhCn) => "推荐 · 独立无线电",
-        (SupportTier::Tier1, Locale::EnUs) => "Recommended (Dedicated USB)",
-        (SupportTier::Tier2, Locale::ZhCn) => "内置支持 · 按需接管",
-        (SupportTier::Tier2, Locale::EnUs) => "Built-in (On-Demand)",
+        (SupportTier::Tier1, Locale::ZhCn) => "推荐 · 独立 USB 无线网卡",
+        (SupportTier::Tier1, Locale::EnUs) => "Recommended (Dedicated USB Adapter)",
+        (SupportTier::Tier2, Locale::ZhCn) => "内置网卡 · 按需切换",
+        (SupportTier::Tier2, Locale::EnUs) => "Built-in Adapter (On-Demand)",
         (SupportTier::Tier3, Locale::ZhCn) => "实验性支持",
-        (SupportTier::Tier3, Locale::EnUs) => "Experimental",
+        (SupportTier::Tier3, Locale::EnUs) => "Experimental Support",
         (SupportTier::Tier4, Locale::ZhCn) => "暂不支持",
         (SupportTier::Tier4, Locale::EnUs) => "Unsupported",
     }
@@ -51,13 +51,15 @@ pub const fn tier_label(tier: SupportTier, locale: Locale) -> &'static str {
 /// Localized recommended radio operating mode label.
 pub const fn radio_mode_label(mode: RadioMode, locale: Locale) -> &'static str {
     match (mode, locale) {
-        (RadioMode::DedicatedUsb, Locale::ZhCn) => "独立 USB 无线电（零断网）",
-        (RadioMode::DedicatedUsb, Locale::EnUs) => "Dedicated USB Radio (Zero Wi-Fi Interruption)",
-        (RadioMode::BuiltInOnDemand, Locale::ZhCn) => "内置网卡按需接管（传完秒还 Wi-Fi）",
-        (RadioMode::BuiltInOnDemand, Locale::EnUs) => {
-            "Built-in On-Demand Takeover (Instant Wi-Fi Restore)"
+        (RadioMode::DedicatedUsb, Locale::ZhCn) => "独立 USB 网卡（不影响现有 Wi-Fi）",
+        (RadioMode::DedicatedUsb, Locale::EnUs) => {
+            "Dedicated USB Adapter (Zero Wi-Fi Interruption)"
         }
-        (RadioMode::ExperimentalBuiltIn, Locale::ZhCn) => "实验性内置接管（需手动启用）",
+        (RadioMode::BuiltInOnDemand, Locale::ZhCn) => "内置网卡按需使用（停用后自动恢复 Wi-Fi）",
+        (RadioMode::BuiltInOnDemand, Locale::EnUs) => {
+            "Built-in On-Demand Mode (Auto-Restores Wi-Fi)"
+        }
+        (RadioMode::ExperimentalBuiltIn, Locale::ZhCn) => "实验性内置网卡模式（需手动开启）",
         (RadioMode::ExperimentalBuiltIn, Locale::EnUs) => {
             "Experimental Built-in Mode (Manual Opt-in)"
         }
@@ -66,81 +68,79 @@ pub const fn radio_mode_label(mode: RadioMode, locale: Locale) -> &'static str {
     }
 }
 
-/// Localized milestone stage label.
+/// Localized support status label.
 pub const fn milestone_label(stage: MilestoneStage, locale: Locale) -> &'static str {
     match (stage, locale) {
-        (MilestoneStage::M1, Locale::ZhCn) => "M1（当前支持）",
-        (MilestoneStage::M1, Locale::EnUs) => "M1 (Available Now)",
-        (MilestoneStage::M3, Locale::ZhCn) => "M3（内置插件阶段）",
-        (MilestoneStage::M3, Locale::EnUs) => "M3 (Built-in Plugin Phase)",
-        (MilestoneStage::M3Plus, Locale::ZhCn) => "M3+（实验性阶段）",
-        (MilestoneStage::M3Plus, Locale::EnUs) => "M3+ (Experimental Phase)",
-        (MilestoneStage::None, Locale::ZhCn) => "未计划",
-        (MilestoneStage::None, Locale::EnUs) => "Not Planned",
+        (MilestoneStage::M1, Locale::ZhCn) => "即插即用",
+        (MilestoneStage::M1, Locale::EnUs) => "Plug and Play",
+        (MilestoneStage::M3, Locale::ZhCn) => "支持按需使用",
+        (MilestoneStage::M3, Locale::EnUs) => "On-Demand Supported",
+        (MilestoneStage::M3Plus, Locale::ZhCn) => "实验性支持",
+        (MilestoneStage::M3Plus, Locale::EnUs) => "Experimental",
+        (MilestoneStage::None, Locale::ZhCn) => "暂不支持",
+        (MilestoneStage::None, Locale::EnUs) => "Not Supported",
     }
 }
 
-/// Localized overall verdict badge matching `docs/COMPATIBILITY.md` §3.1.
+/// Localized overall verdict badge.
 pub const fn verdict_badge(verdict: OverallVerdict, locale: Locale) -> &'static str {
     match (verdict, locale) {
         (OverallVerdict::Ready, Locale::ZhCn) => "完全就绪",
         (OverallVerdict::Ready, Locale::EnUs) => "Ready",
-        (OverallVerdict::ReceiveOnly, Locale::ZhCn) => "仅可接收（蓝牙未开或不支持 BLE 外设广播）",
+        (OverallVerdict::ReceiveOnly, Locale::ZhCn) => "仅可接收（蓝牙未开启或不支持唤醒广播）",
         (OverallVerdict::ReceiveOnly, Locale::EnUs) => {
-            "Receive Only (Bluetooth Off or BLE Peripheral Unsupported)"
+            "Receive Only (Bluetooth Off or Wake Broadcast Unsupported)"
         }
         (OverallVerdict::NeedsCompatibleAdapter, Locale::ZhCn) => "需要兼容无线网卡",
         (OverallVerdict::NeedsCompatibleAdapter, Locale::EnUs) => {
             "Compatible Wireless Adapter Required"
         }
-        (OverallVerdict::UnsupportedOs, Locale::ZhCn) => "操作系统不受支持",
+        (OverallVerdict::UnsupportedOs, Locale::ZhCn) => "操作系统版本过低",
         (OverallVerdict::UnsupportedOs, Locale::EnUs) => "Unsupported Operating System",
     }
 }
 
-/// Localized label for a recommended next action button (`docs/COMPATIBILITY.md` §3.1).
+/// Localized label for a recommended next action button.
 pub const fn next_action_label(action: NextAction, locale: Locale) -> &'static str {
     match (action, locale) {
-        (NextAction::EnableDedicatedUsb, Locale::ZhCn) => "启用独立无线电（零断网）",
+        (NextAction::EnableDedicatedUsb, Locale::ZhCn) => "使用独立 USB 网卡（不断网）",
         (NextAction::EnableDedicatedUsb, Locale::EnUs) => {
-            "Enable Dedicated USB Radio (Zero Wi-Fi Interruption)"
+            "Use Dedicated USB Adapter (Zero Wi-Fi Interruption)"
         }
-        (NextAction::SwitchUsbAdapterMode, Locale::ZhCn) => "切换 USB 网卡工作模式（退出虚拟光驱）",
+        (NextAction::SwitchUsbAdapterMode, Locale::ZhCn) => "切换 USB 网卡工作模式（退出虚拟光盘）",
         (NextAction::SwitchUsbAdapterMode, Locale::EnUs) => {
             "Switch USB Adapter Out of Virtual CD-ROM Mode"
         }
         (NextAction::EnableBuiltInOnDemand, Locale::ZhCn) => {
-            "启用内置网卡按需接管（M3 · 传完秒还 Wi-Fi）"
+            "使用内置无线网卡（停用后自动恢复 Wi-Fi）"
         }
         (NextAction::EnableBuiltInOnDemand, Locale::EnUs) => {
-            "Enable Built-in On-Demand Mode (M3 · Instant Wi-Fi Restore)"
+            "Use Built-in Wi-Fi Adapter (Auto-Restores Wi-Fi)"
         }
-        (NextAction::EnableExperimentalBuiltIn, Locale::ZhCn) => "在高级设置中启用实验性支持",
+        (NextAction::EnableExperimentalBuiltIn, Locale::ZhCn) => "在设置中开启实验性网卡支持",
         (NextAction::EnableExperimentalBuiltIn, Locale::EnUs) => {
-            "Enable Experimental Support in Advanced Settings"
+            "Enable Experimental Adapter Support in Settings"
         }
-        (NextAction::TurnOnBluetooth, Locale::ZhCn) => "打开蓝牙以启用主动发送",
+        (NextAction::TurnOnBluetooth, Locale::ZhCn) => "打开蓝牙以启用发送功能",
         (NextAction::TurnOnBluetooth, Locale::EnUs) => "Turn On Bluetooth to Enable Sending",
-        (NextAction::CleanConflictingVirtualAdapters, Locale::ZhCn) => {
-            "清理冲突虚拟网卡（awdl0 / Wintun）"
-        }
+        (NextAction::CleanConflictingVirtualAdapters, Locale::ZhCn) => "清理冲突的残留虚拟网卡",
         (NextAction::CleanConflictingVirtualAdapters, Locale::EnUs) => {
-            "Clean Up Conflicting Virtual Adapters (awdl0 / Wintun)"
+            "Clean Up Conflicting Virtual Network Adapters"
         }
-        (NextAction::AcquireTier1UsbAdapter, Locale::ZhCn) => {
-            "查看推荐的独立 USB 无线网卡规格（芯片与 VID/PID）"
-        }
+        (NextAction::AcquireTier1UsbAdapter, Locale::ZhCn) => "查看推荐的独立 USB 无线网卡参考规格",
         (NextAction::AcquireTier1UsbAdapter, Locale::EnUs) => {
-            "View Recommended Tier 1 USB Adapter Specs (Chipset & VID/PID)"
+            "View Recommended Dedicated USB Adapter Specs"
         }
-        (NextAction::UpgradeWindows, Locale::ZhCn) => "升级至 Windows 10 2004+ 或 Windows 11 x64",
+        (NextAction::UpgradeWindows, Locale::ZhCn) => {
+            "升级至 Windows 10 (2004+) 或 Windows 11 64 位"
+        }
         (NextAction::UpgradeWindows, Locale::EnUs) => {
-            "Upgrade to Windows 10 2004+ or Windows 11 x64"
+            "Upgrade to 64-bit Windows 10 (2004+) or Windows 11"
         }
     }
 }
 
-/// Format neutral Tier 1 USB adapter specifications (chipset + VID/PID, zero commercial links).
+/// Format neutral recommended USB adapter specifications (chipset + VID/PID, zero commercial links).
 pub fn format_tier1_usb_specs_text(locale: Locale) -> String {
     let mut parts = Vec::new();
     for spec in recommended_tier1_usb_specs() {
@@ -148,11 +148,11 @@ pub fn format_tier1_usb_specs_text(locale: Locale) -> String {
         let models = spec.example_models.join(" / ");
         match locale {
             Locale::ZhCn => parts.push(format!(
-                "{}（{}；参考 VID/PID：{}；常见型号如 {}）",
+                "{}（{}；设备标识：{}；常见型号如 {}）",
                 spec.chipset, spec.wifi_generation, vid_pids, models
             )),
             Locale::EnUs => parts.push(format!(
-                "{} ({}; VID/PID: {}; example models: {})",
+                "{} ({}; USB IDs: {}; example models: {})",
                 spec.chipset, spec.wifi_generation, vid_pids, models
             )),
         }
@@ -163,23 +163,22 @@ pub fn format_tier1_usb_specs_text(locale: Locale) -> String {
     }
 }
 
-/// Build a localized 3-part guidance item ("what happened + why + how to fix")
-/// matching `docs/UI_DESIGN.md` §3 and `docs/COMPATIBILITY.md` §3.1.
+/// Build a localized 3-part guidance item ("what happened + why + how to fix").
 pub fn guidance_unsupported_os(os_desc: &str, arch: &str, locale: Locale) -> GuidanceItem {
     match locale {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::UnsupportedOs,
             severity: Severity::Error,
             what_happened: format!("当前系统（{os_desc} / {arch}）低于 JustDrop 的最低运行要求。"),
-            why: "JustDrop 依赖 Windows 10 2004 (Build 19041) 及以上版本的 x64 WinUSB、Wintun 与 WinRT 蓝牙 LE 外设广播接口。".into(),
-            how_to_fix: "请将系统更新至 Windows 10 2004 (19041) 或更高版本的 64 位系统；推荐使用 Windows 11 22H2+ 以获得完整的 Mica 材质与现代右键菜单体验。".into(),
+            why: "JustDrop 需要 64 位 Windows 10 2004 (Build 19041) 或更高版本才能驱动无线直连与蓝牙唤醒功能。".into(),
+            how_to_fix: "请将系统更新至 64 位 Windows 10 2004 或更高版本，推荐使用 Windows 11 22H2 及以上版本以获得完整外观与右键菜单体验。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::UnsupportedOs,
             severity: Severity::Error,
             what_happened: format!("Your current OS ({os_desc} / {arch}) does not meet JustDrop's minimum requirements."),
-            why: "JustDrop requires 64-bit Windows 10 2004 (Build 19041) or later for WinUSB, Wintun, and WinRT BLE peripheral advertising APIs.".into(),
-            how_to_fix: "Upgrade to 64-bit Windows 10 2004 (Build 19041+) or Windows 11 (22H2+ recommended for full Mica visuals and modern Explorer context menu).".into(),
+            why: "JustDrop requires 64-bit Windows 10 2004 (Build 19041) or later for direct wireless transfers and Bluetooth wake-up.".into(),
+            how_to_fix: "Update to 64-bit Windows 10 2004+ or Windows 11 (22H2+ recommended for the full native visual and Explorer context menu experience).".into(),
         },
     }
 }
@@ -190,15 +189,15 @@ pub fn guidance_win10_upgrade_hint(build: u32, locale: Locale) -> GuidanceItem {
             code: GuidanceCode::Win10LegacyUiNotice,
             severity: Severity::Info,
             what_happened: format!("当前运行在受支持的 Windows 10（Build {build}）上。"),
-            why: "核心隔空投送传输能力完全可用，但 Windows 11 22H2+ 才支持原生 Mica 材质与一级现代右键菜单。".into(),
-            how_to_fix: "无需更改即可继续使用；如需更完整的原生界面体验，可按需升级至 Windows 11 22H2 及以上版本。".into(),
+            why: "隔空投送文件收发功能完全可用，但半透明窗口背景与新版一级右键菜单仅在 Windows 11 22H2 及以上版本提供。".into(),
+            how_to_fix: "无需任何更改即可正常收发文件；如需更完整的原生界面体验，可按需升级至 Windows 11 22H2 及以上版本。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Win10LegacyUiNotice,
             severity: Severity::Info,
             what_happened: format!("Running on supported Windows 10 (Build {build})."),
-            why: "Core AirDrop transfers are fully supported, while Mica materials and the top-level modern Explorer context menu require Windows 11 22H2+.".into(),
-            how_to_fix: "No action required to transfer files; optionally upgrade to Windows 11 22H2+ for the full native Fluent 2 experience.".into(),
+            why: "AirDrop file transfers work fully here, while Mica translucency and the top-level modern Explorer menu require Windows 11 22H2+.".into(),
+            how_to_fix: "No action needed to send or receive files; optionally upgrade to Windows 11 22H2+ for the full native UI experience.".into(),
         },
     }
 }
@@ -208,16 +207,16 @@ pub fn guidance_tier1_ready(chipset: &str, hwid: &str, locale: Locale) -> Guidan
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier1DedicatedUsbReady,
             severity: Severity::Info,
-            what_happened: format!("已检测到推荐的 Tier 1 独立 USB 无线网卡：{chipset}（{hwid}）。"),
-            why: "该网卡由专卡运行 AWDL 协议并基于微软签名 WinUSB 驱动，完全不占用本机内置 Wi-Fi，可边上网边收发文件且零自定义驱动风险。".into(),
-            how_to_fix: "点击「启用独立无线电（零断网）」即可直接开始使用 JustDrop。".into(),
+            what_happened: format!("已检测到推荐的独立 USB 无线网卡：{chipset}（{hwid}）。"),
+            why: "该 USB 无线网卡专用于隔空投送直连，不会占用电脑原有的 Wi-Fi 连接，可边上网边高速收发文件。".into(),
+            how_to_fix: "直接点击「开启隔空投送」即可开始使用。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier1DedicatedUsbReady,
             severity: Severity::Info,
-            what_happened: format!("Detected recommended Tier 1 dedicated USB wireless adapter: {chipset} ({hwid})."),
-            why: "This adapter runs AWDL over Microsoft-signed WinUSB without touching your built-in Wi-Fi, giving you zero network interruption and zero custom kernel driver risk.".into(),
-            how_to_fix: "Click \"Enable Dedicated USB Radio (Zero Wi-Fi Interruption)\" to start using JustDrop right away.".into(),
+            what_happened: format!("Detected a recommended dedicated USB wireless adapter: {chipset} ({hwid})."),
+            why: "This USB adapter handles AirDrop direct transfers independently without interrupting your existing Wi-Fi connection.".into(),
+            how_to_fix: "Click \"Enable AirDrop\" to start sending and receiving files right away.".into(),
         },
     }
 }
@@ -227,16 +226,16 @@ pub fn guidance_tier1_needs_modeswitch(hwid: &str, locale: Locale) -> GuidanceIt
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier1NeedsModeSwitch,
             severity: Severity::Warning,
-            what_happened: format!("检测到处于虚拟光驱切模前状态的兼容 USB 无线网卡（{hwid}）。"),
-            why: "部分 Realtek USB 无线网卡首次插入时会先模拟为内置驱动光盘，只有在完成 USB 切模后才会暴露出真正的无线网卡设备 ID。".into(),
-            how_to_fix: "请在「此电脑」中右键弹出该虚拟光盘，或运行 JustDrop 的 USB 切模工具使其切换至无线网卡模式，然后点击重新检测。".into(),
+            what_happened: format!("检测到兼容 USB 无线网卡当前处于「虚拟驱动光盘」模式（{hwid}）。"),
+            why: "部分 USB 无线网卡首次插入电脑时会先显示为自带驱动的虚拟光盘，弹出光盘后才会切换为正常无线网卡。".into(),
+            how_to_fix: "请在「此电脑」中右键弹出该虚拟光盘，或点击切模按钮完成切换，然后重新检测。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier1NeedsModeSwitch,
             severity: Severity::Warning,
-            what_happened: format!("Detected a compatible USB wireless adapter currently in virtual CD-ROM mode ({hwid})."),
-            why: "Many Realtek USB adapters initially present a built-in driver CD-ROM until mode-switched into their actual Wi-Fi USB interface.".into(),
-            how_to_fix: "Eject the virtual driver CD-ROM drive in File Explorer or run JustDrop's USB mode-switch action, then re-run hardware detection.".into(),
+            what_happened: format!("Detected a compatible USB wireless adapter currently in virtual driver CD-ROM mode ({hwid})."),
+            why: "Some USB wireless adapters initially appear as a built-in driver disc until switched into normal Wi-Fi adapter mode.".into(),
+            how_to_fix: "Eject the virtual driver disc in File Explorer or run JustDrop's USB mode switch, then re-run hardware detection.".into(),
         },
     }
 }
@@ -318,34 +317,34 @@ pub fn guidance_tier2_builtin(
         Locale::ZhCn => {
             let how = if m1_strict {
                 format!(
-                    "当前版本处于 M1 独立 USB 优先阶段：如需立即体验且不中断本机 Wi-Fi，建议接入 Tier 1 独立 USB 无线网卡（{}）；或等待 M3 内置按需插件上线。",
+                    "当前配置为仅使用独立 USB 网卡：如需边上网边传文件，可插入推荐的独立 USB 无线网卡（{}）；或开启内置网卡按需使用。",
                     format_tier1_usb_specs_text(locale)
                 )
             } else {
-                "如需使用内置网卡，请点击上方「授权并启用内置 PCIe 网卡」或在「设置 → 接收与无线电策略」中开启按需接管；如需全程不断网，建议接入 Tier 1 独立 USB 无线网卡。".into()
+                "点击授权即可使用内置无线网卡；若希望传输期间本机 Wi-Fi 完全不断网，也可以随时插上一块独立 USB 无线网卡。".into()
             };
             GuidanceItem {
                 code: GuidanceCode::Tier2BuiltInOnDemand,
                 severity: if m1_strict { Severity::Warning } else { Severity::Info },
-                what_happened: format!("检测到 Tier 2 内置无线网卡：{chipset}（{hwid}）。"),
-                why: "内置 PCIe 网卡采用按需临时接管模式：开启隔空投送期间会短暂借用内置 Wi-Fi，关闭或异常退出时自动归还 Windows 原厂驱动（需已安装内置无线电组件与 UMDF regproxy）。".into(),
+                what_happened: format!("已检测到支持的内置无线网卡：{chipset}（{hwid}）。"),
+                why: "开启隔空投送时将临时借用内置无线网卡进行直连传输（此时原 Wi-Fi 会短暂暂停），关闭或闲置后会自动恢复原 Wi-Fi 连接。".into(),
                 how_to_fix: how,
             }
         }
         Locale::EnUs => {
             let how = if m1_strict {
                 format!(
-                    "M1 prioritizes zero-interruption dedicated USB radios: plug in a Tier 1 USB adapter ({}) to use JustDrop immediately without interrupting Wi-Fi, or wait for the M3 built-in plugin release.",
+                    "Currently configured for dedicated USB adapters only: plug in a recommended USB adapter ({}) for zero Wi-Fi interruption, or allow built-in adapter on-demand mode.",
                     format_tier1_usb_specs_text(locale)
                 )
             } else {
-                "Click \"Authorize & Enable Built-in PCIe\" above or enable on-demand takeover in Settings → Receiving & Radio Policy; or add a Tier 1 dedicated USB adapter for zero Wi-Fi interruption.".into()
+                "Authorize built-in adapter mode to start using AirDrop, or plug in a dedicated USB wireless adapter anytime if you want zero Wi-Fi interruption.".into()
             };
             GuidanceItem {
                 code: GuidanceCode::Tier2BuiltInOnDemand,
                 severity: if m1_strict { Severity::Warning } else { Severity::Info },
-                what_happened: format!("Detected Tier 2 built-in wireless adapter: {chipset} ({hwid})."),
-                why: "Built-in PCIe adapters use on-demand takeover via the UMDF regproxy and isolated radio plugin, temporarily borrowing built-in Wi-Fi while AirDrop is active and restoring your OEM driver automatically on stop or fault.".into(),
+                what_happened: format!("Detected a supported built-in wireless adapter: {chipset} ({hwid})."),
+                why: "While AirDrop is active, JustDrop temporarily borrows your built-in Wi-Fi card for direct transfers and automatically restores your normal Wi-Fi when stopped or idle.".into(),
                 how_to_fix: how,
             }
         }
@@ -358,16 +357,16 @@ pub fn guidance_tier3_experimental(chipset: &str, hwid: &str, locale: Locale) ->
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::Tier3ExperimentalAdapter,
             severity: Severity::Warning,
-            what_happened: format!("检测到 Tier 3 实验性无线网卡：{chipset}（{hwid}）。"),
-            why: "该网卡属于受关注的新一代芯片家族或少见 OEM 子系统变体，尚未完成完整双机回归验证，默认不会自动启用接管。".into(),
-            how_to_fix: format!("如需立即获得稳定、零断网的 M1 体验，推荐使用 Tier 1 独立 USB 无线网卡：{specs}；也可在 M3+ 阶段于「高级设置」中手动开启实验性支持并反馈诊断包。"),
+            what_happened: format!("检测到处于实验性支持范围的内置无线网卡：{chipset}（{hwid}）。"),
+            why: "该型号网卡尚未完成全部机型兼容性验证，为避免影响日常上网，默认不自动启用。".into(),
+            how_to_fix: format!("如需稳定且不断网的体验，推荐使用独立 USB 无线网卡：{specs}；也可以在「设置 → 高级」中手动开启实验性网卡支持。"),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::Tier3ExperimentalAdapter,
             severity: Severity::Warning,
-            what_happened: format!("Detected Tier 3 experimental wireless adapter: {chipset} ({hwid})."),
-            why: "This adapter belongs to a newer Wi-Fi 7 generation or an untested OEM subsystem variant that has not yet completed full two-device regression testing.".into(),
-            how_to_fix: format!("For stable, zero-interruption M1 operation today, use a Tier 1 dedicated USB adapter: {specs}. Alternatively, opt into experimental support under Advanced Settings once M3+ plugins are available."),
+            what_happened: format!("Detected a built-in wireless adapter with experimental support: {chipset} ({hwid})."),
+            why: "This adapter model has not yet completed full compatibility verification across all PCs, so it is not enabled automatically by default.".into(),
+            how_to_fix: format!("For stable, uninterrupted transfers, use a recommended dedicated USB wireless adapter: {specs}. Alternatively, turn on experimental adapter support in Settings → Advanced."),
         },
     }
 }
@@ -383,50 +382,50 @@ pub fn guidance_tier4_unsupported(
         Locale::ZhCn => {
             let why = match reason {
                 UnsupportedReason::QualcommNoUserspaceDriver => {
-                    "高通（Qualcomm / Killer 1750）无线网卡未开放适用于 Windows 原始 802.11 AWDL 帧收发的公开固件与用户态驱动路径，无法直接接管。"
+                    "高通（Qualcomm / Killer 1750）系列网卡受限于硬件与驱动架构，目前不支持 Windows 隔空投送直连通信。"
                 }
                 UnsupportedReason::BroadcomNoUserspaceDriver => {
-                    "博通（Broadcom）无线网卡缺乏公开固件与开源用户态驱动接口，无法在 Windows 上收发原生 AWDL 帧。"
+                    "博通（Broadcom）系列网卡缺少公开的直连无线控制接口，目前暂不支持在 Windows 上运行隔空投送。"
                 }
                 UnsupportedReason::LegacyWifiStandard => {
-                    "老旧 802.11n 无线网卡不支持 Apple AWDL 所需的现代 5 GHz 信道同步与帧调度特性。"
+                    "较早期的 802.11n 无线网卡不支持 Apple 隔空投送所需的 5 GHz 高速直连功能。"
                 }
                 UnsupportedReason::UnknownAdapter => {
-                    "当前无线网卡不在 JustDrop 已验证的硬件支持数据库中，缺乏可用的用户态 AWDL 无线电驱动。"
+                    "当前无线网卡尚未纳入 JustDrop 兼容列表，无法直接建立隔空投送无线直连。"
                 }
             };
             GuidanceItem {
                 code: GuidanceCode::Tier4UnsupportedAdapter,
                 severity: Severity::Error,
-                what_happened: format!("当前检测到的无线网卡暂不支持：{chipset}（{hwid}）。"),
+                what_happened: format!("当前电脑的无线网卡暂不支持直连：{chipset}（{hwid}）。"),
                 why: why.into(),
                 how_to_fix: format!(
-                    "无需拆机更换内置网卡，只需插入一块低成本、即插即用的 Tier 1 独立 USB 无线网卡（完全不影响原 Wi-Fi 上网）。推荐规格（仅技术参数，无商业导流）：{specs}。"
+                    "无需拆机更换内置网卡，只需插入一块即插即用的独立 USB 无线网卡（不影响原 Wi-Fi 上网）。参考技术规格：{specs}。"
                 ),
             }
         }
         Locale::EnUs => {
             let why = match reason {
                 UnsupportedReason::QualcommNoUserspaceDriver => {
-                    "Qualcomm / Killer 1750 wireless adapters do not expose open firmware or a userspace driver path on Windows for raw 802.11 AWDL frame transmission."
+                    "Qualcomm / Killer 1750 wireless adapters do not support the direct wireless signaling needed for Apple AirDrop on Windows."
                 }
                 UnsupportedReason::BroadcomNoUserspaceDriver => {
-                    "Broadcom wireless adapters lack open firmware and an open-source userspace driver path required for native AWDL frames on Windows."
+                    "Broadcom wireless adapters do not provide the direct wireless interface required for Apple AirDrop on Windows."
                 }
                 UnsupportedReason::LegacyWifiStandard => {
-                    "Legacy 802.11n adapters lack the 5 GHz channel-synchronization and frame scheduling capabilities required by Apple AWDL."
+                    "Older 802.11n wireless adapters do not support the 5 GHz direct-link features required by Apple AirDrop."
                 }
                 UnsupportedReason::UnknownAdapter => {
-                    "This wireless adapter is not in JustDrop's supported hardware catalog and has no available userspace AWDL radio backend."
+                    "This wireless adapter is not yet in JustDrop's supported hardware catalog."
                 }
             };
             GuidanceItem {
                 code: GuidanceCode::Tier4UnsupportedAdapter,
                 severity: Severity::Error,
-                what_happened: format!("Your detected wireless adapter is currently unsupported: {chipset} ({hwid})."),
+                what_happened: format!("Your current wireless adapter is not supported: {chipset} ({hwid})."),
                 why: why.into(),
                 how_to_fix: format!(
-                    "No hardware disassembly is required—plug in a low-cost, plug-and-play Tier 1 dedicated USB Wi-Fi adapter (zero impact on your existing Wi-Fi). Recommended technical specs (no commercial links): {specs}."
+                    "No hardware replacement is needed—just plug in a dedicated USB Wi-Fi adapter (your existing Wi-Fi stays unaffected). Reference technical specs: {specs}."
                 ),
             }
         }
@@ -439,19 +438,19 @@ pub fn guidance_no_wireless_adapter(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::NoWirelessAdapterFound,
             severity: Severity::Error,
-            what_happened: "未检测到任何可用的无线网卡。".into(),
-            why: "原生 Apple 隔空投送（AWDL）需要支持原始 802.11 帧收发的无线电硬件，无法仅通过有线网口运行。".into(),
+            what_happened: "未检测到可用的无线网卡。".into(),
+            why: "与 iPhone / Mac 建立隔空投送连接需要支持 5 GHz 无线直连的无线网卡，无法仅通过有线网口完成。".into(),
             how_to_fix: format!(
-                "请插入一块兼容的 Tier 1 独立 USB 无线网卡后重新检测。推荐技术规格（仅芯片与 VID/PID，无商业导流）：{specs}。"
+                "请插入一块兼容的独立 USB 无线网卡后重新检测。参考技术规格：{specs}。"
             ),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::NoWirelessAdapterFound,
             severity: Severity::Error,
-            what_happened: "No wireless network adapter was detected on this PC.".into(),
-            why: "Native Apple AirDrop (AWDL) requires wireless radio hardware capable of raw 802.11 frames and cannot run over Ethernet alone.".into(),
+            what_happened: "No wireless network adapter was found on this PC.".into(),
+            why: "Apple AirDrop requires a compatible 5 GHz wireless adapter for direct peer-to-peer transfers and cannot run over Ethernet alone.".into(),
             how_to_fix: format!(
-                "Plug in a compatible Tier 1 dedicated USB wireless adapter and re-run detection. Recommended technical specs (chipset & VID/PID only, no commercial links): {specs}."
+                "Plug in a compatible dedicated USB wireless adapter and re-run detection. Reference technical specs: {specs}."
             ),
         },
     }
@@ -462,15 +461,15 @@ pub fn guidance_ble_radio_off(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::BleRadioOff,
             severity: Severity::Warning,
-            what_happened: "本机蓝牙开关当前处于关闭状态，仅能接收文件。".into(),
-            why: "向附近 iPhone / iPad / Mac 主动发起隔空投送时，必须通过低功耗蓝牙（BLE）广播唤醒对方设备的 AWDL 无线电。".into(),
-            how_to_fix: "请打开 Windows「设置 → 蓝牙和其他设备」并开启蓝牙开关，然后点击重新检测即可解锁双向收发。".into(),
+            what_happened: "本机蓝牙当前已关闭，目前仅能接收文件。".into(),
+            why: "向附近的 iPhone、iPad 或 Mac 主动发送文件时，需要先通过低功耗蓝牙唤醒对方设备。".into(),
+            how_to_fix: "请打开 Windows「设置 → 蓝牙和其他设备」开启蓝牙，然后点击重新检测即可启用发送功能。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::BleRadioOff,
             severity: Severity::Warning,
             what_happened: "Bluetooth is currently turned off; JustDrop can only receive files.".into(),
-            why: "Sending files to a nearby iPhone, iPad, or Mac requires a BLE advertisement to wake up the peer's AWDL radio.".into(),
+            why: "Sending files to a nearby iPhone, iPad, or Mac requires Bluetooth to wake the other device.".into(),
             how_to_fix: "Open Windows Settings → Bluetooth & devices, turn Bluetooth on, and re-run detection to enable sending.".into(),
         },
     }
@@ -481,16 +480,16 @@ pub fn guidance_ble_peripheral_unsupported(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::BlePeripheralUnsupported,
             severity: Severity::Warning,
-            what_happened: "当前蓝牙适配器不支持 BLE 外设广播（Peripheral Role），仅可接收文件。".into(),
-            why: "主动唤醒 Apple 设备发起发送需要 Windows 蓝牙硬件支持低功耗蓝牙外设广播角色。".into(),
-            how_to_fix: "请更新蓝牙官方驱动，或使用支持蓝牙 5.0+ BLE 外设广播的 USB 蓝牙适配器；若仅需从 iPhone/Mac 接收文件则可直接使用。".into(),
+            what_happened: "当前蓝牙硬件不支持低功耗蓝牙广播功能，目前仅可接收文件。".into(),
+            why: "向 Apple 设备主动发起传输时，需要本机蓝牙发出唤醒信号；旧款蓝牙适配器可能不支持此特性。".into(),
+            how_to_fix: "可尝试更新蓝牙官方驱动，或使用支持低功耗蓝牙广播的蓝牙 5.0+ USB 适配器；如果只需从 iPhone/Mac 接收文件则可直接使用。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::BlePeripheralUnsupported,
             severity: Severity::Warning,
-            what_happened: "Your Bluetooth adapter does not support BLE Peripheral Role; receive-only mode is available.".into(),
-            why: "Waking nearby Apple devices to initiate outgoing AirDrop transfers requires BLE peripheral advertising support in the Bluetooth radio.".into(),
-            how_to_fix: "Update your Bluetooth driver or attach a Bluetooth 5.0+ USB dongle that supports BLE Peripheral Role; receiving files from iPhone/Mac still works as-is.".into(),
+            what_happened: "Your Bluetooth adapter does not support Bluetooth Low Energy broadcasting; only receiving is available.".into(),
+            why: "Waking nearby Apple devices for outgoing transfers requires Bluetooth wake-signal broadcasting, which some older adapters lack.".into(),
+            how_to_fix: "Update your Bluetooth driver or attach a modern Bluetooth 5.0+ USB adapter; receiving files from iPhone or Mac still works as-is.".into(),
         },
     }
 }
@@ -500,16 +499,16 @@ pub fn guidance_ble_missing(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::BleAdapterMissing,
             severity: Severity::Warning,
-            what_happened: "未检测到支持低功耗蓝牙（BLE）的蓝牙适配器，当前仅可接收文件。".into(),
-            why: "缺少蓝牙适配器时无法发送 BLE 唤醒信号来主动发现附近的 Apple 设备。".into(),
-            how_to_fix: "请检查主板/BIOS 蓝牙开关与设备管理器驱动状态，或接入一枚支持 BLE 外设广播的 USB 蓝牙适配器。".into(),
+            what_happened: "未检测到支持低功耗蓝牙的蓝牙模块，当前仅可接收文件。".into(),
+            why: "缺少蓝牙模块时无法主动发送唤醒信号来发现附近的 Apple 设备。".into(),
+            how_to_fix: "请检查电脑蓝牙开关或驱动状态，或插上一枚常见的蓝牙 5.0+ USB 适配器。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::BleAdapterMissing,
             severity: Severity::Warning,
-            what_happened: "No Bluetooth Low Energy (BLE) adapter was found; only receiving is available.".into(),
-            why: "Without a BLE radio, JustDrop cannot broadcast wake-up packets to discover nearby Apple devices for outgoing transfers.".into(),
-            how_to_fix: "Verify Bluetooth is enabled in BIOS/Device Manager or plug in a BLE-capable USB Bluetooth adapter.".into(),
+            what_happened: "No Bluetooth Low Energy adapter was detected; only receiving is available.".into(),
+            why: "Without Bluetooth, JustDrop cannot broadcast wake signals to discover nearby Apple devices for sending.".into(),
+            how_to_fix: "Check that Bluetooth is enabled in Device Manager/BIOS, or plug in a Bluetooth 5.0+ USB adapter.".into(),
         },
     }
 }
@@ -519,16 +518,16 @@ pub fn guidance_ble_service_stopped(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::BleServiceStopped,
             severity: Severity::Warning,
-            what_happened: "Windows 蓝牙支持服务（bthserv）未运行。".into(),
-            why: "蓝牙服务停止会导致 JustDrop 无法访问 WinRT 蓝牙广播接口，从而无法主动唤醒附近 Apple 设备。".into(),
-            how_to_fix: "请在 Windows「服务」中启动「蓝牙支持服务（Bluetooth Support Service）」并将其设为手动或自动启动，然后重新检测。".into(),
+            what_happened: "Windows 蓝牙支持服务未运行，当前仅可接收文件。".into(),
+            why: "蓝牙支持服务停止后，JustDrop 无法调用系统蓝牙发出唤醒信号，从而无法主动发现附近的 Apple 设备。".into(),
+            how_to_fix: "请在 Windows「服务」中启动「蓝牙支持服务（Bluetooth Support Service）」并设为手动或自动启动，然后重新检测。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::BleServiceStopped,
             severity: Severity::Warning,
-            what_happened: "The Windows Bluetooth Support Service (bthserv) is not running.".into(),
-            why: "When the Bluetooth service is stopped, JustDrop cannot access WinRT BLE advertising APIs to wake nearby Apple devices.".into(),
-            how_to_fix: "Start \"Bluetooth Support Service\" (bthserv) in Windows Services and re-run detection.".into(),
+            what_happened: "The Windows Bluetooth Support Service is not running; only receiving is available.".into(),
+            why: "While the Bluetooth service is stopped, JustDrop cannot wake nearby Apple devices for outgoing transfers.".into(),
+            how_to_fix: "Start \"Bluetooth Support Service\" in Windows Services and re-run detection.".into(),
         },
     }
 }
@@ -539,16 +538,16 @@ pub fn guidance_conflicting_virtual_adapters(names: &[String], locale: Locale) -
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::ConflictingVirtualAdapter,
             severity: Severity::Warning,
-            what_happened: format!("检测到可能冲突的残留虚拟网卡：{joined}。"),
-            why: "残留的 awdl0 或其他 Wintun 虚拟网卡可能与 JustDrop 的 fe80::/64 链路本地路由冲突，导致发现超时或传输失败。".into(),
-            how_to_fix: "请退出其他 AWDL 工具，并在开始菜单运行「JustDrop — 恢复 Windows Wi-Fi」（或执行 justdrop restore-wifi）清理残留虚拟网卡后重试。".into(),
+            what_happened: format!("检测到可能引起冲突的残留虚拟网卡：{joined}。"),
+            why: "其他隔空投送工具留下的虚拟网络接口可能与 JustDrop 的直连通道冲突，导致找不到设备或传输超时。".into(),
+            how_to_fix: "请先退出其他隔空投送工具，再在开始菜单运行「JustDrop — 恢复 Windows Wi-Fi」（或执行 `justdrop restore-wifi`）清理残留虚拟网卡后重试。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::ConflictingVirtualAdapter,
             severity: Severity::Warning,
             what_happened: format!("Detected potentially conflicting virtual network adapter(s): {joined}."),
-            why: "Residual awdl0 or Wintun interfaces from other tools can conflict with JustDrop's fe80::/64 link-local routing and cause discovery timeouts.".into(),
-            how_to_fix: "Close other AWDL tools and run \"JustDrop — Restore Windows Wi-Fi\" (or `justdrop restore-wifi`) to clean up residual virtual adapters, then re-check.".into(),
+            why: "Leftover virtual network interfaces from other AirDrop tools can conflict with JustDrop's direct transfer channel and cause discovery timeouts.".into(),
+            how_to_fix: "Close other AirDrop tools and run \"JustDrop — Restore Windows Wi-Fi\" from the Start Menu (or `justdrop restore-wifi`) to clean up residual virtual adapters, then try again.".into(),
         },
     }
 }
@@ -558,16 +557,16 @@ pub fn guidance_missing_lock_memory(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::MissingLockMemoryPrivilege,
             severity: Severity::Info,
-            what_happened: "当前会话未检测到可用的「锁定内存页（SeLockMemoryPrivilege）」权限，且尚未检测到以 LocalSystem 运行的 JustDropService 系统服务。".into(),
-            why: "Tier 1 独立 USB 无线电模式完全不需要此权限；仅在使用内置 PCIe 网卡的 UMDF 2 regproxy 用户态 AWE DMA 模式时才需要该权限。Windows 官方安装包注册的 JustDropService 以 LocalSystem 运行，天然拥有该权限；但以管理员身份手动运行便携版 `--sniff` / `--console` 时，交互用户令牌默认不带此权限。".into(),
-            how_to_fix: "使用 USB 网卡无需任何操作；使用内置 PCIe 网卡时，请通过官方安装包安装并启动 JustDropService（LocalSystem），或在 `secpol.msc`（本地安全策略 → 本地策略 → 用户权限分配 → 锁定内存页）为当前账户授权并注销重新登录。".into(),
+            what_happened: "当前会话未检测到可用的「锁定内存页」权限，且尚未检测到以 LocalSystem 运行的 JustDropService 系统服务。".into(),
+            why: "使用独立 USB 无线网卡时完全不需要此权限；仅在使用内置无线网卡直连时才需要该权限。由安装包注册的 JustDropService 以 LocalSystem 运行并自动具备此权限，而以管理员身份手动运行交互命令行工具时默认不带该权限。".into(),
+            how_to_fix: "使用 USB 网卡无需任何操作；使用内置无线网卡时，请安装并启动 JustDropService（LocalSystem），或在 `secpol.msc`（本地安全策略 → 本地策略 → 用户权限分配 → 锁定内存页）中为当前账户授权并注销重新登录。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::MissingLockMemoryPrivilege,
             severity: Severity::Info,
-            what_happened: "Lock Pages in Memory (SeLockMemoryPrivilege) is not held by the current token and no LocalSystem JustDropService installation was detected.".into(),
-            why: "Tier 1 dedicated USB mode does NOT need this privilege; it is only required for built-in PCIe UMDF 2 regproxy user-mode AWE DMA. JustDropService installed as LocalSystem holds SeLockMemoryPrivilege automatically, whereas interactive Administrator shells (e.g. portable `--sniff` / `--console`) do not hold it by default.".into(),
-            how_to_fix: "No action needed for USB adapters. For built-in PCIe mode, install and run JustDropService (LocalSystem), or grant \"Lock pages in memory\" in `secpol.msc` (Local Policies → User Rights Assignment) and sign out/in before running interactive CLI tools.".into(),
+            what_happened: "Lock Pages in Memory permission is not held by the current session and no LocalSystem JustDropService installation was detected.".into(),
+            why: "Dedicated USB adapters do not need this permission; it is only used by built-in Wi-Fi direct transfers. Installed JustDropService runs as LocalSystem and holds it automatically, whereas interactive Administrator shells do not hold it by default.".into(),
+            how_to_fix: "No action needed for USB adapters. For built-in Wi-Fi mode, install and run JustDropService (LocalSystem), or grant \"Lock pages in memory\" in `secpol.msc` (Local Policies → User Rights Assignment) and sign out/in before running interactive CLI tools.".into(),
         },
     }
 }
