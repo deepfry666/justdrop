@@ -16,7 +16,7 @@
 ;   - SHA-256 verified {#StageDir}\firmware\{rtw88\rtw8822b_fw.bin,rtw89\rtw8852c_fw-1.bin,rtw89\rtw8852b_fw-1.bin,rtw89\rtw8922a_fw-4.bin,rtlwifi\rtl8821aefw_29.bin,LICENCE.rtlwifi_firmware.txt} (fetched at build time by verify-firmware.ps1; never in git)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0-alpha.1"
+  #define MyAppVersion "0.1.0-alpha.19"
 #endif
 
 #ifndef StageDir
