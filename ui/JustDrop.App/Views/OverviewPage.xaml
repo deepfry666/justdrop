@@ -4,7 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:JustDrop.App.Controls"
-    xmlns:models="using:JustDrop.App.Models">
+    xmlns:vm="using:JustDrop.App.ViewModels">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,8">
         <StackPanel
@@ -72,16 +72,15 @@
                         Grid.Column="2"
                         VerticalAlignment="Center"
                         Style="{StaticResource JustDropPrimaryButtonStyle}"
-                        Command="{x:Bind ViewModel.QuickStartEnableCommand}"
-                        AutomationProperties.Name="Turn on AirDrop now" />
+                        Command="{x:Bind ViewModel.QuickStartEnableCommand}" />
 
                     <Button
+                        x:Name="OnboardingDismissBtn"
                         Grid.Column="3"
                         VerticalAlignment="Center"
                         Style="{StaticResource JustDropSubtleButtonStyle}"
                         Padding="6"
-                        Command="{x:Bind ViewModel.DismissOnboardingCommand}"
-                        AutomationProperties.Name="Dismiss onboarding guide">
+                        Command="{x:Bind ViewModel.DismissOnboardingCommand}">
                         <FontIcon Glyph="&#xE711;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                     </Button>
                 </Grid>
@@ -113,19 +112,16 @@
                             x:Name="AuthorizePcieBtn"
                             Visibility="{x:Bind ViewModel.IsPcieAuthorizationRequired, Mode=OneWay}"
                             Style="{StaticResource JustDropPrimaryButtonStyle}"
-                            Command="{x:Bind ViewModel.AuthorizeAndEnablePcieCommand}"
-                            AutomationProperties.Name="Authorize built-in Wi-Fi mode" />
+                            Command="{x:Bind ViewModel.AuthorizeAndEnablePcieCommand}" />
                         <Button
                             x:Name="AuthorizeExperimentalTier3Btn"
                             Visibility="{x:Bind ViewModel.IsExperimentalTier3AuthorizationRequired, Mode=OneWay}"
                             Style="{StaticResource JustDropPrimaryButtonStyle}"
-                            Command="{x:Bind ViewModel.AuthorizeAndEnableExperimentalTier3Command}"
-                            AutomationProperties.Name="Authorize compatibility Wi-Fi mode" />
+                            Command="{x:Bind ViewModel.AuthorizeAndEnableExperimentalTier3Command}" />
                         <Button
                             x:Name="OpenCompatFromErrorBtn"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
-                            AutomationProperties.Name="Open device compatibility" />
+                            Command="{x:Bind ViewModel.OpenCompatibilityCommand}" />
                     </StackPanel>
                 </InfoBar.Content>
             </InfoBar>
@@ -215,8 +211,7 @@
                                 MinWidth="0"
                                 VerticalAlignment="Center"
                                 IsOn="{x:Bind ViewModel.IsAirDropEnabled, Mode=OneWay}"
-                                Toggled="OnRadioSwitchToggled"
-                                AutomationProperties.Name="Enable or disable AirDrop" />
+                                Toggled="OnRadioSwitchToggled" />
                         </Grid>
                     </Border>
 
@@ -310,20 +305,17 @@
                                     x:Name="BrowseFilesButton"
                                     x:Uid="OverviewDropZoneBrowseBtn"
                                     Style="{StaticResource JustDropPrimaryButtonStyle}"
-                                    Click="OnBrowseFilesClicked"
-                                    AutomationProperties.Name="Choose files to send via AirDrop" />
+                                    Click="OnBrowseFilesClicked" />
                                 <Button
                                     x:Name="BrowseFolderButton"
                                     x:Uid="OverviewDropZoneFolderBtn"
                                     Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                    Click="OnBrowseFolderClicked"
-                                    AutomationProperties.Name="Choose a folder to send via AirDrop" />
+                                    Click="OnBrowseFolderClicked" />
                                 <Button
                                     x:Name="SendLinkButton"
                                     x:Uid="OverviewDropZoneLinkBtn"
                                     Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                    Click="OnSendLinkClicked"
-                                    AutomationProperties.Name="Send a web link via AirDrop" />
+                                    Click="OnSendLinkClicked" />
                             </StackPanel>
                         </StackPanel>
                     </Border>
@@ -369,9 +361,9 @@
                                 Grid.Column="1"
                                 Visibility="{x:Bind ViewModel.HasRecentTransfers, Mode=OneWay}"
                                 Style="{StaticResource JustDropSubtleButtonStyle}"
+                                Foreground="{ThemeResource JustDropStatusErrorBrush}"
                                 Padding="10,6"
-                                Click="OnClearHistoryClicked"
-                                AutomationProperties.Name="Clear transfer history" />
+                                Click="OnClearHistoryClicked" />
 
                             <Button
                                 x:Name="OpenFolderButton"
@@ -379,8 +371,7 @@
                                 Grid.Column="2"
                                 Style="{StaticResource JustDropSecondaryButtonStyle}"
                                 Padding="10,6"
-                                Command="{x:Bind ViewModel.OpenSaveFolderCommand}"
-                                AutomationProperties.Name="Open save folder" />
+                                Command="{x:Bind ViewModel.OpenSaveFolderCommand}" />
                         </Grid>
 
                         <Grid Grid.Row="1">
@@ -404,13 +395,13 @@
                             </StackPanel>
 
                             <ListView
+                                x:Name="RecentTransfersListView"
                                 Visibility="{x:Bind ViewModel.HasRecentTransfers, Mode=OneWay}"
                                 MaxHeight="440"
-                                ItemsSource="{x:Bind ViewModel.RecentTransfers}"
+                                ItemsSource="{x:Bind ViewModel.RecentTransferItems}"
                                 IsItemClickEnabled="True"
                                 SelectionMode="None"
-                                ItemClick="OnRecentTransferClicked"
-                                AutomationProperties.Name="Recent AirDrop transfers">
+                                ItemClick="OnRecentTransferClicked">
                                 <ListView.ItemContainerStyle>
                                     <Style TargetType="ListViewItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -419,7 +410,7 @@
                                     </Style>
                                 </ListView.ItemContainerStyle>
                                 <ListView.ItemTemplate>
-                                    <DataTemplate x:DataType="models:TransferHistoryItem">
+                                    <DataTemplate x:DataType="vm:TransferHistoryDisplayItem">
                                         <Border
                                             Padding="12,10"
                                             CornerRadius="{StaticResource JustDropControlCornerRadius}"
@@ -458,12 +449,28 @@
                                                 </Grid>
 
                                                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                                    <TextBlock
-                                                        Text="{x:Bind PeerName}"
-                                                        FontFamily="{StaticResource JustDropFontFamily}"
-                                                        FontSize="13"
-                                                        FontWeight="SemiBold"
-                                                        TextTrimming="CharacterEllipsis" />
+                                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                                        <TextBlock
+                                                            Text="{x:Bind PeerName}"
+                                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                                            FontSize="13"
+                                                            FontWeight="SemiBold"
+                                                            TextTrimming="CharacterEllipsis"
+                                                            VerticalAlignment="Center" />
+                                                        <Border
+                                                            Visibility="{x:Bind IsFailed}"
+                                                            CornerRadius="{StaticResource JustDropPillCornerRadius}"
+                                                            Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
+                                                            Padding="7,1"
+                                                            VerticalAlignment="Center">
+                                                            <TextBlock
+                                                                Text="{x:Bind FailedBadgeText}"
+                                                                FontFamily="{StaticResource JustDropFontFamily}"
+                                                                FontSize="10.5"
+                                                                FontWeight="SemiBold"
+                                                                Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                                                        </Border>
+                                                    </StackPanel>
                                                     <TextBlock
                                                         Text="{x:Bind Summary}"
                                                         Style="{StaticResource JustDropTabularCaptionStyle}"

@@ -507,6 +507,7 @@ func (windowsPlatform) HardenProgramDataACL(dataDir string) error {
 		"logs",
 		"diagnostics",
 		"firmware",
+		filepath.Join("firmware", "rtw88"),
 		filepath.Join("firmware", "rtw89"),
 		filepath.Join("firmware", "rtlwifi"),
 	} {
@@ -618,25 +619,73 @@ func (p windowsPlatform) DeleteService(ctx context.Context) error {
 	return nil
 }
 
-func (windowsPlatform) RestoreWifiAndFirewall(installDir string) error {
+func (p windowsPlatform) RestoreWifiAndFirewall(installDir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	restoreExe := filepath.Join(installDir, RestoreWifiExeName)
+	oemScript := filepath.Join(installDir, "driver", "regproxy", "scripts", "restore-oem-wifi.ps1")
+	rollbackJSON := filepath.Join(p.ProgramDataDir(), "regproxy-rollback.json")
+	_, rollbackErr := os.Stat(rollbackJSON)
+	rollbackExists := rollbackErr == nil
+
+	var restoreErr error
 	if _, err := os.Stat(restoreExe); err == nil {
 		args := []string{"--quiet"}
-		oemScript := filepath.Join(installDir, "driver", "regproxy", "scripts", "restore-oem-wifi.ps1")
 		if _, serr := os.Stat(oemScript); serr == nil {
 			args = append(args, "--oem-script", oemScript)
+		} else if !rollbackExists {
+			args = append(args, "--skip-oem-rollback")
 		}
-		_, _ = runHiddenCmd(ctx, restoreExe, args...)
+		out, rerr := runHiddenCmd(ctx, restoreExe, args...)
+		if rerr != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail != "" {
+				restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w）：%s", rerr, detail)
+			} else {
+				restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w）", rerr)
+			}
+		} else if _, rStatErr := os.Stat(rollbackJSON); rStatErr == nil {
+			// Belt-and-suspenders fallback: if regproxy-rollback.json still exists, invoke restore-oem-wifi.ps1 directly.
+			if _, serr := os.Stat(oemScript); serr == nil {
+				psOut, psErr := runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oemScript)
+				if psErr != nil {
+					detail := strings.TrimSpace(string(psOut))
+					if detail != "" {
+						restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w）：%s（保留 %s）", psErr, detail, rollbackJSON)
+					} else {
+						restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w，保留 %s）", psErr, rollbackJSON)
+					}
+				} else if _, stillErr := os.Stat(rollbackJSON); stillErr == nil {
+					restoreErr = fmt.Errorf("未确认清除网络回滚记录 %s", rollbackJSON)
+				}
+			} else {
+				restoreErr = fmt.Errorf("未确认清除网络回滚记录 %s 且缺少恢复脚本 %s", rollbackJSON, oemScript)
+			}
+		}
+	} else if rollbackExists {
+		if _, serr := os.Stat(oemScript); serr == nil {
+			psOut, psErr := runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oemScript)
+			if psErr != nil {
+				detail := strings.TrimSpace(string(psOut))
+				if detail != "" {
+					restoreErr = fmt.Errorf("缺少恢复程序 %s 且执行恢复脚本失败（%w）：%s", restoreExe, psErr, detail)
+				} else {
+					restoreErr = fmt.Errorf("缺少恢复程序 %s 且执行恢复脚本失败（%w）", restoreExe, psErr)
+				}
+			} else if _, stillErr := os.Stat(rollbackJSON); stillErr == nil {
+				restoreErr = fmt.Errorf("未确认清除网络回滚记录 %s", rollbackJSON)
+			}
+		} else {
+			restoreErr = fmt.Errorf("缺少恢复程序 %s 且网络回滚记录 %s 仍存在", restoreExe, rollbackJSON)
+		}
 	}
 
 	// Belt-and-suspenders firewall rule cleanup (ensures zero residual rules
 	// even if the service was already stopped or restore-wifi binary was absent).
 	const fwCleanup = `Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop HTTPS (awdl0)' -ErrorAction SilentlyContinue; Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop mDNS (awdl0)' -ErrorAction SilentlyContinue; Get-NetFirewallRule -Group 'JustDrop AWDL' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue`
 	_, _ = runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", fwCleanup)
-	return nil
+	return restoreErr
 }
 
 func appendSetupLog(dataDir, msg string) {

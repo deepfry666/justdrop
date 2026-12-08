@@ -1,11 +1,12 @@
 use justdrop_diag::{
-    classify_adapter, classify_virtual_adapter_conflict, is_benign_vpn_virtual_adapter,
-    is_known_usb_wifi_or_modeswitch, redact_report, run_diagnostics, run_diagnostics_with_options,
-    BleCapabilities, BusType, ConflictKind, DiagnosticReport, EvalOptions, GuidanceCode,
-    HardwareId, HostMetadata, Locale, MatchKind, MilestoneStage, MockProbe, NativeProbe,
-    NextAction, OsInfo, OverallVerdict, RadioMode, RawAdapter, RawSystemSnapshot,
-    RedactedDiagnosticReport, RedactionSession, SecurityEnvironment, SupportTier,
-    TelemetrySnapshot, UnsupportedReason, ValidationStatus, VirtualAdapterConflict,
+    classify_adapter, classify_virtual_adapter_conflict,
+    classify_virtual_adapter_conflict_with_context, is_benign_vpn_virtual_adapter,
+    is_justdrop_own_awdl_adapter, is_known_usb_wifi_or_modeswitch, redact_report, run_diagnostics,
+    run_diagnostics_with_options, BleCapabilities, BusType, ConflictKind, DiagnosticReport,
+    EvalOptions, GuidanceCode, HardwareId, HostMetadata, Locale, MatchKind, MilestoneStage,
+    MockProbe, NativeProbe, NextAction, OsInfo, OverallVerdict, RadioMode, RawAdapter,
+    RawSystemSnapshot, RedactedDiagnosticReport, RedactionSession, SecurityEnvironment,
+    SupportTier, TelemetrySnapshot, UnsupportedReason, ValidationStatus, VirtualAdapterConflict,
     ADAPTER_CATALOG, MAX_RECENT_ERROR_LINES,
 };
 use tempfile::tempdir;
@@ -228,7 +229,8 @@ fn classify_tier2_builtin_adapters() {
     }
 
     // Verify Realtek PCIe hardware validation maturity:
-    // RTL8852CE is hardware-verified; RTL8852BE and RTL8922AE are bringup-ready.
+    // RTL8852CE is hardware-verified; RTL8852BE and RTL8922AE have incomplete BB/RF/PLL bringup
+    // and remain Cataloged so diagnostics never report them as production Ready.
     let c852 = classify_adapter(
         HardwareId::parse("PCI\\VEN_10EC&DEV_C852").as_ref(),
         Some("Realtek 8852CE WiFi 6E PCI-E NIC"),
@@ -241,13 +243,13 @@ fn classify_tier2_builtin_adapters() {
     );
     assert_eq!(b852.tier, SupportTier::Tier2);
     assert_eq!(b852.wifi_generation.as_deref(), Some("Wi-Fi 6"));
-    assert_eq!(b852.validation, ValidationStatus::BringupReady);
+    assert_eq!(b852.validation, ValidationStatus::Cataloged);
 
     let a8922 = classify_adapter(
         HardwareId::parse("PCI\\VEN_10EC&DEV_8922").as_ref(),
         Some("Realtek 8922AE WiFi 7 PCI-E NIC"),
     );
-    assert_eq!(a8922.validation, ValidationStatus::BringupReady);
+    assert_eq!(a8922.validation, ValidationStatus::Cataloged);
 
     // Guard against accidental duplicate (bus, vendor, device) entries in ADAPTER_CATALOG.
     let mut seen = std::collections::HashSet::new();
@@ -441,10 +443,32 @@ fn verdict_modeswitch_required_when_only_cdrom_usb_detected() {
 
 #[test]
 fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
-    let probe_t2 = MockProbe::tier2_builtin_ax210();
+    // 1. Unimplemented Cataloged Tier 2 (Intel AX210) MUST NOT be reported as Ready
+    //    or emit EnableBuiltInOnDemand; it must recommend Tier 1 USB adapters instead (ID-03).
+    let probe_ax210 = MockProbe::tier2_builtin_ax210();
+    let report_ax210 = run_diagnostics(&probe_ax210).unwrap();
+    assert_eq!(report_ax210.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert_eq!(report_ax210.best_tier, Some(SupportTier::Tier2));
+    assert!(!report_ax210
+        .next_actions
+        .contains(&NextAction::EnableBuiltInOnDemand));
+    assert!(report_ax210
+        .next_actions
+        .contains(&NextAction::AcquireTier1UsbAdapter));
+    assert!(!report_ax210.recommended_usb_specs.is_empty());
 
-    // Default evaluation recognizes Tier 2 as Ready (with on-demand M3 action + SeLockMemory info)
-    let report_default = run_diagnostics(&probe_t2).unwrap();
+    // 2. Implemented/HardwareVerified Tier 2 (Realtek RTL8852CE) IS Ready by default,
+    //    emits EnableBuiltInOnDemand + SeLockMemory notice when service/token lacks privilege,
+    //    and yields NeedsCompatibleAdapter under strict M1 USB-only mode.
+    let mut probe_8852ce = MockProbe::tier1_ready();
+    probe_8852ce.snapshot_mut().adapters = vec![sample_adapter(
+        "Realtek 8852CE WiFi 6E PCI-E NIC",
+        &["PCI\\VEN_10EC&DEV_C852&SUBSYS_C85210EC&REV_01"],
+        BusType::Pci,
+        Some("Realtek Semiconductor Corp."),
+        Some("6001.16.172.0"),
+    )];
+    let report_default = run_diagnostics(&probe_8852ce).unwrap();
     assert_eq!(report_default.verdict, OverallVerdict::Ready);
     assert!(report_default
         .next_actions
@@ -455,14 +479,16 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
         GuidanceCode::MissingLockMemoryPrivilege
     ));
 
-    // Strict M1 USB-only mode flags Tier 2 as NeedsCompatibleAdapter + recommends Tier 1 USB specs
-    let report_m1 = run_diagnostics_with_options(&probe_t2, EvalOptions::m1_usb_only()).unwrap();
+    // Strict M1 USB-only mode flags even verified Tier 2 as NeedsCompatibleAdapter + recommends Tier 1 USB specs
+    let report_m1 =
+        run_diagnostics_with_options(&probe_8852ce, EvalOptions::m1_usb_only()).unwrap();
     assert_eq!(report_m1.verdict, OverallVerdict::NeedsCompatibleAdapter);
     assert!(!report_m1.recommended_usb_specs.is_empty());
 
-    // Tier 3 BE200: NeedsCompatibleAdapter by default, Ready when experimental opt-in enabled
-    let mut probe_t3 = MockProbe::tier1_ready();
-    probe_t3.snapshot_mut().adapters = vec![RawAdapter {
+    // Cataloged Tier 3 BE200 (no userspace radio driver yet): stays NeedsCompatibleAdapter
+    // and RadioMode::Unsupported even when experimental Tier 3 opt-in is enabled (ID-03).
+    let mut probe_t3_cataloged = MockProbe::tier1_ready();
+    probe_t3_cataloged.snapshot_mut().adapters = vec![RawAdapter {
         description: None,
         ..sample_adapter(
             "Intel(R) Wi-Fi 7 BE200 320MHz",
@@ -472,14 +498,92 @@ fn verdict_tier2_default_vs_m1_strict_and_tier3_opt_in() {
             Some("23.80.0.1"),
         )
     }];
-    let report_t3_default = run_diagnostics(&probe_t3).unwrap();
+    let report_t3_cat_default = run_diagnostics(&probe_t3_cataloged).unwrap();
+    assert_eq!(
+        report_t3_cat_default.verdict,
+        OverallVerdict::NeedsCompatibleAdapter
+    );
+    assert_eq!(
+        report_t3_cat_default.recommended_mode,
+        RadioMode::Unsupported
+    );
+    assert!(has_guidance(
+        &report_t3_cat_default,
+        Locale::EnUs,
+        GuidanceCode::Tier2BuiltInOnDemand
+    ));
+    let report_t3_cat_optin =
+        run_diagnostics_with_options(&probe_t3_cataloged, EvalOptions::with_experimental())
+            .unwrap();
+    assert_eq!(
+        report_t3_cat_optin.verdict,
+        OverallVerdict::NeedsCompatibleAdapter
+    );
+    assert_eq!(report_t3_cat_optin.recommended_mode, RadioMode::Unsupported);
+
+    // Implemented BringupReady Tier 3 RTL8821AE: NeedsCompatibleAdapter by default,
+    // Ready + ExperimentalBuiltIn when experimental opt-in is enabled.
+    let mut probe_t3_rtl8821ae = MockProbe::tier1_ready();
+    probe_t3_rtl8821ae.snapshot_mut().adapters = vec![RawAdapter {
+        description: None,
+        ..sample_adapter(
+            "Realtek 8821AE Wireless LAN 802.11ac PCI-E NIC",
+            &["PCI\\VEN_10EC&DEV_8821"],
+            BusType::Pci,
+            Some("Realtek"),
+            Some("2024.10.228.0"),
+        )
+    }];
+    let report_t3_default = run_diagnostics(&probe_t3_rtl8821ae).unwrap();
     assert_eq!(
         report_t3_default.verdict,
         OverallVerdict::NeedsCompatibleAdapter
     );
+    assert_eq!(
+        report_t3_default.recommended_mode,
+        RadioMode::ExperimentalBuiltIn
+    );
     let report_t3_optin =
-        run_diagnostics_with_options(&probe_t3, EvalOptions::with_experimental()).unwrap();
+        run_diagnostics_with_options(&probe_t3_rtl8821ae, EvalOptions::with_experimental())
+            .unwrap();
     assert_eq!(report_t3_optin.verdict, OverallVerdict::Ready);
+
+    // Multi-adapter host with Cataloged Tier 1 RTL8912AU + HardwareVerified Tier 2 RTL8852CE:
+    // best_tier and guidance MUST select the actionable RTL8852CE so guidance agrees with Ready!
+    let mut probe_multi = MockProbe::tier1_ready();
+    probe_multi.snapshot_mut().adapters = vec![
+        sample_adapter(
+            "Realtek 8912AU Wi-Fi 7 USB",
+            &["USB\\VID_0BDA&PID_8912"],
+            BusType::Usb,
+            Some("Realtek"),
+            Some("1.0.0.0"),
+        ),
+        sample_adapter(
+            "Realtek 8852CE WiFi 6E PCI-E NIC",
+            &["PCI\\VEN_10EC&DEV_C852"],
+            BusType::Pci,
+            Some("Realtek"),
+            Some("6001.16.126.0"),
+        ),
+    ];
+    let report_multi = run_diagnostics(&probe_multi).unwrap();
+    assert_eq!(report_multi.verdict, OverallVerdict::Ready);
+    assert_eq!(report_multi.recommended_mode, RadioMode::BuiltInOnDemand);
+    assert_eq!(report_multi.best_tier, Some(SupportTier::Tier2));
+    assert!(has_guidance(
+        &report_multi,
+        Locale::EnUs,
+        GuidanceCode::Tier2BuiltInOnDemand
+    ));
+    assert!(
+        !has_guidance(
+            &report_multi,
+            Locale::EnUs,
+            GuidanceCode::Tier1DedicatedUsbReady
+        ),
+        "Cataloged RTL8912AU must not overshadow HardwareVerified RTL8852CE"
+    );
 }
 
 #[test]
@@ -733,13 +837,7 @@ fn redaction_eliminates_all_sensitive_fields_consistently_across_json_markdown_a
     let tail_logs = &redacted.telemetry.recent_error_lines[495..];
     for (idx, expected_tokens) in [
         (0, &["host=[HOST-1]", "[MAC-1]", "[IP-2]", "[IP-1]"][..]),
-        (
-            1,
-            &[
-                "C:\\Users\\[USER-1]\\Downloads\\[FILE-1]",
-                "\\\\[HOST-1]\\Share",
-            ],
-        ),
+        (1, &["C:\\Users\\[USER-1]\\[FILE-1]", "\\\\[HOST-1]\\Share"]),
         (
             2,
             &[
@@ -753,7 +851,7 @@ fn redaction_eliminates_all_sensitive_fields_consistently_across_json_markdown_a
             &[
                 "peer_name=\"[PEER-2]\"",
                 "extra_ssid=[SSID-2]",
-                "/Users/[USER-1]/tmp",
+                "/Users/[USER-1]/[FILE-",
             ],
         ),
         // Timestamps and Rust paths must NOT be corrupted as IPv6
@@ -792,13 +890,14 @@ fn redaction_session_normalizes_ipv6_and_mac_variants_consistently() {
     assert_eq!(ip1, "[IP-1]");
     assert_eq!(ip1, ip2);
 
-    // Short username like "dev" must not corrupt PCI\VEN_8086&DEV_2725
+    // Short username like "dev" must not corrupt PCI\VEN_8086&DEV_2725, and subpath is redacted too
     let u = session.redact_user("dev");
     assert_eq!(u, "[USER-1]");
     let scrubbed = session.scrub_text("PCI\\VEN_8086&DEV_2725 user=dev path=C:\\Users\\dev\\a.txt");
     assert!(scrubbed.contains("PCI\\VEN_8086&DEV_2725"));
     assert!(scrubbed.contains("user=[USER-1]"));
-    assert!(scrubbed.contains("C:\\Users\\[USER-1]\\a.txt"));
+    assert!(scrubbed.contains("C:\\Users\\[USER-1]\\[FILE-"));
+    assert!(!scrubbed.contains("a.txt"));
 }
 
 // =============================================================================
@@ -1270,4 +1369,216 @@ fn i18n_user_facing_strings_contain_no_internal_engineering_jargon() {
             );
         }
     }
+}
+// =============================================================================
+// 6. Usability Audit Regression Tests (ID-03, ID-08, ID-12, ID-14, ID-15)
+// =============================================================================
+
+#[test]
+fn unimplemented_and_bringup_incomplete_adapters_never_report_production_ready() {
+    let non_ready_cases = [
+        (
+            "MediaTek Wi-Fi 6E MT7922",
+            "PCI\\VEN_14C3&DEV_7922",
+            BusType::Pci,
+        ),
+        (
+            "Realtek 8852BE Wi-Fi 6 PCI-E NIC",
+            "PCI\\VEN_10EC&DEV_B852",
+            BusType::Pci,
+        ),
+        (
+            "Realtek 8922AE Wi-Fi 7 PCI-E NIC",
+            "PCI\\VEN_10EC&DEV_8922",
+            BusType::Pci,
+        ),
+        (
+            "TP-Link BE6500UA (RTL8912AU)",
+            "USB\\VID_2357&PID_0146",
+            BusType::Usb,
+        ),
+    ];
+
+    for (name, hwid, bus) in non_ready_cases {
+        let snap = sample_snapshot(
+            "2026-12-07T16:00:00Z",
+            22631,
+            "23H2",
+            vec![sample_adapter(
+                name,
+                &[hwid],
+                bus,
+                Some("Vendor"),
+                Some("1.0"),
+            )],
+            "Bluetooth Adapter",
+        );
+        let report = DiagnosticReport::evaluate(&snap);
+        assert_eq!(
+            report.verdict,
+            OverallVerdict::NeedsCompatibleAdapter,
+            "{name} ({hwid}) must not report Ready before full RF bringup"
+        );
+        assert!(
+            !report
+                .next_actions
+                .contains(&NextAction::EnableBuiltInOnDemand),
+            "{name} must not emit EnableBuiltInOnDemand"
+        );
+        assert!(
+            !report
+                .next_actions
+                .contains(&NextAction::EnableDedicatedUsb),
+            "{name} must not emit EnableDedicatedUsb"
+        );
+        assert!(
+            report
+                .next_actions
+                .contains(&NextAction::AcquireTier1UsbAdapter),
+            "{name} should recommend Tier 1 USB"
+        );
+        assert!(!report.recommended_usb_specs.is_empty());
+    }
+}
+
+#[test]
+fn disabled_adapters_are_excluded_from_ready_verdict_and_own_active_awdl0_is_not_flagged() {
+    // ID-14: Device-Manager-disabled RTL8812BU must NOT evaluate as Ready.
+    let mut disabled_usb = sample_adapter(
+        "TP-Link Archer T3U",
+        &["USB\\VID_2357&PID_012D"],
+        BusType::Usb,
+        Some("Realtek"),
+        Some("1030.44.1014.2024"),
+    );
+    disabled_usb.is_enabled = false;
+    let snap = sample_snapshot(
+        "2026-12-07T16:00:00Z",
+        22631,
+        "23H2",
+        vec![disabled_usb],
+        "Intel Bluetooth",
+    );
+    let report = DiagnosticReport::evaluate(&snap);
+    assert_eq!(report.verdict, OverallVerdict::NeedsCompatibleAdapter);
+    assert!(!report
+        .next_actions
+        .contains(&NextAction::EnableDedicatedUsb));
+    let zh = report.guidance(Locale::ZhCn);
+    assert!(zh.iter().any(|g| g.what_happened.contains("禁用")));
+    let en = report.guidance(Locale::EnUs);
+    assert!(en.iter().any(|g| g.what_happened.contains("disabled")));
+
+    // ID-14: JustDrop's own active `awdl0` is NOT flagged while session is active,
+    // while stale/inactive `awdl0` or third-party `WinAWDL`/`NekoDrop` ARE flagged.
+    assert!(is_justdrop_own_awdl_adapter(
+        "awdl0",
+        "JustDrop AWDL Tunnel"
+    ));
+    assert_eq!(
+        classify_virtual_adapter_conflict_with_context("awdl0", "JustDrop AWDL Tunnel", true, true),
+        None
+    );
+    assert_eq!(
+        classify_virtual_adapter_conflict_with_context(
+            "awdl0",
+            "Wintun Userspace Tunnel",
+            true,
+            true
+        ),
+        None
+    );
+    assert!(classify_virtual_adapter_conflict_with_context(
+        "awdl0",
+        "JustDrop AWDL Tunnel",
+        true,
+        false
+    )
+    .is_some());
+    assert!(classify_virtual_adapter_conflict_with_context(
+        "awdl0",
+        "JustDrop AWDL Tunnel",
+        false,
+        true
+    )
+    .is_some());
+    assert!(classify_virtual_adapter_conflict_with_context(
+        "WinAWDL",
+        "WinAWDL Tunnel",
+        true,
+        true
+    )
+    .is_some());
+
+    // ID-14: Conflicting virtual adapter guidance must reference `justdrop restore-wifi`, NEVER `justdrop-cli`.
+    for locale in [Locale::ZhCn, Locale::EnUs] {
+        let g =
+            justdrop_diag::i18n::guidance_conflicting_virtual_adapters(&["awdl0".into()], locale);
+        assert!(g.how_to_fix.contains("justdrop restore-wifi"));
+        assert!(!g.how_to_fix.contains("justdrop-cli"));
+    }
+
+    // ID-12: Lock memory guidance must explain LocalSystem JustDropService and secpol.msc accurately.
+    for locale in [Locale::ZhCn, Locale::EnUs] {
+        let g = justdrop_diag::i18n::guidance_missing_lock_memory(locale);
+        assert!(g.why.contains("LocalSystem"));
+        assert!(g.how_to_fix.contains("secpol.msc"));
+    }
+}
+
+#[test]
+fn redaction_handles_spaces_in_windows_usernames_subpaths_and_unquoted_tracing_fields() {
+    // Case 1: Username with spaces pre-registered via HostMetadata AND in logs
+    let mut session = RedactionSession::new();
+    let user_tok = session.redact_user("John Doe");
+    assert_eq!(user_tok, "[USER-1]");
+
+    let line1 = r#"2026-12-07T16:00:00Z WARN upload failed path=C:\Users\John Doe\Desktop\salary.xlsx peer=Alex_iPhone file=secret_bonus.pdf"#;
+    let scrubbed1 = session.scrub_text(line1);
+    for leaked in [
+        "John",
+        "Doe",
+        "Desktop",
+        "salary.xlsx",
+        "Alex_iPhone",
+        "secret_bonus.pdf",
+    ] {
+        assert!(
+            !scrubbed1.contains(leaked),
+            "ID-15 leak '{leaked}' in: {scrubbed1}"
+        );
+    }
+    assert!(scrubbed1.contains(r"C:\Users\[USER-1]\[FILE-"));
+    assert!(scrubbed1.contains("peer=[PEER-1]"));
+    assert!(scrubbed1.contains("file=[FILE-"));
+
+    // Case 2: Unregistered username with spaces + spaces in folder & quoted filename
+    let mut session2 = RedactionSession::new();
+    let line2 = r#"ERROR open "C:\Users\Jane Mary Smith\My Private Folder\Q4 Salary Report.xlsx" filename=tax_2026.csv peer_name=BobMacBook"#;
+    let scrubbed2 = session2.scrub_text(line2);
+    for leaked in [
+        "Jane",
+        "Mary",
+        "Smith",
+        "My Private Folder",
+        "Q4 Salary Report.xlsx",
+        "tax_2026.csv",
+        "BobMacBook",
+    ] {
+        assert!(
+            !scrubbed2.contains(leaked),
+            "ID-15 leak '{leaked}' in: {scrubbed2}"
+        );
+    }
+    assert!(scrubbed2.contains(r#""C:\Users\[USER-1]\[FILE-1]""#));
+    assert!(scrubbed2.contains("filename=[FILE-2]"));
+    assert!(scrubbed2.contains("peer_name=[PEER-1]"));
+
+    // Case 3: Bare `C:\Users\John Doe` without trailing slash + preserved non-PII Rust path
+    let line3 = r#"INFO home=C:\Users\John Doe unchanged_path=justdrop::awdl::dead::beef"#;
+    let scrubbed3 = session.scrub_text(line3);
+    assert!(!scrubbed3.contains("John"));
+    assert!(!scrubbed3.contains("Doe"));
+    assert!(scrubbed3.contains(r"home=C:\Users\[USER-1]"));
+    assert!(scrubbed3.contains("unchanged_path=justdrop::awdl::dead::beef"));
 }

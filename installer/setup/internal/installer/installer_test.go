@@ -31,6 +31,7 @@ type fakePlatform struct {
 	registerSvcDir  string
 	deleteSvcCalls  int
 	restoreWifiDir  string
+	restoreWifiErr  error
 	contextMenuRes  ContextMenuResult
 	contextMenuDir  string
 	unregContextDir string
@@ -95,7 +96,7 @@ func (f *fakePlatform) RegisterAndStartService(dir string) error {
 func (f *fakePlatform) RestoreWifiAndFirewall(dir string) error {
 	f.opLog = append(f.opLog, "restore-wifi")
 	f.restoreWifiDir = dir
-	return nil
+	return f.restoreWifiErr
 }
 func (f *fakePlatform) DeleteService(context.Context) error {
 	f.opLog = append(f.opLog, "delete-service")
@@ -852,6 +853,69 @@ func TestWinResResourceLanguages(t *testing.T) {
 	}
 }
 
+func TestUninstallAbortsWhenRestoreWifiFails(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), AppName)
+	writeFile(t, filepath.Join(dir, ExeName), []byte("app"))
+	writeFile(t, filepath.Join(dir, ServiceExeName), []byte("svc"))
+	writeFile(t, filepath.Join(dir, RestoreWifiExeName), []byte("restore-wifi"))
+	writeFile(t, filepath.Join(dir, "driver", "regproxy", "scripts", "restore-oem-wifi.ps1"), []byte("# restore"))
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeInstalledFiles(root, []string{
+		ExeName,
+		ServiceExeName,
+		RestoreWifiExeName,
+		"driver/regproxy/scripts/restore-oem-wifi.ps1",
+	}); err != nil {
+		_ = root.Close()
+		t.Fatal(err)
+	}
+	_ = root.Close()
+
+	plat := &fakePlatform{
+		defaultDir:     dir,
+		programDataDir: filepath.Join(t.TempDir(), "pd"),
+		existing:       ExistingInstall{Found: true, InstallDir: dir},
+		restoreWifiErr: errors.New("regproxy still bound (exit 1)"),
+	}
+
+	err = Uninstall(context.Background(), plat, UninstallOptions{
+		InstallDir:        dir,
+		RemoveUserData:    true,
+		ForceCloseRunning: true,
+	}, nil)
+	if err == nil {
+		t.Fatal("expected Uninstall to fail when RestoreWifiAndFirewall fails")
+	}
+	if !strings.Contains(err.Error(), "恢复 Windows 原厂 Wi-Fi") || !strings.Contains(err.Error(), "regproxy still bound") {
+		t.Fatalf("unexpected Uninstall error: %v", err)
+	}
+	if plat.restoreWifiDir != dir {
+		t.Fatalf("restoreWifiDir = %q, want %q", plat.restoreWifiDir, dir)
+	}
+	if plat.deleteSvcCalls != 0 || plat.runtimeCleaned || plat.userDataWiped || plat.regDeleted || plat.autoStartDel || plat.unregContextDir != "" || plat.selfDeleteDir != "" {
+		t.Fatalf("uninstall continued after Wi-Fi restore failure: deleteSvc=%d rt=%v wiped=%v regDel=%v autoDel=%v unregCM=%q selfDel=%q",
+			plat.deleteSvcCalls, plat.runtimeCleaned, plat.userDataWiped, plat.regDeleted, plat.autoStartDel, plat.unregContextDir, plat.selfDeleteDir)
+	}
+	if !slices.Equal(plat.opLog, []string{"restore-wifi"}) {
+		t.Fatalf("unexpected opLog after restore failure: %v", plat.opLog)
+	}
+	for _, preserved := range []string{
+		ExeName,
+		ServiceExeName,
+		RestoreWifiExeName,
+		filepath.Join("driver", "regproxy", "scripts", "restore-oem-wifi.ps1"),
+		installedFileList,
+	} {
+		if _, statErr := os.Stat(filepath.Join(dir, preserved)); statErr != nil {
+			t.Fatalf("expected recovery/installed file %s preserved on abort: %v", preserved, statErr)
+		}
+	}
+}
+
 func TestPlatformWindowsSecurityInvariants(t *testing.T) {
 	src, err := os.ReadFile("platform_windows.go")
 	if err != nil {
@@ -869,6 +933,7 @@ func TestPlatformWindowsSecurityInvariants(t *testing.T) {
 		"SetRecoveryActions",
 		`"NeverDefault"`,
 		"hasClassicContextMenuKey",
+		`filepath.Join("firmware", "rtw88")`,
 	} {
 		if !strings.Contains(text, mustContain) {
 			t.Errorf("platform_windows.go missing required security/platform primitive: %s", mustContain)

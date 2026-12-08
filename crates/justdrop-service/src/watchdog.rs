@@ -264,6 +264,13 @@ pub trait RadioProcessController: Send + Sync {
     /// Terminates and reaps any active child radio process, returning `true` if one was stopped.
     fn terminate_radio(&self) -> Result<bool>;
 
+    /// Terminates an external radio daemon process by PID (e.g. recorded in a persisted
+    /// [`CrashMarker`] before a crash or during standalone recovery), returning `true` if
+    /// the target process was verified as a JustDrop radio daemon and terminated.
+    fn terminate_external_pid(&self, _pid: u32) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Returns `true` if a managed child radio process is currently alive.
     fn is_radio_alive(&self) -> bool;
 
@@ -287,6 +294,8 @@ pub struct MockRadioProcessController {
 struct MockRadioState {
     next_pid: u32,
     running_pid: Option<u32>,
+    external_pids: Vec<u32>,
+    terminated_external_pids: Vec<u32>,
     virtual_adapter_active: bool,
     spawn_count: usize,
     terminate_count: usize,
@@ -316,6 +325,23 @@ impl MockRadioProcessController {
         if let Ok(mut g) = self.inner.lock() {
             g.running_pid = pid;
         }
+    }
+
+    /// Registers an external (out-of-process) radio PID simulated as alive for recovery tests.
+    pub fn register_external_pid(&self, pid: u32) {
+        if let Ok(mut g) = self.inner.lock()
+            && !g.external_pids.contains(&pid)
+        {
+            g.external_pids.push(pid);
+        }
+    }
+
+    /// Returns all external PIDs terminated via [`RadioProcessController::terminate_external_pid`].
+    pub fn terminated_external_pids(&self) -> Vec<u32> {
+        self.inner
+            .lock()
+            .map(|g| g.terminated_external_pids.clone())
+            .unwrap_or_default()
     }
 
     /// Returns how many times `spawn_radio` was called.
@@ -359,6 +385,26 @@ impl RadioProcessController for MockRadioProcessController {
         } else {
             Ok(false)
         }
+    }
+
+    fn terminate_external_pid(&self, pid: u32) -> Result<bool> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| watchdog_err("mock process controller mutex poisoned"))?;
+        if let Some(pos) = g.external_pids.iter().position(|&p| p == pid) {
+            g.external_pids.remove(pos);
+            g.terminated_external_pids.push(pid);
+            g.terminate_count += 1;
+            return Ok(true);
+        }
+        if g.running_pid == Some(pid) {
+            g.running_pid = None;
+            g.terminated_external_pids.push(pid);
+            g.terminate_count += 1;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn is_radio_alive(&self) -> bool {
@@ -1394,6 +1440,94 @@ impl RadioProcessController for OsRadioProcessController {
         Ok(false)
     }
 
+    fn terminate_external_pid(&self, pid: u32) -> Result<bool> {
+        if pid == 0 || pid == std::process::id() {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{
+                CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE,
+            };
+            use windows::Win32::System::Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+                TerminateProcess, WaitForSingleObject,
+            };
+            use windows::core::PWSTR;
+
+            struct HandleGuard(HANDLE);
+            impl Drop for HandleGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_invalid() && !self.0.0.is_null() {
+                        unsafe {
+                            let _ = CloseHandle(self.0);
+                        }
+                    }
+                }
+            }
+
+            let access =
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+            let handle = match unsafe { OpenProcess(access, false, pid) } {
+                Ok(h) => HandleGuard(h),
+                Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(false),
+                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    return Err(watchdog_err(format!(
+                        "access denied opening external radio PID {pid} for termination (run as Administrator): {e}"
+                    )));
+                }
+                Err(e) => {
+                    tracing::debug!(pid, error = %e, "OpenProcess failed for external radio PID (likely already exited)");
+                    return Ok(false);
+                }
+            };
+
+            // Verify image path belongs to a JustDrop radio daemon before terminating to guard
+            // against PID reuse after crashes or reboots.
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let image_name = if unsafe {
+                QueryFullProcessImageNameW(
+                    handle.0,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+            }
+            .is_ok()
+            {
+                String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+            let is_justdrop_radio = image_name.ends_with("justdrop-radio-usb.exe")
+                || image_name.ends_with("justdrop-radio-pcie.exe");
+            if !is_justdrop_radio {
+                tracing::info!(
+                    pid,
+                    image = %image_name,
+                    "skipping external PID termination because process image is not a JustDrop radio daemon"
+                );
+                return Ok(false);
+            }
+
+            unsafe {
+                TerminateProcess(handle.0, 1).map_err(|e| {
+                    watchdog_err(format!("TerminateProcess failed for radio PID {pid}: {e}"))
+                })?;
+                let _ = WaitForSingleObject(handle.0, 3_000);
+            }
+            Ok(true)
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            Ok(false)
+        }
+    }
+
     fn is_radio_alive(&self) -> bool {
         let Ok(mut guard) = self.child.lock() else {
             return false;
@@ -1420,16 +1554,81 @@ impl RadioProcessController for OsRadioProcessController {
         }
     }
 
-    fn teardown_virtual_adapter(&self, _alias: &str) -> Result<bool> {
-        let mut guard = self
-            .virtual_adapter_open
-            .lock()
-            .map_err(|_| watchdog_err("virtual adapter state mutex poisoned"))?;
-        if *guard {
+    fn teardown_virtual_adapter(&self, alias: &str) -> Result<bool> {
+        let trimmed = alias.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 32
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(watchdog_err(format!(
+                "invalid virtual adapter alias '{alias}'"
+            )));
+        }
+
+        let was_local_open = {
+            let mut guard = self
+                .virtual_adapter_open
+                .lock()
+                .map_err(|_| watchdog_err("virtual adapter state mutex poisoned"))?;
+            let prev = *guard;
             *guard = false;
-            Ok(true)
-        } else {
-            Ok(false)
+            prev
+        };
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 $adapters = @(Get-NetAdapter -Name '{trimmed}' -IncludeHidden -ErrorAction SilentlyContinue); \
+                 if ($adapters.Count -eq 0) {{ Write-Output 'ABSENT'; exit 0 }}; \
+                 foreach ($a in $adapters) {{ \
+                   if (-not [string]::IsNullOrWhiteSpace($a.PnPDeviceID)) {{ \
+                     & {{ $ErrorActionPreference = 'Continue'; & pnputil.exe /remove-device $a.PnPDeviceID 2>&1 | Out-Null }}; \
+                     if ($LASTEXITCODE -ne 0) {{ \
+                       Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop \
+                     }} \
+                   }} else {{ \
+                     Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop \
+                   }} \
+                 }}; \
+                 Write-Output 'TORN_DOWN'"
+            );
+            let output = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output()
+                .map_err(|e| {
+                    ServiceError::io(format!("tear down virtual adapter '{trimmed}'"), e)
+                })?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success() {
+                return Err(watchdog_err(format!(
+                    "failed to tear down virtual adapter '{trimmed}' (code {:?}): {} {}",
+                    output.status.code(),
+                    stdout.trim(),
+                    stderr.trim()
+                )));
+            }
+            let os_torn_down = stdout.lines().any(|line| line.trim() == "TORN_DOWN");
+            Ok(os_torn_down || was_local_open)
+        }
+
+        #[cfg(not(windows))]
+        {
+            Ok(was_local_open)
         }
     }
 }
@@ -1542,8 +1741,122 @@ impl OemWifiDriverRestorer for MockOemWifiDriverRestorer {
     }
 }
 
-/// Real Windows OEM Wi-Fi PnP driver restorer that runs `restore-oem-wifi.ps1` (if available)
-/// or falls back to `pnputil.exe /scan-devices`. On non-Windows hosts it operates as a safe no-op.
+/// Stops the installed `JustDropService` Windows service if it is currently running so
+/// standalone emergency recovery tools (`justdrop-restore-wifi`, `justdrop restore-wifi`) do not
+/// fight an active service holding `awdl0`, radio daemons, or `regproxy`.
+///
+/// Returns `Ok(true)` if the service was running and stopped cleanly, `Ok(false)` if it was not
+/// installed or already stopped, or `Err` if stopping failed (e.g. insufficient privileges).
+///
+/// Never call this from inside `justdrop-service` itself!
+pub fn stop_justdrop_service_if_running() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        use crate::windows_service::WINDOWS_SERVICE_NAME;
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
+        };
+        use windows::Win32::System::Services::{
+            CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+            SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
+            SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+        };
+        use windows::core::PCWSTR;
+
+        struct ScGuard(SC_HANDLE);
+        impl Drop for ScGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() && !self.0.0.is_null() {
+                    unsafe {
+                        let _ = CloseServiceHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let scm = match unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) } {
+            Ok(h) => ScGuard(h),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                return Err(watchdog_err(format!(
+                    "access denied opening Windows SCM to stop {WINDOWS_SERVICE_NAME} (run as Administrator): {e}"
+                )));
+            }
+            Err(e) => {
+                return Err(watchdog_err(format!("OpenSCManagerW failed: {e}")));
+            }
+        };
+
+        let wide_name: Vec<u16> = WINDOWS_SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let svc = match unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR(wide_name.as_ptr()),
+                SERVICE_QUERY_STATUS | SERVICE_STOP,
+            )
+        } {
+            Ok(h) => ScGuard(h),
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return Ok(false),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                return Err(watchdog_err(format!(
+                    "access denied stopping {WINDOWS_SERVICE_NAME} (run as Administrator): {e}"
+                )));
+            }
+            Err(e) => {
+                return Err(watchdog_err(format!(
+                    "OpenServiceW({WINDOWS_SERVICE_NAME}) failed: {e}"
+                )));
+            }
+        };
+
+        let mut status = SERVICE_STATUS::default();
+        unsafe {
+            QueryServiceStatus(svc.0, &mut status).map_err(|e| {
+                watchdog_err(format!(
+                    "QueryServiceStatus({WINDOWS_SERVICE_NAME}) failed: {e}"
+                ))
+            })?;
+        }
+        if status.dwCurrentState == SERVICE_STOPPED {
+            return Ok(false);
+        }
+
+        let ctrl_res = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
+        if let Err(e) = ctrl_res
+            && e.code() != ERROR_SERVICE_NOT_ACTIVE.to_hresult()
+        {
+            return Err(watchdog_err(format!(
+                "ControlService(STOP, {WINDOWS_SERVICE_NAME}) failed: {e}"
+            )));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let mut current = SERVICE_STATUS::default();
+            if unsafe { QueryServiceStatus(svc.0, &mut current) }.is_ok()
+                && current.dwCurrentState == SERVICE_STOPPED
+            {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        Err(watchdog_err(format!(
+            "timed out waiting for {WINDOWS_SERVICE_NAME} to stop within 10s"
+        )))
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Real Windows OEM Wi-Fi PnP driver restorer that runs `restore-oem-wifi.ps1` and returns
+/// an explicit error if the script is missing (never falsely reporting success via `pnputil`).
+/// On non-Windows hosts it operates as a safe no-op.
 #[derive(Debug, Clone, Default)]
 pub struct OsOemWifiDriverRestorer {
     script_path: Option<PathBuf>,
@@ -1564,14 +1877,30 @@ impl OsOemWifiDriverRestorer {
     /// Builds the direct argv invocation for `restore-oem-wifi.ps1` (never passes untrusted shell
     /// strings through `cmd.exe`).
     pub fn build_powershell_args(script_path: &Path) -> Vec<String> {
-        vec![
+        Self::build_powershell_args_with_hwid(script_path, None)
+    }
+
+    /// Builds the direct argv invocation for `restore-oem-wifi.ps1`, optionally passing a
+    /// strictly validated `-HardwareId` filter when recovering a known PCIe adapter.
+    pub fn build_powershell_args_with_hwid(
+        script_path: &Path,
+        hardware_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec![
             "-NoProfile".to_string(),
             "-NonInteractive".to_string(),
             "-ExecutionPolicy".to_string(),
             "Bypass".to_string(),
             "-File".to_string(),
             script_path.to_string_lossy().into_owned(),
-        ]
+        ];
+        if let Some(hwid) = hardware_id
+            && let Ok(normalized) = normalize_pci_bind_hardware_id(hwid)
+        {
+            args.push("-HardwareId".to_string());
+            args.push(normalized);
+        }
+        args
     }
 }
 
@@ -1582,57 +1911,65 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
             use std::os::windows::process::CommandExt;
             use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-            let _ = hardware_id;
-            if let Some(script) = &self.script_path
-                && script.is_file()
-            {
-                let args = Self::build_powershell_args(script);
-                let output = Command::new("powershell.exe")
-                    .args(&args)
-                    .creation_flags(CREATE_NO_WINDOW.0)
-                    .output()
-                    .map_err(|e| {
-                        ServiceError::io(
-                            format!("execute OEM restore script {}", script.display()),
-                            e,
-                        )
-                    })?;
-                let ok = output.status.success();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let reboot_required = parse_reboot_required_marker(&stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Ok(OemDriverRestoreResult {
-                    attempted: true,
-                    restored: ok,
-                    reboot_required,
-                    method: "restore-oem-wifi.ps1".to_string(),
-                    detail: if ok {
-                        if reboot_required {
-                            format!("executed {} (reboot required)", script.display())
-                        } else {
-                            format!("executed {}", script.display())
-                        }
-                    } else {
-                        format!("script exited with {}: {stderr}", output.status)
-                    },
-                });
+            let missing_msg = match &self.script_path {
+                None => Some(
+                    "OEM Wi-Fi rollback script 'restore-oem-wifi.ps1' was not found; cannot unbind regproxy or confirm OEM Wi-Fi restoration"
+                        .to_string(),
+                ),
+                Some(script) if !script.is_file() => Some(format!(
+                    "OEM Wi-Fi rollback script '{}' does not exist; cannot unbind regproxy or confirm OEM Wi-Fi restoration",
+                    script.display()
+                )),
+                Some(_) => None,
+            };
+            if let Some(err_detail) = missing_msg {
+                let rollback_json_exists = default_service_data_dir()
+                    .join("regproxy-rollback.json")
+                    .is_file();
+                let live_regproxy_bound = probe_windows_live_regproxy_bound();
+                return evaluate_missing_oem_script_policy(
+                    hardware_id,
+                    rollback_json_exists,
+                    live_regproxy_bound,
+                    &err_detail,
+                );
             }
+            let script = self.script_path.as_ref().expect("checked present above");
 
-            let output = Command::new("pnputil.exe")
-                .args(["/scan-devices"])
+            let args = Self::build_powershell_args_with_hwid(script, hardware_id);
+            let output = Command::new("powershell.exe")
+                .args(&args)
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .output()
-                .map_err(|e| ServiceError::io("execute pnputil.exe /scan-devices", e))?;
+                .map_err(|e| {
+                    ServiceError::io(
+                        format!("execute OEM restore script {}", script.display()),
+                        e,
+                    )
+                })?;
             let ok = output.status.success();
+            let stdout_raw = String::from_utf8_lossy(&output.stdout);
+            let reboot_required = parse_reboot_required_marker(&stdout_raw);
+            let stdout = stdout_raw.trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             Ok(OemDriverRestoreResult {
                 attempted: true,
                 restored: ok,
-                reboot_required: false,
-                method: "pnputil".to_string(),
+                reboot_required,
+                method: "restore-oem-wifi.ps1".to_string(),
                 detail: if ok {
-                    "pnputil /scan-devices completed".to_string()
+                    if reboot_required {
+                        format!("executed {} (reboot required)", script.display())
+                    } else {
+                        format!("executed {}", script.display())
+                    }
                 } else {
-                    format!("pnputil /scan-devices exited with {}", output.status)
+                    format!(
+                        "script exited with {}: {} {}",
+                        output.status, stdout, stderr
+                    )
+                    .trim()
+                    .to_string()
                 },
             })
         }
@@ -1650,6 +1987,80 @@ impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
                         .to_string(),
             })
         }
+    }
+}
+
+/// Evaluates whether missing `restore-oem-wifi.ps1` should fail closed (`Err`) or report
+/// `not_needed_no_regproxy` (`Ok`, e.g. USB-only / Compact / portable installations with zero
+/// PCIe `regproxy` involvement).
+///
+/// Fails closed if ANY of the following hold:
+/// - `hardware_id.is_some()` (a PCIe crash marker recorded an active takeover),
+/// - `rollback_json_exists` (`%ProgramData%\JustDrop\regproxy-rollback.json` is present), or
+/// - `live_regproxy_bound` is `Some(true)` (a live PCIe adapter is currently bound to `regproxy`)
+///   or `None` (live PnP check could not confirm absence — fail closed).
+pub fn evaluate_missing_oem_script_policy(
+    hardware_id: Option<&str>,
+    rollback_json_exists: bool,
+    live_regproxy_bound: Option<bool>,
+    missing_script_reason: &str,
+) -> Result<OemDriverRestoreResult> {
+    let needs_rollback =
+        hardware_id.is_some() || rollback_json_exists || live_regproxy_bound != Some(false);
+    if needs_rollback {
+        return Err(watchdog_err(missing_script_reason));
+    }
+    Ok(OemDriverRestoreResult {
+        attempted: false,
+        restored: true,
+        reboot_required: false,
+        method: "not_needed_no_regproxy".to_string(),
+        detail: "restore-oem-wifi.ps1 is not installed and no PCIe regproxy takeover, rollback file, or bound regproxy device was detected"
+            .to_string(),
+    })
+}
+
+/// Queries Windows PnP for any currently present PCI device bound to `JustDrop Project` /
+/// `JustDrop PCIe RegProxy`. Returns `Some(true)` if bound, `Some(false)` if confirmed absent,
+/// or `None` if the PnP probe failed (fail-closed).
+#[cfg(windows)]
+fn probe_windows_live_regproxy_bound() -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let script = "\
+        $ErrorActionPreference = 'Stop'; \
+        $found = $false; \
+        $devs = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like 'PCI\\*' }); \
+        foreach ($d in $devs) { \
+          $prop = Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue; \
+          $prov = if ($null -ne $prop -and $null -ne $prop.PSObject.Properties['Data']) { [string]$prop.Data } else { '' }; \
+          if ($prov -eq 'JustDrop Project' -or ([string]$d.FriendlyName -like 'JustDrop PCIe RegProxy*')) { $found = $true; break } \
+        }; \
+        if ($found) { Write-Output 'BOUND' } else { Write-Output 'NONE' }";
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.lines().any(|l| l.trim() == "BOUND") {
+        Some(true)
+    } else if stdout.lines().any(|l| l.trim() == "NONE") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1685,6 +2096,26 @@ pub struct RestoreReport {
     pub summary_en: String,
     /// Simplified Chinese summary note for UI/CLI logs.
     pub summary_zh: String,
+}
+
+impl RestoreReport {
+    /// Returns `true` when OEM Wi-Fi recovery was verified (or was not required, such as USB mode
+    /// or a non-Windows no-op host). Returns `false` when PCIe or manual OEM rollback failed.
+    pub fn is_oem_recovery_verified(&self) -> bool {
+        oem_rollback_is_ok(self.previous_mode, self.oem_driver_rollback.as_ref())
+    }
+}
+
+fn oem_rollback_is_ok(
+    previous_mode: Option<RadioTakeoverKind>,
+    oem_driver_rollback: Option<&OemDriverRestoreResult>,
+) -> bool {
+    match (previous_mode, oem_driver_rollback) {
+        (Some(RadioTakeoverKind::Pcie), Some(r)) => r.restored || r.method == "non_windows_noop",
+        (Some(RadioTakeoverKind::Pcie), None) => false,
+        (_, Some(r)) => r.restored || r.method == "non_windows_noop",
+        (_, None) => true,
+    }
 }
 
 /// Coordinates deterministic cleanup of child radio processes, `awdl0` firewall rules,
@@ -1746,16 +2177,22 @@ impl WifiRestorer {
     /// 6. Clears the persistent [`CrashMarker`]
     pub fn restore_wifi(&self, trigger: RestoreTrigger) -> Result<RestoreReport> {
         let marker_exists = self.marker_store.exists();
-        let (previous_mode, previous_hwid) = match self.marker_store.read() {
-            Ok(Some(m)) => (Some(m.mode), Some(m.hardware_id)),
-            Ok(None) => (None, None),
+        let (previous_mode, previous_hwid, previous_radio_pid) = match self.marker_store.read() {
+            Ok(Some(m)) => (Some(m.mode), Some(m.hardware_id), m.radio_pid),
+            Ok(None) => (None, None, None),
             Err(err) => {
                 tracing::warn!("corrupt crash marker detected during restore_wifi: {err}");
-                (None, None)
+                (None, None, None)
             }
         };
 
-        let radio_process_terminated = self.process_controller.terminate_radio()?;
+        let mut radio_process_terminated = self.process_controller.terminate_radio()?;
+        if !radio_process_terminated
+            && let Some(pid) = previous_radio_pid
+            && self.process_controller.terminate_external_pid(pid)?
+        {
+            radio_process_terminated = true;
+        }
         let removed_firewall_rules = self.firewall.remove_justdrop_rules()?;
         let virtual_adapter_torn_down = self
             .process_controller
@@ -1769,21 +2206,19 @@ impl WifiRestorer {
             None
         };
 
-        let oem_ok = match (previous_mode, &oem_driver_rollback) {
-            (Some(RadioTakeoverKind::Pcie), Some(r)) => r.restored,
-            (Some(RadioTakeoverKind::Pcie), None) => false,
-            (_, Some(r)) => !r.attempted || r.restored,
-            (_, None) => true,
-        };
+        let oem_ok = oem_rollback_is_ok(previous_mode, oem_driver_rollback.as_ref());
         let reboot_required = oem_driver_rollback
             .as_ref()
             .is_some_and(|r| r.reboot_required);
 
-        // Preserve the crash marker when OEM Wi-Fi driver rollback did not succeed so
-        // reboot / next service startup retries automatic recovery.
+        // Never delete the crash marker when OEM Wi-Fi driver rollback failed so subsequent
+        // startups and recovery runs still know the host may be stuck on regproxy.
         let crash_marker_cleared = if oem_ok {
             self.marker_store.clear()?
         } else {
+            tracing::warn!(
+                "preserving crash marker because OEM Wi-Fi driver rollback did not complete"
+            );
             false
         };
 
@@ -2028,3 +2463,30 @@ impl Drop for WindowsJobObject {
 unsafe impl Send for WindowsJobObject {}
 #[cfg(windows)]
 unsafe impl Sync for WindowsJobObject {}
+
+#[cfg(test)]
+mod missing_oem_script_tests {
+    use super::*;
+
+    #[test]
+    fn missing_oem_script_succeeds_only_when_zero_regproxy_indicators_exist() {
+        let ok = evaluate_missing_oem_script_policy(None, false, Some(false), "missing").unwrap();
+        assert!(!ok.attempted);
+        assert!(ok.restored);
+        assert_eq!(ok.method, "not_needed_no_regproxy");
+
+        // Any active PCIe hardware_id, rollback file, live bound device, or uncertain PnP probe fails closed.
+        assert!(
+            evaluate_missing_oem_script_policy(
+                Some(r"PCI\VEN_10EC&DEV_C852"),
+                false,
+                Some(false),
+                "missing"
+            )
+            .is_err()
+        );
+        assert!(evaluate_missing_oem_script_policy(None, true, Some(false), "missing").is_err());
+        assert!(evaluate_missing_oem_script_policy(None, false, Some(true), "missing").is_err());
+        assert!(evaluate_missing_oem_script_policy(None, false, None, "missing").is_err());
+    }
+}

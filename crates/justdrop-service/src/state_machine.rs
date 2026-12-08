@@ -4,7 +4,7 @@
 
 use crate::error::{Result, ServiceError};
 use justdrop_core::VisibilityMode;
-use justdrop_diag::{DiagnosticReport, OverallVerdict, SupportTier};
+use justdrop_diag::{DiagnosticReport, OverallVerdict, SupportTier, ValidationStatus};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -276,6 +276,13 @@ pub enum PreflightDecision {
     },
 }
 
+const fn is_implemented_validation(status: ValidationStatus) -> bool {
+    matches!(
+        status,
+        ValidationStatus::HardwareVerified | ValidationStatus::BringupReady
+    )
+}
+
 /// Runs the mandatory hardware compatibility preflight gate on a [`DiagnosticReport`].
 pub fn evaluate_preflight(report: &DiagnosticReport, policy: PreflightPolicy) -> PreflightDecision {
     if !report.os.is_supported() || report.verdict == OverallVerdict::UnsupportedOs {
@@ -307,12 +314,14 @@ pub fn evaluate_preflight(report: &DiagnosticReport, policy: PreflightPolicy) ->
 
     let receive_only = report.verdict == OverallVerdict::ReceiveOnly;
 
-    // 1. Prefer a ready Tier 1 dedicated USB adapter (zero impact on built-in Wi-Fi).
-    if let Some(usb) = report
-        .adapters
-        .iter()
-        .find(|a| a.tier == SupportTier::Tier1 && !a.needs_modeswitch)
-    {
+    // 1. Prefer a ready, enabled, driver-implemented Tier 1 dedicated USB adapter
+    //    (zero impact on built-in Wi-Fi, matching `justdrop-diag` ID-03/ID-08/ID-14).
+    if let Some(usb) = report.adapters.iter().find(|a| {
+        a.is_enabled
+            && a.tier == SupportTier::Tier1
+            && !a.needs_modeswitch
+            && is_implemented_validation(a.validation)
+    }) {
         return PreflightDecision::AllowUsb(ActiveRadioInfo {
             adapter_name: usb.friendly_name.clone(),
             chipset: usb.chipset.clone(),
@@ -321,11 +330,11 @@ pub fn evaluate_preflight(report: &DiagnosticReport, policy: PreflightPolicy) ->
         });
     }
 
-    // 2. Check if a Tier 1 USB dongle is stuck in CD-ROM modeswitch mode.
+    // 2. Check if an enabled Tier 1 USB dongle is stuck in CD-ROM modeswitch mode.
     if let Some(ms) = report
         .adapters
         .iter()
-        .find(|a| a.tier == SupportTier::Tier1 && a.needs_modeswitch)
+        .find(|a| a.is_enabled && a.tier == SupportTier::Tier1 && a.needs_modeswitch)
     {
         return PreflightDecision::Reject {
             verdict: "NeedsCompatibleAdapter".to_string(),
@@ -336,10 +345,12 @@ pub fn evaluate_preflight(report: &DiagnosticReport, policy: PreflightPolicy) ->
         };
     }
 
-    // 3. Built-in Tier 2 / Tier 3 PCIe adapters require explicit authorization.
+    // 3. Enabled, driver-implemented built-in Tier 2 / Tier 3 PCIe adapters require explicit authorization.
     if let Some(pcie) = report.adapters.iter().find(|a| {
-        a.tier == SupportTier::Tier2
-            || (policy.allow_experimental_tier3 && a.tier == SupportTier::Tier3)
+        a.is_enabled
+            && is_implemented_validation(a.validation)
+            && (a.tier == SupportTier::Tier2
+                || (policy.allow_experimental_tier3 && a.tier == SupportTier::Tier3))
     }) {
         if policy.allow_pcie_takeover {
             return PreflightDecision::AllowPcie(ActiveRadioInfo {
@@ -358,8 +369,32 @@ pub fn evaluate_preflight(report: &DiagnosticReport, policy: PreflightPolicy) ->
         };
     }
 
-    // 4. Reject Tier 4 / unknown / missing adapters.
-    let detail = if let Some(first) = report.adapters.first() {
+    // 4. Reject unimplemented (`Cataloged`), disabled, Tier 3 (without opt-in), Tier 4, or missing adapters.
+    let detail = if let Some(tier3) = report.adapters.iter().find(|a| {
+        a.is_enabled && a.tier == SupportTier::Tier3 && is_implemented_validation(a.validation)
+    }) {
+        format!(
+            "adapter '{}' ({}, {}) is {:?} (unsupported for AWDL takeover)",
+            tier3.friendly_name, tier3.chipset, tier3.hardware_id_display, tier3.tier
+        )
+    } else if let Some(cataloged) = report.adapters.iter().find(|a| {
+        a.is_enabled && a.tier != SupportTier::Tier4 && !is_implemented_validation(a.validation)
+    }) {
+        format!(
+            "adapter '{}' ({}, {}) is {:?} (cataloged; userspace radio driver bring-up is not yet complete)",
+            cataloged.friendly_name,
+            cataloged.chipset,
+            cataloged.hardware_id_display,
+            cataloged.tier
+        )
+    } else if let Some(disabled) = report.adapters.iter().find(|a| {
+        !a.is_enabled && a.tier != SupportTier::Tier4 && is_implemented_validation(a.validation)
+    }) {
+        format!(
+            "adapter '{}' ({}, {}) is currently disabled in Windows Device Manager",
+            disabled.friendly_name, disabled.chipset, disabled.hardware_id_display
+        )
+    } else if let Some(first) = report.adapters.first() {
         format!(
             "adapter '{}' ({}, {}) is {:?} (unsupported for AWDL takeover)",
             first.friendly_name, first.chipset, first.hardware_id_display, first.tier
@@ -466,6 +501,11 @@ impl VisibilityController {
         self.config.fallback_mode
     }
 
+    /// Updates the automatic fallback mode applied when the 10-minute `Everyone` timer expires.
+    pub fn set_fallback_mode(&mut self, fallback: FallbackVisibility) {
+        self.config.fallback_mode = fallback;
+    }
+
     /// Returns the current visibility mode (without mutating expired state; call
     /// [`Self::poll_expiry`] to materialize expiration transitions).
     pub const fn mode(&self) -> ServiceVisibilityMode {
@@ -532,16 +572,25 @@ impl VisibilityController {
     /// If expired, automatically transitions to `self.config.fallback_mode` (`Off` by default)
     /// and returns `Some(VisibilityTransition)`.
     pub fn poll_expiry(&mut self, now: Instant) -> Option<VisibilityTransition> {
+        self.poll_expiry_with_fallback(now, self.config.fallback_mode)
+    }
+
+    /// Checks whether the `Everyone` timer has expired at `now`, falling back to `fallback`.
+    pub fn poll_expiry_with_fallback(
+        &mut self,
+        now: Instant,
+        fallback: FallbackVisibility,
+    ) -> Option<VisibilityTransition> {
         if self.mode == ServiceVisibilityMode::Everyone
             && let Some(deadline) = self.expires_at_mono
             && now >= deadline
         {
-            let fallback = self.config.fallback_mode.as_visibility();
-            self.mode = fallback;
+            let target = fallback.as_visibility();
+            self.mode = target;
             self.expires_at_mono = None;
             self.expires_at_wall = None;
             return Some(VisibilityTransition {
-                mode: fallback,
+                mode: target,
                 expires_at_unix_ms: None,
                 reason: "everyone_timeout_expired".to_string(),
             });

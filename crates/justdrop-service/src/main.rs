@@ -3,10 +3,10 @@
 use clap::Parser;
 use justdrop_diag::NativeProbe;
 use justdrop_service::{
-    CONTROL_PIPE_PATH, CrashMarkerStore, OsOemWifiDriverRestorer, OsRadioProcessController,
-    RestoreTrigger, ServiceConfig, ServiceRuntime, WifiRestorer, WindowsServiceConfig,
-    default_firewall, default_service_data_dir, discover_installed_oem_wifi_script,
-    run_as_windows_service,
+    CONTROL_PIPE_PATH, CrashMarkerStore, OsOemWifiDriverRestorer, OsPcieRegproxyBinder,
+    OsRadioProcessController, PcieRegproxyBinder, RestoreTrigger, ServiceConfig, ServiceRuntime,
+    WifiRestorer, WindowsServiceConfig, default_firewall, default_service_data_dir,
+    discover_installed_oem_wifi_script, run_as_windows_service,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -101,6 +101,11 @@ struct Cli {
     #[arg(long)]
     console: bool,
 
+    /// Enable the full Windows real-radio dataplane (Wintun awdl0, RAL radio daemons, mDNS,
+    /// BLE wake adverts, and PCIe regproxy binder) in --console mode (requires Administrator).
+    #[arg(long)]
+    enable_radio: bool,
+
     /// Control plane Named Pipe path (Windows).
     #[arg(long, default_value = CONTROL_PIPE_PATH)]
     pipe: String,
@@ -149,6 +154,9 @@ fn build_service_config(cli: &Cli) -> ServiceConfig {
     if let Some(marker) = &cli.crash_marker {
         cfg.crash_marker_path = marker.clone();
     }
+    if cli.enable_radio {
+        cfg.enable_real_radio_dataplane = true;
+    }
     cfg
 }
 
@@ -162,12 +170,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = build_service_config(&cli);
-    // Issue #10: Verify and harden the service data directory (%ProgramData%\JustDrop) BEFORE
-    // opening the rolling log file or writing any runtime artifacts.
+    // Issue #10 / SC-11: Harden `%ProgramData%\JustDrop` when running as a Windows Service or
+    // using the default privileged data directory, while allowing `--console --data-dir <dir>`
+    // to run cleanly under a non-admin user or CI smoke test without requiring SYSTEM/Admin ACLs.
     if let Some(parent) = config.crash_marker_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        justdrop_service::ensure_hardened_service_dir(parent)?;
+        if cli.console && cli.data_dir.is_some() {
+            fs::create_dir_all(parent)?;
+            justdrop_core::verify_no_reparse_or_symlink(parent, parent)?;
+        } else if let Err(err) = justdrop_service::ensure_hardened_service_dir(parent) {
+            if cli.console {
+                return Err(format!(
+                    "failed to prepare default service data directory '{}' ({err}). \
+                     Run as Administrator for full service access, or pass --data-dir <writable-dir> \
+                     for unprivileged console testing.",
+                    parent.display()
+                )
+                .into());
+            }
+            return Err(err.into());
+        }
     }
     let log_file = config.log_file_path.clone().unwrap_or_else(|| {
         default_service_data_dir()
@@ -186,6 +209,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let restorer = WifiRestorer::new(marker_store, firewall, proc_ctrl).with_oem_restorer(oem);
         let report = restorer.restore_wifi(RestoreTrigger::ManualRequest)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.is_oem_recovery_verified() {
+            return Err(
+                "OEM Wi-Fi driver rollback did not complete; crash marker preserved".into(),
+            );
+        }
         return Ok(());
     }
 
@@ -205,23 +233,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let oem_restorer = Arc::new(OsOemWifiDriverRestorer::new(
             discover_installed_oem_wifi_script(),
         ));
+        let pcie_binder: Option<Arc<dyn PcieRegproxyBinder>> = if config.enable_real_radio_dataplane
+        {
+            Some(Arc::new(OsPcieRegproxyBinder::discover_from_current_exe()))
+        } else {
+            None
+        };
         let service = ServiceRuntime::with_pcie_backends(
             config.clone(),
             probe,
             firewall,
             proc_ctrl,
             Some(oem_restorer),
-            None,
+            pcie_binder,
         )?;
         let watchdog = service.spawn_visibility_watchdog();
 
         let status = service.status()?;
-        tracing::info!(
-            state = %status.state,
-            pipe = %status.pipe_path,
-            log_file = ?status.log_file_path,
-            "justdrop-service started in foreground --console mode (press Ctrl+C to stop)"
-        );
+        if config.enable_real_radio_dataplane {
+            tracing::info!(
+                state = %status.state,
+                pipe = %status.pipe_path,
+                log_file = ?status.log_file_path,
+                "justdrop-service started in foreground --console --enable-radio mode (full Wintun/AWDL/mDNS/BLE/regproxy dataplane enabled; press Ctrl+C to stop)"
+            );
+        } else {
+            tracing::warn!(
+                state = %status.state,
+                pipe = %status.pipe_path,
+                log_file = ?status.log_file_path,
+                "justdrop-service started in foreground --console CONTROL-PLANE-ONLY mode (no Wintun awdl0 / AWDL / mDNS / BLE / PCIe regproxy); start JustDropService or pass --console --enable-radio as Administrator for live Apple AirDrop"
+            );
+        }
 
         #[cfg(windows)]
         {

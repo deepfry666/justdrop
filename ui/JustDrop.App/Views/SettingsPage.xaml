@@ -6,27 +6,19 @@
     xmlns:controls="using:JustDrop.App.Controls"
     xmlns:models="using:JustDrop.App.Models">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,12">
+    <Grid RowSpacing="8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Pinned Action Feedback & 3-Part Error InfoBars (Always visible regardless of scroll position) -->
         <StackPanel
-            x:Name="ContentStack"
-            Spacing="18"
+            Grid.Row="0"
+            Spacing="6"
             MaxWidth="1040"
-            HorizontalAlignment="Stretch">
-
-            <!-- Native Page Header -->
-            <StackPanel Spacing="3">
-                <TextBlock
-                    x:Name="PageTitleText"
-                    x:Uid="SettingsTitle"
-                    Style="{StaticResource JustDropPageTitleStyle}" />
-                <TextBlock
-                    x:Name="PageSubtitleText"
-                    x:Uid="SettingsSubtitle"
-                    Style="{StaticResource JustDropTabularCaptionStyle}"
-                    FontSize="13" />
-            </StackPanel>
-
-            <!-- Action Feedback & 3-Part Error InfoBars (with clean reopen on close) -->
+            HorizontalAlignment="Stretch"
+            Margin="0,0,12,0">
             <InfoBar
                 Severity="Success"
                 IsClosable="True"
@@ -41,478 +33,243 @@
                 Title="{x:Bind ViewModel.ErrorFeedbackTitle, Mode=OneWay}"
                 Message="{x:Bind ViewModel.ErrorFeedbackDetail, Mode=OneWay}"
                 Closed="OnErrorInfoBarClosed" />
+        </StackPanel>
 
-            <!-- Section 1: General & Storage -->
-            <StackPanel Spacing="6">
-                <TextBlock
-                    x:Name="GeneralHeader"
-                    x:Uid="SettingsGeneralHeader"
-                    Style="{StaticResource JustDropSectionHeaderStyle}" />
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,12,12">
+            <StackPanel
+                x:Name="ContentStack"
+                Spacing="18"
+                MaxWidth="1040"
+                HorizontalAlignment="Stretch">
 
-                <controls:SettingsRowControl
-                    x:Name="DeviceNameRow"
-                    Glyph="&#xE7F4;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <StackPanel Spacing="4" HorizontalAlignment="Right">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <TextBox
-                                    x:Name="DeviceNameTextBox"
-                                    Width="210"
-                                    MaxLength="63"
-                                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                                    Text="{x:Bind ViewModel.DeviceNameInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                    KeyDown="OnDeviceNameKeyDown"
-                                    AutomationProperties.Name="AirDrop device name" />
-                                <Button
-                                    x:Name="SaveDeviceNameBtn"
-                                    x:Uid="SettingsDeviceNameSaveBtn"
-                                    Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                    IsEnabled="{x:Bind ViewModel.CanSaveDeviceName, Mode=OneWay}"
-                                    Command="{x:Bind ViewModel.SaveDeviceNameCommand}"
-                                    AutomationProperties.Name="Save AirDrop device name" />
-                            </StackPanel>
-                            <TextBlock
-                                Visibility="{x:Bind ViewModel.HasDeviceNameValidationError, Mode=OneWay}"
-                                Text="{x:Bind ViewModel.DeviceNameValidationText, Mode=OneWay}"
-                                FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="11.5"
-                                Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                                HorizontalAlignment="Right" />
-                        </StackPanel>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
+                <!-- Native Page Header -->
+                <StackPanel Spacing="3">
+                    <TextBlock
+                        x:Name="PageTitleText"
+                        x:Uid="SettingsTitle"
+                        Style="{StaticResource JustDropPageTitleStyle}" />
+                    <TextBlock
+                        x:Name="PageSubtitleText"
+                        x:Uid="SettingsSubtitle"
+                        Style="{StaticResource JustDropTabularCaptionStyle}"
+                        FontSize="13" />
+                </StackPanel>
 
-                <controls:SettingsRowControl
-                    x:Name="AutoStartRow"
-                    Glyph="&#xE7E8;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <ToggleSwitch
-                            x:Name="AutoStartToggle"
-                            MinWidth="0"
-                            OnContent=""
-                            OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoStart, Mode=TwoWay}"
-                            AutomationProperties.Name="Start JustDrop with Windows" />
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
+                <!-- Section 1: General & Storage -->
+                <StackPanel Spacing="6">
+                    <TextBlock
+                        x:Name="GeneralHeader"
+                        x:Uid="SettingsGeneralHeader"
+                        Style="{StaticResource JustDropSectionHeaderStyle}" />
 
-                <controls:SettingsRowControl
-                    x:Name="CloseBehaviorRow"
-                    Glyph="&#xE8BB;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <controls:NoWheelComboBox
-                            x:Name="CloseBehaviorCombo"
-                            MinWidth="230"
-                            SelectedIndex="{x:Bind ViewModel.CloseBehaviorIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="When closing the main window">
-                            <ComboBoxItem x:Name="CloseToTrayItem" />
-                            <ComboBoxItem x:Name="CloseExitAppItem" />
-                        </controls:NoWheelComboBox>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="SaveDirRow"
-                    Glyph="&#xE8B7;"
-                    Description="{x:Bind ViewModel.SaveDirectory, Mode=OneWay}">
-                    <controls:SettingsRowControl.ActionContent>
-                        <Button
-                            x:Name="BrowseDirButton"
-                            x:Uid="SettingsBrowseBtn"
-                            Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Click="OnBrowseSaveDirClicked"
-                            AutomationProperties.Name="Change default save directory" />
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="AutoOpenRow"
-                    Glyph="&#xE838;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <ToggleSwitch
-                            x:Name="AutoOpenToggle"
-                            MinWidth="0"
-                            OnContent=""
-                            OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoOpenFolderOnComplete, Mode=TwoWay}"
-                            AutomationProperties.Name="Open folder after receiving files" />
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="AutoCopyImageRow"
-                    Glyph="&#xE8C8;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <ToggleSwitch
-                            x:Name="AutoCopyImageToggle"
-                            MinWidth="0"
-                            OnContent=""
-                            OffContent=""
-                            IsOn="{x:Bind ViewModel.AutoCopyImageToClipboard, Mode=TwoWay}"
-                            AutomationProperties.Name="Offer Copy Image button for received photos" />
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="CompactCapsuleRow"
-                    Glyph="&#xE73F;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <ToggleSwitch
-                            x:Name="CompactCapsuleToggle"
-                            MinWidth="0"
-                            OnContent=""
-                            OffContent=""
-                            IsOn="{x:Bind ViewModel.CompactProgressCapsule, Mode=TwoWay}"
-                            AutomationProperties.Name="Use compact progress card during transfers" />
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-            </StackPanel>
-
-            <!-- Section 2: Appearance & Language -->
-            <StackPanel Spacing="6">
-                <TextBlock
-                    x:Name="AppearanceHeader"
-                    x:Uid="SettingsAppearanceHeader"
-                    Style="{StaticResource JustDropSectionHeaderStyle}" />
-
-                <controls:SettingsRowControl
-                    x:Name="ThemeRow"
-                    Glyph="&#xE790;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <controls:NoWheelComboBox
-                            x:Name="ThemeCombo"
-                            MinWidth="220"
-                            SelectedIndex="{x:Bind ViewModel.ThemeIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select application theme">
-                            <ComboBoxItem x:Name="ThemeSystemItem" />
-                            <ComboBoxItem x:Name="ThemeLightItem" />
-                            <ComboBoxItem x:Name="ThemeDarkItem" />
-                        </controls:NoWheelComboBox>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="AccentRow"
-                    Glyph="&#xE771;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <controls:NoWheelComboBox
-                            x:Name="AccentCombo"
-                            MinWidth="220"
-                            SelectedIndex="{x:Bind ViewModel.AccentIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select accent color">
-                            <ComboBoxItem x:Name="AccentBrandItem" />
-                            <ComboBoxItem x:Name="AccentSystemItem" />
-                        </controls:NoWheelComboBox>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="LanguageRow"
-                    Glyph="&#xF2B7;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <controls:NoWheelComboBox
-                            x:Name="LanguageCombo"
-                            MinWidth="220"
-                            SelectedIndex="{x:Bind ViewModel.LanguageIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select display language">
-                            <ComboBoxItem x:Name="LangSystemItem" />
-                            <ComboBoxItem x:Name="LangZhCnItem" />
-                            <ComboBoxItem x:Name="LangEnUsItem" />
-                        </controls:NoWheelComboBox>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <controls:SettingsRowControl
-                    x:Name="CardCornerRow"
-                    Glyph="&#xE740;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <controls:NoWheelComboBox
-                            x:Name="CardCornerCombo"
-                            MinWidth="220"
-                            SelectedIndex="{x:Bind ViewModel.CardCornerIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Select screen corner for transfer notifications">
-                            <ComboBoxItem x:Name="CornerBottomRightItem" />
-                            <ComboBoxItem x:Name="CornerBottomLeftItem" />
-                            <ComboBoxItem x:Name="CornerTopRightItem" />
-                            <ComboBoxItem x:Name="CornerTopLeftItem" />
-                        </controls:NoWheelComboBox>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-            </StackPanel>
-
-            <!-- Section 3: Receiving & Out-of-the-Box Trusted Contacts (NO Apple ID login required!) -->
-            <StackPanel Spacing="6">
-                <TextBlock
-                    x:Name="ReceivingHeader"
-                    x:Uid="SettingsReceivingHeader"
-                    Style="{StaticResource JustDropSectionHeaderStyle}" />
-
-                <controls:SettingsRowControl
-                    x:Name="DefaultVisRow"
-                    Glyph="&#xE701;">
-                    <controls:SettingsRowControl.ActionContent>
-                        <controls:NoWheelComboBox
-                            x:Name="DefaultVisCombo"
-                            MinWidth="220"
-                            SelectedIndex="{x:Bind ViewModel.DefaultVisibilityIndex, Mode=TwoWay}"
-                            CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                            AutomationProperties.Name="Default AirDrop receiving visibility">
-                            <ComboBoxItem x:Name="DefVisOffItem" />
-                            <ComboBoxItem x:Name="DefVisContactsItem" />
-                            <ComboBoxItem x:Name="DefVisEveryoneItem" />
-                        </controls:NoWheelComboBox>
-                    </controls:SettingsRowControl.ActionContent>
-                </controls:SettingsRowControl>
-
-                <!-- Standalone Trusted Contacts Core Card -->
-                <Border Style="{StaticResource JustDropCardBorderStyle}">
-                    <StackPanel Spacing="10">
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <FontIcon
-                                Glyph="&#xE716;"
-                                FontSize="17"
-                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                                VerticalAlignment="Center" />
-                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                <TextBlock
-                                    x:Name="ContactsCardTitle"
-                                    x:Uid="SettingsContactsTitle"
-                                    FontFamily="{StaticResource JustDropFontFamily}"
-                                    FontSize="14"
-                                    FontWeight="SemiBold" />
-                                <TextBlock
-                                    x:Name="ContactsCardDesc"
-                                    x:Uid="SettingsContactsDesc"
-                                    Style="{StaticResource JustDropTabularCaptionStyle}"
-                                    TextWrapping="Wrap" />
-                            </StackPanel>
-                            <Button
-                                x:Name="AddContactBtn"
-                                x:Uid="SettingsAddContactBtn"
-                                Grid.Column="2"
-                                VerticalAlignment="Center"
-                                Style="{StaticResource JustDropPrimaryButtonStyle}"
-                                Click="OnAddContactClicked"
-                                AutomationProperties.Name="Add trusted contact" />
-                        </Grid>
-
-                        <TextBlock
-                            x:Name="ContactsEmptyText"
-                            x:Uid="SettingsContactsEmpty"
-                            Visibility="{x:Bind ViewModel.HasNoContacts, Mode=OneWay}"
-                            Style="{StaticResource JustDropTabularCaptionStyle}"
-                            Margin="0,2" />
-
-                        <ItemsRepeater ItemsSource="{x:Bind ViewModel.TrustedContacts}">
-                            <ItemsRepeater.ItemTemplate>
-                                <DataTemplate x:DataType="models:TrustedContactDto">
-                                    <Border
-                                        Margin="0,3"
-                                        Padding="12,9"
+                    <controls:SettingsRowControl
+                        x:Name="DeviceNameRow"
+                        Glyph="&#xE7F4;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <StackPanel Spacing="4" HorizontalAlignment="Right">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <TextBox
+                                        x:Name="DeviceNameTextBox"
+                                        Width="210"
+                                        MaxLength="63"
                                         CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                                        Background="{ThemeResource JustDropSubtleSurfaceBrush}">
-                                        <Grid ColumnSpacing="10">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <FontIcon
-                                                Glyph="{x:Bind KindGlyph}"
-                                                FontSize="15"
-                                                Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                                                VerticalAlignment="Center" />
-                                            <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                                                <TextBlock
-                                                    Text="{x:Bind Label}"
-                                                    FontFamily="{StaticResource JustDropFontFamily}"
-                                                    FontSize="13"
-                                                    FontWeight="SemiBold"
-                                                    TextTrimming="CharacterEllipsis" />
-                                                <TextBlock
-                                                    Text="{x:Bind FriendlyKindDisplay}"
-                                                    Style="{StaticResource JustDropTabularCaptionStyle}"
-                                                    TextTrimming="CharacterEllipsis" />
-                                            </StackPanel>
-                                            <Button
-                                                Grid.Column="2"
-                                                Style="{StaticResource JustDropSubtleButtonStyle}"
-                                                Padding="8,6"
-                                                Tag="{x:Bind HashHex}"
-                                                Click="OnRemoveContactClicked"
-                                                AutomationProperties.Name="Remove trusted contact">
-                                                <FontIcon
-                                                    Glyph="&#xE74D;"
-                                                    FontSize="13"
-                                                    Foreground="{ThemeResource JustDropStatusErrorBrush}" />
-                                            </Button>
-                                        </Grid>
-                                    </Border>
-                                </DataTemplate>
-                            </ItemsRepeater.ItemTemplate>
-                        </ItemsRepeater>
-                    </StackPanel>
-                </Border>
-            </StackPanel>
-
-            <!-- Collapsible Section 4: Network & Advanced Wi-Fi Options (Collapsed by default) -->
-            <Expander
-                x:Name="NetworkAdvancedExpander"
-                IsExpanded="False"
-                HorizontalAlignment="Stretch"
-                HorizontalContentAlignment="Stretch"
-                CornerRadius="{StaticResource JustDropCardCornerRadius}">
-                <Expander.Header>
-                    <StackPanel Orientation="Horizontal" Spacing="10" Padding="0,4">
-                        <FontIcon Glyph="&#xE968;" FontSize="15" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock
-                            x:Name="NetworkAdvancedHeaderText"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="14"
-                            FontWeight="SemiBold"
-                            VerticalAlignment="Center" />
-                    </StackPanel>
-                </Expander.Header>
-
-                <StackPanel Spacing="8" Padding="0,4">
-                    <controls:SettingsRowControl
-                        x:Name="AllowPcieRow"
-                        Glyph="&#xE968;"
-                        DescriptionBrush="{ThemeResource JustDropStatusWarningBrush}">
-                        <controls:SettingsRowControl.ActionContent>
-                            <ToggleSwitch
-                                x:Name="AllowPcieToggle"
-                                MinWidth="0"
-                                OnContent=""
-                                OffContent=""
-                                IsOn="{x:Bind ViewModel.AllowPcieTakeover, Mode=TwoWay}"
-                                AutomationProperties.Name="Allow using built-in Wi-Fi adapter during transfers" />
+                                        Text="{x:Bind ViewModel.DeviceNameInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                        KeyDown="OnDeviceNameKeyDown" />
+                                    <Button
+                                        x:Name="SaveDeviceNameBtn"
+                                        x:Uid="SettingsDeviceNameSaveBtn"
+                                        Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                        IsEnabled="{x:Bind ViewModel.CanSaveDeviceName, Mode=OneWay}"
+                                        Command="{x:Bind ViewModel.SaveDeviceNameCommand}" />
+                                </StackPanel>
+                                <TextBlock
+                                    Visibility="{x:Bind ViewModel.HasDeviceNameValidationError, Mode=OneWay}"
+                                    Text="{x:Bind ViewModel.DeviceNameValidationText, Mode=OneWay}"
+                                    FontFamily="{StaticResource JustDropFontFamily}"
+                                    FontSize="11.5"
+                                    Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                    HorizontalAlignment="Right" />
+                            </StackPanel>
                         </controls:SettingsRowControl.ActionContent>
                     </controls:SettingsRowControl>
 
                     <controls:SettingsRowControl
-                        x:Name="AllowExperimentalTier3Row"
-                        Glyph="&#xE7BA;"
-                        DescriptionBrush="{ThemeResource JustDropStatusWarningBrush}">
+                        x:Name="AutoStartRow"
+                        Glyph="&#xE7E8;">
                         <controls:SettingsRowControl.ActionContent>
                             <ToggleSwitch
-                                x:Name="AllowExperimentalTier3Toggle"
+                                x:Name="AutoStartToggle"
                                 MinWidth="0"
                                 OnContent=""
                                 OffContent=""
-                                IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}"
-                                AutomationProperties.Name="Allow compatibility mode for experimental built-in Wi-Fi adapters" />
+                                IsOn="{x:Bind ViewModel.AutoStart, Mode=TwoWay}" />
                         </controls:SettingsRowControl.ActionContent>
                     </controls:SettingsRowControl>
 
                     <controls:SettingsRowControl
-                        x:Name="AutoReleaseToggleRow"
-                        Glyph="&#xE916;">
-                        <controls:SettingsRowControl.ActionContent>
-                            <ToggleSwitch
-                                x:Name="AutoReleaseToggle"
-                                MinWidth="0"
-                                OnContent=""
-                                OffContent=""
-                                IsOn="{x:Bind ViewModel.AutoReleaseEnabled, Mode=TwoWay}"
-                                AutomationProperties.Name="Automatically restore Windows Wi-Fi when idle" />
-                        </controls:SettingsRowControl.ActionContent>
-                    </controls:SettingsRowControl>
-
-                    <controls:SettingsRowControl
-                        x:Name="AutoReleaseIdleRow"
-                        Glyph="&#xE823;">
+                        x:Name="CloseBehaviorRow"
+                        Glyph="&#xE8BB;">
                         <controls:SettingsRowControl.ActionContent>
                             <controls:NoWheelComboBox
-                                x:Name="AutoReleaseIdleCombo"
+                                x:Name="CloseBehaviorCombo"
+                                MinWidth="230"
+                                SelectedIndex="{x:Bind ViewModel.CloseBehaviorIndex, Mode=TwoWay}"
+                                CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                <ComboBoxItem x:Name="CloseToTrayItem" />
+                                <ComboBoxItem x:Name="CloseExitAppItem" />
+                            </controls:NoWheelComboBox>
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="SaveDirRow"
+                        Glyph="&#xE8B7;"
+                        Description="{x:Bind ViewModel.SaveDirectory, Mode=OneWay}">
+                        <controls:SettingsRowControl.ActionContent>
+                            <Button
+                                x:Name="BrowseDirButton"
+                                x:Uid="SettingsBrowseBtn"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Click="OnBrowseSaveDirClicked" />
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="AutoOpenRow"
+                        Glyph="&#xE838;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <ToggleSwitch
+                                x:Name="AutoOpenToggle"
+                                MinWidth="0"
+                                OnContent=""
+                                OffContent=""
+                                IsOn="{x:Bind ViewModel.AutoOpenFolderOnComplete, Mode=TwoWay}" />
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="AutoCopyImageRow"
+                        Glyph="&#xE8C8;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <ToggleSwitch
+                                x:Name="AutoCopyImageToggle"
+                                MinWidth="0"
+                                OnContent=""
+                                OffContent=""
+                                IsOn="{x:Bind ViewModel.AutoCopyImageToClipboard, Mode=TwoWay}" />
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="CompactCapsuleRow"
+                        Glyph="&#xE73F;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <ToggleSwitch
+                                x:Name="CompactCapsuleToggle"
+                                MinWidth="0"
+                                OnContent=""
+                                OffContent=""
+                                IsOn="{x:Bind ViewModel.CompactProgressCapsule, Mode=TwoWay}" />
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+                </StackPanel>
+
+                <!-- Section 2: Appearance & Language -->
+                <StackPanel Spacing="6">
+                    <TextBlock
+                        x:Name="AppearanceHeader"
+                        x:Uid="SettingsAppearanceHeader"
+                        Style="{StaticResource JustDropSectionHeaderStyle}" />
+
+                    <controls:SettingsRowControl
+                        x:Name="ThemeRow"
+                        Glyph="&#xE790;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <controls:NoWheelComboBox
+                                x:Name="ThemeCombo"
                                 MinWidth="220"
-                                IsEnabled="{x:Bind ViewModel.AutoReleaseEnabled, Mode=OneWay}"
-                                SelectedIndex="{x:Bind ViewModel.AutoReleaseIdleIndex, Mode=TwoWay}"
-                                CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                                AutomationProperties.Name="Idle time before restoring Windows Wi-Fi">
-                                <ComboBoxItem x:Name="Idle1MinItem" />
-                                <ComboBoxItem x:Name="Idle3MinItem" />
-                                <ComboBoxItem x:Name="Idle5MinItem" />
-                                <ComboBoxItem x:Name="Idle10MinItem" />
-                                <ComboBoxItem x:Name="Idle15MinItem" />
-                                <ComboBoxItem x:Name="Idle30MinItem" />
-                                <ComboBoxItem x:Name="Idle60MinItem" />
+                                SelectedIndex="{x:Bind ViewModel.ThemeIndex, Mode=TwoWay}"
+                                CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                <ComboBoxItem x:Name="ThemeSystemItem" />
+                                <ComboBoxItem x:Name="ThemeLightItem" />
+                                <ComboBoxItem x:Name="ThemeDarkItem" />
+                            </controls:NoWheelComboBox>
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="AccentRow"
+                        Glyph="&#xE771;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <controls:NoWheelComboBox
+                                x:Name="AccentCombo"
+                                MinWidth="220"
+                                SelectedIndex="{x:Bind ViewModel.AccentIndex, Mode=TwoWay}"
+                                CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                <ComboBoxItem x:Name="AccentBrandItem" />
+                                <ComboBoxItem x:Name="AccentSystemItem" />
+                            </controls:NoWheelComboBox>
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="LanguageRow"
+                        Glyph="&#xF2B7;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <controls:NoWheelComboBox
+                                x:Name="LanguageCombo"
+                                MinWidth="220"
+                                SelectedIndex="{x:Bind ViewModel.LanguageIndex, Mode=TwoWay}"
+                                CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                <ComboBoxItem x:Name="LangSystemItem" />
+                                <ComboBoxItem x:Name="LangZhCnItem" />
+                                <ComboBoxItem x:Name="LangEnUsItem" />
+                            </controls:NoWheelComboBox>
+                        </controls:SettingsRowControl.ActionContent>
+                    </controls:SettingsRowControl>
+
+                    <controls:SettingsRowControl
+                        x:Name="CardCornerRow"
+                        Glyph="&#xE740;">
+                        <controls:SettingsRowControl.ActionContent>
+                            <controls:NoWheelComboBox
+                                x:Name="CardCornerCombo"
+                                MinWidth="220"
+                                SelectedIndex="{x:Bind ViewModel.CardCornerIndex, Mode=TwoWay}"
+                                CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                <ComboBoxItem x:Name="CornerBottomRightItem" />
+                                <ComboBoxItem x:Name="CornerBottomLeftItem" />
+                                <ComboBoxItem x:Name="CornerTopRightItem" />
+                                <ComboBoxItem x:Name="CornerTopLeftItem" />
                             </controls:NoWheelComboBox>
                         </controls:SettingsRowControl.ActionContent>
                     </controls:SettingsRowControl>
                 </StackPanel>
-            </Expander>
 
-            <!-- Collapsible Section 5: Developer Identity Credentials (Collapsed by default) -->
-            <Expander
-                x:Name="DeveloperIdentityExpander"
-                IsExpanded="False"
-                HorizontalAlignment="Stretch"
-                HorizontalContentAlignment="Stretch"
-                CornerRadius="{StaticResource JustDropCardCornerRadius}">
-                <Expander.Header>
-                    <StackPanel Orientation="Horizontal" Spacing="10" Padding="0,4">
-                        <FontIcon Glyph="&#xE72E;" FontSize="15" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock
-                            x:Name="AppleIdHeader"
-                            x:Uid="SettingsAppleIdHeader"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="14"
-                            FontWeight="SemiBold"
-                            VerticalAlignment="Center" />
-                    </StackPanel>
-                </Expander.Header>
+                <!-- Section 3: Receiving & Out-of-the-Box Trusted Contacts (NO Apple ID login required!) -->
+                <StackPanel Spacing="6">
+                    <TextBlock
+                        x:Name="ReceivingHeader"
+                        x:Uid="SettingsReceivingHeader"
+                        Style="{StaticResource JustDropSectionHeaderStyle}" />
 
-                <StackPanel Spacing="8" Padding="0,4">
                     <controls:SettingsRowControl
-                        x:Name="AppleIdStatusRow"
-                        Glyph="&#xE77B;"
-                        Title="{x:Bind ViewModel.AppleIdStatusText, Mode=OneWay}">
+                        x:Name="DefaultVisRow"
+                        Glyph="&#xE701;">
                         <controls:SettingsRowControl.ActionContent>
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button
-                                    x:Name="SignInAppleIdBtn"
-                                    x:Uid="SettingsAppleIdSignInBtn"
-                                    Style="{StaticResource JustDropPrimaryButtonStyle}"
-                                    Click="OnSignInAppleIdClicked"
-                                    AutomationProperties.Name="Import Apple ID session credentials" />
-                                <Button
-                                    x:Name="SignOutAppleIdBtn"
-                                    x:Uid="SettingsAppleIdSignOutBtn"
-                                    IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
-                                    Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                    Command="{x:Bind ViewModel.SignOutAppleIdCommand}"
-                                    AutomationProperties.Name="Sign out and wipe credentials" />
-                            </StackPanel>
+                            <controls:NoWheelComboBox
+                                x:Name="DefaultVisCombo"
+                                MinWidth="220"
+                                SelectedIndex="{x:Bind ViewModel.DefaultVisibilityIndex, Mode=TwoWay}"
+                                CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                <ComboBoxItem x:Name="DefVisOffItem" />
+                                <ComboBoxItem x:Name="DefVisContactsItem" />
+                                <ComboBoxItem x:Name="DefVisEveryoneItem" />
+                            </controls:NoWheelComboBox>
                         </controls:SettingsRowControl.ActionContent>
                     </controls:SettingsRowControl>
 
-                    <controls:SettingsRowControl
-                        x:Name="AutoAcceptOwnRow"
-                        Glyph="&#xE72E;">
-                        <controls:SettingsRowControl.ActionContent>
-                            <ToggleSwitch
-                                x:Name="AutoAcceptOwnToggle"
-                                MinWidth="0"
-                                OnContent=""
-                                OffContent=""
-                                IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
-                                IsOn="{x:Bind ViewModel.AutoAcceptOwnDevices, Mode=TwoWay}"
-                                AutomationProperties.Name="Auto-accept transfers from verified own devices" />
-                        </controls:SettingsRowControl.ActionContent>
-                    </controls:SettingsRowControl>
-
-                    <!-- Verified Own Devices Card -->
+                    <!-- Standalone Trusted Contacts Core Card -->
                     <Border Style="{StaticResource JustDropCardBorderStyle}">
                         <StackPanel Spacing="10">
                             <Grid ColumnSpacing="12">
@@ -522,44 +279,42 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <FontIcon
-                                    Glyph="&#xE8EA;"
+                                    Glyph="&#xE716;"
                                     FontSize="17"
                                     Foreground="{ThemeResource JustDropBrandAccentBrush}"
                                     VerticalAlignment="Center" />
                                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                     <TextBlock
-                                        x:Name="OwnDevicesCardTitle"
-                                        x:Uid="SettingsOwnDevicesTitle"
+                                        x:Name="ContactsCardTitle"
+                                        x:Uid="SettingsContactsTitle"
                                         FontFamily="{StaticResource JustDropFontFamily}"
                                         FontSize="14"
                                         FontWeight="SemiBold" />
                                     <TextBlock
-                                        x:Name="OwnDevicesCardDesc"
-                                        x:Uid="SettingsOwnDevicesDesc"
+                                        x:Name="ContactsCardDesc"
+                                        x:Uid="SettingsContactsDesc"
                                         Style="{StaticResource JustDropTabularCaptionStyle}"
                                         TextWrapping="Wrap" />
                                 </StackPanel>
                                 <Button
-                                    x:Name="RegisterOwnDeviceBtn"
-                                    x:Uid="SettingsRegisterOwnDeviceBtn"
+                                    x:Name="AddContactBtn"
+                                    x:Uid="SettingsAddContactBtn"
                                     Grid.Column="2"
                                     VerticalAlignment="Center"
-                                    IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
-                                    Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                    Click="OnRegisterOwnDeviceClicked"
-                                    AutomationProperties.Name="Register verified own device certificate" />
+                                    Style="{StaticResource JustDropPrimaryButtonStyle}"
+                                    Click="OnAddContactClicked" />
                             </Grid>
 
                             <TextBlock
-                                x:Name="OwnDevicesEmptyText"
-                                x:Uid="SettingsOwnDevicesEmpty"
-                                Visibility="{x:Bind ViewModel.HasNoOwnDevices, Mode=OneWay}"
+                                x:Name="ContactsEmptyText"
+                                x:Uid="SettingsContactsEmpty"
+                                Visibility="{x:Bind ViewModel.HasNoContacts, Mode=OneWay}"
                                 Style="{StaticResource JustDropTabularCaptionStyle}"
                                 Margin="0,2" />
 
-                            <ItemsRepeater ItemsSource="{x:Bind ViewModel.OwnDevices}">
+                            <ItemsRepeater ItemsSource="{x:Bind ViewModel.TrustedContacts}">
                                 <ItemsRepeater.ItemTemplate>
-                                    <DataTemplate x:DataType="models:OwnDeviceDto">
+                                    <DataTemplate x:DataType="models:TrustedContactDto">
                                         <Border
                                             Margin="0,3"
                                             Padding="12,9"
@@ -572,19 +327,19 @@
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
                                                 <FontIcon
-                                                    Glyph="{x:Bind DeviceFontGlyph}"
+                                                    Glyph="{x:Bind KindGlyph}"
                                                     FontSize="15"
                                                     Foreground="{ThemeResource JustDropBrandAccentBrush}"
                                                     VerticalAlignment="Center" />
                                                 <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
                                                     <TextBlock
-                                                        Text="{x:Bind DeviceName}"
+                                                        Text="{x:Bind Label}"
                                                         FontFamily="{StaticResource JustDropFontFamily}"
                                                         FontSize="13"
                                                         FontWeight="SemiBold"
                                                         TextTrimming="CharacterEllipsis" />
                                                     <TextBlock
-                                                        Text="{x:Bind ShortFingerprintDisplay}"
+                                                        Text="{x:Bind FriendlyKindDisplay}"
                                                         Style="{StaticResource JustDropTabularCaptionStyle}"
                                                         TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
@@ -592,9 +347,9 @@
                                                     Grid.Column="2"
                                                     Style="{StaticResource JustDropSubtleButtonStyle}"
                                                     Padding="8,6"
-                                                    Tag="{x:Bind CertFingerprintSha256}"
-                                                    Click="OnRemoveOwnDeviceClicked"
-                                                    AutomationProperties.Name="Remove verified own device">
+                                                    Tag="{x:Bind HashHex}"
+                                                    Loaded="OnRemoveContactButtonLoaded"
+                                                    Click="OnRemoveContactClicked">
                                                     <FontIcon
                                                         Glyph="&#xE74D;"
                                                         FontSize="13"
@@ -608,7 +363,245 @@
                         </StackPanel>
                     </Border>
                 </StackPanel>
-            </Expander>
-        </StackPanel>
-    </ScrollViewer>
+
+                <!-- Collapsible Section 4: Network & Advanced Wi-Fi Options (Collapsed by default) -->
+                <Expander
+                    x:Name="NetworkAdvancedExpander"
+                    IsExpanded="False"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    CornerRadius="{StaticResource JustDropCardCornerRadius}">
+                    <Expander.Header>
+                        <StackPanel Orientation="Horizontal" Spacing="10" Padding="0,4">
+                            <FontIcon Glyph="&#xE968;" FontSize="15" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock
+                                x:Name="NetworkAdvancedHeaderText"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="14"
+                                FontWeight="SemiBold"
+                                VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Expander.Header>
+
+                    <StackPanel Spacing="8" Padding="0,4">
+                        <controls:SettingsRowControl
+                            x:Name="AllowPcieRow"
+                            Glyph="&#xE968;"
+                            DescriptionBrush="{ThemeResource JustDropStatusWarningBrush}">
+                            <controls:SettingsRowControl.ActionContent>
+                                <ToggleSwitch
+                                    x:Name="AllowPcieToggle"
+                                    MinWidth="0"
+                                    OnContent=""
+                                    OffContent=""
+                                    IsOn="{x:Bind ViewModel.AllowPcieTakeover, Mode=TwoWay}" />
+                            </controls:SettingsRowControl.ActionContent>
+                        </controls:SettingsRowControl>
+
+                        <controls:SettingsRowControl
+                            x:Name="AllowExperimentalTier3Row"
+                            Glyph="&#xE7BA;"
+                            DescriptionBrush="{ThemeResource JustDropStatusWarningBrush}">
+                            <controls:SettingsRowControl.ActionContent>
+                                <ToggleSwitch
+                                    x:Name="AllowExperimentalTier3Toggle"
+                                    MinWidth="0"
+                                    OnContent=""
+                                    OffContent=""
+                                    IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}" />
+                            </controls:SettingsRowControl.ActionContent>
+                        </controls:SettingsRowControl>
+
+                        <controls:SettingsRowControl
+                            x:Name="AutoReleaseToggleRow"
+                            Glyph="&#xE916;">
+                            <controls:SettingsRowControl.ActionContent>
+                                <ToggleSwitch
+                                    x:Name="AutoReleaseToggle"
+                                    MinWidth="0"
+                                    OnContent=""
+                                    OffContent=""
+                                    IsOn="{x:Bind ViewModel.AutoReleaseEnabled, Mode=TwoWay}" />
+                            </controls:SettingsRowControl.ActionContent>
+                        </controls:SettingsRowControl>
+
+                        <controls:SettingsRowControl
+                            x:Name="AutoReleaseIdleRow"
+                            Glyph="&#xE823;">
+                            <controls:SettingsRowControl.ActionContent>
+                                <controls:NoWheelComboBox
+                                    x:Name="AutoReleaseIdleCombo"
+                                    MinWidth="220"
+                                    IsEnabled="{x:Bind ViewModel.AutoReleaseEnabled, Mode=OneWay}"
+                                    SelectedIndex="{x:Bind ViewModel.AutoReleaseIdleIndex, Mode=TwoWay}"
+                                    CornerRadius="{StaticResource JustDropControlCornerRadius}">
+                                    <ComboBoxItem x:Name="Idle1MinItem" />
+                                    <ComboBoxItem x:Name="Idle3MinItem" />
+                                    <ComboBoxItem x:Name="Idle5MinItem" />
+                                    <ComboBoxItem x:Name="Idle10MinItem" />
+                                    <ComboBoxItem x:Name="Idle15MinItem" />
+                                    <ComboBoxItem x:Name="Idle30MinItem" />
+                                    <ComboBoxItem x:Name="Idle60MinItem" />
+                                </controls:NoWheelComboBox>
+                            </controls:SettingsRowControl.ActionContent>
+                        </controls:SettingsRowControl>
+                    </StackPanel>
+                </Expander>
+
+                <!-- Collapsible Section 5: Developer Identity Credentials (Collapsed by default) -->
+                <Expander
+                    x:Name="DeveloperIdentityExpander"
+                    IsExpanded="False"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    CornerRadius="{StaticResource JustDropCardCornerRadius}">
+                    <Expander.Header>
+                        <StackPanel Orientation="Horizontal" Spacing="10" Padding="0,4">
+                            <FontIcon Glyph="&#xE72E;" FontSize="15" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock
+                                x:Name="AppleIdHeader"
+                                x:Uid="SettingsAppleIdHeader"
+                                FontFamily="{StaticResource JustDropFontFamily}"
+                                FontSize="14"
+                                FontWeight="SemiBold"
+                                VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Expander.Header>
+
+                    <StackPanel Spacing="8" Padding="0,4">
+                        <controls:SettingsRowControl
+                            x:Name="AppleIdStatusRow"
+                            Glyph="&#xE77B;"
+                            Title="{x:Bind ViewModel.AppleIdStatusText, Mode=OneWay}">
+                            <controls:SettingsRowControl.ActionContent>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button
+                                        x:Name="SignInAppleIdBtn"
+                                        x:Uid="SettingsAppleIdSignInBtn"
+                                        Style="{StaticResource JustDropPrimaryButtonStyle}"
+                                        Click="OnSignInAppleIdClicked" />
+                                    <Button
+                                        x:Name="SignOutAppleIdBtn"
+                                        x:Uid="SettingsAppleIdSignOutBtn"
+                                        IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
+                                        Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                        Command="{x:Bind ViewModel.SignOutAppleIdCommand}" />
+                                </StackPanel>
+                            </controls:SettingsRowControl.ActionContent>
+                        </controls:SettingsRowControl>
+
+                        <controls:SettingsRowControl
+                            x:Name="AutoAcceptOwnRow"
+                            Glyph="&#xE72E;">
+                            <controls:SettingsRowControl.ActionContent>
+                                <ToggleSwitch
+                                    x:Name="AutoAcceptOwnToggle"
+                                    MinWidth="0"
+                                    OnContent=""
+                                    OffContent=""
+                                    IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
+                                    IsOn="{x:Bind ViewModel.AutoAcceptOwnDevices, Mode=TwoWay}" />
+                            </controls:SettingsRowControl.ActionContent>
+                        </controls:SettingsRowControl>
+
+                        <!-- Verified Own Devices Card -->
+                        <Border Style="{StaticResource JustDropCardBorderStyle}">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon
+                                        Glyph="&#xE8EA;"
+                                        FontSize="17"
+                                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                        VerticalAlignment="Center" />
+                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock
+                                            x:Name="OwnDevicesCardTitle"
+                                            x:Uid="SettingsOwnDevicesTitle"
+                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                            FontSize="14"
+                                            FontWeight="SemiBold" />
+                                        <TextBlock
+                                            x:Name="OwnDevicesCardDesc"
+                                            x:Uid="SettingsOwnDevicesDesc"
+                                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                                            TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button
+                                        x:Name="RegisterOwnDeviceBtn"
+                                        x:Uid="SettingsRegisterOwnDeviceBtn"
+                                        Grid.Column="2"
+                                        VerticalAlignment="Center"
+                                        IsEnabled="{x:Bind ViewModel.IsAppleIdSignedIn, Mode=OneWay}"
+                                        Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                        Click="OnRegisterOwnDeviceClicked" />
+                                </Grid>
+
+                                <TextBlock
+                                    x:Name="OwnDevicesEmptyText"
+                                    x:Uid="SettingsOwnDevicesEmpty"
+                                    Visibility="{x:Bind ViewModel.HasNoOwnDevices, Mode=OneWay}"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                    Margin="0,2" />
+
+                                <ItemsRepeater ItemsSource="{x:Bind ViewModel.OwnDevices}">
+                                    <ItemsRepeater.ItemTemplate>
+                                        <DataTemplate x:DataType="models:OwnDeviceDto">
+                                            <Border
+                                                Margin="0,3"
+                                                Padding="12,9"
+                                                CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                                                Background="{ThemeResource JustDropSubtleSurfaceBrush}">
+                                                <Grid ColumnSpacing="10">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <FontIcon
+                                                        Glyph="{x:Bind DeviceFontGlyph}"
+                                                        FontSize="15"
+                                                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
+                                                        VerticalAlignment="Center" />
+                                                    <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                                                        <TextBlock
+                                                            Text="{x:Bind DeviceName}"
+                                                            FontFamily="{StaticResource JustDropFontFamily}"
+                                                            FontSize="13"
+                                                            FontWeight="SemiBold"
+                                                            TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock
+                                                            Text="{x:Bind ShortFingerprintDisplay}"
+                                                            Typography.NumeralAlignment="Tabular"
+                                                            Style="{StaticResource JustDropTabularCaptionStyle}"
+                                                            TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                    <Button
+                                                        Grid.Column="2"
+                                                        Style="{StaticResource JustDropSubtleButtonStyle}"
+                                                        Padding="8,6"
+                                                        Tag="{x:Bind CertFingerprintSha256}"
+                                                        Loaded="OnRemoveOwnDeviceButtonLoaded"
+                                                        Click="OnRemoveOwnDeviceClicked">
+                                                        <FontIcon
+                                                            Glyph="&#xE74D;"
+                                                            FontSize="13"
+                                                            Foreground="{ThemeResource JustDropStatusErrorBrush}" />
+                                                    </Button>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsRepeater.ItemTemplate>
+                                </ItemsRepeater>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Expander>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
 </Page>

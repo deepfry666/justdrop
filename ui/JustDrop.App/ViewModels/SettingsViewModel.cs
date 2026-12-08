@@ -1,6 +1,7 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
@@ -15,8 +16,9 @@ namespace JustDrop.App.ViewModels;
 /// <summary>
 /// ViewModel for <c>SettingsPage</c>: device name with edit-protection &amp; validation,
 /// registry-calibrated auto-start with rollback, close-to-tray preference, async validated
-/// save directory, appearance/language, out-of-the-box Trusted Contacts, collapsible network
-/// options, and collapsible developer Apple ID credentials with <c>SetAutoAcceptOwnDevices</c> sync.
+/// save directory with rollback surfacing, appearance/language, out-of-the-box Trusted Contacts,
+/// collapsible network options, and collapsible developer Apple ID credentials with
+/// <c>SetAutoAcceptOwnDevices</c> sync &amp; dialog deferral helpers.
 /// </summary>
 public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
@@ -25,6 +27,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly AppStateStore _store;
     private bool _isDeviceNameDirty;
     private bool _isUpdatingDeviceNameFromStore;
+    private string? _pendingSaveDirectory;
+    private bool _isUpdatingAutoAccept;
     private bool _disposed;
 
     [ObservableProperty]
@@ -104,7 +108,20 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    public string SaveDirectory => _store.Settings.SaveDirectory;
+    public string SaveDirectory
+    {
+        get => _store.Settings.SaveDirectory;
+        set
+        {
+            if (string.Equals(_store.Settings.SaveDirectory, value, StringComparison.OrdinalIgnoreCase))
+                return;
+            ClearFeedback();
+            _pendingSaveDirectory = value;
+            _store.Settings.SaveDirectory = value;
+            _store.SaveSettings();
+            OnPropertyChanged();
+        }
+    }
 
     public bool AutoOpenFolderOnComplete
     {
@@ -195,10 +212,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.DefaultVisibility;
         set
         {
-            if (value < 0 || value > 2 || (int)_store.Settings.DefaultVisibility == value) return;
-            _store.Settings.DefaultVisibility = (ServiceVisibilityMode)value;
+            if (value < 0 || value > 2) return;
+            var mode = (ServiceVisibilityMode)value;
+            if (_store.Settings.DefaultVisibility == mode) return;
+            _store.Settings.DefaultVisibility = mode;
             _store.SaveSettings();
             OnPropertyChanged();
+            _ = ApplyDefaultVisibilityAsync(mode);
         }
     }
 
@@ -270,8 +290,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => _store.Settings.AutoAcceptOwnDevices;
         set
         {
-            if (_store.Settings.AutoAcceptOwnDevices == value)
+            if (_isUpdatingAutoAccept || _store.Settings.AutoAcceptOwnDevices == value)
                 return;
+            if (!IsAppleIdSignedIn && value)
+            {
+                OnPropertyChanged();
+                return;
+            }
             _ = ApplyAutoAcceptOwnDevicesAsync(value);
         }
     }
@@ -406,40 +431,102 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(AutoReleaseIdleIndex));
     }
 
-    private async Task ApplyAutoAcceptOwnDevicesAsync(bool enabled)
+    private async Task ApplyDefaultVisibilityAsync(ServiceVisibilityMode mode)
     {
         ClearFeedback();
-        var result = await _store.SetAutoAcceptOwnDevicesAsync(enabled);
-        if (result.Success && result.Value is not null)
+        var modeLabel = FormatVisibilityLabel(mode);
+        if (_store.IsServiceConnected)
         {
-            ShowSuccess(result.Value.Enabled
-                ? Loc.Get("SettingsAutoAcceptSavedOn")
-                : Loc.Get("SettingsAutoAcceptSavedOff"));
+            var ok = await _store.SetVisibilityAsync(mode, promptContactsIfEmpty: false);
+            if (ok)
+            {
+                ShowSuccess(Loc.Format("SettingsDefaultVisibilitySavedFmt", modeLabel));
+            }
+            else if (_store.LastError is not null)
+            {
+                ShowRpcError(_store.LastError);
+            }
         }
-        else if (result.Error is not null)
+        else
         {
-            ShowRpcError(result.Error);
+            ShowSuccess(Loc.Format("SettingsDefaultVisibilitySavedOfflineFmt", modeLabel));
         }
-        OnPropertyChanged(nameof(AutoAcceptOwnDevices));
     }
 
-    public async Task<bool> SignInIdentityAsync(SignInIdentityParams parameters)
+    private async Task ApplyAutoAcceptOwnDevicesAsync(bool enabled)
+    {
+        _isUpdatingAutoAccept = true;
+        ClearFeedback();
+        try
+        {
+            var result = await _store.SetAutoAcceptOwnDevicesAsync(enabled);
+            if (result.Success && result.Value is not null)
+            {
+                var confirmed = result.Value.AutoAcceptOwnDevices;
+                ShowSuccess(confirmed
+                    ? Loc.Get("SettingsAutoAcceptSavedOn")
+                    : Loc.Get("SettingsAutoAcceptSavedOff"));
+            }
+            else if (result.Error is not null)
+            {
+                ShowRpcError(result.Error);
+            }
+        }
+        finally
+        {
+            _isUpdatingAutoAccept = false;
+            OnPropertyChanged(nameof(AutoAcceptOwnDevices));
+        }
+    }
+
+    private string FormatVisibilityLabel(ServiceVisibilityMode mode) => mode switch
+    {
+        ServiceVisibilityMode.ContactsOnly => Loc.Get("VisibilityContactsOnly"),
+        ServiceVisibilityMode.Everyone => Loc.Get("VisibilityEveryone10Min"),
+        _ => Loc.Get("VisibilityOff"),
+    };
+
+    private static string FormatDialogError(UserFriendlyError? error, LocalizationService loc)
+    {
+        if (error is null)
+            return loc.Get("SettingsDialogOperationFailed");
+
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(error.WhatHappened)) parts.Add(error.WhatHappened);
+        if (!string.IsNullOrWhiteSpace(error.Why)) parts.Add(error.Why);
+        if (!string.IsNullOrWhiteSpace(error.HowToFix)) parts.Add(error.HowToFix);
+        return parts.Count > 0 ? string.Join("\n", parts) : loc.Get("SettingsDialogOperationFailed");
+    }
+
+    public async Task<(bool Success, string? ErrorMessage)> SignInIdentityForDialogAsync(SignInIdentityParams parameters)
     {
         ClearFeedback();
-        parameters.AutoAcceptOwnDevices = AutoAcceptOwnDevices;
+        parameters.AutoAcceptOwnDevices ??= AutoAcceptOwnDevices;
         var result = await _store.SignInIdentityAsync(parameters);
         if (result.Success && result.Value is not null)
         {
+            if (parameters.AutoAcceptOwnDevices.HasValue
+                && _store.Settings.AutoAcceptOwnDevices != parameters.AutoAcceptOwnDevices.Value)
+            {
+                _store.Settings.AutoAcceptOwnDevices = parameters.AutoAcceptOwnDevices.Value;
+                _store.SaveSettings();
+            }
             OnPropertyChanged(nameof(IsAppleIdSignedIn));
             OnPropertyChanged(nameof(AppleIdStatusText));
             OnPropertyChanged(nameof(AutoAcceptOwnDevices));
             ShowSuccess(Loc.Get("SettingsAppleIdSignInSuccess"));
-            return true;
+            return (true, null);
         }
 
-        if (result.Error is not null)
-            ShowRpcError(result.Error);
-        return false;
+        return (false, FormatDialogError(result.Error, Loc));
+    }
+
+    public async Task<bool> SignInIdentityAsync(SignInIdentityParams parameters)
+    {
+        var (ok, _) = await SignInIdentityForDialogAsync(parameters);
+        if (!ok && _store.LastError is not null)
+            ShowRpcError(_store.LastError);
+        return ok;
     }
 
     [RelayCommand]
@@ -452,22 +539,43 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(AutoAcceptOwnDevices));
         OnPropertyChanged(nameof(HasNoContacts));
         OnPropertyChanged(nameof(HasNoOwnDevices));
-        ShowSuccess(Loc.Get("SettingsAppleIdSignOutSuccess"));
+        if (!IsAppleIdSignedIn)
+        {
+            ShowSuccess(Loc.Get("SettingsAppleIdSignOutSuccess"));
+        }
+        else if (_store.LastError is not null)
+        {
+            ShowRpcError(_store.LastError);
+        }
     }
 
-    public async Task<bool> AddContactAsync(string label, string identifier, string kind, string? defaultCountryCode = null)
+    public async Task<(bool Success, string? ErrorMessage)> AddContactForDialogAsync(
+        string label,
+        string identifier,
+        string kind,
+        string? defaultCountryCode = null)
     {
         ClearFeedback();
         var result = await _store.AddContactAsync(label, identifier, kind, defaultCountryCode);
         if (result.Success && result.Value is not null)
         {
             ShowSuccess(Loc.Format("SettingsContactAddedFmt", result.Value.Label));
-            return true;
+            return (true, null);
         }
 
-        if (result.Error is not null)
-            ShowRpcError(result.Error);
-        return false;
+        return (false, FormatDialogError(result.Error, Loc));
+    }
+
+    public async Task<bool> AddContactAsync(
+        string label,
+        string identifier,
+        string kind,
+        string? defaultCountryCode = null)
+    {
+        var (ok, _) = await AddContactForDialogAsync(label, identifier, kind, defaultCountryCode);
+        if (!ok && _store.LastError is not null)
+            ShowRpcError(_store.LastError);
+        return ok;
     }
 
     public async Task RemoveContactAsync(string hashHex)
@@ -487,19 +595,27 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task<bool> RegisterOwnDeviceAsync(string deviceName, string certPem)
+    public async Task<(bool Success, string? ErrorMessage)> RegisterOwnDeviceForDialogAsync(
+        string deviceName,
+        string certPem)
     {
         ClearFeedback();
         var result = await _store.RegisterOwnDeviceAsync(deviceName, certPem);
         if (result.Success && result.Value is not null)
         {
             ShowSuccess(Loc.Format("SettingsOwnDeviceAddedFmt", result.Value.DeviceName));
-            return true;
+            return (true, null);
         }
 
-        if (result.Error is not null)
-            ShowRpcError(result.Error);
-        return false;
+        return (false, FormatDialogError(result.Error, Loc));
+    }
+
+    public async Task<bool> RegisterOwnDeviceAsync(string deviceName, string certPem)
+    {
+        var (ok, _) = await RegisterOwnDeviceForDialogAsync(deviceName, certPem);
+        if (!ok && _store.LastError is not null)
+            ShowRpcError(_store.LastError);
+        return ok;
     }
 
     public async Task RemoveOwnDeviceAsync(string certFingerprintSha256)
@@ -519,10 +635,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void ClearSuccessFeedback()
-    {
-        SuccessFeedbackMessage = null;
-    }
+    public void ClearSuccessFeedback() => SuccessFeedbackMessage = null;
 
     public void ClearErrorFeedback()
     {
@@ -532,6 +645,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ClearFeedback()
     {
+        _pendingSaveDirectory = null;
         SuccessFeedbackMessage = null;
         ErrorFeedbackTitle = null;
         ErrorFeedbackDetail = string.Empty;
@@ -595,6 +709,28 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is nameof(AppStateStore.LastError) or nameof(AppStateStore.Settings) or "")
+        {
+            if (_pendingSaveDirectory is not null)
+            {
+                var rolledBack = !string.Equals(
+                    _store.Settings.SaveDirectory,
+                    _pendingSaveDirectory,
+                    StringComparison.OrdinalIgnoreCase);
+
+                if (_store.LastError is not null
+                    && (rolledBack || e.PropertyName == nameof(AppStateStore.LastError)))
+                {
+                    ShowRpcError(_store.LastError);
+                    _pendingSaveDirectory = null;
+                }
+                else if (e.PropertyName == nameof(AppStateStore.LastError) && _store.LastError is null)
+                {
+                    _pendingSaveDirectory = null;
+                }
+            }
+        }
+
         if (e.PropertyName is nameof(AppStateStore.Settings) or "")
         {
             // Never overwrite user's in-progress device name edit during periodic status refreshes
@@ -604,10 +740,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             {
                 SetDeviceNameInputFromStore(_store.Settings.DeviceName);
             }
+
             OnPropertyChanged(nameof(CanSaveDeviceName));
             OnPropertyChanged(nameof(SaveDirectory));
             OnPropertyChanged(nameof(AutoStart));
             OnPropertyChanged(nameof(CloseBehaviorIndex));
+            OnPropertyChanged(nameof(DefaultVisibilityIndex));
             OnPropertyChanged(nameof(AllowPcieTakeover));
             OnPropertyChanged(nameof(AllowExperimentalTier3));
             OnPropertyChanged(nameof(AutoReleaseEnabled));

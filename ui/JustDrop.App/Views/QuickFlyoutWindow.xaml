@@ -14,13 +14,14 @@
         DragEnter="OnDropZoneDragEnter"
         DragOver="OnDropZoneDragOver"
         DragLeave="OnDropZoneDragLeave"
-        Drop="OnDropZoneDrop">
+        Drop="OnDropZoneDrop"
+        KeyDown="OnRootKeyDown">
 
         <Border
             x:Name="FlyoutContent"
             BorderBrush="{ThemeResource JustDropHighlightStrokeBrush}"
             BorderThickness="0,1,0,0"
-            Padding="16,14,16,12">
+            Padding="16,14,16,10">
 
             <Grid RowSpacing="10">
                 <Grid.RowDefinitions>
@@ -32,7 +33,7 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <!-- Header: Brand Emblem + Device Name + Pin Button + Master Toggle -->
+                <!-- Header: Brand Emblem with Breathing Status Halo + Device Name + Pin + Master Toggle -->
                 <Grid Grid.Row="0" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -77,19 +78,20 @@
                             TextTrimming="CharacterEllipsis" />
                     </StackPanel>
 
-                    <Button
+                    <ToggleButton
+                        x:Name="PinFlyoutButton"
                         Grid.Column="2"
-                        Style="{StaticResource JustDropSubtleButtonStyle}"
-                        Padding="7,6"
+                        Width="30"
+                        Height="30"
+                        Padding="0"
+                        CornerRadius="{StaticResource JustDropControlCornerRadius}"
                         VerticalAlignment="Center"
-                        Command="{x:Bind ViewModel.TogglePinCommand}"
+                        IsChecked="{x:Bind ViewModel.IsPinned, Mode=OneWay}"
+                        Click="OnPinToggleClicked"
                         ToolTipService.ToolTip="{x:Bind ViewModel.PinTooltip, Mode=OneWay}"
-                        AutomationProperties.Name="Pin quick flyout open">
-                        <FontIcon
-                            Glyph="{x:Bind ViewModel.PinGlyph, Mode=OneWay}"
-                            FontSize="13"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </Button>
+                        AutomationProperties.Name="{x:Bind ViewModel.PinAutomationName, Mode=OneWay}">
+                        <FontIcon Glyph="{x:Bind ViewModel.PinGlyph, Mode=OneWay}" FontSize="13" />
+                    </ToggleButton>
 
                     <ToggleSwitch
                         x:Name="AirDropToggle"
@@ -100,51 +102,11 @@
                         VerticalAlignment="Center"
                         IsOn="{x:Bind ViewModel.IsAirDropEnabled, Mode=OneWay}"
                         Toggled="OnAirDropToggled"
-                        AutomationProperties.Name="Toggle JustDrop AirDrop" />
+                        AutomationProperties.Name="{x:Bind ViewModel.ToggleAutomationName, Mode=OneWay}" />
                 </Grid>
 
-                <!-- Inline Compact Error Banner (when service offline or auth required) -->
-                <Border
-                    Grid.Row="1"
-                    Visibility="{x:Bind ViewModel.HasError, Mode=OneWay}"
-                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
-                    Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
-                    Padding="10,8">
-                    <Grid ColumnSpacing="8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <FontIcon
-                            Glyph="&#xEA39;"
-                            FontSize="13"
-                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                            VerticalAlignment="Center" />
-                        <TextBlock
-                            Grid.Column="1"
-                            Text="{x:Bind ViewModel.ErrorHeadline, Mode=OneWay}"
-                            FontFamily="{StaticResource JustDropFontFamily}"
-                            FontSize="11.5"
-                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                            TextWrapping="Wrap"
-                            MaxLines="2"
-                            TextTrimming="CharacterEllipsis"
-                            VerticalAlignment="Center" />
-                        <Button
-                            Grid.Column="2"
-                            Style="{StaticResource JustDropSubtleButtonStyle}"
-                            Padding="6,3"
-                            FontSize="11.5"
-                            Foreground="{ThemeResource JustDropStatusErrorBrush}"
-                            Content="{x:Bind ViewModel.ErrorActionLabel, Mode=OneWay}"
-                            Command="{x:Bind ViewModel.OpenMainForErrorCommand}"
-                            AutomationProperties.Name="Open main window to view error details" />
-                    </Grid>
-                </Border>
-
-                <!-- Visibility Segmented Pill -->
-                <StackPanel Grid.Row="2" Spacing="6">
+                <!-- Visibility Segmented Pill (Spring-Animated Sliding Indicator) -->
+                <StackPanel Grid.Row="1" Spacing="6">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
@@ -181,7 +143,7 @@
                 </StackPanel>
 
                 <!-- Natural Status Surface -->
-                <Border Grid.Row="3" Style="{StaticResource JustDropNestedCardStyle}">
+                <Border Grid.Row="2" Style="{StaticResource JustDropNestedCardStyle}" Padding="12,10">
                     <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -198,7 +160,7 @@
                             <TextBlock
                                 Text="{x:Bind ViewModel.RadioModeLabel, Mode=OneWay}"
                                 FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="12.5"
+                                FontSize="12"
                                 FontWeight="SemiBold"
                                 TextWrapping="Wrap" />
                             <TextBlock
@@ -209,6 +171,96 @@
                                 Foreground="{ThemeResource JustDropStatusWarningBrush}" />
                         </StackPanel>
                     </Grid>
+                </Border>
+
+                <!-- Actionable Error / Authorization Banner (PCIe / Tier 3 / Identity / Offline) -->
+                <Border
+                    Grid.Row="3"
+                    Visibility="{x:Bind ViewModel.ShowErrorBanner, Mode=OneWay}"
+                    CornerRadius="{StaticResource JustDropControlCornerRadius}"
+                    Background="{ThemeResource JustDropStatusErrorSubtleBrush}"
+                    BorderBrush="{ThemeResource JustDropStatusErrorBrush}"
+                    BorderThickness="1"
+                    Padding="10,8">
+                    <StackPanel Spacing="6">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon
+                                Glyph="&#xEA39;"
+                                FontSize="13"
+                                Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                VerticalAlignment="Top"
+                                Margin="0,2,0,0" />
+                            <StackPanel Grid.Column="1" Spacing="2">
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.ErrorTitle, Mode=OneWay}"
+                                    FontFamily="{StaticResource JustDropFontFamily}"
+                                    FontSize="11.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource JustDropStatusErrorBrush}"
+                                    TextWrapping="Wrap"
+                                    MaxLines="2"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    Text="{x:Bind ViewModel.ErrorDetail, Mode=OneWay}"
+                                    Style="{StaticResource JustDropTabularCaptionStyle}"
+                                    FontSize="11"
+                                    TextWrapping="Wrap"
+                                    MaxLines="2"
+                                    TextTrimming="CharacterEllipsis"
+                                    ToolTipService.ToolTip="{x:Bind ViewModel.ErrorDetail, Mode=OneWay}" />
+                            </StackPanel>
+                        </Grid>
+
+                        <StackPanel
+                            Visibility="{x:Bind ViewModel.HasErrorAction, Mode=OneWay}"
+                            Orientation="Horizontal"
+                            Spacing="6">
+                            <Button
+                                Visibility="{x:Bind ViewModel.ShowPcieAuthAction, Mode=OneWay}"
+                                Style="{StaticResource JustDropPrimaryButtonStyle}"
+                                Padding="10,4"
+                                FontSize="11.5"
+                                Content="{x:Bind ViewModel.AuthorizePcieLabel, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.AuthorizePcieCommand}"
+                                AutomationProperties.Name="{x:Bind ViewModel.AuthorizePcieLabel, Mode=OneWay}" />
+                            <Button
+                                Visibility="{x:Bind ViewModel.ShowTier3AuthAction, Mode=OneWay}"
+                                Style="{StaticResource JustDropPrimaryButtonStyle}"
+                                Padding="10,4"
+                                FontSize="11.5"
+                                Content="{x:Bind ViewModel.AuthorizeTier3Label, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.AuthorizeExperimentalTier3Command}"
+                                AutomationProperties.Name="{x:Bind ViewModel.AuthorizeTier3Label, Mode=OneWay}" />
+                            <Button
+                                Visibility="{x:Bind ViewModel.ShowIdentitySettingsAction, Mode=OneWay}"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Padding="10,4"
+                                FontSize="11.5"
+                                Content="{x:Bind ViewModel.OpenSettingsActionLabel, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.OpenSettingsCommand}"
+                                AutomationProperties.Name="{x:Bind ViewModel.OpenSettingsActionLabel, Mode=OneWay}" />
+                            <Button
+                                Visibility="{x:Bind ViewModel.ShowCompatAction, Mode=OneWay}"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Padding="10,4"
+                                FontSize="11.5"
+                                Content="{x:Bind ViewModel.OpenCompatActionLabel, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
+                                AutomationProperties.Name="{x:Bind ViewModel.OpenCompatActionLabel, Mode=OneWay}" />
+                            <Button
+                                Visibility="{x:Bind ViewModel.ShowGenericErrorAction, Mode=OneWay}"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Padding="10,4"
+                                FontSize="11.5"
+                                Content="{x:Bind ViewModel.ErrorActionLabel, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.OpenMainForErrorCommand}"
+                                AutomationProperties.Name="{x:Bind ViewModel.ErrorActionLabel, Mode=OneWay}" />
+                        </StackPanel>
+                    </StackPanel>
                 </Border>
 
                 <!-- Interactive Click / Drag-Drop Send Zone + Send Folder / Send Link -->
@@ -222,25 +274,26 @@
                         x:Name="DropSendButton"
                         Grid.Row="0"
                         Style="{StaticResource JustDropFlyoutDropButtonStyle}"
+                        Padding="12,10"
                         Click="OnPickFilesClicked"
-                        AutomationProperties.Name="Select or drop files to send with JustDrop">
-                        <StackPanel Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        AutomationProperties.Name="{x:Bind ViewModel.DropZoneAutomationName, Mode=OneWay}">
+                        <StackPanel Spacing="4" HorizontalAlignment="Center" VerticalAlignment="Center">
                             <Border
                                 x:Name="DropIconBadge"
-                                Width="38"
-                                Height="38"
-                                CornerRadius="19"
+                                Width="32"
+                                Height="32"
+                                CornerRadius="16"
                                 HorizontalAlignment="Center"
                                 Background="{ThemeResource JustDropStatusActiveSubtleBrush}">
                                 <FontIcon
                                     Glyph="&#xE898;"
-                                    FontSize="16"
+                                    FontSize="15"
                                     Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                             </Border>
                             <TextBlock
                                 Text="{x:Bind ViewModel.DropZoneTitle, Mode=OneWay}"
                                 FontFamily="{StaticResource JustDropFontFamily}"
-                                FontSize="12.5"
+                                FontSize="12"
                                 FontWeight="SemiBold"
                                 TextAlignment="Center"
                                 TextWrapping="Wrap" />
@@ -265,7 +318,7 @@
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
                             Padding="10,7"
                             Click="OnPickFolderClicked"
-                            AutomationProperties.Name="Select a folder to send via AirDrop">
+                            AutomationProperties.Name="{x:Bind ViewModel.SendFolderAutomationName, Mode=OneWay}">
                             <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                                 <FontIcon Glyph="&#xE8B7;" FontSize="13" />
                                 <TextBlock
@@ -280,7 +333,7 @@
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
                             Padding="10,7"
                             Click="OnSendLinkClicked"
-                            AutomationProperties.Name="Send a web link via AirDrop">
+                            AutomationProperties.Name="{x:Bind ViewModel.SendLinkAutomationName, Mode=OneWay}">
                             <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                                 <FontIcon Glyph="&#xE71B;" FontSize="13" />
                                 <TextBlock
@@ -291,27 +344,30 @@
                     </Grid>
                 </Grid>
 
-                <!-- Bottom Quick Strip -->
+                <!-- Bottom Quick Strip (Proportional widths prevent English clipping for "Hardware Check") -->
                 <StackPanel Grid.Row="5" Spacing="6">
                     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
-                    <Grid ColumnSpacing="4">
+                    <Grid ColumnSpacing="2">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="1.35*" />
+                            <ColumnDefinition Width="0.85*" />
+                            <ColumnDefinition Width="0.80*" />
                         </Grid.ColumnDefinitions>
 
                         <Button
                             Grid.Column="0"
                             HorizontalAlignment="Stretch"
                             Style="{StaticResource JustDropSubtleButtonStyle}"
+                            Padding="4,6"
                             Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
-                            AutomationProperties.Name="Device compatibility">
-                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE950;" FontSize="13" />
+                            ToolTipService.ToolTip="{x:Bind ViewModel.LinkCompatibilityLabel, Mode=OneWay}"
+                            AutomationProperties.Name="{x:Bind ViewModel.LinkCompatibilityLabel, Mode=OneWay}">
+                            <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE950;" FontSize="12" />
                                 <TextBlock
                                     Text="{x:Bind ViewModel.LinkCompatibilityLabel, Mode=OneWay}"
-                                    FontSize="12" />
+                                    FontSize="11.5"
+                                    TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </Button>
 
@@ -319,13 +375,16 @@
                             Grid.Column="1"
                             HorizontalAlignment="Stretch"
                             Style="{StaticResource JustDropSubtleButtonStyle}"
+                            Padding="4,6"
                             Command="{x:Bind ViewModel.OpenHistoryCommand}"
-                            AutomationProperties.Name="Transfer history">
-                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE81C;" FontSize="13" />
+                            ToolTipService.ToolTip="{x:Bind ViewModel.LinkHistoryLabel, Mode=OneWay}"
+                            AutomationProperties.Name="{x:Bind ViewModel.LinkHistoryLabel, Mode=OneWay}">
+                            <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE81C;" FontSize="12" />
                                 <TextBlock
                                     Text="{x:Bind ViewModel.LinkHistoryLabel, Mode=OneWay}"
-                                    FontSize="12" />
+                                    FontSize="11.5"
+                                    TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </Button>
 
@@ -333,13 +392,16 @@
                             Grid.Column="2"
                             HorizontalAlignment="Stretch"
                             Style="{StaticResource JustDropSubtleButtonStyle}"
+                            Padding="4,6"
                             Command="{x:Bind ViewModel.OpenSettingsCommand}"
-                            AutomationProperties.Name="Settings">
-                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
-                                <FontIcon Glyph="&#xE713;" FontSize="13" />
+                            ToolTipService.ToolTip="{x:Bind ViewModel.LinkSettingsLabel, Mode=OneWay}"
+                            AutomationProperties.Name="{x:Bind ViewModel.LinkSettingsLabel, Mode=OneWay}">
+                            <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
+                                <FontIcon Glyph="&#xE713;" FontSize="12" />
                                 <TextBlock
                                     Text="{x:Bind ViewModel.LinkSettingsLabel, Mode=OneWay}"
-                                    FontSize="12" />
+                                    FontSize="11.5"
+                                    TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </Button>
                     </Grid>

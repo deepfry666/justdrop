@@ -118,6 +118,28 @@ pub trait UsbTransport: Send + Sync {
     /// Returns `Ok(0)` on an idle read timeout (no frames available yet).
     fn bulk_in(&self, pipe_id: u8, buf: &mut [u8]) -> Result<usize>;
 
+    /// Enables or disables background asynchronous Bulk IN streaming on transports that support it.
+    ///
+    /// Implementations with blocking OS Bulk IN APIs (such as Windows WinUSB) use this to pump
+    /// Bulk IN transfers on a dedicated background thread into a bounded non-blocking queue so
+    /// [`Self::try_recv_bulk_in`] never stalls AWDL 16–64 ms channel hopping.
+    fn set_rx_streaming(&self, _enabled: bool) {}
+
+    /// Non-blocking attempt to dequeue the next Bulk IN transfer (up to `max_len` bytes).
+    ///
+    /// Returns `Ok(None)` immediately when no packet is queued, or
+    /// `Err(UsbRadioError::Disconnected(_))` if the device was unplugged.
+    fn try_recv_bulk_in(&self, pipe_id: u8, max_len: usize) -> Result<Option<Vec<u8>>> {
+        let mut buf = vec![0u8; max_len];
+        let n = self.bulk_in(pipe_id, &mut buf)?;
+        if n == 0 {
+            Ok(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some(buf))
+        }
+    }
+
     /// Writes `data` to a Bulk OUT endpoint, returning the number of bytes transferred.
     fn bulk_out(&self, pipe_id: u8, data: &[u8]) -> Result<usize>;
 
@@ -194,6 +216,7 @@ pub struct MockUsbTransport {
     info: UsbDeviceInfo,
     endpoints: UsbEndpointInfo,
     disconnected: Arc<AtomicBool>,
+    auto_fw_ready: Arc<AtomicBool>,
     state: Arc<Mutex<MockUsbState>>,
 }
 
@@ -224,8 +247,17 @@ impl MockUsbTransport {
             info,
             endpoints,
             disconnected: Arc::new(AtomicBool::new(false)),
+            auto_fw_ready: Arc::new(AtomicBool::new(true)),
             state: Arc::new(Mutex::new(MockUsbState::default())),
         }
+    }
+
+    /// Controls whether the mock RTL8912AU WCPU automatically asserts `WCPU_FW_READY`
+    /// (`R_AX_WCPU_FW_CTRL = 0xE7`) upon receiving a CH12 firmware download transfer.
+    ///
+    /// Defaults to `true`; set to `false` in tests verifying firmware-ready polling timeouts.
+    pub fn set_auto_fw_ready(&self, enabled: bool) {
+        self.auto_fw_ready.store(enabled, Ordering::Release);
     }
 
     /// Simulates physical USB removal: all subsequent transfers return [`UsbRadioError::Disconnected`].
@@ -444,9 +476,38 @@ impl UsbTransport for MockUsbTransport {
         Ok(n)
     }
 
+    fn try_recv_bulk_in(&self, _pipe_id: u8, max_len: usize) -> Result<Option<Vec<u8>>> {
+        self.check_connected()?;
+        let mut st = self.state.lock().expect("mock usb lock poisoned");
+        let Some(mut packet) = st.bulk_in_queue.pop_front() else {
+            return Ok(None);
+        };
+        if packet.len() > max_len {
+            packet.truncate(max_len);
+        }
+        Ok(Some(packet))
+    }
+
     fn bulk_out(&self, pipe_id: u8, data: &[u8]) -> Result<usize> {
         self.check_connected()?;
         let mut st = self.state.lock().expect("mock usb lock poisoned");
+        // Emulate real RTL8912AU WCPU firmware boot: receiving a CH12 `fw_dl` TXWD asserts
+        // `WCPU_FW_READY` in `R_AX_WCPU_FW_CTRL` (`0x01E0`) on the hardware side (the host
+        // driver polls this register and never writes `WCPU_FW_READY` itself).
+        if self.info.chipset == UsbChipset::Rtl8912au
+            && self.auto_fw_ready.load(Ordering::Acquire)
+            && data.len() >= 48
+        {
+            let body0 = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            let is_fw_dl = (body0 & (1 << 20)) != 0;
+            let ch_dma = (body0 >> 16) & 0x0F;
+            if is_fw_dl && ch_dma == 12 {
+                let ready: u32 = (7 << 5) | (1 << 2) | (1 << 1) | 1;
+                for (i, b) in ready.to_le_bytes().into_iter().enumerate() {
+                    st.registers.insert(0x01E0 + i as u32, b);
+                }
+            }
+        }
         st.bulk_out_log.push(BulkTransferRecord {
             pipe_id,
             data: data.to_vec(),

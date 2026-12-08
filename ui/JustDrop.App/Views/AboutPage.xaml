@@ -68,17 +68,16 @@
                         VerticalAlignment="Center"
                         IsEnabled="{x:Bind ViewModel.CanCheckUpdates, Mode=OneWay}"
                         Style="{StaticResource JustDropSecondaryButtonStyle}"
-                        Command="{x:Bind ViewModel.CheckForUpdatesCommand}"
-                        AutomationProperties.Name="Check for JustDrop updates" />
+                        Command="{x:Bind ViewModel.CheckForUpdatesCommand}" />
                 </Grid>
             </Border>
 
             <ProgressBar
+                x:Name="CheckingUpdatesProgressBar"
                 IsIndeterminate="True"
-                Visibility="{x:Bind ViewModel.IsCheckingUpdates, Mode=OneWay}"
-                AutomationProperties.Name="Checking for updates" />
+                Visibility="{x:Bind ViewModel.IsCheckingUpdates, Mode=OneWay}" />
 
-            <!-- Available Update Card -->
+            <!-- Available Update Card (SHA-256 verified one-click download & install) -->
             <Border
                 Visibility="{x:Bind ViewModel.HasAvailableUpdate, Mode=OneWay}"
                 CornerRadius="{StaticResource JustDropHeroCardCornerRadius}"
@@ -105,12 +104,12 @@
                         Style="{StaticResource JustDropTabularCaptionStyle}"
                         TextWrapping="Wrap" />
                     <ProgressBar
+                        x:Name="DownloadProgressBar"
                         Minimum="0"
                         Maximum="100"
                         Value="{x:Bind ViewModel.DownloadProgressPercent, Mode=OneWay}"
                         Visibility="{x:Bind ViewModel.IsDownloadingUpdate, Mode=OneWay}"
-                        Foreground="{ThemeResource JustDropBrandAccentBrush}"
-                        AutomationProperties.Name="Update download progress" />
+                        Foreground="{ThemeResource JustDropBrandAccentBrush}" />
                     <TextBlock
                         Visibility="{x:Bind ViewModel.HasDownloadStatus, Mode=OneWay}"
                         Text="{x:Bind ViewModel.DownloadStatusText, Mode=OneWay}"
@@ -119,16 +118,16 @@
                         TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button
+                            x:Name="InstallUpdateBtn"
                             Content="{x:Bind ViewModel.InstallButtonText, Mode=OneWay}"
                             IsEnabled="{x:Bind ViewModel.CanInstallUpdate, Mode=OneWay}"
                             Style="{StaticResource JustDropPrimaryButtonStyle}"
                             Command="{x:Bind ViewModel.DownloadAndInstallUpdateCommand}"
-                            AutomationProperties.Name="Download, verify, and install update" />
+                            AutomationProperties.Name="{x:Bind ViewModel.InstallButtonText, Mode=OneWay}" />
                         <Button
                             x:Name="ViewReleaseBtn"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Command="{x:Bind ViewModel.OpenReleasePageCommand}"
-                            AutomationProperties.Name="Open release page in browser" />
+                            Command="{x:Bind ViewModel.OpenReleasePageCommand}" />
                     </StackPanel>
                 </StackPanel>
             </Border>
@@ -138,7 +137,7 @@
                 Severity="Error"
                 IsClosable="False"
                 IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
-                Title="{x:Bind ViewModel.LastError.WhatHappened, Mode=OneWay}"
+                Title="{x:Bind ViewModel.ErrorTitle, Mode=OneWay}"
                 Message="{x:Bind ViewModel.ErrorDetailMessage, Mode=OneWay}" />
 
             <!-- Update Errors InfoBar -->
@@ -208,9 +207,9 @@
                         <Button
                             x:Name="RestoreWifiBtn"
                             x:Uid="AboutRestoreWifiBtn"
+                            IsEnabled="{x:Bind ViewModel.CanRestoreWifi, Mode=OneWay}"
                             Style="{StaticResource JustDropPrimaryButtonStyle}"
-                            Command="{x:Bind ViewModel.RestoreWifiCommand}"
-                            AutomationProperties.Name="Restore Windows Wi-Fi immediately" />
+                            Command="{x:Bind ViewModel.RestoreWifiCommand}" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -277,8 +276,7 @@
                             x:Name="RepoLink"
                             x:Uid="AboutRepoLink"
                             Padding="0,4"
-                            NavigateUri="https://github.com/deepfry666/justdrop"
-                            AutomationProperties.Name="Open JustDrop project repository" />
+                            NavigateUri="https://github.com/deepfry666/justdrop" />
                     </StackPanel>
                 </Grid>
             </Border>

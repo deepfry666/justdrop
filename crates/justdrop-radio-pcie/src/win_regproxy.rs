@@ -697,8 +697,9 @@ mod platform {
     };
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GENERIC_READ,
-        GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, WIN32_ERROR,
+        ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, ERROR_NO_SUCH_DEVICE, ERROR_NOT_ALL_ASSIGNED,
+        ERROR_NOT_READY, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, LUID, WIN32_ERROR,
     };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
@@ -2183,7 +2184,10 @@ mod platform {
     }
 
     fn map_win32_error(op: &str, err: windows::core::Error) -> PcieRadioError {
-        if is_win32_code(&err, ERROR_DEVICE_NOT_CONNECTED) || is_win32_code(&err, ERROR_GEN_FAILURE)
+        if is_win32_code(&err, ERROR_DEVICE_NOT_CONNECTED)
+            || is_win32_code(&err, ERROR_GEN_FAILURE)
+            || is_win32_code(&err, ERROR_NO_SUCH_DEVICE)
+            || is_win32_code(&err, ERROR_NOT_READY)
         {
             PcieRadioError::Disconnected(format!("{op}: {err}"))
         } else {

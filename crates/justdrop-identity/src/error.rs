@@ -27,7 +27,7 @@ pub enum IdentityError {
     },
 
     /// Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) failed.
-    #[error("Windows DPAPI {operation} failed (code 0x{code:08x})")]
+    #[error("{}", format_dpapi_error(.operation, *.code))]
     Dpapi {
         /// DPAPI API call name.
         operation: &'static str,
@@ -78,4 +78,86 @@ pub enum IdentityError {
         #[source]
         source: std::io::Error,
     },
+}
+
+impl IdentityError {
+    /// Returns `true` when this error indicates that a persisted credential blob is
+    /// corrupted, tampered, or can no longer be decrypted (for example after a Windows
+    /// password reset or DPAPI key-scope change), so callers may safely clear the broken
+    /// blob and allow the user to sign in again.
+    pub fn is_unrecoverable_credential_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Dpapi { .. }
+                | Self::Serialization { .. }
+                | Self::InvalidSession { .. }
+                | Self::InvalidCertificate { .. }
+                | Self::SecretStore { .. }
+        )
+    }
+}
+
+/// Formats Windows DPAPI failures into clean, user-actionable messages without surfacing
+/// raw Win32 / HRESULT hexadecimal error codes.
+pub fn format_dpapi_error(operation: &str, code: u32) -> String {
+    let lower16 = code & 0xFFFF;
+    let is_unprotect = operation.eq_ignore_ascii_case("CryptUnprotectData");
+    match code {
+        // NTE_BAD_KEY_STATE (0x8009000B) or ERROR_INVALID_DATA (0x8007000D / 13)
+        0x8009_000B | 0x8007_000D | 0x0000_000D => {
+            "saved Apple ID credentials could not be decrypted because the credential file is corrupted or the Windows encryption key changed; please sign in again".to_string()
+        }
+        // NTE_NO_KEY (0x8009000D) / NTE_BAD_KEYSET (0x80090016) / NTE_KEYSET_NOT_DEF (0x80090019)
+        0x8009_000D | 0x8009_0016 | 0x8009_0019 => {
+            "Windows credential encryption key is unavailable for this account; please sign in again".to_string()
+        }
+        // E_ACCESSDENIED (0x80070005 / 5)
+        0x8007_0005 | 0x0000_0005 => {
+            "access was denied while reading or writing protected Apple ID credentials".to_string()
+        }
+        // NTE_FAIL (0x80090020)
+        0x8009_0020 => {
+            "Windows data protection service could not process the Apple ID credentials; please sign in again".to_string()
+        }
+        _ if lower16 == 13 => {
+            "saved Apple ID credentials appear corrupted and could not be decrypted; please sign in again".to_string()
+        }
+        _ if lower16 == 5 => {
+            "access was denied while accessing protected Apple ID credentials".to_string()
+        }
+        _ if is_unprotect => {
+            "saved Apple ID credentials could not be decrypted by Windows Data Protection; please sign in again".to_string()
+        }
+        _ => {
+            "Windows Data Protection could not encrypt the Apple ID credentials; please try signing in again".to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_error_formats_user_friendly_without_raw_hex() {
+        for code in [
+            0x8009_000B,
+            0x8007_000D,
+            0x8009_000D,
+            0x8007_0005,
+            0x8009_0020,
+            0xDEAD_BEEF,
+        ] {
+            let err = IdentityError::Dpapi {
+                operation: "CryptUnprotectData",
+                code,
+            };
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("0x"),
+                "DPAPI error message must not expose raw hex code: {msg}"
+            );
+            assert!(err.is_unrecoverable_credential_error());
+        }
+    }
 }

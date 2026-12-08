@@ -240,6 +240,73 @@ pub fn guidance_tier1_needs_modeswitch(hwid: &str, locale: Locale) -> GuidanceIt
     }
 }
 
+pub fn guidance_tier1_bringup_incomplete(
+    chipset: &str,
+    hwid: &str,
+    locale: Locale,
+) -> GuidanceItem {
+    let specs = format_tier1_usb_specs_text(locale);
+    match locale {
+        Locale::ZhCn => GuidanceItem {
+            code: GuidanceCode::Tier3ExperimentalAdapter,
+            severity: Severity::Warning,
+            what_happened: format!("检测到 USB 无线网卡 {chipset}（{hwid}），但其 BB/RF/PLL 射频适配尚未完成。"),
+            why: "该芯片当前仅包含实验性寄存器框架，真机空口调谐与射频校准尚未完成，默认不可用于正式隔空投送（如需实验室调试可设置环境变量 JUSTDROP_EXPERIMENTAL_RADIO=1）。".into(),
+            how_to_fix: format!("如需立即获得稳定、零断网的隔空投送体验，推荐使用已完成完整适配的 Tier 1 USB 网卡（优先 Realtek RTL8812BU）：{specs}。"),
+        },
+        Locale::EnUs => GuidanceItem {
+            code: GuidanceCode::Tier3ExperimentalAdapter,
+            severity: Severity::Warning,
+            what_happened: format!("Detected USB wireless adapter {chipset} ({hwid}), but its BB/RF/PLL radio bringup is incomplete."),
+            why: "This chipset currently lacks complete over-the-air RF PLL tuning and calibration, so JustDrop refuses to report it as production-ready (set JUSTDROP_EXPERIMENTAL_RADIO=1 only for lab testing).".into(),
+            how_to_fix: format!("For reliable, zero-interruption AirDrop today, use a fully implemented Tier 1 USB adapter (prefer Realtek RTL8812BU): {specs}."),
+        },
+    }
+}
+
+pub fn guidance_tier2_cataloged_unimplemented(
+    chipset: &str,
+    hwid: &str,
+    locale: Locale,
+) -> GuidanceItem {
+    let specs = format_tier1_usb_specs_text(locale);
+    match locale {
+        Locale::ZhCn => GuidanceItem {
+            code: GuidanceCode::Tier2BuiltInOnDemand,
+            severity: Severity::Warning,
+            what_happened: format!("检测到已收录的内置无线网卡：{chipset}（{hwid}），但该型号尚无可用的内置 PCIe 无线电驱动实现。"),
+            why: "当前版本的 built-in PCIe 无线电后端仅对 Realtek RTL8852CE（10EC:C852，已实机验证）及实验性 RTL8821AE 完成射频实现；对未实现驱动的 Intel/MediaTek 或仍在 bringup 的 Realtek 型号执行 regproxy 接管会导致断网且无法收发 AWDL 帧，因此诊断器已阻止启用内置接管。".into(),
+            how_to_fix: format!("请接入一块即插即用的 Tier 1 独立 USB 无线网卡（完全不中断现有 Wi-Fi）：{specs}。"),
+        },
+        Locale::EnUs => GuidanceItem {
+            code: GuidanceCode::Tier2BuiltInOnDemand,
+            severity: Severity::Warning,
+            what_happened: format!("Detected cataloged built-in wireless adapter {chipset} ({hwid}), which does not yet have a production PCIe radio backend."),
+            why: "The current built-in PCIe backend only has complete RF bringup for Realtek RTL8852CE (10EC:C852, hardware-verified) and experimental RTL8821AE; taking over unimplemented Intel/MediaTek or incomplete Realtek adapters would disconnect Wi-Fi without working AWDL air TX/RX.".into(),
+            how_to_fix: format!("Plug in a plug-and-play Tier 1 dedicated USB Wi-Fi adapter (zero impact on your built-in Wi-Fi): {specs}."),
+        },
+    }
+}
+
+pub fn guidance_adapter_disabled(chipset: &str, hwid: &str, locale: Locale) -> GuidanceItem {
+    match locale {
+        Locale::ZhCn => GuidanceItem {
+            code: GuidanceCode::NoWirelessAdapterFound,
+            severity: Severity::Warning,
+            what_happened: format!("检测到兼容无线网卡 {chipset}（{hwid}），但该设备在 Windows 设备管理器中已被禁用。"),
+            why: "处于禁用状态或存在设备错误的无线网卡无法启动 AWDL 无线电，不能计为就绪。".into(),
+            how_to_fix: "请打开 Windows「设备管理器 → 网络适配器 / 通用串行总线设备」，右键启用该无线网卡后重新运行检测。".into(),
+        },
+        Locale::EnUs => GuidanceItem {
+            code: GuidanceCode::NoWirelessAdapterFound,
+            severity: Severity::Warning,
+            what_happened: format!("Detected compatible wireless adapter {chipset} ({hwid}), but it is currently disabled in Windows Device Manager."),
+            why: "Disabled or errored devices cannot run the AWDL radio backend and do not count as ready.".into(),
+            how_to_fix: "Open Windows Device Manager, re-enable the adapter, and re-run hardware detection.".into(),
+        },
+    }
+}
+
 pub fn guidance_tier2_builtin(
     chipset: &str,
     hwid: &str,
@@ -472,15 +539,15 @@ pub fn guidance_conflicting_virtual_adapters(names: &[String], locale: Locale) -
             code: GuidanceCode::ConflictingVirtualAdapter,
             severity: Severity::Warning,
             what_happened: format!("检测到可能引起冲突的残留虚拟网卡：{joined}。"),
-            why: "其他同类隔空投送工具留下的虚拟网络接口可能与 JustDrop 的直连通道冲突，导致找不到设备或传输超时。".into(),
-            how_to_fix: "请先退出其他隔空投送工具，再在开始菜单运行「JustDrop — 恢复 Windows Wi-Fi」清理残留虚拟网卡后重试。".into(),
+            why: "其他隔空投送工具留下的虚拟网络接口可能与 JustDrop 的直连通道冲突，导致找不到设备或传输超时。".into(),
+            how_to_fix: "请先退出其他隔空投送工具，再在开始菜单运行「JustDrop — 恢复 Windows Wi-Fi」（或执行 `justdrop restore-wifi`）清理残留虚拟网卡后重试。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::ConflictingVirtualAdapter,
             severity: Severity::Warning,
             what_happened: format!("Detected potentially conflicting virtual network adapter(s): {joined}."),
             why: "Leftover virtual network interfaces from other AirDrop tools can conflict with JustDrop's direct transfer channel and cause discovery timeouts.".into(),
-            how_to_fix: "Close other AirDrop tools, run \"JustDrop — Restore Windows Wi-Fi\" from the Start Menu to clean up residual adapters, and try again.".into(),
+            how_to_fix: "Close other AirDrop tools and run \"JustDrop — Restore Windows Wi-Fi\" from the Start Menu (or `justdrop restore-wifi`) to clean up residual virtual adapters, then try again.".into(),
         },
     }
 }
@@ -490,16 +557,16 @@ pub fn guidance_missing_lock_memory(locale: Locale) -> GuidanceItem {
         Locale::ZhCn => GuidanceItem {
             code: GuidanceCode::MissingLockMemoryPrivilege,
             severity: Severity::Info,
-            what_happened: "当前用户会话尚未配置内置网卡高速传输所需的系统内存权限。".into(),
-            why: "使用独立 USB 无线网卡时完全不需要此权限；仅在使用内置无线网卡直连时，系统后台服务会自动应用该权限以保证高速稳定传输。".into(),
-            how_to_fix: "通常无需手动处理，JustDrop 安装程序会自动为后台服务配置所需权限；如仍异常，请尝试重启电脑或重新运行安装程序修复。".into(),
+            what_happened: "当前会话未检测到可用的「锁定内存页」权限，且尚未检测到以 LocalSystem 运行的 JustDropService 系统服务。".into(),
+            why: "使用独立 USB 无线网卡时完全不需要此权限；仅在使用内置无线网卡直连时才需要该权限。由安装包注册的 JustDropService 以 LocalSystem 运行并自动具备此权限，而以管理员身份手动运行交互命令行工具时默认不带该权限。".into(),
+            how_to_fix: "使用 USB 网卡无需任何操作；使用内置无线网卡时，请安装并启动 JustDropService（LocalSystem），或在 `secpol.msc`（本地安全策略 → 本地策略 → 用户权限分配 → 锁定内存页）中为当前账户授权并注销重新登录。".into(),
         },
         Locale::EnUs => GuidanceItem {
             code: GuidanceCode::MissingLockMemoryPrivilege,
             severity: Severity::Info,
-            what_happened: "The current user session does not have the system memory permission used by built-in Wi-Fi direct transfers.".into(),
-            why: "Dedicated USB adapters do not need this permission; for built-in Wi-Fi adapters, the JustDrop background service configures it automatically for fast, stable transfers.".into(),
-            how_to_fix: "No manual action is normally needed because the JustDrop installer sets this up for the background service automatically; restart your PC or repair the installation if issues persist.".into(),
+            what_happened: "Lock Pages in Memory permission is not held by the current session and no LocalSystem JustDropService installation was detected.".into(),
+            why: "Dedicated USB adapters do not need this permission; it is only used by built-in Wi-Fi direct transfers. Installed JustDropService runs as LocalSystem and holds it automatically, whereas interactive Administrator shells do not hold it by default.".into(),
+            how_to_fix: "No action needed for USB adapters. For built-in Wi-Fi mode, install and run JustDropService (LocalSystem), or grant \"Lock pages in memory\" in `secpol.msc` (Local Policies → User Rights Assignment) and sign out/in before running interactive CLI tools.".into(),
         },
     }
 }

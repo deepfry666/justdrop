@@ -10,8 +10,143 @@ use crate::error::Result;
 pub use owly_airdrop::proto::ble::{
     AIRDROP_TYPE, APPLE_COMPANY_ID, Advert, INTERVAL_MS, VERSION_1, VERSION_3,
 };
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Default rotation interval for cycling through >4 contact short hashes and rolling the
+/// 3-byte Apple Continuity BLE advert tag.
+pub const DEFAULT_BLE_ROTATION_INTERVAL: Duration = Duration::from_secs(15);
+
+static BLE_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Selects the 4-slot Apple Continuity BLE short-hash window at `window_index` across
+/// `all_hashes`, rotating through all entries instead of permanently truncating at 4.
+///
+/// - Empty `all_hashes` -> all-zero anonymous slots (`[[0; 2]; 4]`).
+/// - `1..=4` entries -> fills slots `0..len`, zero-padding remaining slots.
+/// - `>4` entries -> cycles through `ceil(len / 4)` windows of 4 hashes (wrapping cleanly
+///   at the end of the final partial window so all 4 slots stay active).
+pub fn select_contact_hash_window(all_hashes: &[[u8; 2]], window_index: usize) -> [[u8; 2]; 4] {
+    if all_hashes.is_empty() {
+        return [[0u8; 2]; 4];
+    }
+    if all_hashes.len() <= 4 {
+        let mut slots = [[0u8; 2]; 4];
+        for (slot, hash) in slots.iter_mut().zip(all_hashes.iter().copied()) {
+            *slot = hash;
+        }
+        return slots;
+    }
+    let num_windows = all_hashes.len().div_ceil(4);
+    let start = (window_index % num_windows) * 4;
+    let mut slots = [[0u8; 2]; 4];
+    for (offset, slot) in slots.iter_mut().enumerate() {
+        *slot = all_hashes[(start + offset) % all_hashes.len()];
+    }
+    slots
+}
+
+/// Computes a periodically rotating 3-byte Apple Continuity BLE tag for `(seed, epoch)` so
+/// broadcasts rotate their 3-byte tag over time instead of reusing one static constant.
+pub fn compute_rotating_ble_tag(seed: [u8; 3], epoch: u64) -> [u8; 3] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"JustDrop.BleAdvertTag.v1");
+    hasher.update(seed);
+    hasher.update(epoch.to_be_bytes());
+    let digest = hasher.finalize();
+    [digest[0], digest[1], digest[2]]
+}
+
+/// Generates a fresh per-session random 3-byte BLE rotation seed.
+pub fn generate_ble_tag_seed() -> [u8; 3] {
+    let mut hasher = Sha256::new();
+    let s1 = RandomState::new().build_hasher().finish();
+    let s2 = RandomState::new().build_hasher().finish();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = BLE_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    hasher.update(s1.to_le_bytes());
+    hasher.update(s2.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    [digest[0], digest[1], digest[2]]
+}
+
+/// Rotating Apple Continuity BLE advertisement scheduler that cycles through arbitrarily many
+/// 2-byte contact short hashes (4 slots per window) while rotating the 3-byte BLE tag every
+/// rotation epoch.
+#[derive(Debug, Clone)]
+pub struct BleAdvertRotator {
+    seed: [u8; 3],
+    hashes: Vec<[u8; 2]>,
+    interval: Duration,
+    epoch: u64,
+}
+
+impl BleAdvertRotator {
+    /// Creates a new rotator with an explicit 3-byte seed, contact short-hash list, and
+    /// rotation interval.
+    pub fn new(seed: [u8; 3], hashes: Vec<[u8; 2]>, interval: Duration) -> Self {
+        Self {
+            seed,
+            hashes,
+            interval: if interval.is_zero() {
+                DEFAULT_BLE_ROTATION_INTERVAL
+            } else {
+                interval
+            },
+            epoch: 0,
+        }
+    }
+
+    /// Creates a new rotator with a freshly generated random 3-byte seed.
+    pub fn with_random_seed(hashes: Vec<[u8; 2]>, interval: Duration) -> Self {
+        Self::new(generate_ble_tag_seed(), hashes, interval)
+    }
+
+    /// Replaces the active contact short-hash list (e.g. after adding/removing a contact).
+    pub fn set_hashes(&mut self, hashes: Vec<[u8; 2]>) {
+        self.hashes = hashes;
+    }
+
+    /// Returns the configured rotation interval.
+    pub const fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Returns the number of 4-slot windows required to cover all configured hashes.
+    pub fn window_count(&self) -> usize {
+        if self.hashes.is_empty() {
+            1
+        } else {
+            self.hashes.len().div_ceil(4)
+        }
+    }
+
+    /// Computes the [`Advert`] for a specific `epoch` (deterministic for tests/clock injection).
+    pub fn advert_for_epoch(&self, epoch: u64) -> Advert {
+        let tag = compute_rotating_ble_tag(self.seed, epoch);
+        let hashes = select_contact_hash_window(&self.hashes, epoch as usize);
+        Advert { tag, hashes }
+    }
+
+    /// Advances to the next rotation epoch and returns the updated [`Advert`].
+    pub fn next_advert(&mut self) -> Advert {
+        let advert = self.advert_for_epoch(self.epoch);
+        self.epoch = self.epoch.wrapping_add(1);
+        advert
+    }
+}
 
 /// Builds an anonymous AirDrop BLE wake [`Advert`] (all contact hashes zeroed, waking
 /// Everyone-mode Apple receivers) with the supplied 3-byte rolling tag.
@@ -150,12 +285,24 @@ impl BleAdvertiser for MockBleAdvertiser {
 
 /// Native Windows WinRT BLE advertiser using `BluetoothLEAdvertisementPublisher`
 /// and `BluetoothLEManufacturerData` (`CoIncrementMTAUsage`, zero PowerShell).
+///
+/// Verifies `publisher.Status()` after `Start()` (returning an explicit error on `Aborted` /
+/// `Stopped` instead of silently reporting success) and subscribes to `StatusChanged` events so
+/// unexpected radio drops (Bluetooth disabled, sleep/wake, Session 0 denial) are tracked
+/// accurately by [`BleAdvertiser::is_advertising`].
+#[cfg(windows)]
+struct ActiveWinRtPublisher {
+    publisher: windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisher,
+    status_token: Option<i64>,
+}
+
+/// Native Windows WinRT BLE advertiser using `BluetoothLEAdvertisementPublisher`
+/// and `BluetoothLEManufacturerData` (`CoIncrementMTAUsage`, zero PowerShell).
 #[cfg(windows)]
 pub struct WinRtBleAdvertiser {
-    publisher: Mutex<
-        Option<windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisher>,
-    >,
-    active: AtomicBool,
+    publisher: Mutex<Option<ActiveWinRtPublisher>>,
+    active: Arc<AtomicBool>,
+    last_status_error: Arc<Mutex<Option<String>>>,
 }
 
 #[cfg(windows)]
@@ -165,8 +312,21 @@ impl WinRtBleAdvertiser {
         ensure_com_mta()?;
         Ok(Self {
             publisher: Mutex::new(None),
-            active: AtomicBool::new(false),
+            active: Arc::new(AtomicBool::new(false)),
+            last_status_error: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Returns the last status-change error observed from WinRT `StatusChanged`, if any.
+    pub fn last_status_error(&self) -> Option<String> {
+        self.last_status_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn teardown_publisher(active_pub: ActiveWinRtPublisher) {
+        if let Some(token) = active_pub.status_token {
+            let _ = active_pub.publisher.RemoveStatusChanged(token);
+        }
+        let _ = active_pub.publisher.Stop();
     }
 
     fn build_publisher(
@@ -243,35 +403,130 @@ fn ensure_com_mta() -> Result<()> {
 #[cfg(windows)]
 impl BleAdvertiser for WinRtBleAdvertiser {
     fn start(&self, advert: Advert) -> Result<()> {
+        use windows::Devices::Bluetooth::Advertisement::{
+            BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus,
+            BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
+        };
+        use windows::Foundation::TypedEventHandler;
+
         let mut guard = self.publisher.lock().map_err(|_| CoreError::BleError {
             reason: "BLE advertiser lock poisoned".to_string(),
         })?;
         if let Some(prev) = guard.take() {
-            let _ = prev.Stop();
+            Self::teardown_publisher(prev);
         }
+        self.active.store(false, Ordering::Release);
+        if let Ok(mut err_guard) = self.last_status_error.lock() {
+            *err_guard = None;
+        }
+
         let publisher = Self::build_publisher(&advert)?;
-        publisher.Start().map_err(|err| CoreError::BleError {
-            reason: format!(
-                "failed to start WinRT BLE advertisement publisher (check Bluetooth peripheral support): {err}"
-            ),
-        })?;
-        // Brief check so logs immediately reveal whether Windows Bluetooth accepted the
-        // advertisement (`Started` / `Waiting`) or rejected it (`Aborted`, e.g. Session 0 / radio off).
+
+        // Register `StatusChanged` BEFORE `Start()` so immediate aborts and later radio drops
+        // (Bluetooth toggled off, sleep/wake, peripheral role loss) update `active` immediately.
+        let active_flag = Arc::clone(&self.active);
+        let status_err = Arc::clone(&self.last_status_error);
+        let handler = TypedEventHandler::<
+            BluetoothLEAdvertisementPublisher,
+            BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
+        >::new(move |_sender, args| {
+            if let Some(args) = args.as_ref() {
+                let status = args.Status().ok();
+                let bt_err = args.Error().ok();
+                match status {
+                    Some(
+                        BluetoothLEAdvertisementPublisherStatus::Started
+                        | BluetoothLEAdvertisementPublisherStatus::Waiting,
+                    ) => {
+                        active_flag.store(true, Ordering::Release);
+                    }
+                    Some(other) => {
+                        active_flag.store(false, Ordering::Release);
+                        let msg = format!(
+                            "WinRT BLE publisher transitioned to {other:?} (BluetoothError: {bt_err:?})"
+                        );
+                        tracing::warn!("{msg}");
+                        if let Ok(mut g) = status_err.lock() {
+                            *g = Some(msg);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Ok(())
+        });
+
+        let status_token = match publisher.StatusChanged(&handler) {
+            Ok(token) => Some(token),
+            Err(err) => {
+                tracing::warn!(
+                    "failed to register WinRT BLE StatusChanged handler (continuing with status polling): {err}"
+                );
+                None
+            }
+        };
+
+        if let Err(err) = publisher.Start() {
+            Self::teardown_publisher(ActiveWinRtPublisher {
+                publisher,
+                status_token,
+            });
+            return Err(CoreError::BleError {
+                reason: format!(
+                    "failed to start WinRT BLE advertisement publisher (check Bluetooth peripheral support): {err}"
+                ),
+            });
+        }
+
+        // Wait briefly so Windows Bluetooth reports synchronous/immediate rejection (`Aborted`
+        // or `Stopped`, e.g., Session 0 service, Bluetooth radio off, unsupported peripheral role).
         std::thread::sleep(std::time::Duration::from_millis(50));
+
         match publisher.Status() {
-            Ok(status) => {
+            Ok(
+                status @ (BluetoothLEAdvertisementPublisherStatus::Started
+                | BluetoothLEAdvertisementPublisherStatus::Waiting),
+            ) => {
                 tracing::info!(
                     ble_status = ?status,
-                    "WinRT BLE advertisement publisher status after Start()"
+                    "WinRT BLE advertisement publisher active"
                 );
+                *guard = Some(ActiveWinRtPublisher {
+                    publisher,
+                    status_token,
+                });
+                self.active.store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(status) => {
+                Self::teardown_publisher(ActiveWinRtPublisher {
+                    publisher,
+                    status_token,
+                });
+                self.active.store(false, Ordering::Release);
+                let extra = self
+                    .last_status_error()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                Err(CoreError::BleError {
+                    reason: format!(
+                        "WinRT BLE advertisement publisher failed to start (status: {status:?}){extra}; verify Bluetooth radio is enabled and peripheral role is supported"
+                    ),
+                })
             }
             Err(err) => {
-                tracing::warn!("failed to query WinRT BLE publisher status: {err}");
+                Self::teardown_publisher(ActiveWinRtPublisher {
+                    publisher,
+                    status_token,
+                });
+                self.active.store(false, Ordering::Release);
+                Err(CoreError::BleError {
+                    reason: format!(
+                        "failed to verify WinRT BLE publisher status after Start(): {err}"
+                    ),
+                })
             }
         }
-        *guard = Some(publisher);
-        self.active.store(true, Ordering::Release);
-        Ok(())
     }
 
     fn update(&self, advert: Advert) -> Result<()> {
@@ -281,7 +536,13 @@ impl BleAdvertiser for WinRtBleAdvertiser {
             let mut guard = self.publisher.lock().map_err(|_| CoreError::BleError {
                 reason: "BLE advertiser lock poisoned".to_string(),
             })?;
-            *guard = Some(Self::build_publisher(&advert)?);
+            if let Some(prev) = guard.take() {
+                Self::teardown_publisher(prev);
+            }
+            *guard = Some(ActiveWinRtPublisher {
+                publisher: Self::build_publisher(&advert)?,
+                status_token: None,
+            });
             Ok(())
         }
     }
@@ -290,14 +551,33 @@ impl BleAdvertiser for WinRtBleAdvertiser {
         let mut guard = self.publisher.lock().map_err(|_| CoreError::BleError {
             reason: "BLE advertiser lock poisoned".to_string(),
         })?;
-        if let Some(publisher) = guard.take() {
-            let _ = publisher.Stop();
+        if let Some(active_pub) = guard.take() {
+            Self::teardown_publisher(active_pub);
         }
         self.active.store(false, Ordering::Release);
         Ok(())
     }
 
     fn is_advertising(&self) -> bool {
+        use windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisherStatus;
+
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(guard) = self.publisher.lock()
+            && let Some(active_pub) = guard.as_ref()
+        {
+            match active_pub.publisher.Status() {
+                Ok(
+                    BluetoothLEAdvertisementPublisherStatus::Started
+                    | BluetoothLEAdvertisementPublisherStatus::Waiting,
+                ) => return true,
+                Ok(_) | Err(_) => {
+                    self.active.store(false, Ordering::Release);
+                    return false;
+                }
+            }
+        }
         self.active.load(Ordering::Acquire)
     }
 }

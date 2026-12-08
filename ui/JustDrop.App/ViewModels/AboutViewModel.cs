@@ -28,6 +28,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     private bool _disposed;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRestoreWifi))]
     private bool _isRestoringWifi;
 
     [ObservableProperty]
@@ -71,6 +72,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(HasUpdateError))]
     private string? _updateErrorMessage;
 
+    public bool CanRestoreWifi => !IsRestoringWifi;
     public bool IsUpdateBusy => IsCheckingUpdates || IsDownloadingUpdate;
     public bool CanCheckUpdates => !IsUpdateBusy;
     public bool CanInstallUpdate => HasAvailableUpdate && !IsDownloadingUpdate;
@@ -86,6 +88,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     public string VersionText => UpdateService.CurrentAppVersion;
     public UserFriendlyError? LastError => _store.LastError;
     public bool HasError => _store.LastError is not null;
+    public string ErrorTitle => LastError?.WhatHappened ?? string.Empty;
     public string ErrorDetailMessage => LastError is null
         ? string.Empty
         : $"{LastError.Why}\n{LastError.HowToFix}";
@@ -110,6 +113,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         {
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorTitle));
             OnPropertyChanged(nameof(ErrorDetailMessage));
         }
     }
@@ -179,7 +183,10 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         if (_availableManifest is null || IsDownloadingUpdate)
             return;
 
-        if (_store.HasActiveTransfer)
+        // Idle-only install guard matching crates/justdrop-service/src/updater.rs
+        if (_store.HasActiveTransfer
+            || _store.CurrentTrayVisualState == TrayVisualState.ActiveTransfer
+            || _store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
         {
             UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
             return;
@@ -245,9 +252,12 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RestoreWifiAsync()
     {
+        if (IsRestoringWifi) return;
+
         IsRestoringWifi = true;
         ActionFeedbackMessage = null;
         ActionWarningMessage = null;
+        UpdateErrorMessage = null;
         try
         {
             var report = await _store.RestoreWifiAsync(emitTrayNotification: false);
@@ -275,8 +285,13 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
                     ActionFeedbackMessage = null;
                 }
             }
+            else if (_store.LastError is null)
+            {
+                UpdateErrorMessage = Loc.Get("AboutRestoreWifiFailedFallback");
+            }
             OnPropertyChanged(nameof(LastError));
             OnPropertyChanged(nameof(HasError));
+            OnPropertyChanged(nameof(ErrorTitle));
             OnPropertyChanged(nameof(ErrorDetailMessage));
         }
         finally

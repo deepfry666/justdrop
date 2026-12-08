@@ -37,3 +37,8 @@ Windows Registry Editor Version 5.00
 "ExplorerCommandHandler"="{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}"
 "MultiSelectModel"="Player"
 "NeverDefault"=""
+
+[HKEY_CURRENT_USER\Software\Classes\AllFilesystemObjects\shell\JustDropSend]
+"ExplorerCommandHandler"="{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}"
+"MultiSelectModel"="Player"
+"NeverDefault"=""

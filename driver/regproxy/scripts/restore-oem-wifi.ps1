@@ -90,7 +90,7 @@ public static class JustDropRestoreNewDev {
 function Test-MatchesTargetFilter {
     param(
         [string]$DeviceId,
-        [string]$HardWareId,
+        [string[]]$HardwareIds,
         [string]$FilterBase
     )
     if ([string]::IsNullOrWhiteSpace($FilterBase)) {
@@ -100,11 +100,70 @@ function Test-MatchesTargetFilter {
         $DeviceId.ToUpperInvariant().StartsWith($FilterBase)) {
         return $true
     }
-    if (-not [string]::IsNullOrWhiteSpace($HardWareId) -and
-        $HardWareId.ToUpperInvariant().StartsWith($FilterBase)) {
-        return $true
+    if ($null -ne $HardwareIds) {
+        foreach ($hwid in $HardwareIds) {
+            if (-not [string]::IsNullOrWhiteSpace($hwid) -and
+                $hwid.ToUpperInvariant().StartsWith($FilterBase)) {
+                return $true
+            }
+        }
     }
     return $false
+}
+
+function Get-PnpPropertyDataSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstanceId,
+        [Parameter(Mandatory = $true)][string]$KeyName
+    )
+    $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName $KeyName -ErrorAction SilentlyContinue
+    if ($null -ne $prop -and $null -ne $prop.PSObject.Properties['Data']) {
+        return $prop.Data
+    }
+    return $null
+}
+
+function Get-LiveRegProxyBoundDevices {
+    param([string]$FilterBase)
+
+    # Query real-time PnP device properties (DEVPKEY_Device_DriverProvider / DriverInfPath /
+    # HardwareIds) rather than WMI Win32_PnPSignedDriver, which can lag ~30 seconds after
+    # PnP driver transitions and falsely report stale driver state.
+    $matchesList = New-Object System.Collections.Generic.List[psobject]
+    $pciDevices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -like 'PCI\*' })
+
+    foreach ($dev in $pciDevices) {
+        $instId = [string]$dev.InstanceId
+        $provider = [string](Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverProvider')
+        $driverDesc = [string](Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverDesc')
+        $friendly = [string]$dev.FriendlyName
+
+        $isRegProxy = ($provider -eq 'JustDrop Project') -or
+            ($friendly -like 'JustDrop PCIe RegProxy*') -or
+            ($driverDesc -like 'JustDrop PCIe RegProxy*')
+        if (-not $isRegProxy) {
+            continue
+        }
+
+        $hwIdsProp = Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_HardwareIds'
+        $hwIds = if ($null -ne $hwIdsProp) { @($hwIdsProp | ForEach-Object { [string]$_ }) } else { @() }
+
+        if (-not (Test-MatchesTargetFilter -DeviceId $instId -HardwareIds $hwIds -FilterBase $FilterBase)) {
+            continue
+        }
+
+        $infName = [string](Get-PnpPropertyDataSafe -InstanceId $instId -KeyName 'DEVPKEY_Device_DriverInfPath')
+        $matchesList.Add([PSCustomObject]@{
+            InstanceId   = $instId
+            InfName      = $infName
+            Provider     = $provider
+            FriendlyName = $friendly
+            HardwareIds  = $hwIds
+        })
+    }
+
+    return @($matchesList)
 }
 
 Write-Host "================================================================="
@@ -169,14 +228,24 @@ if ($null -ne $rollback -and
     [void]$regproxyInfs.Add($rollback.regproxyPublishedInf)
 }
 
-$boundDrivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
-    Where-Object {
-        ($_.DriverProviderName -eq 'JustDrop Project' -or $_.DeviceName -like 'JustDrop PCIe RegProxy*') -and
-        (Test-MatchesTargetFilter -DeviceId $_.DeviceID -HardWareId $_.HardWareID -FilterBase $normalizedFilterHwid)
-    })
+$boundDrivers = @(Get-LiveRegProxyBoundDevices -FilterBase $normalizedFilterHwid)
 foreach ($drv in $boundDrivers) {
     if (-not [string]::IsNullOrWhiteSpace($drv.InfName) -and $drv.InfName -like 'oem*.inf') {
         [void]$regproxyInfs.Add($drv.InfName)
+    }
+}
+
+# Fallback: if rollback JSON was missing and no device currently points to an INF,
+# check Driver Store for any published `regproxy.inf` authored by `JustDrop Project`.
+if ($regproxyInfs.Count -eq 0) {
+    $enumOut = (& pnputil.exe /enum-drivers 2>&1) -join "`n"
+    $blocks = $enumOut -split '(?:\r?\n){2,}'
+    foreach ($blk in $blocks) {
+        if (($blk -match 'regproxy\.inf') -and ($blk -match 'JustDrop Project')) {
+            if ($blk -match '\b(oem\d+\.inf)\b') {
+                [void]$regproxyInfs.Add($Matches[1])
+            }
+        }
     }
 }
 
@@ -190,11 +259,21 @@ foreach ($oemInf in $regproxyInfs) {
 # ---------------------------------------------------------------------------
 $restoredByInf = $false
 $anyRebootRequired = $false
+$rollbackInstanceId = if ($null -ne $rollback -and ($rollback.PSObject.Properties.Name -contains 'instanceId')) {
+    [string]$rollback.instanceId
+} else {
+    ''
+}
+$rollbackMatchedHwid = if ($null -ne $rollback -and ($rollback.PSObject.Properties.Name -contains 'matchedHardwareId')) {
+    [string]$rollback.matchedHardwareId
+} else {
+    ''
+}
 if ($null -ne $rollback -and
     ($rollback.PSObject.Properties.Name -contains 'originalInfFullPath') -and
     -not [string]::IsNullOrWhiteSpace($rollback.originalInfFullPath) -and
     (Test-Path -LiteralPath $rollback.originalInfFullPath) -and
-    (Test-MatchesTargetFilter -DeviceId $rollback.instanceId -HardWareId $rollback.matchedHardwareId -FilterBase $normalizedFilterHwid)) {
+    (Test-MatchesTargetFilter -DeviceId $rollbackInstanceId -HardwareIds @($rollbackMatchedHwid) -FilterBase $normalizedFilterHwid)) {
 
     # Try most specific OEM-matched hardware ID first (e.g. SUBSYS ID for OEM INFs),
     # then fall back to fullHardwareId and base matchedHardwareId.
@@ -235,17 +314,15 @@ if ($null -ne $rollback -and
 
 Write-Host "[restore] Triggering Windows PnP device rescan..."
 & pnputil.exe /scan-devices 2>&1 | Out-Host
-Start-Sleep -Seconds 2
+Start-Sleep -Milliseconds 400
 
 $wifiIncludeRegex = 'Wi-Fi|WiFi|WLAN|Wireless|无线|802\.11|8852|8922|8821|8822|AX10|AX20|AX21|BE200|BE202|MT79|RZ616|RZ608|RZ717|Killer'
 $wifiExcludeRegex = 'Ethernet|以太网|GbE|2\.5GbE|10GbE|Gigabit|TAP|Wintun|awdl0'
 
 # Ensure target PCIe Wi-Fi device and disabled Wi-Fi net adapters are enabled (NEVER touch Ethernet).
-if ($null -ne $rollback -and
-    ($rollback.PSObject.Properties.Name -contains 'instanceId') -and
-    -not [string]::IsNullOrWhiteSpace($rollback.instanceId) -and
-    (Test-MatchesTargetFilter -DeviceId $rollback.instanceId -HardWareId $rollback.matchedHardwareId -FilterBase $normalizedFilterHwid)) {
-    Enable-PnpDevice -InstanceId $rollback.instanceId -Confirm:$false -ErrorAction SilentlyContinue
+if (-not [string]::IsNullOrWhiteSpace($rollbackInstanceId) -and
+    (Test-MatchesTargetFilter -DeviceId $rollbackInstanceId -HardwareIds @($rollbackMatchedHwid) -FilterBase $normalizedFilterHwid)) {
+    Enable-PnpDevice -InstanceId $rollbackInstanceId -Confirm:$false -ErrorAction SilentlyContinue
 }
 Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
     ($_.InterfaceDescription -match $wifiIncludeRegex -or $_.Name -match 'Wi-Fi|WiFi|WLAN|无线') -and
@@ -293,16 +370,25 @@ if (-not $KeepCertificate) {
 }
 
 # ---------------------------------------------------------------------------
-# 6. Verify RegProxy is no longer bound to any targeted PCIe adapter
+# 6. Verify RegProxy is no longer bound using real-time Get-PnpDeviceProperty
+#    (bounded retry loop up to ~10s so PnP re-enumeration completes cleanly
+#    without tripping on Win32_PnPSignedDriver's ~30s WMI cache lag).
 # ---------------------------------------------------------------------------
-$stillBound = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
-    Where-Object {
-        ($_.DriverProviderName -eq 'JustDrop Project' -or $_.DeviceName -like 'JustDrop PCIe RegProxy*') -and
-        (Test-MatchesTargetFilter -DeviceId $_.DeviceID -HardWareId $_.HardWareID -FilterBase $normalizedFilterHwid)
-    })
+$verifyDeadline = (Get-Date).AddSeconds(10)
+$stillBound = @()
+do {
+    $stillBound = @(Get-LiveRegProxyBoundDevices -FilterBase $normalizedFilterHwid)
+    if ($stillBound.Count -eq 0) {
+        break
+    }
+    if ((Get-Date) -ge $verifyDeadline) {
+        break
+    }
+    Start-Sleep -Milliseconds 500
+} while ($true)
 
 if ($stillBound.Count -gt 0) {
-    $ids = ($stillBound | ForEach-Object { $_.DeviceID }) -join ', '
+    $ids = ($stillBound | ForEach-Object { $_.InstanceId }) -join ', '
     [Console]::Error.WriteLine("[restore] ERROR: Adapter(s) still bound to JustDrop RegProxy after rollback attempt: $ids. Preserving $RollbackStatePath for retry or reboot.")
     exit 1
 }

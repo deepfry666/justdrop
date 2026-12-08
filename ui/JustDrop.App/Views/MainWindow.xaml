@@ -50,10 +50,11 @@
             IsBackButtonVisible="Collapsed"
             IsSettingsVisible="False"
             IsPaneToggleButtonVisible="True"
+            Loaded="OnNavigationViewLoaded"
+            DisplayModeChanged="OnNavigationDisplayModeChanged"
             SelectionChanged="OnNavigationSelectionChanged"
             PaneOpening="OnNavigationPaneOpening"
-            PaneClosing="OnNavigationPaneClosing"
-            AutomationProperties.Name="JustDrop main navigation">
+            PaneClosing="OnNavigationPaneClosing">
             <NavigationView.Resources>
                 <ResourceDictionary>
                     <ResourceDictionary.ThemeDictionaries>
@@ -67,7 +68,7 @@
                             <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="Transparent" />
                         </ResourceDictionary>
                         <ResourceDictionary x:Key="HighContrast">
-                            <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="Transparent" />
+                            <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="{ThemeResource SystemColorHighlightColor}" />
                         </ResourceDictionary>
                     </ResourceDictionary.ThemeDictionaries>
                 </ResourceDictionary>
@@ -77,8 +78,7 @@
                 <NavigationViewItem
                     x:Name="NavOverviewItem"
                     x:Uid="NavOverview"
-                    Tag="Overview"
-                    AutomationProperties.Name="Overview">
+                    Tag="Overview">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE80F;" />
                     </NavigationViewItem.Icon>
@@ -87,8 +87,7 @@
                 <NavigationViewItem
                     x:Name="NavCompatibilityItem"
                     x:Uid="NavCompatibility"
-                    Tag="Compatibility"
-                    AutomationProperties.Name="Hardware Compatibility">
+                    Tag="Compatibility">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE950;" />
                     </NavigationViewItem.Icon>
@@ -97,8 +96,7 @@
                 <NavigationViewItem
                     x:Name="NavSettingsItem"
                     x:Uid="NavSettings"
-                    Tag="Settings"
-                    AutomationProperties.Name="Settings">
+                    Tag="Settings">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE713;" />
                     </NavigationViewItem.Icon>
@@ -107,8 +105,7 @@
                 <NavigationViewItem
                     x:Name="NavAboutItem"
                     x:Uid="NavAbout"
-                    Tag="About"
-                    AutomationProperties.Name="About JustDrop">
+                    Tag="About">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE946;" />
                     </NavigationViewItem.Icon>
@@ -119,6 +116,7 @@
             <NavigationView.PaneFooter>
                 <Border
                     x:Name="PaneStatusBadge"
+                    Visibility="Collapsed"
                     Margin="12,8,12,14"
                     Padding="12,10"
                     CornerRadius="{StaticResource JustDropCardCornerRadius}"

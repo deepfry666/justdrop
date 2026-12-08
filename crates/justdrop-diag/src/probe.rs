@@ -203,6 +203,37 @@ pub fn is_benign_vpn_virtual_adapter(friendly_name: &str, description: &str) -> 
         .any(|token| name_lower.contains(token) || desc_lower.contains(token))
 }
 
+/// Returns `true` if the virtual adapter matches JustDrop's own managed `awdl0` Wintun interface.
+pub fn is_justdrop_own_awdl_adapter(friendly_name: &str, description: &str) -> bool {
+    let name_lower = friendly_name.trim().to_ascii_lowercase();
+    let desc_lower = description.trim().to_ascii_lowercase();
+    name_lower == "awdl0"
+        || desc_lower.contains("justdrop awdl")
+        || (name_lower.contains("justdrop") && desc_lower.contains("awdl"))
+}
+
+/// Classifies whether a Windows virtual network adapter conflicts with JustDrop's AWDL
+/// interface, accounting for whether JustDrop's own radio session is currently active.
+///
+/// When `justdrop_session_active` is `true` and the adapter is JustDrop's own actively running
+/// `awdl0` Wintun interface (`is_active == true`), it is NOT flagged as a stale conflict.
+/// Third-party AWDL tools (`WinAWDL`, `NekoDrop`, `WirDrop`) and residual/inactive `awdl0`
+/// interfaces when JustDrop is not actively running are still flagged.
+pub fn classify_virtual_adapter_conflict_with_context(
+    friendly_name: &str,
+    description: &str,
+    is_active: bool,
+    justdrop_session_active: bool,
+) -> Option<VirtualAdapterConflict> {
+    if justdrop_session_active
+        && is_active
+        && is_justdrop_own_awdl_adapter(friendly_name, description)
+    {
+        return None;
+    }
+    classify_virtual_adapter_conflict(friendly_name, description, is_active)
+}
+
 /// Classifies whether a Windows virtual network adapter actually conflicts with JustDrop's
 /// AWDL virtual interface.
 ///

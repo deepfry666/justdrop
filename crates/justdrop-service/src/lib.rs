@@ -33,9 +33,9 @@ pub mod windows_service;
 pub use acl::WindowsSecurityAttributes;
 pub use acl::{
     AllowedTrustee, CONTROL_PIPE_SDDL, FORBIDDEN_ALLOW_TRUSTEES, IU_SAFE_PIPE_RIGHTS_MASK,
-    PRIVATE_STAGING_DIR_SDDL, PROGRAMDATA_DIR_SDDL, ParsedAce, ValidatedSddl,
-    ensure_hardened_service_dir, ensure_private_staging_dir, validate_control_pipe_sddl,
-    verify_hardened_service_dir,
+    PRIVATE_STAGING_DIR_SDDL, PROGRAMDATA_DIR_SDDL, ParsedAce, USER_WRITABLE_RECEIVE_DIR_SDDL,
+    ValidatedSddl, ensure_hardened_service_dir, ensure_private_staging_dir,
+    ensure_user_writable_receive_dir, validate_control_pipe_sddl, verify_hardened_service_dir,
 };
 pub use error::{Result, RpcError, ServiceError, ServiceErrorCode};
 #[cfg(windows)]
@@ -51,18 +51,18 @@ pub use ipc::windows_pipe::{
     OwnedPipeHandle, WindowsNamedPipeClient, WindowsNamedPipeServer, WindowsPipeConfig,
 };
 pub use ipc::{
-    ALLOWED_RPC_METHODS, AddContactParams, AutoAcceptOwnDevicesResult, AutoReleasePolicyResult,
-    CONTROL_PIPE_PATH, CONTROL_RPC_VERSION, CallerIdentity, ContactIdentifierKind, ContactSummary,
-    ControlRpcClient, ControlRpcRequest, ControlRpcResponse, DEFAULT_AUTO_RELEASE_IDLE_SECS,
-    DuplexRpcTransport, EnableAirDropParams, ExportRedactedDiagnosticsParams, ListContactsResult,
+    ALLOWED_RPC_METHODS, AddContactParams, AutoReleasePolicyResult, CONTROL_PIPE_PATH,
+    CONTROL_RPC_VERSION, CallerIdentity, ContactIdentifierKind, ContactSummary, ControlRpcClient,
+    ControlRpcRequest, ControlRpcResponse, DEFAULT_AUTO_RELEASE_IDLE_SECS, DuplexRpcTransport,
+    EnableAirDropParams, ExportRedactedDiagnosticsParams, ListContactsResult,
     MAX_AUTO_RELEASE_IDLE_SECS, MAX_RPC_FRAME_BYTES, MIN_AUTO_RELEASE_IDLE_SECS, OwnDeviceSummary,
     PeerInfo, PendingOfferSummary, RegisterOwnDeviceParams, RemoveContactParams,
     RemoveContactResult, RemoveOwnDeviceParams, RemoveOwnDeviceResult, RpcMethod,
     RunDiagnosticsParams, SendFilesParams, SendUrlsParams, SequencedServiceEvent, ServiceEvent,
-    SetAutoAcceptOwnDevicesParams, SetAutoReleasePolicyParams, SetDeviceNameParams,
-    SetDeviceNameResult, SetReceiveDirectoryParams, SetVisibilityParams, SignInIdentityParams,
-    TransferIdParams, WaitEventsParams, WaitEventsResult, read_rpc_frame, serve_rpc_stream,
-    serve_rpc_stream_until_shutdown, write_rpc_frame,
+    SetAutoAcceptOwnDevicesParams, SetAutoAcceptOwnDevicesResult, SetAutoReleasePolicyParams,
+    SetDeviceNameParams, SetDeviceNameResult, SetReceiveDirectoryParams, SetVisibilityParams,
+    SignInIdentityParams, TransferIdParams, WaitEventsParams, WaitEventsResult, read_rpc_frame,
+    serve_rpc_stream, serve_rpc_stream_until_shutdown, write_rpc_frame,
 };
 pub use runtime::{
     ActiveOutboundTransferGuard, DEFAULT_STALE_INCOMING_TIMEOUT, DiagnosticsRpcResult,
@@ -70,10 +70,11 @@ pub use runtime::{
     ServiceRuntime, ServiceStatus, SetReceiveDirectoryResult, SharedSecretStore,
     SignOutIdentityResult, TransferActionResult, VisibilityStatusResult,
     available_disk_space_bytes, build_peer_identity_claim, build_peer_identity_claim_with_anchors,
-    check_required_disk_space, cleanup_orphan_staging_dirs, derive_unique_awdl_mac,
-    derive_unique_sender_id, infer_default_country_code, resolve_confined_export_dir,
-    rewrite_link_local_scope_id, validate_airdrop_url, validate_device_name,
-    validate_user_owned_path,
+    build_peer_identity_claim_with_tls_and_anchors, check_required_disk_space,
+    cleanup_orphan_staging_dirs, derive_unique_awdl_mac, derive_unique_sender_id,
+    infer_default_country_code, resolve_confined_export_dir, resolve_service_identity_dir,
+    rewrite_link_local_scope_id, should_use_machine_dpapi_scope, validate_airdrop_url,
+    validate_device_name, validate_user_owned_path,
 };
 pub use state_machine::{
     ActiveRadioInfo, DEFAULT_EVERYONE_TIMEOUT, FallbackVisibility, PreflightDecision,
@@ -101,9 +102,10 @@ pub use watchdog::{
     default_pcie_firmware_search_dirs, default_service_data_dir,
     discover_installed_oem_wifi_script, discover_installed_regproxy_driver_dir,
     discover_installed_regproxy_script, discover_regproxy_driver_dir_in_dir,
-    discover_regproxy_script_in_dir, expected_pcie_firmware_rel_path,
-    normalize_pci_bind_hardware_id, parse_reboot_required_marker, render_restore_report,
-    validate_pci_hardware_id, verify_pcie_firmware_present,
+    discover_regproxy_script_in_dir, evaluate_missing_oem_script_policy,
+    expected_pcie_firmware_rel_path, normalize_pci_bind_hardware_id, parse_reboot_required_marker,
+    render_restore_report, stop_justdrop_service_if_running, validate_pci_hardware_id,
+    verify_pcie_firmware_present,
 };
 pub use windows_service::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SUSPEND_ACK_TIMEOUT_MS,

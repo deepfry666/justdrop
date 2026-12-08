@@ -455,6 +455,12 @@ public sealed class SignInIdentityParams
 
     [JsonPropertyName("auto_accept_own_devices")]
     public bool? AutoAcceptOwnDevices { get; set; }
+
+    [JsonPropertyName("sender_record_b64")]
+    public string? SenderRecordB64 { get; set; }
+
+    [JsonPropertyName("default_country_code")]
+    public string? DefaultCountryCode { get; set; }
 }
 
 public sealed class TrustedContactDto
@@ -530,18 +536,6 @@ public sealed class AddContactParams
     public string? DefaultCountryCode { get; set; }
 }
 
-public sealed class SetAutoAcceptOwnDevicesParams
-{
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; set; }
-}
-
-public sealed class SetAutoAcceptOwnDevicesResult
-{
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; set; }
-}
-
 public sealed class RemoveContactParams
 {
     [JsonPropertyName("hash_hex")]
@@ -579,6 +573,18 @@ public sealed class RemoveOwnDeviceResult
 
     [JsonPropertyName("cert_fingerprint_sha256")]
     public string CertFingerprintSha256 { get; set; } = string.Empty;
+}
+
+public sealed class SetAutoAcceptOwnDevicesParams
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+}
+
+public sealed class SetAutoAcceptOwnDevicesResult
+{
+    [JsonPropertyName("auto_accept_own_devices")]
+    public bool AutoAcceptOwnDevices { get; set; }
 }
 
 public sealed class WaitEventsParams
@@ -1140,6 +1146,9 @@ public sealed class TransferIncomingEvent : ServiceEvent
 
     [JsonPropertyName("total_bytes")]
     public ulong TotalBytes { get; set; }
+
+    [JsonPropertyName("urls")]
+    public List<string> Urls { get; set; } = new();
 
     [JsonPropertyName("thumbnail_base64")]
     public string? ThumbnailBase64 { get; set; }

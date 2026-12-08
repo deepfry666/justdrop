@@ -388,6 +388,7 @@ impl ServiceError {
                             .into(),
                 }
             }
+            Self::Identity(id_err) => build_identity_rpc_error(code, message, id_err),
             _ => RpcError {
                 code,
                 message: message.clone(),
@@ -403,6 +404,60 @@ impl ServiceError {
                         .into(),
             },
         }
+    }
+}
+
+fn build_identity_rpc_error(
+    code: ServiceErrorCode,
+    message: String,
+    err: &justdrop_identity::IdentityError,
+) -> RpcError {
+    use justdrop_identity::IdentityError;
+    match err {
+        IdentityError::NotSignedIn => RpcError {
+            code,
+            message,
+            what_happened_en: "Apple ID sign-in is required for this operation.".into(),
+            why_en: "Contacts Only mode and contact management require an active Apple ID identity session.".into(),
+            how_to_fix_en: "Sign in with your Apple ID in JustDrop Settings first, or switch visibility to Everyone (10 minutes).".into(),
+            what_happened_zh: "此操作需要先登录 Apple ID。".into(),
+            why_zh: "「仅限联系人」模式与信任联系人管理依赖有效的 Apple ID 身份会话。".into(),
+            how_to_fix_zh: "请先在 JustDrop 设置中登录 Apple ID，或先切换为「所有人（10 分钟）」。".into(),
+        },
+        IdentityError::InvalidSession { reason }
+            if reason.to_ascii_lowercase().contains("expired") =>
+        {
+            RpcError {
+                code,
+                message,
+                what_happened_en: "Your Apple ID identity session has expired.".into(),
+                why_en: "Contacts Only verification cannot accept peers after the short-lived identity certificate expires.".into(),
+                how_to_fix_en: "Sign in again in JustDrop Settings to renew your Apple ID session, or temporarily use Everyone (10 minutes).".into(),
+                what_happened_zh: "您的 Apple ID 身份会话已过期。".into(),
+                why_zh: "短期身份证书过期后，无法进行「仅限联系人」加密核验。".into(),
+                how_to_fix_zh: "请在 JustDrop 设置中重新登录 Apple ID 以刷新会话，或临时切换为「所有人（10 分钟）」。".into(),
+            }
+        }
+        IdentityError::Dpapi { .. } | IdentityError::SecretStore { .. } => RpcError {
+            code,
+            message,
+            what_happened_en: "Could not read or write the encrypted Apple ID credential store.".into(),
+            why_en: "The saved Windows DPAPI session file may be unreadable (for example, after a Windows password reset or file corruption).".into(),
+            how_to_fix_en: "Sign in to your Apple ID again in JustDrop Settings to replace the saved credential file cleanly.".into(),
+            what_happened_zh: "无法读取或写入已加密的 Apple ID 凭据存储。".into(),
+            why_zh: "已保存的 Windows DPAPI 会话文件可能已损坏，或在重置 Windows 密码后无法解密。".into(),
+            how_to_fix_zh: "请在 JustDrop 设置中重新登录 Apple ID，系统将自动覆盖重建凭据文件。".into(),
+        },
+        _ => RpcError {
+            code,
+            message: message.clone(),
+            what_happened_en: "Apple ID identity operation failed.".into(),
+            why_en: err.to_string(),
+            how_to_fix_en: "Check the provided Apple ID session, contact email/phone, or certificate format and retry.".into(),
+            what_happened_zh: "Apple ID 身份操作失败。".into(),
+            why_zh: err.to_string(),
+            how_to_fix_zh: "请检查提供的 Apple ID 会话、联系人邮箱/手机号或证书格式后重试。".into(),
+        },
     }
 }
 
@@ -551,6 +606,60 @@ fn build_preflight_rejected_rpc_error(
             why_zh,
             how_to_fix_zh: "请将系统升级至 64 位 Windows 10 2004 (Build 19041+) 或 Windows 11。"
                 .into(),
+        };
+    }
+
+    if reason.contains("cataloged; userspace radio driver bring-up") {
+        let adapter_name = extract_between(reason, "adapter '", "'");
+        let (why_en, why_zh) = match adapter_name {
+            Some(name) => (
+                format!(
+                    "Adapter '{name}' is recognized in the compatibility catalog, but its userspace AWDL radio driver bring-up is not yet complete."
+                ),
+                format!(
+                    "已识别无线网卡「{name}」，但该型号的用户态 AWDL 无线电驱动尚在适配中，暂未开放正式接管。"
+                ),
+            ),
+            None => (
+                "The detected wireless adapter is cataloged, but its userspace AWDL driver bring-up is not yet complete.".into(),
+                "当前检测到的无线网卡尚在驱动适配中，暂未开放正式接管。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "This wireless adapter's userspace driver is not yet ready for AWDL."
+                .into(),
+            why_en,
+            how_to_fix_en: "Plug in a supported Tier 1 USB Wi-Fi adapter (RTL8812BU) for zero Wi-Fi interruption, or open Hardware Compatibility for details.".into(),
+            what_happened_zh: "当前无线网卡驱动尚在适配中，暂无法开启 AirDrop。".into(),
+            why_zh,
+            how_to_fix_zh: "建议接入已就绪的 Tier 1 独立 USB 无线网卡（RTL8812BU）获得全程不断网体验，或打开「兼容性检测」查看详情。".into(),
+        };
+    }
+
+    if reason.contains("currently disabled in Windows Device Manager") {
+        let adapter_name = extract_between(reason, "adapter '", "'");
+        let (why_en, why_zh) = match adapter_name {
+            Some(name) => (
+                format!("Compatible wireless adapter '{name}' is currently disabled in Windows."),
+                format!("兼容无线网卡「{name}」当前在 Windows 设备管理器中处于已禁用状态。"),
+            ),
+            None => (
+                "A compatible wireless adapter is present, but it is currently disabled in Windows."
+                    .into(),
+                "已检测到兼容无线网卡，但当前在 Windows 中处于已禁用状态。".into(),
+            ),
+        };
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "Compatible wireless adapter is disabled.".into(),
+            why_en,
+            how_to_fix_en: "Enable the wireless adapter in Windows Device Manager or Network Connections, then retry.".into(),
+            what_happened_zh: "兼容无线网卡当前已被禁用。".into(),
+            why_zh,
+            how_to_fix_zh: "请在 Windows「设备管理器」或「网络连接」中启用该无线网卡后重试。".into(),
         };
     }
 
@@ -783,6 +892,21 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
             what_happened_zh: "安装目录中缺少无线直连组件可执行文件。".into(),
             why_zh: "未在服务同级目录找到 justdrop-radio-usb.exe 或 justdrop-radio-pcie.exe，可能是文件被安全软件误删或安装不完整。".into(),
             how_to_fix_zh: "请重新运行 JustDrop 官方安装包修复安装，并确认安全软件未拦截相关组件。".into(),
+        };
+    }
+
+    if lower.contains("radio hardware disconnected") {
+        return RpcError {
+            code,
+            message,
+            what_happened_en: "The AirDrop wireless adapter was disconnected.".into(),
+            why_en: reason.to_string(),
+            how_to_fix_en:
+                "Reconnect the wireless adapter (or check Device Manager) and re-enable AirDrop."
+                    .into(),
+            what_happened_zh: "AirDrop 无线网卡连接已断开。".into(),
+            why_zh: "底层无线电设备已拔出或断开，系统已自动停止 AirDrop 并恢复网络状态。".into(),
+            how_to_fix_zh: "请重新插稳无线网卡（或检查设备管理器），然后重新开启 AirDrop。".into(),
         };
     }
 

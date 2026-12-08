@@ -2,7 +2,7 @@
 //! (`\\.\pipe\JustDrop.Radio.<id>.v1`) reused by both `justdrop-radio-usb` and `justdrop-radio-pcie`.
 
 use crate::backend::{IpcRadioServer, RadioBackend};
-use crate::control::ControlServer;
+use crate::control::{ControlEvent, ControlServer};
 use crate::error::{RadioError, Result};
 use crate::ring::DuplexRingEndpoint;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +46,9 @@ pub struct DaemonSummary {
     pub rx_forwarded: u64,
     /// Total transient TX/RX pump errors observed.
     pub pump_errors: u64,
+    /// `true` if the daemon exited because the underlying radio hardware disconnected
+    /// (as opposed to normal shutdown or control-pipe client disconnect).
+    pub device_disconnected: bool,
 }
 
 /// Backend-supplied logging hook so each radio backend (`justdrop_radio_usb::daemon`,
@@ -55,6 +58,11 @@ pub trait DaemonLog {
     fn on_data_pump_error(&self, err: &RadioError);
     /// Called when the RAL control peer disconnects and the loop exits cleanly.
     fn on_peer_disconnected(&self);
+    /// Called when the physical radio hardware disconnects and the loop aborts after
+    /// notifying the peer with [`ControlEvent::DeviceDisconnected`].
+    fn on_device_disconnected(&self) {
+        self.on_peer_disconnected();
+    }
     /// Called when `pump_once` returns a non-disconnect error during `run`.
     fn on_tick_error(&self, err: &RadioError);
 }
@@ -114,11 +122,33 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
         self.summary
     }
 
+    /// Returns `true` if the daemon observed a hardware disconnect on the radio backend.
+    pub fn device_disconnected(&self) -> bool {
+        self.summary.device_disconnected
+    }
+
+    fn handle_hardware_disconnect(&mut self, reason: &str) {
+        if !self.summary.device_disconnected {
+            self.summary.device_disconnected = true;
+            let _ = self.server.send_event(ControlEvent::DeviceDisconnected {
+                reason: reason.to_string(),
+            });
+        }
+        let _ = self.server.backend().stop();
+        self.shutdown.store(true, Ordering::Release);
+    }
+
     fn poll_control_step(&mut self, timeout: Duration) -> Result<bool> {
-        match self.server.poll_control(timeout) {
-            Ok(handled) => {
+        match self.server.poll_control_checked(timeout) {
+            Ok((handled, hw_disconnected)) => {
                 if handled {
                     self.summary.control_requests += 1;
+                }
+                if hw_disconnected {
+                    self.handle_hardware_disconnect(
+                        "radio hardware disconnected during control operation",
+                    );
+                    return Err(RadioError::Disconnected);
                 }
                 Ok(handled)
             }
@@ -161,8 +191,9 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
                     self.summary.rx_forwarded += rx as u64;
                 }
                 Err(RadioError::Disconnected) => {
-                    let _ = self.server.backend().stop();
-                    self.shutdown.store(true, Ordering::Release);
+                    self.handle_hardware_disconnect(
+                        "radio hardware disconnected during data transfer",
+                    );
                     return Err(RadioError::Disconnected);
                 }
                 Err(err) => {
@@ -225,7 +256,11 @@ impl<S: ControlServer, B: RadioBackend, L: DaemonLog> RadioDaemon<S, B, L> {
             match self.pump_once(poll_timeout, max_batch) {
                 Ok(_) => {}
                 Err(RadioError::Disconnected) => {
-                    self.log.on_peer_disconnected();
+                    if self.summary.device_disconnected {
+                        self.log.on_device_disconnected();
+                    } else {
+                        self.log.on_peer_disconnected();
+                    }
                     break;
                 }
                 Err(err) => {

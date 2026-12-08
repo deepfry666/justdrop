@@ -28,6 +28,38 @@ pub const AWDL_ADAPTER_GUID: u128 = 0x9f2b_7c41_8e13_4d6a_a52c_3b8e_9d0f_1a75;
 /// Pinned official WireGuard Wintun 0.14.1 amd64 `wintun.dll` SHA-256 hex digest.
 pub const WINTUN_0_14_1_AMD64_SHA256: &str =
     "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+/// Pinned official WireGuard Wintun 0.14.1 arm64 `wintun.dll` SHA-256 hex digest.
+pub const WINTUN_0_14_1_ARM64_SHA256: &str =
+    "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80";
+/// Architecture-appropriate pinned WireGuard Wintun 0.14.1 `wintun.dll` SHA-256 hex digest
+/// (`ARM64` on `aarch64`, `AMD64` on `x86_64`/other targets).
+#[cfg(target_arch = "aarch64")]
+pub const WINTUN_0_14_1_SHA256: &str = WINTUN_0_14_1_ARM64_SHA256;
+/// Architecture-appropriate pinned WireGuard Wintun 0.14.1 `wintun.dll` SHA-256 hex digest
+/// (`ARM64` on `aarch64`, `AMD64` on `x86_64`/other targets).
+#[cfg(not(target_arch = "aarch64"))]
+pub const WINTUN_0_14_1_SHA256: &str = WINTUN_0_14_1_AMD64_SHA256;
+
+/// Returns the official pinned Wintun 0.14.1 `wintun.dll` SHA-256 hex digest for the current
+/// target CPU architecture (`ARM64` on `aarch64`, `AMD64` on `x86_64`).
+pub const fn expected_wintun_sha256_for_arch() -> &'static str {
+    WINTUN_0_14_1_SHA256
+}
+
+/// Resolves the expected Wintun SHA-256 for the current architecture: when compiled for ARM64
+/// and a caller supplies the legacy `WINTUN_0_14_1_AMD64_SHA256` default constant, maps to
+/// `WINTUN_0_14_1_ARM64_SHA256` while preserving custom hashes verbatim.
+pub fn resolve_expected_wintun_sha256_for_arch(configured: &str, is_arm64: bool) -> &str {
+    if is_arm64
+        && configured
+            .trim()
+            .eq_ignore_ascii_case(WINTUN_0_14_1_AMD64_SHA256)
+    {
+        WINTUN_0_14_1_ARM64_SHA256
+    } else {
+        configured
+    }
+}
 /// Default Wintun ring buffer capacity (4 MiB).
 pub const DEFAULT_WINTUN_RING_CAPACITY: u32 = 4 * 1024 * 1024;
 /// Required IPv6 prefix length for AWDL link-local scoping (`fe80::/64`).
@@ -145,6 +177,12 @@ impl WintunConfig {
             local_mac,
             ring_capacity: DEFAULT_WINTUN_RING_CAPACITY,
         }
+    }
+
+    /// Creates a new [`WintunConfig`] with safe defaults (`awdl0`, 4 MiB ring) and the
+    /// architecture-appropriate official Wintun 0.14.1 SHA-256 digest (`AMD64` or `ARM64`).
+    pub fn for_current_arch(dll_path: PathBuf, local_mac: MacAddr) -> Self {
+        Self::new(dll_path, WINTUN_0_14_1_SHA256, local_mac)
     }
 
     /// Returns the modified EUI-64 IPv6 link-local address (`fe80::/64`) for this adapter.
@@ -267,6 +305,7 @@ pub struct WintunNetif {
     rx: mpsc::Receiver<io::Result<Ipv6Packet>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
+    ipv6_cleanup: Option<std::thread::JoinHandle<()>>,
     interface_index: u32,
     local_ipv6: Ipv6Addr,
 }
@@ -277,9 +316,15 @@ impl WintunNetif {
     pub fn open(config: WintunConfig) -> Result<Self> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
 
-        // 1. Mandatory SHA-256 verification before loading any external DLL.
-        verify_dll_sha256(&config.dll_path, &config.expected_sha256)?;
+        // 1. Mandatory SHA-256 verification before loading any external DLL (supports both
+        //    AMD64 and ARM64 official Wintun 0.14.1 DLLs via target_arch).
+        let expected_sha = resolve_expected_wintun_sha256_for_arch(
+            &config.expected_sha256,
+            cfg!(target_arch = "aarch64"),
+        );
+        verify_dll_sha256(&config.dll_path, expected_sha)?;
 
         // 2. Enforce strict fe80::/64 link-local scope (never default gateway).
         let local_ipv6 = config.link_local_ipv6();
@@ -312,31 +357,89 @@ impl WintunNetif {
         let luid_raw = unsafe { adapter.get_luid().Value };
         let interface_index = configure_link_local_ipv6(luid_raw, local_ipv6)?;
 
-        // 6. Start Wintun packet session and cancel-safe reader thread.
+        // 6. Start Wintun packet session (brings the adapter link UP).
         let session = Arc::new(adapter.start_session(config.ring_capacity).map_err(|e| {
             CoreError::WintunError {
                 reason: format!("unable to start Wintun session: {e}"),
             }
         })?);
 
+        // 7. Prune any auto-generated non-EUI-64 Windows link-local IPv6 addresses AFTER
+        //    `start_session()` brings `awdl0` UP, and schedule short follow-up sweeps for
+        //    asynchronous TCP/IP stack address assignment.
+        let _ = prune_extra_link_local_ipv6(luid_raw, local_ipv6);
+
         let (tx, rx) = mpsc::channel(512);
         let stop = Arc::new(AtomicBool::new(false));
+
+        let cleanup_stop = Arc::clone(&stop);
+        let ipv6_cleanup = std::thread::Builder::new()
+            .name("justdrop-wintun-ll-prune".to_string())
+            .spawn(move || {
+                // Sweep at +150ms, +500ms, +1500ms after link-up (interruptible on stop).
+                for total_ms in [150u64, 350u64, 1000u64] {
+                    let mut remaining = total_ms;
+                    while remaining > 0 {
+                        if cleanup_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let step = remaining.min(25);
+                        std::thread::sleep(Duration::from_millis(step));
+                        remaining -= step;
+                    }
+                    if cleanup_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = prune_extra_link_local_ipv6(luid_raw, local_ipv6);
+                }
+            })
+            .ok();
+
         let reader_session = Arc::clone(&session);
         let reader_stop = Arc::clone(&stop);
 
         let reader = std::thread::Builder::new()
             .name("justdrop-wintun-rx".to_string())
             .spawn(move || {
+                let mut last_mismatch_log: Option<Instant> = None;
+                let mut last_self_heal: Option<Instant> = None;
+                let mut dropped_mismatch_count: u64 = 0;
+
                 while !reader_stop.load(Ordering::Acquire) {
                     match reader_session.receive_blocking() {
                         Ok(packet) => {
                             let bytes = packet.bytes();
                             // Filter to IPv6 packets only (version nibble == 6) and derive
                             // AWDL link-layer MACs from modified EUI-64 / multicast addresses.
-                            if let Some(ipv6) = Ipv6Packet::from_ip(bytes.to_vec())
-                                && tx.blocking_send(Ok(ipv6)).is_err()
-                            {
-                                break;
+                            if let Some(ipv6) = Ipv6Packet::from_ip(bytes.to_vec()) {
+                                if tx.blocking_send(Ok(ipv6)).is_err() {
+                                    break;
+                                }
+                            } else if bytes.len() >= 40 && (bytes[0] >> 4) == 6 {
+                                dropped_mismatch_count = dropped_mismatch_count.saturating_add(1);
+                                let src = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).unwrap_or([0; 16]));
+                                let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).unwrap_or([0; 16]));
+                                let now = Instant::now();
+                                if last_mismatch_log
+                                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
+                                {
+                                    tracing::warn!(
+                                        src = %src,
+                                        dst = %dst,
+                                        expected_src = %local_ipv6,
+                                        dropped = dropped_mismatch_count,
+                                        "dropped outbound IPv6 packet on awdl0 with non-EUI-64 address; pruning extra link-local addresses"
+                                    );
+                                    last_mismatch_log = Some(now);
+                                }
+                                if src != local_ipv6
+                                    && last_self_heal.is_none_or(|t| {
+                                        now.duration_since(t) >= Duration::from_secs(2)
+                                    })
+                                {
+                                    last_self_heal = Some(now);
+                                    let _ = prune_extra_link_local_ipv6(luid_raw, local_ipv6);
+                                }
                             }
                         }
                         Err(err) => {
@@ -359,6 +462,7 @@ impl WintunNetif {
             rx,
             stop,
             reader: Some(reader),
+            ipv6_cleanup,
             interface_index,
             local_ipv6,
         })
@@ -381,7 +485,14 @@ impl Drop for WintunNetif {
         use std::sync::atomic::Ordering;
         self.stop.store(true, Ordering::Release);
         let _ = self.session.shutdown();
+        // Close and drain the bounded RX channel before joining so a worker blocked in
+        // `tx.blocking_send(...)` on a full channel wakes immediately instead of deadlocking.
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
         if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.ipv6_cleanup.take() {
             let _ = handle.join();
         }
     }
@@ -427,9 +538,8 @@ impl Netif for WintunNetif {
 fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32> {
     use windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry,
-        FreeMibTable, GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry,
-        MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+        ConvertInterfaceLuidToIndex, CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry,
+        MIB_UNICASTIPADDRESS_ROW,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::{
@@ -443,7 +553,10 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
     let idx_err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut if_index) };
     if idx_err != NO_ERROR {
         return Err(CoreError::WintunError {
-            reason: "unable to resolve interface index for awdl0".to_string(),
+            reason: format!(
+                "unable to resolve interface index for awdl0 (Win32 error {} / 0x{:08x})",
+                idx_err.0, idx_err.0
+            ),
         });
     }
 
@@ -473,17 +586,41 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
     let err = unsafe { CreateUnicastIpAddressEntry(&row) };
     if err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS {
         return Err(CoreError::WintunError {
-            reason: "unable to assign fe80::/64 link-local IPv6 address to awdl0".to_string(),
+            reason: format!(
+                "unable to assign fe80::/64 link-local IPv6 address to awdl0 (Win32 error {} / 0x{:08x})",
+                err.0, err.0
+            ),
         });
     }
 
-    // Remove any non-matching IPv6 addresses (e.g., Windows's auto-generated random
-    // WellKnown `fe80::...`) on `awdl0` so outgoing mDNS & TCP packets always originate
-    // from our AWDL EUI-64 `local_ipv6`.
+    let _ = prune_extra_link_local_ipv6(luid_raw, local_ipv6);
+    Ok(if_index)
+}
+
+/// Removes any non-matching IPv6 unicast addresses (such as Windows's auto-generated random
+/// RFC 4941 / WellKnown `fe80::...` link-local address created when the interface transitions
+/// UP) on `awdl0` so outgoing mDNS & TCP packets always originate from our AWDL EUI-64 address.
+#[cfg(windows)]
+fn prune_extra_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> usize {
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        DeleteUnicastIpAddressEntry, FreeMibTable, GetUnicastIpAddressTable,
+        MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET6;
+
+    let mut removed = 0usize;
     let mut table_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     // SAFETY: `table_ptr` is a valid out-pointer freed via `FreeMibTable` below.
     let tbl_err = unsafe { GetUnicastIpAddressTable(AF_INET6, &mut table_ptr) };
-    if tbl_err == NO_ERROR && !table_ptr.is_null() {
+    if tbl_err != NO_ERROR {
+        tracing::warn!(
+            win32_error = tbl_err.0,
+            "GetUnicastIpAddressTable failed while pruning extra awdl0 IPv6 addresses"
+        );
+        return 0;
+    }
+    if !table_ptr.is_null() {
         // SAFETY: `table_ptr` points to a valid `MIB_UNICASTIPADDRESS_TABLE` allocated by IP Helper.
         unsafe {
             let count = (*table_ptr).NumEntries as usize;
@@ -494,6 +631,7 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
                     if entry_ip != local_ipv6 {
                         let del_err = DeleteUnicastIpAddressEntry(entry);
                         if del_err == NO_ERROR {
+                            removed += 1;
                             tracing::info!(
                                 removed = %entry_ip,
                                 kept = %local_ipv6,
@@ -502,7 +640,7 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
                         } else {
                             tracing::debug!(
                                 addr = %entry_ip,
-                                err = ?del_err,
+                                win32_error = del_err.0,
                                 "unable to remove extra IPv6 address from awdl0"
                             );
                         }
@@ -512,6 +650,5 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
             FreeMibTable(table_ptr.cast());
         }
     }
-
-    Ok(if_index)
+    removed
 }

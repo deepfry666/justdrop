@@ -33,8 +33,8 @@ public sealed class AdapterDisplayItem
 /// <summary>
 /// ViewModel for <c>CompatibilityPage</c>: plain-language overall compatibility verdict,
 /// quick Wi-Fi &amp; Bluetooth status cards (with direct <c>ms-settings:bluetooth</c> action when
-/// Bluetooth is turned off), one-click enablement, exportable diagnostics with "Open Folder",
-/// and a default-collapsed hardware details expander.
+/// Bluetooth is turned off), one-click enablement, exportable diagnostics with "Open Folder"
+/// and write-error surfacing, offline empty state, and a default-collapsed hardware details expander.
 /// </summary>
 public sealed partial class CompatibilityViewModel : ObservableObject, IDisposable
 {
@@ -51,7 +51,25 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     private bool _disposed;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRunActions))]
+    [NotifyPropertyChangedFor(nameof(CanExport))]
+    [NotifyPropertyChangedFor(nameof(IsOfflineEmptyState))]
     private bool _isBusy;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanExport))]
+    [NotifyPropertyChangedFor(nameof(IsOfflineEmptyState))]
+    private bool _hasReport;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAnyError))]
+    [NotifyPropertyChangedFor(nameof(EffectiveErrorTitle))]
+    [NotifyPropertyChangedFor(nameof(EffectiveErrorDetail))]
+    private string? _localErrorTitle;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(EffectiveErrorDetail))]
+    private string _localErrorDetail = string.Empty;
 
     [ObservableProperty]
     private string _verdictBadgeText = string.Empty;
@@ -110,11 +128,15 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     [NotifyPropertyChangedFor(nameof(HasExportedFolder))]
     private string? _exportedFolderPath;
 
+    public bool CanRunActions => !IsBusy;
+    public bool CanExport => !IsBusy && HasReport;
+    public bool IsOfflineEmptyState => !HasReport && !IsBusy;
+    public bool HasAdaptersEmpty => HasReport && Adapters.Count == 0;
+    public bool HasGuidance => HasReport && GuidanceItems.Count > 0;
+    public bool HasRecommendedUsbSpecs => HasReport && RecommendedUsbSpecs.Count > 0;
     public bool HasVerdictNote => !string.IsNullOrWhiteSpace(VerdictNoteText);
     public bool HasExportFeedback => !string.IsNullOrWhiteSpace(ExportFeedbackText);
     public bool HasExportedFolder => !string.IsNullOrWhiteSpace(ExportedFolderPath);
-    public bool HasGuidanceItems => GuidanceItems.Count > 0;
-    public bool HasRecommendedUsbSpecs => RecommendedUsbSpecs.Count > 0;
 
     public bool AllowExperimentalTier3
     {
@@ -146,29 +168,50 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         ? string.Empty
         : $"{LastError.Why}\n{LastError.HowToFix}";
 
+    public bool HasAnyError => !string.IsNullOrWhiteSpace(LocalErrorTitle) || LastError is not null;
+    public string EffectiveErrorTitle => !string.IsNullOrWhiteSpace(LocalErrorTitle)
+        ? LocalErrorTitle
+        : LastError?.WhatHappened ?? string.Empty;
+    public string EffectiveErrorDetail => !string.IsNullOrWhiteSpace(LocalErrorTitle)
+        ? LocalErrorDetail
+        : ErrorDetailMessage;
+
     public CompatibilityViewModel(AppStateStore store)
     {
         _store = store;
         _store.Localization.LanguageChanged += OnLanguageChanged;
         _store.PropertyChanged += OnStorePropertyChanged;
-        if (_store.LastDiagnostics is not null)
-        {
-            ApplyReport(_store.LastDiagnostics);
-        }
+        ApplyReport(_store.LastDiagnostics);
+    }
+
+    private void ClearLocalError()
+    {
+        LocalErrorTitle = null;
+        LocalErrorDetail = string.Empty;
+    }
+
+    private void NotifyErrorProperties()
+    {
+        OnPropertyChanged(nameof(LastError));
+        OnPropertyChanged(nameof(HasError));
+        OnPropertyChanged(nameof(ErrorDetailMessage));
+        OnPropertyChanged(nameof(HasAnyError));
+        OnPropertyChanged(nameof(EffectiveErrorTitle));
+        OnPropertyChanged(nameof(EffectiveErrorDetail));
     }
 
     [RelayCommand]
     public async Task RefreshDiagnosticsAsync()
     {
+        if (IsBusy) return;
         IsBusy = true;
         ClearExportFeedback();
+        ClearLocalError();
         try
         {
             var result = await _store.RunDiagnosticsAsync(m1UsbOnly: false);
             ApplyReport(result);
-            OnPropertyChanged(nameof(LastError));
-            OnPropertyChanged(nameof(HasError));
-            OnPropertyChanged(nameof(ErrorDetailMessage));
+            NotifyErrorProperties();
         }
         finally
         {
@@ -179,25 +222,42 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     [RelayCommand]
     private async Task ExportRedactedDiagnosticsAsync()
     {
+        if (IsBusy) return;
         IsBusy = true;
         ClearExportFeedback();
+        ClearLocalError();
         try
         {
             var exported = await _store.ExportRedactedDiagnosticsAsync();
             if (exported is not null)
             {
+                var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (string.IsNullOrWhiteSpace(baseDir))
+                    baseDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+
                 var targetDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    baseDir,
                     $"JustDrop-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}");
-                Directory.CreateDirectory(targetDir);
-                await File.WriteAllTextAsync(Path.Combine(targetDir, "diagnostic-report.json"), exported.Json);
-                await File.WriteAllTextAsync(Path.Combine(targetDir, "diagnostic-summary.md"), exported.Markdown);
-                ExportedFolderPath = targetDir;
-                ExportFeedbackText = Loc.Format("CompatExportSuccessFmt", targetDir);
+
+                try
+                {
+                    Directory.CreateDirectory(targetDir);
+                    await File.WriteAllTextAsync(Path.Combine(targetDir, "diagnostic-report.json"), exported.Json);
+                    await File.WriteAllTextAsync(Path.Combine(targetDir, "diagnostic-summary.md"), exported.Markdown);
+                    ExportedFolderPath = targetDir;
+                    ExportFeedbackText = Loc.Format("CompatExportSuccessFmt", targetDir);
+                }
+                catch (Exception ex)
+                {
+                    ExportedFolderPath = null;
+                    LocalErrorTitle = Loc.Get("CompatExportWriteFailedTitle");
+                    LocalErrorDetail = Loc.Format(
+                        "CompatExportWriteFailedDetailFmt",
+                        targetDir,
+                        LocalizationService.SanitizeErrorText(ex.Message));
+                }
             }
-            OnPropertyChanged(nameof(LastError));
-            OnPropertyChanged(nameof(HasError));
-            OnPropertyChanged(nameof(ErrorDetailMessage));
+            NotifyErrorProperties();
         }
         finally
         {
@@ -229,7 +289,9 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     [RelayCommand]
     private async Task EnableRecommendedRadioAsync()
     {
+        if (IsBusy) return;
         IsBusy = true;
+        ClearLocalError();
         try
         {
             switch (_primaryActionKind)
@@ -252,9 +314,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
 
             ApplyReport(_store.LastDiagnostics);
             OnPropertyChanged(nameof(AllowExperimentalTier3));
-            OnPropertyChanged(nameof(LastError));
-            OnPropertyChanged(nameof(HasError));
-            OnPropertyChanged(nameof(ErrorDetailMessage));
+            NotifyErrorProperties();
         }
         finally
         {
@@ -273,9 +333,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
     private void OnLanguageChanged(object? sender, string locale)
     {
         ApplyReport(_store.LastDiagnostics);
-        OnPropertyChanged(nameof(LastError));
-        OnPropertyChanged(nameof(HasError));
-        OnPropertyChanged(nameof(ErrorDetailMessage));
+        NotifyErrorProperties();
     }
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -289,9 +347,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         {
             ApplyVerdictAndActionState(_store.LastDiagnostics);
             OnPropertyChanged(nameof(AllowExperimentalTier3));
-            OnPropertyChanged(nameof(LastError));
-            OnPropertyChanged(nameof(HasError));
-            OnPropertyChanged(nameof(ErrorDetailMessage));
+            NotifyErrorProperties();
         }
     }
 
@@ -301,6 +357,7 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         GuidanceItems.Clear();
         RecommendedUsbSpecs.Clear();
 
+        HasReport = result is not null;
         ApplyVerdictAndActionState(result);
 
         if (result is null)
@@ -312,7 +369,8 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             BlePeripheralDisplay = string.Empty;
             BleOffloadDisplay = string.Empty;
             ShowBluetoothSettingsAction = false;
-            OnPropertyChanged(nameof(HasGuidanceItems));
+            OnPropertyChanged(nameof(HasAdaptersEmpty));
+            OnPropertyChanged(nameof(HasGuidance));
             OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
             return;
         }
@@ -364,7 +422,8 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         foreach (var spec in report.RecommendedUsbSpecs)
             RecommendedUsbSpecs.Add(spec);
 
-        OnPropertyChanged(nameof(HasGuidanceItems));
+        OnPropertyChanged(nameof(HasAdaptersEmpty));
+        OnPropertyChanged(nameof(HasGuidance));
         OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
     }
 

@@ -113,13 +113,12 @@ impl ClsidParts {
 mod tests {
     use super::*;
     use crate::dispatch::{
-        ACTIVATION_PIPE_BUSY_MAX_RETRIES, ACTIVATION_PIPE_PATH, ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
+        ACTIVATION_PIPE_MAX_ATTEMPTS, ACTIVATION_PIPE_PATH, ACTIVATION_PIPE_RETRY_BACKOFF_MS,
         ACTIVATION_PROTOCOL_VERSION, ACTIVATION_SOURCE_EXPLORER, DispatchError,
         FAST_STATE_PROBE_LIMIT, FAST_TITLE_PROBE_LIMIT, MAX_SELECTED_PATHS,
-        MAX_VIRTUAL_ITEMS_TO_SKIP, PipeOpenAttempt, SelectionCache, SelectionClassification,
-        ShellSendRequest, WIN32_ERROR_PIPE_BUSY, classify_selection_with,
-        collect_unique_valid_paths_with, format_cold_start_command_line,
-        open_activation_pipe_with_retry, quick_exceeds_limit_probe_with, validate_selected_paths,
+        MAX_VIRTUAL_ITEMS_TO_SKIP, SelectionCache, SelectionClassification, ShellSendRequest,
+        activation_pipe_retry_delay_ms, classify_selection_with, collect_unique_valid_paths_with,
+        format_cold_start_command_line, quick_exceeds_limit_probe_with, validate_selected_paths,
         write_temp_manifest,
     };
     use crate::i18n::{
@@ -454,10 +453,13 @@ mod tests {
         assert!(reg.contains("ExplorerCommandHandler"));
         assert!(reg.contains(r"HKEY_CURRENT_USER\Software\Classes\*\shell\JustDropSend"));
         assert!(reg.contains(r"HKEY_CURRENT_USER\Software\Classes\Directory\shell\JustDropSend"));
+        assert!(reg.contains(
+            r"HKEY_CURRENT_USER\Software\Classes\AllFilesystemObjects\shell\JustDropSend"
+        ));
         assert_eq!(
             reg.matches(r#""NeverDefault"="""#).count(),
-            2,
-            "both * and Directory classic verbs must declare NeverDefault"
+            3,
+            "*, Directory, and AllFilesystemObjects classic verbs must declare NeverDefault"
         );
         assert!(reg.contains("register-sparse-package.ps1"));
         assert!(reg.contains("unregister-sparse-package.ps1"));
@@ -763,103 +765,28 @@ mod tests {
     }
 
     #[test]
-    fn activation_pipe_retry_handles_pipe_busy_and_fails_fast_on_cold_start() {
-        assert_eq!(WIN32_ERROR_PIPE_BUSY, 231);
-        assert_eq!(ACTIVATION_PIPE_BUSY_MAX_RETRIES, 3);
-        assert_eq!(ACTIVATION_PIPE_WAIT_TIMEOUT_MS, 200);
+    fn activation_pipe_retry_policy_handles_busy_not_found_and_access_denied() {
+        assert_eq!(ACTIVATION_PIPE_MAX_ATTEMPTS, 5);
+        assert_eq!(ACTIVATION_PIPE_RETRY_BACKOFF_MS, [40, 80, 140, 200]);
 
-        // Immediate success -> zero WaitNamedPipeW calls.
-        let mut waits = Vec::new();
-        let res = open_activation_pipe_with_retry(
-            ACTIVATION_PIPE_BUSY_MAX_RETRIES,
-            ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
-            |_| PipeOpenAttempt::Opened(42_u32),
-            |ms| {
-                waits.push(ms);
-                true
-            },
-        );
-        assert_eq!(res, Ok(42_u32));
-        assert!(waits.is_empty());
+        // ERROR_PIPE_BUSY (231) backs off across 4 retries before fallback.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 231), Some(40));
+        assert_eq!(activation_pipe_retry_delay_ms(1, 231), Some(80));
+        assert_eq!(activation_pipe_retry_delay_ms(2, 231), Some(140));
+        assert_eq!(activation_pipe_retry_delay_ms(3, 231), Some(200));
+        assert_eq!(activation_pipe_retry_delay_ms(4, 231), None);
 
-        // Succeeds after 2 ERROR_PIPE_BUSY attempts.
-        let mut attempts = 0usize;
-        let mut waits = Vec::new();
-        let res = open_activation_pipe_with_retry(
-            ACTIVATION_PIPE_BUSY_MAX_RETRIES,
-            ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
-            |attempt| {
-                attempts += 1;
-                if attempt < 2 {
-                    PipeOpenAttempt::Busy("ERROR_PIPE_BUSY".into())
-                } else {
-                    PipeOpenAttempt::Opened(99_u32)
-                }
-            },
-            |ms| {
-                waits.push(ms);
-                true
-            },
-        );
-        assert_eq!(res, Ok(99_u32));
-        assert_eq!(attempts, 3);
-        assert_eq!(waits, vec![200, 200]);
+        // ERROR_FILE_NOT_FOUND (2) retries once briefly then falls back fast.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 2), Some(40));
+        assert_eq!(activation_pipe_retry_delay_ms(1, 2), None);
 
-        // Succeeds on final retry (attempt index == max_retries).
-        let mut waits = Vec::new();
-        let res = open_activation_pipe_with_retry(
-            ACTIVATION_PIPE_BUSY_MAX_RETRIES,
-            ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
-            |attempt| {
-                if attempt < ACTIVATION_PIPE_BUSY_MAX_RETRIES {
-                    PipeOpenAttempt::Busy("ERROR_PIPE_BUSY".into())
-                } else {
-                    PipeOpenAttempt::Opened("connected")
-                }
-            },
-            |ms| {
-                waits.push(ms);
-                true
-            },
-        );
-        assert_eq!(res, Ok("connected"));
-        assert_eq!(waits, vec![200, 200, 200]);
+        // ERROR_ACCESS_DENIED (5) falls back immediately without spinning.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 5), None);
 
-        // Exhausting all retries returns an error mentioning retries.
-        let mut attempts = 0usize;
-        let mut waits = Vec::new();
-        let err = open_activation_pipe_with_retry::<(), _, _>(
-            ACTIVATION_PIPE_BUSY_MAX_RETRIES,
-            ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
-            |_| {
-                attempts += 1;
-                PipeOpenAttempt::Busy("pipe busy".into())
-            },
-            |ms| {
-                waits.push(ms);
-                false
-            },
-        )
-        .unwrap_err();
-        assert_eq!(attempts, ACTIVATION_PIPE_BUSY_MAX_RETRIES + 1);
-        assert_eq!(waits, vec![200, 200, 200]);
-        assert!(err.to_string().contains("WaitNamedPipeW"));
-
-        // Non-busy failure (e.g. ERROR_FILE_NOT_FOUND when app is not running) fails immediately
-        // with zero wait delay so cold-start fallback is instant.
-        let mut waits = Vec::new();
-        let err = open_activation_pipe_with_retry::<(), _, _>(
-            ACTIVATION_PIPE_BUSY_MAX_RETRIES,
-            ACTIVATION_PIPE_WAIT_TIMEOUT_MS,
-            |_| PipeOpenAttempt::Failed("ERROR_FILE_NOT_FOUND".into()),
-            |ms| {
-                waits.push(ms);
-                true
-            },
-        )
-        .unwrap_err();
-        assert!(waits.is_empty());
-        assert!(err.to_string().contains("ERROR_FILE_NOT_FOUND"));
+        // Other transient Win32 errors retry up to 2 times.
+        assert_eq!(activation_pipe_retry_delay_ms(0, 995), Some(40));
+        assert_eq!(activation_pipe_retry_delay_ms(1, 995), Some(80));
+        assert_eq!(activation_pipe_retry_delay_ms(2, 995), None);
     }
 
     #[test]

@@ -39,24 +39,24 @@
                     x:Uid="CompatRefreshBtn"
                     Grid.Column="1"
                     VerticalAlignment="Center"
+                    IsEnabled="{x:Bind ViewModel.CanRunActions, Mode=OneWay}"
                     Style="{StaticResource JustDropPrimaryButtonStyle}"
-                    Command="{x:Bind ViewModel.RefreshDiagnosticsCommand}"
-                    AutomationProperties.Name="Refresh device compatibility check" />
+                    Command="{x:Bind ViewModel.RefreshDiagnosticsCommand}" />
 
                 <Button
                     x:Name="ExportBtn"
                     x:Uid="CompatExportBtn"
                     Grid.Column="2"
                     VerticalAlignment="Center"
+                    IsEnabled="{x:Bind ViewModel.CanExport, Mode=OneWay}"
                     Style="{StaticResource JustDropSecondaryButtonStyle}"
-                    Command="{x:Bind ViewModel.ExportRedactedDiagnosticsCommand}"
-                    AutomationProperties.Name="Export diagnostic report" />
+                    Command="{x:Bind ViewModel.ExportRedactedDiagnosticsCommand}" />
             </Grid>
 
             <ProgressBar
+                x:Name="DiagnosticsProgressBar"
                 IsIndeterminate="True"
-                Visibility="{x:Bind ViewModel.IsBusy, Mode=OneWay}"
-                AutomationProperties.Name="Running diagnostics" />
+                Visibility="{x:Bind ViewModel.IsBusy, Mode=OneWay}" />
 
             <!-- Export Feedback InfoBar with Open Folder action & clean reopen handling -->
             <InfoBar
@@ -69,18 +69,17 @@
                     <Button
                         x:Name="OpenExportFolderBtn"
                         Visibility="{x:Bind ViewModel.HasExportedFolder, Mode=OneWay}"
-                        Command="{x:Bind ViewModel.OpenExportedFolderCommand}"
-                        AutomationProperties.Name="Open exported diagnostics folder" />
+                        Command="{x:Bind ViewModel.OpenExportedFolderCommand}" />
                 </InfoBar.ActionButton>
             </InfoBar>
 
-            <!-- 3-Part Error Feedback -->
+            <!-- 3-Part Service & Local File Export Error Feedback -->
             <InfoBar
                 Severity="Error"
                 IsClosable="False"
-                IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
-                Title="{x:Bind ViewModel.LastError.WhatHappened, Mode=OneWay}"
-                Message="{x:Bind ViewModel.ErrorDetailMessage, Mode=OneWay}" />
+                IsOpen="{x:Bind ViewModel.HasAnyError, Mode=OneWay}"
+                Title="{x:Bind ViewModel.EffectiveErrorTitle, Mode=OneWay}"
+                Message="{x:Bind ViewModel.EffectiveErrorDetail, Mode=OneWay}" />
 
             <!-- Hero Plain-Language Verdict Card -->
             <Border Style="{StaticResource JustDropHeroCardBorderStyle}">
@@ -142,17 +141,18 @@
 
                         <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
                             <Button
+                                x:Name="PrimaryRadioActionBtn"
                                 Visibility="{x:Bind ViewModel.ShowPrimaryAction, Mode=OneWay}"
+                                IsEnabled="{x:Bind ViewModel.CanRunActions, Mode=OneWay}"
                                 Content="{x:Bind ViewModel.PrimaryActionLabel, Mode=OneWay}"
                                 Style="{StaticResource JustDropPrimaryButtonStyle}"
                                 Command="{x:Bind ViewModel.EnableRecommendedRadioCommand}"
-                                AutomationProperties.Name="Enable AirDrop now" />
+                                AutomationProperties.Name="{x:Bind ViewModel.PrimaryActionLabel, Mode=OneWay}" />
                             <Button
                                 x:Name="OpenBluetoothSettingsTopBtn"
                                 Visibility="{x:Bind ViewModel.ShowBluetoothSettingsAction, Mode=OneWay}"
                                 Style="{StaticResource JustDropSecondaryButtonStyle}"
-                                Command="{x:Bind ViewModel.OpenBluetoothSettingsCommand}"
-                                AutomationProperties.Name="Open Windows Bluetooth settings" />
+                                Command="{x:Bind ViewModel.OpenBluetoothSettingsCommand}" />
                         </StackPanel>
 
                         <Border
@@ -180,16 +180,56 @@
                                     OnContent=""
                                     OffContent=""
                                     VerticalAlignment="Center"
-                                    IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}"
-                                    AutomationProperties.Name="Enable compatibility mode for built-in Wi-Fi adapter" />
+                                    IsEnabled="{x:Bind ViewModel.CanRunActions, Mode=OneWay}"
+                                    IsOn="{x:Bind ViewModel.AllowExperimentalTier3, Mode=TwoWay}" />
                             </Grid>
                         </Border>
                     </StackPanel>
                 </Grid>
             </Border>
 
+            <!-- Clean Offline / Empty Placeholder When Diagnostics Report Is Unavailable -->
+            <Border
+                Visibility="{x:Bind ViewModel.IsOfflineEmptyState, Mode=OneWay}"
+                Style="{StaticResource JustDropCardBorderStyle}">
+                <StackPanel Spacing="10" HorizontalAlignment="Center" Padding="12,18">
+                    <Border
+                        Width="44"
+                        Height="44"
+                        CornerRadius="22"
+                        HorizontalAlignment="Center"
+                        Background="{ThemeResource JustDropStatusWarningSubtleBrush}">
+                        <FontIcon
+                            Glyph="&#xE7BA;"
+                            FontSize="20"
+                            Foreground="{ThemeResource JustDropStatusWarningBrush}" />
+                    </Border>
+                    <TextBlock
+                        x:Name="OfflineEmptyTitle"
+                        FontFamily="{StaticResource JustDropFontFamily}"
+                        FontSize="15"
+                        FontWeight="SemiBold"
+                        TextAlignment="Center" />
+                    <TextBlock
+                        x:Name="OfflineEmptyDesc"
+                        Style="{StaticResource JustDropTabularCaptionStyle}"
+                        TextAlignment="Center"
+                        TextWrapping="Wrap"
+                        MaxWidth="520" />
+                    <Button
+                        x:Name="OfflineRetryBtn"
+                        HorizontalAlignment="Center"
+                        Margin="0,4,0,0"
+                        IsEnabled="{x:Bind ViewModel.CanRunActions, Mode=OneWay}"
+                        Style="{StaticResource JustDropSecondaryButtonStyle}"
+                        Command="{x:Bind ViewModel.RefreshDiagnosticsCommand}" />
+                </StackPanel>
+            </Border>
+
             <!-- Plain-Language At-a-Glance Wi-Fi & Bluetooth Summary -->
-            <Grid ColumnSpacing="14">
+            <Grid
+                Visibility="{x:Bind ViewModel.HasReport, Mode=OneWay}"
+                ColumnSpacing="14">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="*" />
@@ -246,15 +286,14 @@
                             Visibility="{x:Bind ViewModel.ShowBluetoothSettingsAction, Mode=OneWay}"
                             Margin="0,4,0,0"
                             Style="{StaticResource JustDropSecondaryButtonStyle}"
-                            Command="{x:Bind ViewModel.OpenBluetoothSettingsCommand}"
-                            AutomationProperties.Name="Open Windows Bluetooth settings" />
+                            Command="{x:Bind ViewModel.OpenBluetoothSettingsCommand}" />
                     </StackPanel>
                 </Border>
             </Grid>
 
             <!-- Actionable Suggestions (only shown when items exist) -->
             <Border
-                Visibility="{x:Bind ViewModel.HasGuidanceItems, Mode=OneWay}"
+                Visibility="{x:Bind ViewModel.HasGuidance, Mode=OneWay}"
                 Style="{StaticResource JustDropCardBorderStyle}">
                 <StackPanel Spacing="10">
                     <StackPanel Orientation="Horizontal" Spacing="8">
@@ -324,6 +363,7 @@
             <Expander
                 x:Name="HardwareDetailsExpander"
                 IsExpanded="False"
+                Visibility="{x:Bind ViewModel.HasReport, Mode=OneWay}"
                 HorizontalAlignment="Stretch"
                 HorizontalContentAlignment="Stretch"
                 CornerRadius="{StaticResource JustDropCardCornerRadius}">
@@ -364,6 +404,11 @@
                             FontFamily="{StaticResource JustDropFontFamily}"
                             FontSize="13.5"
                             FontWeight="SemiBold" />
+
+                        <TextBlock
+                            x:Name="AdaptersEmptyText"
+                            Visibility="{x:Bind ViewModel.HasAdaptersEmpty, Mode=OneWay}"
+                            Style="{StaticResource JustDropTabularCaptionStyle}" />
 
                         <ItemsRepeater ItemsSource="{x:Bind ViewModel.Adapters}">
                             <ItemsRepeater.ItemTemplate>

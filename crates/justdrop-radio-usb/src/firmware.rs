@@ -20,8 +20,26 @@ pub const RTW88_8822B_FW_PATH: &str = "rtw88/rtw8822b_fw.bin";
 /// Relative firmware path for RTL8912AU / RTL8922AU (`rtw89`).
 pub const RTW89_8922A_FW_PATH: &str = "rtw89/rtw8922a_fw-4.bin";
 
+/// Verified upstream `linux-firmware` SHA-256 digest for `rtw88/rtw8822b_fw.bin` (161,240 bytes).
+pub const RTW88_8822B_FW_SHA256: &str =
+    "a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418";
+
+/// Verified upstream `linux-firmware` SHA-256 digest for `rtw89/rtw8922a_fw-4.bin`
+/// (v0.35.80.3, 1,849,226 bytes — matches `justdrop-radio-pcie` and `installer/verify-firmware.ps1`).
+pub const RTW89_8922A_FW_SHA256: &str =
+    "d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea";
+
+/// Official upstream `linux-firmware` URL for `rtw88/rtw8822b_fw.bin`.
+pub const RTW88_8822B_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8822b_fw.bin";
+
+/// Official upstream `linux-firmware` URL for `rtw89/rtw8922a_fw-4.bin`.
+pub const RTW89_8922A_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8922a_fw-4.bin";
+
 /// Expected Realtek redistributable firmware license filename from `linux-firmware`.
 pub const REALTEK_FIRMWARE_LICENSE_FILE: &str = "LICENCE.rtlwifi_firmware.txt";
+
+/// Official upstream `linux-firmware` URL for `LICENCE.rtlwifi_firmware.txt`.
+pub const REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.rtlwifi_firmware.txt";
 
 /// Minimum accepted firmware image size (1 KiB) to guard against empty/corrupt placeholders.
 pub const MIN_FIRMWARE_BYTES: usize = 1024;
@@ -56,9 +74,8 @@ impl FirmwareSpec {
                 max_bytes: MAX_FIRMWARE_BYTES,
                 exact_bytes: None,
                 allowed_sha256: vec![
-                    // Upstream linux-firmware rtw88/rtw8822b_fw.bin releases
-                    "c942a10d809c6a0955a344c694a4cf24604a3346033058958a1c6f9eb2cb8878".to_string(),
-                    "0882555b0b6136cf7d3e23244b572357b0588d7c6b984dc8db6645e78f3c6a3e".to_string(),
+                    // Official upstream linux-firmware rtw88/rtw8822b_fw.bin (161,240 B)
+                    RTW88_8822B_FW_SHA256.to_string(),
                 ],
             }),
             UsbChipset::Rtl8912au => Some(Self {
@@ -67,8 +84,8 @@ impl FirmwareSpec {
                 max_bytes: MAX_FIRMWARE_BYTES,
                 exact_bytes: None,
                 allowed_sha256: vec![
-                    // Upstream linux-firmware rtw89/rtw8922a_fw-4.bin releases
-                    "9e26e48d2b4e1192d0d4732946898974f419e9cc082b47c64d8974446251f9c5".to_string(),
+                    // Official upstream linux-firmware rtw89/rtw8922a_fw-4.bin (v0.35.80.3, 1,849,226 B)
+                    RTW89_8922A_FW_SHA256.to_string(),
                 ],
             }),
             UsbChipset::PreModeswitchCdrom => None,
@@ -295,7 +312,40 @@ impl FirmwareStore {
         let mut last_error: Option<UsbRadioError> = None;
 
         for root in &self.search_dirs {
-            let candidate = root.join(&spec.relative_path);
+            // Reject symbolic links on any intermediate path component as well as the target file.
+            let mut walk = root.clone();
+            let mut missing = false;
+            for comp in Path::new(&spec.relative_path).components() {
+                if let Component::Normal(seg) = comp {
+                    walk.push(seg);
+                    match fs::symlink_metadata(&walk) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(UsbRadioError::FirmwareInvalid {
+                                    path: walk,
+                                    reason:
+                                        "firmware path must not traverse or point to a symbolic link"
+                                            .to_string(),
+                                });
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_error = Some(UsbRadioError::Io(e));
+                            missing = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if missing {
+                continue;
+            }
+
+            let candidate = walk;
             let meta = match fs::symlink_metadata(&candidate) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -336,9 +386,18 @@ impl FirmwareStore {
             }
 
             let license_file_present = root.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
+                || root
+                    .join("LICENSES")
+                    .join(REALTEK_FIRMWARE_LICENSE_FILE)
+                    .is_file()
                 || candidate
                     .parent()
-                    .map(|p| p.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file())
+                    .map(|p| {
+                        p.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
+                            || p.join("LICENSES")
+                                .join(REALTEK_FIRMWARE_LICENSE_FILE)
+                                .is_file()
+                    })
                     .unwrap_or(false);
 
             return Ok(VerifiedFirmware {
@@ -354,6 +413,7 @@ impl FirmwareStore {
         Err(
             last_error.unwrap_or_else(|| UsbRadioError::FirmwareNotFound {
                 relative_path: spec.relative_path.clone(),
+                searched_dirs: self.search_dirs.clone(),
             }),
         )
     }

@@ -5,6 +5,7 @@ using System.ComponentModel;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
@@ -105,7 +106,7 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
 
     private void OnExportInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
     {
-        ViewModel.ClearExportFeedback();
+        ViewModel?.ClearExportFeedback();
     }
 
     private void ApplyLocalizedText()
@@ -125,7 +126,21 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
         GuidanceTitle.Text = loc.Get("CompatGuidanceTitle.Text");
         HardwareDetailsHeaderText.Text = loc.Get("CompatHardwareDetailsTitle");
         AdaptersTitle.Text = loc.Get("CompatAdaptersTitle.Text");
+        AdaptersEmptyText.Text = loc.Get("CompatAdaptersEmptyText");
         RecommendedUsbTitle.Text = loc.Get("CompatRecommendedUsbTitle.Text");
+        OfflineEmptyTitle.Text = loc.Get("CompatOfflineEmptyTitle");
+        OfflineEmptyDesc.Text = loc.Get("CompatOfflineEmptyDesc");
+        OfflineRetryBtn.Content = loc.Get("CompatRefreshBtn.Content");
+
+        AutomationProperties.SetName(RefreshBtn, loc.Get("CompatRefreshBtn.Content"));
+        AutomationProperties.SetName(ExportBtn, loc.Get("CompatExportBtn.Content"));
+        AutomationProperties.SetName(OpenExportFolderBtn, loc.Get("CompatOpenExportFolderBtn"));
+        AutomationProperties.SetName(DiagnosticsProgressBar, loc.Get("CompatProgressAutomation"));
+        AutomationProperties.SetName(OpenBluetoothSettingsTopBtn, loc.Get("CompatOpenBluetoothSettingsBtn"));
+        AutomationProperties.SetName(OpenBluetoothSettingsCardBtn, loc.Get("CompatOpenBluetoothSettingsBtn"));
+        AutomationProperties.SetName(CompatExperimentalTier3Toggle, loc.Get("CompatExperimentalTier3ToggleLabel.Text"));
+        AutomationProperties.SetName(OfflineRetryBtn, loc.Get("CompatRefreshBtn.Content"));
+        AutomationProperties.SetName(HardwareDetailsExpander, loc.Get("CompatHardwareDetailsTitle"));
     }
 
     private void UpdateVerdictVisuals(bool popBadge)

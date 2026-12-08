@@ -17,9 +17,10 @@ pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 /// Maximum time the Windows SCM `control_handler` waits for `PowerEvent::Suspend` cleanup
 /// (stopping radio daemons and rolling back OEM PCIe Wi-Fi) before yielding back to Windows.
 ///
-/// Windows grants up to ~20s for `SERVICE_CONTROL_POWEREVENT(PBT_APMSUSPEND)`; 8 seconds
-/// avoids truncating OEM driver rollback while still returning safely within SCM limits.
-pub const SUSPEND_ACK_TIMEOUT_MS: u64 = 8_000;
+/// Windows grants up to ~20s for `SERVICE_CONTROL_POWEREVENT(PBT_APMSUSPEND)`; 12 seconds
+/// avoids truncating OEM driver rollback (`restore-oem-wifi.ps1` sleeps 2s + PnP rollback)
+/// while still returning safely within SCM limits.
+pub const SUSPEND_ACK_TIMEOUT_MS: u64 = 12_000;
 
 /// Maps a Win32 `SERVICE_CONTROL_POWEREVENT` `dwEventType` value into a portable [`PowerEvent`].
 pub const fn map_win32_power_event(event_type: u32) -> Option<PowerEvent> {
@@ -249,8 +250,10 @@ pub mod scm {
                             PowerEvent::Suspend => {
                                 let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
                                 if tx.send((PowerEvent::Suspend, Some(ack_tx))).is_ok() {
-                                    // Give the runtime enough time to halt USB/PCIe radio and
-                                    // finish OEM Wi-Fi driver rollback before Windows suspends.
+                                    // Give the runtime a sufficient window (12s, well within
+                                    // Windows' 20s PBT_APMSUSPEND budget) to halt radio/DMA and
+                                    // finish `restore-oem-wifi.ps1` (which sleeps 2s + PnP rollback)
+                                    // before Windows suspends processes.
                                     let _ = ack_rx.recv_timeout(Duration::from_millis(
                                         super::SUSPEND_ACK_TIMEOUT_MS,
                                     ));

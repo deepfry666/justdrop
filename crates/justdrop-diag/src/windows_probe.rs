@@ -3,7 +3,7 @@
 use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId};
 use crate::error::DiagError;
 use crate::probe::{
-    classify_virtual_adapter_conflict, current_utc_timestamp, dedup_raw_adapters,
+    classify_virtual_adapter_conflict_with_context, current_utc_timestamp, dedup_raw_adapters,
     is_virtual_wireless_miniport, BleCapabilities, HostMetadata, OsInfo, RawAdapter,
     RawSystemSnapshot, SecurityEnvironment, TelemetrySnapshot, VirtualAdapterConflict,
 };
@@ -23,8 +23,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion, DEVPKEY_Device_InstanceId,
-    DEVPROPTYPE,
+    DEVPKEY_Device_DevNodeStatus, DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion,
+    DEVPKEY_Device_InstanceId, DEVPKEY_Device_ProblemCode, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
@@ -47,8 +47,9 @@ use windows::Win32::System::Registry::{
     REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
-    SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
 };
 use windows::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -310,19 +311,31 @@ fn probe_ip_helper() -> (
         return (map, conflicts);
     }
 
+    let justdrop_session_active = is_justdrop_radio_session_active();
     let mut current = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !current.is_null() {
         // SAFETY: `current` points within `buf` populated by `GetAdaptersAddresses`.
         let adapter = unsafe { &*current };
         let friendly = pwstr_to_string(adapter.FriendlyName);
         let description = pwstr_to_string(adapter.Description);
+        let adapter_guid = pstr_to_string(adapter.AdapterName);
         let is_up = adapter.OperStatus == IfOperStatusUp;
         let is_wireless = adapter.IfType == IF_TYPE_IEEE80211;
 
-        // Detect only genuinely conflicting AWDL / AirDrop virtual adapters
-        // (ignoring common VPN Wintun adapters like Tailscale Tunnel, Meta Tunnel, WireGuard, etc.).
-        if let Some(conflict) = classify_virtual_adapter_conflict(&friendly, &description, is_up) {
-            conflicts.push(conflict);
+        // Detect only genuinely conflicting AWDL / AirDrop virtual adapters:
+        // ignore common VPN Wintun adapters AND ignore JustDrop's own actively running `awdl0`.
+        let is_own_guid =
+            adapter_guid.eq_ignore_ascii_case("{9F2B7C41-8E13-4D6A-A52C-3B8E9D0F1A75}");
+        let skip_own_active = justdrop_session_active && is_up && is_own_guid;
+        if !skip_own_active {
+            if let Some(conflict) = classify_virtual_adapter_conflict_with_context(
+                &friendly,
+                &description,
+                is_up,
+                justdrop_session_active,
+            ) {
+                conflicts.push(conflict);
+            }
         }
 
         let mac_address = if adapter.PhysicalAddressLength == 6 {
@@ -383,6 +396,23 @@ fn probe_ip_helper() -> (
     (map, conflicts)
 }
 
+/// Standard Windows `GUID_DEVCLASS_USBDEVICE` (`{88BAE032-5A81-49F0-BC3D-A4FF138216D6}`).
+///
+/// Tier 1 USB Wi-Fi adapters bound to Microsoft WinUSB (e.g., via Zadig or WCID) move out of
+/// `GUID_DEVCLASS_NET` into `Universal Serial Bus devices` (`GUID_DEVCLASS_USBDEVICE`), so
+/// enumerating this class ensures WinUSB-ready dongles remain visible in `justdrop diag`.
+const GUID_DEVCLASS_USBDEVICE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x88ba_e032_5a81_49f0_bc3d_a4ff_1382_16d6);
+
+/// Windows SetupAPI `DN_STARTED` flag in `DEVPKEY_Device_DevNodeStatus`.
+const DN_STARTED: u32 = 0x0000_0008;
+
+/// Windows SetupAPI `DN_HAS_PROBLEM` flag in `DEVPKEY_Device_DevNodeStatus`.
+const DN_HAS_PROBLEM: u32 = 0x0000_0400;
+
+/// Windows Configuration Manager `CM_PROB_DISABLED` (Device Manager disabled device).
+const CM_PROB_DISABLED: u32 = 22;
+
 /// Windows UMDF 2 `regproxy` device interface GUID (`{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}`).
 ///
 /// When a Tier 2 PCIe Wi-Fi adapter (e.g. Realtek RTL8852CE) is bound to `JustDrop PCIe RegProxy`,
@@ -415,6 +445,14 @@ fn probe_setupapi_adapters(ip_map: &HashMap<String, IpAdapterRuntimeInfo>) -> Ve
     );
     enumerate_device_set(
         &GUID_DEVCLASS_USB,
+        DIGCF_PRESENT,
+        EnumerateMode::UsbClass,
+        ip_map,
+        &mut seen_instance_ids,
+        &mut adapters,
+    );
+    enumerate_device_set(
+        &GUID_DEVCLASS_USBDEVICE,
         DIGCF_PRESENT,
         EnumerateMode::UsbClass,
         ip_map,
@@ -543,6 +581,21 @@ fn enumerate_device_set(
             seen_instance_ids.insert(inst);
         }
 
+        // Determine actual Device Manager enabled state from live PnP DevNodeStatus & ProblemCode
+        // rather than `ip_info.is_none_or(...)` (which falsely treated disabled NICs as enabled).
+        let devnode_status = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_DevNodeStatus);
+        let problem_code = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_ProblemCode);
+        let has_blocking_problem = problem_code == Some(CM_PROB_DISABLED)
+            || (devnode_status.is_some_and(|s| (s & DN_HAS_PROBLEM) != 0)
+                && problem_code.is_some_and(|p| p != 0));
+        let is_enabled = if has_blocking_problem {
+            false
+        } else if let Some(status) = devnode_status {
+            (status & DN_STARTED) != 0
+        } else {
+            ip_info.is_some_and(|i| i.is_up) || is_regproxy || bus_hint == BusType::Usb
+        };
+
         out.push(RawAdapter {
             friendly_name,
             description,
@@ -552,7 +605,7 @@ fn enumerate_device_set(
             driver_provider,
             bus_hint,
             is_present: true,
-            is_enabled: ip_info.is_none_or(|i| i.is_up || is_known_catalog || is_regproxy),
+            is_enabled,
             is_wireless,
             mac_address: ip_info.and_then(|i| i.mac_address.clone()),
             ipv4_addresses: ip_info.map_or_else(Vec::new, |i| i.ipv4_addresses.clone()),
@@ -786,12 +839,39 @@ fn probe_ble_capabilities() -> BleCapabilities {
     }
 }
 
-fn query_bluetooth_service_running() -> Option<bool> {
+fn get_devprop_u32(
+    dev_info: HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+    key: &DEVPROPKEY,
+) -> Option<u32> {
+    let mut prop_type = DEVPROPTYPE::default();
+    let mut buf = [0u8; 4];
+    let mut required = 0u32;
+    // SAFETY: `buf` is 4 bytes, matching `DEVPROP_TYPE_UINT32`.
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            dev_info,
+            dev_data,
+            key,
+            &mut prop_type,
+            Some(&mut buf),
+            Some(&mut required),
+            0,
+        )
+    };
+    if ok.is_ok() && required == 4 {
+        Some(u32::from_le_bytes(buf))
+    } else {
+        None
+    }
+}
+
+fn query_service_running(service_name: PCWSTR) -> Option<bool> {
     // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`).
     let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?;
     let _scm_guard = ScHandleGuard(scm);
-    // SAFETY: Read-only query of `bthserv`.
-    let svc = unsafe { OpenServiceW(scm, w!("bthserv"), SERVICE_QUERY_STATUS) }.ok()?;
+    // SAFETY: Read-only query of the requested service.
+    let svc = unsafe { OpenServiceW(scm, service_name, SERVICE_QUERY_STATUS) }.ok()?;
     let _svc_guard = ScHandleGuard(svc);
     let mut status = SERVICE_STATUS::default();
     // SAFETY: Valid `SERVICE_STATUS` out pointer.
@@ -799,19 +879,85 @@ fn query_bluetooth_service_running() -> Option<bool> {
     Some(status.dwCurrentState == SERVICE_RUNNING)
 }
 
+fn query_bluetooth_service_running() -> Option<bool> {
+    query_service_running(w!("bthserv"))
+}
+
+fn is_justdrop_radio_session_active() -> bool {
+    if query_service_running(w!("JustDropService")) == Some(true) {
+        return true;
+    }
+    let marker = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+        .join("JustDrop")
+        .join("radio_takeover.marker.json");
+    marker.is_file()
+}
+
+fn is_justdrop_service_local_system() -> bool {
+    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_CONFIG`),
+    // allowed for standard Authenticated Users on Windows services.
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+        return false;
+    };
+    let _scm_guard = ScHandleGuard(scm);
+    let Ok(svc) = (unsafe { OpenServiceW(scm, w!("JustDropService"), SERVICE_QUERY_CONFIG) })
+    else {
+        return false;
+    };
+    let _svc_guard = ScHandleGuard(svc);
+
+    let mut needed = 0u32;
+    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
+    if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() || needed > 64 * 1024 {
+        return false;
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let cap = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes for `QUERY_SERVICE_CONFIGW`.
+    if unsafe {
+        QueryServiceConfigW(
+            svc,
+            Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
+            cap,
+            &mut needed,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    // SAFETY: `QueryServiceConfigW` succeeded and populated `QUERY_SERVICE_CONFIGW` at `buf`.
+    let cfg = unsafe { &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    let account = pwstr_to_string(cfg.lpServiceStartName);
+    let trimmed = account.trim();
+    trimmed.eq_ignore_ascii_case("LocalSystem")
+        || trimmed.eq_ignore_ascii_case(r"NT AUTHORITY\LocalSystem")
+        || trimmed.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
+}
+
 fn probe_security_environment() -> SecurityEnvironment {
+    let service_handles_lock_memory = is_justdrop_service_local_system();
+
     let mut token = HANDLE::default();
     // SAFETY: Opening current process token with read-only `TOKEN_QUERY`.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return SecurityEnvironment::default();
+        return SecurityEnvironment {
+            se_lock_memory_privilege: service_handles_lock_memory,
+            is_elevated: false,
+        };
     }
     let _guard = HandleGuard(token);
 
-    let se_lock_memory_privilege = has_token_privilege(token, SE_LOCK_MEMORY_NAME);
+    let token_has_lock_memory = has_token_privilege(token, SE_LOCK_MEMORY_NAME);
     let is_elevated = is_token_elevated(token);
 
     SecurityEnvironment {
-        se_lock_memory_privilege,
+        se_lock_memory_privilege: token_has_lock_memory || service_handles_lock_memory,
         is_elevated,
     }
 }
@@ -945,6 +1091,14 @@ fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
     if ptr.is_null() {
         return String::new();
     }
-    // SAFETY: `ptr` is a valid null-terminated UTF-16 string owned by the IP Helper buffer.
+    // SAFETY: `ptr` is a valid null-terminated UTF-16 string owned by the IP Helper / SCM buffer.
+    unsafe { ptr.to_string().unwrap_or_default() }
+}
+
+fn pstr_to_string(ptr: windows::core::PSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: `ptr` is a valid null-terminated ASCII/ANSI string owned by the IP Helper buffer.
     unsafe { ptr.to_string().unwrap_or_default() }
 }

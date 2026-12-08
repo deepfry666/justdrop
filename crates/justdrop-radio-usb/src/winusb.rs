@@ -1,11 +1,306 @@
-//! Real Windows WinUSB + SetupAPI transport backend (`#[cfg(windows)]`).
+//! Real Windows WinUSB + SetupAPI transport backend (`#[cfg(windows)]`) and portable
+//! non-blocking asynchronous Bulk IN pump ([`AsyncRxPump`]).
 //!
 //! Uses Microsoft's built-in `winusb.sys` via `windows::Win32::Devices::Usb` and
 //! `windows::Win32::Devices::DeviceAndDriverInstallation` (MIT/Apache-2.0 licensed,
 //! zero GPL/LGPL dependencies such as `rusb`/`libusb1-sys`).
 
+use crate::error::{Result, UsbRadioError};
+use crate::usb::UsbDeviceInfo;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Maximum queued raw Bulk IN USB transfers buffered by [`AsyncRxPump`] before oldest packets
+/// are dropped to preserve fresh AWDL synchronization frames.
+pub const ASYNC_RX_QUEUE_CAPACITY: usize = 128;
+
+/// Returns `true` if a raw Win32 error code represents physical USB surprise removal,
+/// device reset, or an aborted pipe due to disconnection.
+///
+/// Covers:
+/// - `2` (`ERROR_FILE_NOT_FOUND`)
+/// - `21` (`ERROR_NOT_READY`)
+/// - `22` (`ERROR_BAD_COMMAND`)
+/// - `31` (`ERROR_GEN_FAILURE`)
+/// - `433` (`ERROR_NO_SUCH_DEVICE`)
+/// - `995` (`ERROR_OPERATION_ABORTED`)
+/// - `1167` (`ERROR_DEVICE_NOT_CONNECTED`)
+pub const fn is_disconnect_win32_code(code: u32) -> bool {
+    matches!(code, 2 | 21 | 22 | 31 | 433 | 995 | 1167)
+}
+
+/// Formats an actionable error when a USB adapter cannot be opened with `winusb.sys`
+/// (e.g., pre-modeswitch `0BDA:1A2B`/`1A2C` bound to `usbstor.sys`, or a Wi-Fi dongle still
+/// bound to the vendor NDIS driver instead of `winusb.sys`).
+pub fn format_non_winusb_driver_error(
+    info: &UsbDeviceInfo,
+    bound_service: Option<&str>,
+    os_detail: &str,
+) -> UsbRadioError {
+    let svc_lower = bound_service
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let is_mass_storage = info.chipset.needs_modeswitch()
+        || matches!(svc_lower.as_deref(), Some("usbstor" | "cdrom" | "uaspstor"));
+
+    if is_mass_storage {
+        let svc_desc = bound_service.unwrap_or("usbstor.sys");
+        return UsbRadioError::ModeswitchFailed {
+            vid: info.vid,
+            pid: info.pid,
+            reason: format!(
+                "device '{}' is bound to '{svc_desc}' (USB virtual driver CD-ROM mode, not winusb.sys). \
+                 Eject the Realtek virtual CD-ROM drive (via JustDrop auto-eject or File Explorer -> Eject) \
+                 so the dongle re-enumerates in Wi-Fi mode, then bind WinUSB (winusb.sys) to the Wi-Fi interface ({os_detail})",
+                info.device_path
+            ),
+        };
+    }
+
+    if let Some(svc) = bound_service.map(str::trim).filter(|s| !s.is_empty())
+        && !svc.eq_ignore_ascii_case("winusb")
+    {
+        return UsbRadioError::Transport(format!(
+            "cannot open '{}' ({}) with WinUSB: device is currently bound to driver '{svc}' \
+             instead of 'WinUSB' (winusb.sys). Bind WinUSB to this adapter (e.g., via Zadig or \
+             JustDrop's USB driver setup) before starting justdrop-radio-usb ({os_detail})",
+            info.device_path,
+            info.vid_pid_string()
+        ));
+    }
+
+    UsbRadioError::Transport(format!(
+        "WinUsb_Initialize failed for '{}' ({}) — ensure the WinUSB driver (winusb.sys) is bound: {os_detail}",
+        info.device_path,
+        info.vid_pid_string()
+    ))
+}
+
+#[derive(Default)]
+struct RxPumpQueue {
+    packets: VecDeque<Vec<u8>>,
+    dropped: u64,
+    fatal_disconnect: Option<String>,
+}
+
+struct RxPumpShared {
+    streaming: AtomicBool,
+    shutdown: AtomicBool,
+    aborting: AtomicBool,
+    generation: AtomicU64,
+    queue: Mutex<RxPumpQueue>,
+    wake: Condvar,
+}
+
+/// Dedicated background Bulk IN reader thread feeding a non-blocking bounded packet queue.
+///
+/// Decouples blocking OS USB Bulk IN reads (`WinUsb_ReadPipe`) from the radio daemon's single-
+/// threaded AWDL channel-hopping loop so `try_recv_frame` always returns in `< 1 ms`.
+pub struct AsyncRxPump {
+    shared: Arc<RxPumpShared>,
+    abort_fn: Arc<dyn Fn() + Send + Sync>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AsyncRxPump {
+    /// Spawns a background Bulk IN worker invoking `read_fn(&mut buf)` whenever streaming is
+    /// enabled. `abort_fn` is called when disabling streaming or dropping the pump so an
+    /// in-flight blocking read unwinds promptly without being misclassified as a disconnect.
+    pub fn spawn<R, A>(buf_size: usize, mut read_fn: R, abort_fn: A) -> Self
+    where
+        R: FnMut(&mut [u8]) -> Result<usize> + Send + 'static,
+        A: Fn() + Send + Sync + 'static,
+    {
+        let shared = Arc::new(RxPumpShared {
+            streaming: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            aborting: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            queue: Mutex::new(RxPumpQueue::default()),
+            wake: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let buf_len = buf_size.max(512);
+
+        let thread = std::thread::Builder::new()
+            .name("justdrop-usb-rx".to_string())
+            .spawn(move || {
+                let mut buf = vec![0u8; buf_len];
+                loop {
+                    // Park cheaply on the condvar while RX streaming is paused.
+                    {
+                        let mut guard = match worker_shared.queue.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while !worker_shared.streaming.load(Ordering::Acquire)
+                            && !worker_shared.shutdown.load(Ordering::Acquire)
+                        {
+                            guard = match worker_shared.wake.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    }
+
+                    if worker_shared.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let read_gen = worker_shared.generation.load(Ordering::Acquire);
+                    if !worker_shared.streaming.load(Ordering::Acquire) {
+                        continue;
+                    }
+
+                    match read_fn(&mut buf) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            let len = n.min(buf.len());
+                            if worker_shared.shutdown.load(Ordering::Acquire)
+                                || !worker_shared.streaming.load(Ordering::Acquire)
+                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
+                            {
+                                continue;
+                            }
+                            if let Ok(mut q) = worker_shared.queue.lock() {
+                                if q.packets.len() >= ASYNC_RX_QUEUE_CAPACITY {
+                                    q.packets.pop_front();
+                                    q.dropped = q.dropped.saturating_add(1);
+                                }
+                                q.packets.push_back(buf[..len].to_vec());
+                            }
+                        }
+                        Err(UsbRadioError::Disconnected(reason)) => {
+                            if worker_shared.shutdown.load(Ordering::Acquire)
+                                || worker_shared.aborting.load(Ordering::Acquire)
+                                || !worker_shared.streaming.load(Ordering::Acquire)
+                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
+                            {
+                                // Intentional abort from `set_streaming(false)` or `Drop`.
+                                continue;
+                            }
+                            if let Ok(mut q) = worker_shared.queue.lock()
+                                && q.fatal_disconnect.is_none()
+                            {
+                                q.fatal_disconnect = Some(reason);
+                            }
+                            worker_shared.streaming.store(false, Ordering::Release);
+                        }
+                        Err(_) => {
+                            if worker_shared.shutdown.load(Ordering::Acquire)
+                                || worker_shared.aborting.load(Ordering::Acquire)
+                                || !worker_shared.streaming.load(Ordering::Acquire)
+                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
+                            {
+                                continue;
+                            }
+                            // Back off briefly on transient USB transport errors so we never hot-spin.
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            })
+            .expect("spawn USB async RX pump thread");
+
+        Self {
+            shared,
+            abort_fn: Arc::new(abort_fn),
+            thread: Some(thread),
+        }
+    }
+
+    /// Enables or disables background Bulk IN reading.
+    ///
+    /// Disabling streaming triggers `abort_fn` immediately to cancel any in-flight blocking
+    /// USB read and clears buffered packets.
+    pub fn set_streaming(&self, enabled: bool) {
+        if enabled {
+            if let Ok(q) = self.shared.queue.lock() {
+                if q.fatal_disconnect.is_some() {
+                    return;
+                }
+                self.shared.aborting.store(false, Ordering::Release);
+                self.shared.streaming.store(true, Ordering::Release);
+            }
+            self.shared.wake.notify_all();
+        } else {
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.aborting.store(true, Ordering::Release);
+            self.shared.streaming.store(false, Ordering::Release);
+            (self.abort_fn)();
+            if let Ok(mut q) = self.shared.queue.lock() {
+                q.packets.clear();
+            }
+            self.shared.wake.notify_all();
+        }
+    }
+
+    /// Returns `true` if background Bulk IN streaming is currently active.
+    pub fn is_streaming(&self) -> bool {
+        self.shared.streaming.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the background reader recorded an unrecoverable USB disconnect.
+    pub fn has_fatal_disconnect(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .map(|q| q.fatal_disconnect.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Returns total Bulk IN packets dropped due to bounded queue overflow.
+    pub fn dropped_packets(&self) -> u64 {
+        self.shared.queue.lock().map(|q| q.dropped).unwrap_or(0)
+    }
+
+    /// Non-blocking dequeue of the next received Bulk IN transfer (truncated to `max_len`).
+    ///
+    /// Returns `Ok(None)` immediately when no packet is queued, or
+    /// `Err(UsbRadioError::Disconnected(_))` once all buffered packets prior to an unplug
+    /// have been drained.
+    pub fn try_pop(&self, max_len: usize) -> Result<Option<Vec<u8>>> {
+        let mut q =
+            self.shared.queue.lock().map_err(|_| {
+                UsbRadioError::Disconnected("RX pump queue lock poisoned".to_string())
+            })?;
+        if let Some(mut packet) = q.packets.pop_front() {
+            if packet.len() > max_len {
+                packet.truncate(max_len);
+            }
+            return Ok(Some(packet));
+        }
+        if let Some(ref reason) = q.fatal_disconnect {
+            return Err(UsbRadioError::Disconnected(reason.clone()));
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for AsyncRxPump {
+    fn drop(&mut self) {
+        {
+            let _guard = self.shared.queue.lock();
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.aborting.store(true, Ordering::Release);
+            self.shared.streaming.store(false, Ordering::Release);
+            self.shared.shutdown.store(true, Ordering::Release);
+        }
+        (self.abort_fn)();
+        self.shared.wake.notify_all();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(windows)]
 mod platform {
+    use super::{AsyncRxPump, format_non_winusb_driver_error, is_disconnect_win32_code};
     use crate::device::parse_vid_pid_from_path;
     use crate::error::{Result, UsbRadioError};
     use crate::usb::{UsbDeviceInfo, UsbEndpointInfo, UsbEnumerator, UsbTransport};
@@ -14,27 +309,29 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
-        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
-        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        CM_Get_Device_IDW, CM_Get_Parent, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        HDEVINFO, SETUP_DI_REGISTRY_PROPERTY, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_SERVICE,
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+        SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
     };
     use windows::Win32::Devices::Usb::{
         GUID_DEVINTERFACE_USB_DEVICE, PIPE_TRANSFER_TIMEOUT, RAW_IO, SHORT_PACKET_TERMINATE,
         USB_INTERFACE_DESCRIPTOR, USBD_PIPE_TYPE, UsbdPipeTypeBulk, WINUSB_INTERFACE_HANDLE,
-        WINUSB_PIPE_INFORMATION, WINUSB_SETUP_PACKET, WinUsb_ControlTransfer, WinUsb_Free,
-        WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe,
-        WinUsb_ResetPipe, WinUsb_SetPipePolicy, WinUsb_WritePipe,
+        WINUSB_PIPE_INFORMATION, WINUSB_SETUP_PACKET, WinUsb_AbortPipe, WinUsb_ControlTransfer,
+        WinUsb_Free, WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe,
+        WinUsb_ReadPipe, WinUsb_ResetPipe, WinUsb_SetPipePolicy, WinUsb_WritePipe,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_NO_MORE_ITEMS, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE, WIN32_ERROR,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SEM_TIMEOUT,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
         FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::core::PCWSTR;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::core::{GUID, PCWSTR};
 
     /// Vendor Device-to-Host control transfer (`bmRequestType = 0xC0`).
     const USB_REQ_TYPE_VENDOR_IN: u8 = 0xC0;
@@ -42,14 +339,40 @@ mod platform {
     /// Vendor Host-to-Device control transfer (`bmRequestType = 0x40`).
     const USB_REQ_TYPE_VENDOR_OUT: u8 = 0x40;
 
-    /// Default Bulk IN transfer timeout (ms) so the RX loop remains responsive to stop signals.
-    const DEFAULT_BULK_IN_TIMEOUT_MS: u32 = 250;
+    /// Background Bulk IN transfer timeout (ms) so stop/drop cancellation unwinds rapidly even
+    /// if an abort races with read re-entry.
+    const DEFAULT_BULK_IN_TIMEOUT_MS: u32 = 50;
 
     /// Default Bulk OUT transfer timeout (ms).
     const DEFAULT_BULK_OUT_TIMEOUT_MS: u32 = 2000;
 
+    /// Background Bulk IN transfer buffer size (64 KiB, covers both `rtw88` 32 KiB and `rtw89` 64 KiB).
+    const ASYNC_BULK_IN_BUF_BYTES: usize = 64 * 1024;
+
     /// Safety cap on SetupAPI interface detail buffer size (64 KiB).
     const MAX_INTERFACE_DETAIL_BYTES: u32 = 64 * 1024;
+
+    /// Standard Windows `GUID_DEVINTERFACE_CDROM` (`{53F56308-B6BF-11D0-94F2-00A0C91EFB8B}`).
+    const GUID_DEVINTERFACE_CDROM: GUID =
+        GUID::from_u128(0x53f5_6308_b6bf_11d0_94f2_00a0_c91e_fb8b);
+
+    /// Windows Storage IOCTL `IOCTL_STORAGE_EJECT_MEDIA` (`CTL_CODE(IOCTL_STORAGE_BASE, 0x0202, METHOD_BUFFERED, FILE_READ_ACCESS)`).
+    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+    /// Send+Sync raw handle wrapper used strictly inside `AsyncRxPump`'s worker thread, which
+    /// is guaranteed by Rust field drop order to join BEFORE `OwnedWinUsbHandle` is freed.
+    #[derive(Clone, Copy)]
+    struct RawWinUsbHandle(usize);
+
+    impl RawWinUsbHandle {
+        fn new(h: WINUSB_INTERFACE_HANDLE) -> Self {
+            Self(h.0 as usize)
+        }
+
+        fn as_raw(self) -> WINUSB_INTERFACE_HANDLE {
+            WINUSB_INTERFACE_HANDLE(self.0 as *mut c_void)
+        }
+    }
 
     struct DevInfoGuard(HDEVINFO);
 
@@ -123,12 +446,17 @@ mod platform {
         }
     }
 
-    /// Real Windows WinUSB user-mode transport backed by `WinUsb_*` Win32 APIs.
+    /// Real Windows WinUSB user-mode transport backed by `WinUsb_*` Win32 APIs and a dedicated
+    /// background Bulk IN reader thread ([`AsyncRxPump`]).
     ///
-    /// Field drop order is significant: `winusb` is dropped BEFORE `device_handle` so
-    /// `WinUsb_Free` always executes while the underlying Win32 device handle is still open.
+    /// **Field drop order is critical**:
+    /// 1. `rx_pump` drops FIRST so the background Bulk IN thread aborts (`WinUsb_AbortPipe`) and
+    ///    joins cleanly while `winusb` and `_device_handle` are still open.
+    /// 2. `winusb` drops SECOND (`WinUsb_Free`) while `_device_handle` is still open.
+    /// 3. `_device_handle` drops LAST (`CloseHandle`).
     pub struct WinUsbTransport {
-        // NOTE: Keep `winusb` declared BEFORE `device_handle` for deterministic Rust drop order!
+        // NOTE: Keep declaration order `rx_pump` -> `winusb` -> `_device_handle`!
+        rx_pump: Option<AsyncRxPump>,
         winusb: OwnedWinUsbHandle,
         _device_handle: OwnedWin32Handle,
         info: UsbDeviceInfo,
@@ -136,15 +464,27 @@ mod platform {
         control_lock: Mutex<()>,
     }
 
-    // SAFETY: WinUSB supports concurrent bulk IN/OUT transfers on distinct pipes, and all
-    // control-pipe (EP0) transfers are serialized by `self.control_lock`.
+    // SAFETY: WinUSB supports concurrent bulk IN/OUT transfers on distinct pipes, `rx_pump`
+    // owns Bulk IN reads while streaming, and all EP0 control transfers are serialized by `control_lock`.
     unsafe impl Send for WinUsbTransport {}
     unsafe impl Sync for WinUsbTransport {}
 
     impl WinUsbTransport {
-        /// Opens a WinUSB device by its enumerated [`UsbDeviceInfo`], discovers its bulk pipes,
-        /// and configures `RAW_IO`, `SHORT_PACKET_TERMINATE`, and `PIPE_TRANSFER_TIMEOUT`.
+        /// Opens a WinUSB device by its enumerated [`UsbDeviceInfo`], verifies it is bound to
+        /// `winusb.sys`, discovers its bulk pipes, configures `RAW_IO`, `SHORT_PACKET_TERMINATE`,
+        /// and `PIPE_TRANSFER_TIMEOUT`, and starts the background RX pump for Wi-Fi adapters.
         pub fn open(info: UsbDeviceInfo) -> Result<Self> {
+            let bound_service = query_usb_driver_service(&info.device_path);
+            if let Some(ref svc) = bound_service
+                && !svc.eq_ignore_ascii_case("winusb")
+            {
+                return Err(format_non_winusb_driver_error(
+                    &info,
+                    Some(svc),
+                    "bound driver service is not WinUSB",
+                ));
+            }
+
             let wide_path: Vec<u16> = OsStr::new(&info.device_path)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -163,10 +503,12 @@ mod platform {
                 )
             }
             .map_err(|e| {
-                UsbRadioError::Transport(format!(
-                    "CreateFileW failed for '{}': {e}",
-                    info.device_path
-                ))
+                let detail = format!("CreateFileW failed: {e}");
+                if bound_service.is_some() || info.chipset.needs_modeswitch() {
+                    format_non_winusb_driver_error(&info, bound_service.as_deref(), &detail)
+                } else {
+                    map_win32_error(&format!("CreateFileW('{}')", info.device_path), e)
+                }
             })?;
 
             if raw_handle == INVALID_HANDLE_VALUE {
@@ -180,22 +522,61 @@ mod platform {
             let mut raw_winusb = WINUSB_INTERFACE_HANDLE::default();
             // SAFETY: `device_handle` was opened with `FILE_FLAG_OVERLAPPED`.
             unsafe { WinUsb_Initialize(device_handle.raw(), &mut raw_winusb) }.map_err(|e| {
-                UsbRadioError::Transport(format!(
-                    "WinUsb_Initialize failed for '{}' (ensure WinUSB driver is bound): {e}",
-                    info.device_path
-                ))
+                format_non_winusb_driver_error(&info, bound_service.as_deref(), &e.to_string())
             })?;
             let winusb = OwnedWinUsbHandle(raw_winusb);
 
             let endpoints = query_and_configure_pipes(winusb.raw())?;
 
+            let rx_pump = if info.chipset.is_ready_radio() {
+                let raw_handle = RawWinUsbHandle::new(winusb.raw());
+                let bulk_in_pipe = endpoints.bulk_in;
+                Some(AsyncRxPump::spawn(
+                    ASYNC_BULK_IN_BUF_BYTES,
+                    move |buf| read_pipe_once(raw_handle.as_raw(), bulk_in_pipe, buf),
+                    move || {
+                        // SAFETY: `rx_pump` is joined in `Drop` before `winusb` is freed.
+                        unsafe {
+                            let _ = WinUsb_AbortPipe(raw_handle.as_raw(), bulk_in_pipe);
+                        }
+                    },
+                ))
+            } else {
+                None
+            };
+
             Ok(Self {
+                rx_pump,
                 winusb,
                 _device_handle: device_handle,
                 info,
                 endpoints,
                 control_lock: Mutex::new(()),
             })
+        }
+    }
+
+    fn read_pipe_once(
+        winusb: WINUSB_INTERFACE_HANDLE,
+        pipe_id: u8,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut transferred = 0u32;
+        // SAFETY: `winusb` is valid for the lifetime of this call and `buf` is exclusively borrowed.
+        let res =
+            unsafe { WinUsb_ReadPipe(winusb, pipe_id, Some(buf), Some(&mut transferred), None) };
+        match res {
+            Ok(()) => Ok((transferred as usize).min(buf.len())),
+            Err(err) => {
+                if is_win32_code(&err, ERROR_SEM_TIMEOUT) {
+                    Ok(0)
+                } else {
+                    Err(map_win32_error("WinUsb_ReadPipe", err))
+                }
+            }
         }
     }
 
@@ -276,31 +657,47 @@ mod platform {
             Ok((transferred as usize).min(scratch.len()))
         }
 
+        fn set_rx_streaming(&self, enabled: bool) {
+            if let Some(ref pump) = self.rx_pump {
+                pump.set_streaming(enabled);
+            }
+        }
+
+        fn try_recv_bulk_in(&self, pipe_id: u8, max_len: usize) -> Result<Option<Vec<u8>>> {
+            if let Some(ref pump) = self.rx_pump
+                && pipe_id == self.endpoints.bulk_in
+                && (pump.is_streaming() || pump.has_fatal_disconnect())
+            {
+                return pump.try_pop(max_len);
+            }
+            let mut buf = vec![0u8; max_len];
+            let n = read_pipe_once(self.winusb.raw(), pipe_id, &mut buf)?;
+            if n == 0 {
+                Ok(None)
+            } else {
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
+        }
+
         fn bulk_in(&self, pipe_id: u8, buf: &mut [u8]) -> Result<usize> {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let mut transferred = 0u32;
-            // SAFETY: `self.winusb` is valid and `buf` is exclusively borrowed.
-            let res = unsafe {
-                WinUsb_ReadPipe(
-                    self.winusb.raw(),
-                    pipe_id,
-                    Some(buf),
-                    Some(&mut transferred),
-                    None,
-                )
-            };
-            match res {
-                Ok(()) => Ok((transferred as usize).min(buf.len())),
-                Err(err) => {
-                    if is_win32_code(&err, ERROR_SEM_TIMEOUT) {
-                        Ok(0)
-                    } else {
-                        Err(map_win32_error("WinUsb_ReadPipe", err))
+            if let Some(ref pump) = self.rx_pump
+                && pipe_id == self.endpoints.bulk_in
+                && (pump.is_streaming() || pump.has_fatal_disconnect())
+            {
+                return match pump.try_pop(buf.len())? {
+                    Some(pkt) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok(n)
                     }
-                }
+                    None => Ok(0),
+                };
             }
+            read_pipe_once(self.winusb.raw(), pipe_id, buf)
         }
 
         fn bulk_out(&self, pipe_id: u8, data: &[u8]) -> Result<usize> {
@@ -424,11 +821,61 @@ mod platform {
         })
     }
 
-    fn enumerate_winusb_devices() -> Result<Vec<UsbDeviceInfo>> {
-        // SAFETY: Querying present USB device interfaces using the standard Win32 GUID.
+    fn read_dev_reg_string(
+        dev_info: HDEVINFO,
+        dev_data: &SP_DEVINFO_DATA,
+        prop: SETUP_DI_REGISTRY_PROPERTY,
+    ) -> Option<String> {
+        let mut required = 0u32;
+        // SAFETY: Querying required byte size for a SetupAPI device registry property.
+        let _ = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                dev_info,
+                dev_data,
+                prop,
+                None,
+                None,
+                Some(&mut required),
+            )
+        };
+        if required == 0 || required > MAX_INTERFACE_DETAIL_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; required as usize];
+        // SAFETY: `buf` is sized to `required` bytes.
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                dev_info,
+                dev_data,
+                prop,
+                None,
+                Some(&mut buf),
+                Some(&mut required),
+            )
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let utf16: Vec<u16> = buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let nul_pos = utf16.iter().position(|&c| c == 0).unwrap_or(utf16.len());
+        let text = String::from_utf16_lossy(&utf16[..nul_pos])
+            .trim()
+            .to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn enumerate_interface_paths_with_devinfo(
+        interface_guid: &GUID,
+    ) -> Result<(DevInfoGuard, Vec<(String, SP_DEVINFO_DATA)>)> {
+        // SAFETY: Querying present device interfaces for `interface_guid`.
         let dev_info_raw = unsafe {
             SetupDiGetClassDevsW(
-                Some(&GUID_DEVINTERFACE_USB_DEVICE),
+                Some(interface_guid),
                 PCWSTR::null(),
                 None,
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
@@ -437,7 +884,7 @@ mod platform {
         .map_err(|e| map_win32_error("SetupDiGetClassDevsW", e))?;
         let dev_info = DevInfoGuard(dev_info_raw);
 
-        let mut devices = Vec::new();
+        let mut results = Vec::new();
         let mut index = 0u32;
 
         loop {
@@ -451,7 +898,7 @@ mod platform {
                 SetupDiEnumDeviceInterfaces(
                     dev_info.0,
                     None,
-                    &GUID_DEVINTERFACE_USB_DEVICE,
+                    interface_guid,
                     index,
                     &mut iface_data,
                 )
@@ -465,7 +912,6 @@ mod platform {
             index = index.saturating_add(1);
 
             let mut required_size = 0u32;
-            // First call queries the required byte length (expected to fail with ERROR_INSUFFICIENT_BUFFER).
             let size_res = unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
                     dev_info.0,
@@ -487,8 +933,6 @@ mod platform {
                 continue;
             }
 
-            // Allocate an 8-byte aligned buffer (`Vec<u64>`) so casting to `SP_DEVICE_INTERFACE_DETAIL_DATA_W`
-            // satisfies strict alignment requirements on all Windows architectures.
             let alloc_bytes =
                 (required_size as usize).max(size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>());
             let word_count = alloc_bytes.div_ceil(size_of::<u64>());
@@ -497,6 +941,10 @@ mod platform {
                 .as_mut_ptr()
                 .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
             let mut returned_size = 0u32;
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
 
             // SAFETY: `aligned_buf` is 8-byte aligned and sized >= `required_size`.
             unsafe {
@@ -507,7 +955,7 @@ mod platform {
                     Some(detail_ptr),
                     required_size,
                     Some(&mut returned_size),
-                    None,
+                    Some(&mut dev_data),
                 );
                 if detail_res.is_err() {
                     continue;
@@ -528,15 +976,163 @@ mod platform {
                 let slice = std::slice::from_raw_parts(path_ptr, u16_max_len);
                 let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
                 let device_path = String::from_utf16_lossy(&slice[..nul_pos]);
+                results.push((device_path, dev_data));
+            }
+        }
 
-                if let Some((vid, pid)) = parse_vid_pid_from_path(&device_path)
-                    && let Some(info) = UsbDeviceInfo::from_vid_pid(vid, pid, device_path)
-                {
-                    devices.push(info);
+        Ok((dev_info, results))
+    }
+
+    /// Queries the Windows kernel driver service name (`SPDRP_SERVICE`, e.g., `"WinUSB"`,
+    /// `"USBSTOR"`, or `"rtwlanu"`) bound to `device_path`.
+    pub fn query_usb_driver_service(device_path: &str) -> Option<String> {
+        let (dev_info, entries) =
+            enumerate_interface_paths_with_devinfo(&GUID_DEVINTERFACE_USB_DEVICE).ok()?;
+        for (path, dev_data) in entries {
+            if path.eq_ignore_ascii_case(device_path) {
+                return read_dev_reg_string(dev_info.0, &dev_data, SPDRP_SERVICE);
+            }
+        }
+        None
+    }
+
+    fn dev_inst_matches_vid_pid(mut dev_inst: u32, vid: u16, pid: u16) -> bool {
+        let mut id_buf = [0u16; 512];
+        for _ in 0..5 {
+            // SAFETY: `id_buf` is valid UTF-16 storage for `CM_Get_Device_IDW`.
+            if unsafe { CM_Get_Device_IDW(dev_inst, &mut id_buf, 0) } == CR_SUCCESS {
+                let nul_pos = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+                let id_str = String::from_utf16_lossy(&id_buf[..nul_pos]);
+                if parse_vid_pid_from_path(&id_str) == Some((vid, pid)) {
+                    return true;
+                }
+            }
+            let mut parent = 0u32;
+            // SAFETY: Walking PnP parent device instance handle.
+            if unsafe { CM_Get_Parent(&mut parent, dev_inst, 0) } != CR_SUCCESS || parent == 0 {
+                break;
+            }
+            dev_inst = parent;
+        }
+        false
+    }
+
+    /// Safely ejects a Realtek pre-modeswitch virtual driver CD-ROM (`0BDA:1A2B` / `0BDA:1A2C`)
+    /// bound to Windows' `usbstor.sys` / `cdrom.sys` stack via `IOCTL_STORAGE_EJECT_MEDIA`.
+    ///
+    /// Matches only CD-ROM interfaces whose PnP ancestor device ID matches `(info.vid, info.pid)`
+    /// so unrelated optical drives or USB storage devices are never touched.
+    ///
+    /// Returns `Ok(true)` if a matching virtual CD-ROM was ejected, `Ok(false)` if no matching
+    /// CD-ROM interface was found.
+    pub fn try_eject_modeswitch_cdrom(info: &UsbDeviceInfo) -> Result<bool> {
+        if !info.chipset.needs_modeswitch() {
+            return Ok(false);
+        }
+
+        let (_dev_info, cdroms) = enumerate_interface_paths_with_devinfo(&GUID_DEVINTERFACE_CDROM)?;
+        for (cdrom_path, dev_data) in cdroms {
+            if !dev_inst_matches_vid_pid(dev_data.DevInst, info.vid, info.pid) {
+                continue;
+            }
+
+            let wide_path: Vec<u16> = OsStr::new(&cdrom_path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: Opening the matched Realtek virtual CD-ROM device interface for SCSI eject.
+            let handle_res = unsafe {
+                CreateFileW(
+                    PCWSTR(wide_path.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            }
+            .or_else(|_| unsafe {
+                CreateFileW(
+                    PCWSTR(wide_path.as_ptr()),
+                    GENERIC_READ.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            });
+
+            let raw_handle = match handle_res {
+                Ok(h) if h != INVALID_HANDLE_VALUE && !h.0.is_null() => h,
+                Ok(_) => {
+                    return Err(UsbRadioError::ModeswitchFailed {
+                        vid: info.vid,
+                        pid: info.pid,
+                        reason: format!(
+                            "CreateFileW returned INVALID_HANDLE_VALUE for virtual CD-ROM '{cdrom_path}'"
+                        ),
+                    });
+                }
+                Err(e) => {
+                    return Err(UsbRadioError::ModeswitchFailed {
+                        vid: info.vid,
+                        pid: info.pid,
+                        reason: format!(
+                            "failed to open virtual CD-ROM '{cdrom_path}' for SCSI eject: {e}"
+                        ),
+                    });
+                }
+            };
+            let handle = OwnedWin32Handle(raw_handle);
+
+            let mut returned = 0u32;
+            // SAFETY: Sending standard `IOCTL_STORAGE_EJECT_MEDIA` with empty input/output buffers.
+            let ioctl_res = unsafe {
+                DeviceIoControl(
+                    handle.raw(),
+                    IOCTL_STORAGE_EJECT_MEDIA,
+                    None,
+                    0,
+                    None,
+                    0,
+                    Some(&mut returned),
+                    None,
+                )
+            };
+            match ioctl_res {
+                Ok(()) => return Ok(true),
+                Err(e) if is_disconnect_error(&e) => {
+                    // Immediate disconnect on eject is normal as the dongle switches to Wi-Fi PID.
+                    return Ok(true);
+                }
+                Err(e) => {
+                    return Err(UsbRadioError::ModeswitchFailed {
+                        vid: info.vid,
+                        pid: info.pid,
+                        reason: format!(
+                            "IOCTL_STORAGE_EJECT_MEDIA failed for virtual CD-ROM '{cdrom_path}': {e}"
+                        ),
+                    });
                 }
             }
         }
 
+        Ok(false)
+    }
+
+    fn enumerate_winusb_devices() -> Result<Vec<UsbDeviceInfo>> {
+        let (_dev_info, entries) =
+            enumerate_interface_paths_with_devinfo(&GUID_DEVINTERFACE_USB_DEVICE)?;
+        let mut devices = Vec::new();
+        for (device_path, _dev_data) in entries {
+            if let Some((vid, pid)) = parse_vid_pid_from_path(&device_path)
+                && let Some(info) = UsbDeviceInfo::from_vid_pid(vid, pid, device_path)
+            {
+                devices.push(info);
+            }
+        }
         Ok(devices)
     }
 
@@ -544,9 +1140,12 @@ mod platform {
         err.code() == expected.to_hresult()
     }
 
+    fn is_disconnect_error(err: &windows::core::Error) -> bool {
+        WIN32_ERROR::from_error(err).is_some_and(|code| is_disconnect_win32_code(code.0))
+    }
+
     fn map_win32_error(op: &str, err: windows::core::Error) -> UsbRadioError {
-        if is_win32_code(&err, ERROR_DEVICE_NOT_CONNECTED) || is_win32_code(&err, ERROR_GEN_FAILURE)
-        {
+        if is_disconnect_error(&err) {
             UsbRadioError::Disconnected(format!("{op}: {err}"))
         } else {
             UsbRadioError::Transport(format!("{op}: {err}"))
@@ -555,7 +1154,9 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{WinUsbEnumerator, WinUsbTransport};
+pub use platform::{
+    WinUsbEnumerator, WinUsbTransport, query_usb_driver_service, try_eject_modeswitch_cdrom,
+};
 
 #[cfg(not(windows))]
 mod stub {
@@ -589,3 +1190,76 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::WinUsbEnumerator;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn async_rx_pump_stop_restart_race_does_not_misclassify_intentional_abort() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first_read = AtomicBool::new(true);
+
+        let pump = AsyncRxPump::spawn(
+            512,
+            move |buf| {
+                if first_read.swap(false, Ordering::AcqRel) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                    return Err(UsbRadioError::Disconnected(
+                        "ERROR_OPERATION_ABORTED".to_string(),
+                    ));
+                }
+                buf[..4].copy_from_slice(&[1, 2, 3, 4]);
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(4)
+            },
+            || {},
+        );
+
+        pump.set_streaming(true);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered first read");
+        // Stop streaming and immediately restart BEFORE the aborted read unwinds!
+        pump.set_streaming(false);
+        pump.set_streaming(true);
+        // Now unwind the stale aborted read with Disconnected.
+        release_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut received = None;
+        while std::time::Instant::now() < deadline {
+            match pump.try_pop(512) {
+                Ok(Some(pkt)) => {
+                    received = Some(pkt);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("stale aborted read misclassified as fatal disconnect: {e}"),
+            }
+        }
+        assert_eq!(received.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert!(!pump.has_fatal_disconnect());
+    }
+
+    #[test]
+    fn async_rx_pump_drop_after_stop_never_deadlocks() {
+        for _ in 0..32 {
+            let pump = AsyncRxPump::spawn(
+                512,
+                |_buf| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    Ok(0)
+                },
+                || {},
+            );
+            pump.set_streaming(true);
+            pump.set_streaming(false);
+            drop(pump);
+        }
+    }
+}

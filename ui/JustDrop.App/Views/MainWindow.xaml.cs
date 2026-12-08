@@ -8,6 +8,7 @@ using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
@@ -29,7 +30,7 @@ internal interface IReleasablePage
 /// <summary>
 /// Fluent 2 main window with <see cref="MicaKind.BaseAlt"/> backdrop, DPI-aware adaptive initial
 /// sizing &amp; minimum-size enforcement (780×580 DIP via DPI-aware Win32 <c>WM_GETMINMAXINFO</c>),
-/// persistent bounds, and close-to-tray background residency.
+/// persistent bounds, localized UIA automation names, and close-to-tray background residency.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -354,10 +355,22 @@ public sealed partial class MainWindow : Window
     {
         var loc = _store.Localization;
         Title = loc.Get("MainWindowTitle");
-        NavOverviewItem.Content = loc.Get("NavOverview.Content");
-        NavCompatibilityItem.Content = loc.Get("NavCompatibility.Content");
-        NavSettingsItem.Content = loc.Get("NavSettings.Content");
-        NavAboutItem.Content = loc.Get("NavAbout.Content");
+
+        var overview = loc.Get("NavOverview.Content");
+        var compat = loc.Get("NavCompatibility.Content");
+        var settings = loc.Get("NavSettings.Content");
+        var about = loc.Get("NavAbout.Content");
+
+        NavOverviewItem.Content = overview;
+        NavCompatibilityItem.Content = compat;
+        NavSettingsItem.Content = settings;
+        NavAboutItem.Content = about;
+
+        AutomationProperties.SetName(MainNavView, loc.Get("MainNavAutomation"));
+        AutomationProperties.SetName(NavOverviewItem, overview);
+        AutomationProperties.SetName(NavCompatibilityItem, compat);
+        AutomationProperties.SetName(NavSettingsItem, settings);
+        AutomationProperties.SetName(NavAboutItem, about);
     }
 
     private void UpdatePaneStatusFooter(bool forceRefresh)
@@ -389,15 +402,37 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnNavigationViewLoaded(object sender, RoutedEventArgs e)
+    {
+        SyncPaneStatusBadgeVisibility(MainNavView.IsPaneOpen, animate: false);
+    }
+
+    private void OnNavigationDisplayModeChanged(NavigationView sender, NavigationViewDisplayModeChangedEventArgs args)
+    {
+        SyncPaneStatusBadgeVisibility(sender.IsPaneOpen, animate: false);
+    }
+
     private void OnNavigationPaneOpening(NavigationView sender, object args)
     {
-        PaneStatusBadge.Visibility = Visibility.Visible;
-        FluentMotion.AnimateOpacity(PaneStatusBadge, 1.0f, _store.Theme.AreAnimationsEnabled, 160);
+        SyncPaneStatusBadgeVisibility(isVisible: true, animate: true);
     }
 
     private void OnNavigationPaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args)
     {
-        PaneStatusBadge.Visibility = Visibility.Collapsed;
+        SyncPaneStatusBadgeVisibility(isVisible: false, animate: false);
+    }
+
+    private void SyncPaneStatusBadgeVisibility(bool isVisible, bool animate)
+    {
+        PaneStatusBadge.Visibility = isVisible ? Visibility.Visible : Visibility.Collapsed;
+        if (isVisible)
+        {
+            FluentMotion.AnimateOpacity(
+                PaneStatusBadge,
+                1.0f,
+                animate && _store.Theme.AreAnimationsEnabled,
+                160);
+        }
     }
 
     private void OnNavigationSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)

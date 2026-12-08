@@ -465,3 +465,276 @@ fn standalone_trusted_contacts_work_without_apple_id_session_and_preserve_securi
         AccessDecision::Reject(RejectReason::IdentitySignedOut)
     );
 }
+
+#[test]
+fn ci02_contacts_only_accepts_self_identifiers_and_persists_auto_accept_and_sender_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cert_pem, key_pem, _) = make_pem_cert_and_key(0x71);
+    let (_, _, iphone_fp) = make_pem_cert_and_key(0x72);
+    let self_email = ContactHash::from_email("owner.self@icloud.com").unwrap();
+    let self_phone = ContactHash::from_phone("+86 138 0013 8000", None).unwrap();
+
+    {
+        let store = TestFileSecretStore::new_test_only(tmp.path());
+        let mut mgr = IdentityManager::new(store);
+        mgr.sign_in_with_session_at(
+            VerifiedSessionInput {
+                account_dsid: "111222333".to_string(),
+                account_hint: "owner.self@icloud.com".to_string(),
+                session_token: Zeroizing::new(b"short-lived-token".to_vec()),
+                identity_cert: cert_pem,
+                identity_key: key_pem,
+                self_identifiers: vec![self_email, self_phone],
+                issued_at_unix: T0,
+                expires_at_unix: T0 + 30 * DAY,
+                contact_book: ContactBook::new(), // Intentionally empty — own device NOT in contacts!
+                auto_accept_own_devices: false,
+            },
+            T0,
+        )
+        .unwrap();
+
+        // CI-02: Own Apple ID iPhone presenting verified CMS with own email hash MUST NOT be
+        // rejected as UnknownSender in ContactsOnly!
+        let own_cms_claim = PeerIdentityClaim::verified_cms(
+            vec![self_email],
+            ContactHash::from_canonical_identifier("cms-record-1"),
+        );
+        assert_eq!(
+            mgr.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &own_cms_claim, T0),
+            AccessDecision::RequireUserPrompt {
+                matched_contact_id: None,
+                is_verified_own_device: true,
+            }
+        );
+
+        // Register own device and enable auto_accept_own_devices + persist sender_record (CI-02/03).
+        let rec_hash = ContactHash::from_canonical_identifier("own-iphone-rec");
+        mgr.register_own_device(
+            VerifiedOwnDevice::new("111222333", iphone_fp, T0).with_record_hash(rec_hash),
+        )
+        .unwrap();
+        assert!(!mgr.auto_accept_own_devices());
+        mgr.set_auto_accept_own_devices(true).unwrap();
+        assert!(mgr.auto_accept_own_devices());
+        mgr.set_identity_sender_record(Some(vec![0x30, 0x82, 0x01, 0x02]))
+            .unwrap();
+    }
+
+    // Reload after restart and verify auto_accept_own_devices + sender_record persisted!
+    let store = TestFileSecretStore::new_test_only(tmp.path());
+    let mut mgr = IdentityManager::new(store);
+    mgr.load_session_at(T0).unwrap();
+    assert!(mgr.auto_accept_own_devices());
+    assert_eq!(
+        mgr.identity_sender_record(),
+        Some(&[0x30, 0x82, 0x01, 0x02][..])
+    );
+
+    let rec_hash = ContactHash::from_canonical_identifier("own-iphone-rec");
+    let live_mtls_and_cms =
+        PeerIdentityClaim::verified_with_tls_and_cms(iphone_fp, vec![self_email], rec_hash)
+            .with_verified_dsid("111222333");
+    assert_eq!(
+        mgr.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &live_mtls_and_cms, T0),
+        AccessDecision::AutoAcceptOwnDevice {
+            apple_dsid: "111222333".to_string(),
+            cert_fingerprint_sha256: iphone_fp.to_hex(),
+        }
+    );
+}
+
+#[test]
+fn ci09_rotating_ble_windows_cover_more_than_four_contacts_and_rotate_tag() {
+    let store = InMemorySecretStore::new();
+    let mut mgr = IdentityManager::new(store);
+    let (cert_pem, key_pem, _) = make_pem_cert_and_key(0x73);
+    let self_hash = ContactHash::from_email("me@icloud.com").unwrap();
+
+    mgr.sign_in_with_session_at(
+        VerifiedSessionInput {
+            account_dsid: "444555666".to_string(),
+            account_hint: "me@icloud.com".to_string(),
+            session_token: Zeroizing::new(b"tok".to_vec()),
+            identity_cert: cert_pem,
+            identity_key: key_pem,
+            self_identifiers: vec![self_hash],
+            issued_at_unix: T0,
+            expires_at_unix: T0 + 30 * DAY,
+            contact_book: ContactBook::new(),
+            auto_accept_own_devices: false,
+        },
+        T0,
+    )
+    .unwrap();
+
+    for idx in 0..6 {
+        let email = format!("contact{idx}@example.com");
+        let h = ContactHash::from_email(&email).unwrap();
+        mgr.upsert_trusted_contact(TrustedContact::new(format!("c-{idx}"), vec![h]))
+            .unwrap();
+    }
+
+    let all = mgr.generate_active_ble_short_hashes_at(T0);
+    assert_eq!(all.len(), 7);
+    assert_eq!(mgr.ble_advert_window_count_at(T0), 2);
+
+    let win0 = mgr.generate_rotating_ble_advert_slots_at(T0, 0);
+    let win1 = mgr.generate_rotating_ble_advert_slots_at(T0, 1);
+    assert_ne!(win0, win1);
+
+    // Every single one of the 7 hashes appears across the 2 rotating windows (zero truncation!).
+    let combined: Vec<[u8; 2]> = win0.into_iter().chain(win1).collect();
+    for h in &all {
+        assert!(
+            combined.contains(&h.into_bytes()),
+            "short hash {h:?} missing from rotating BLE windows"
+        );
+    }
+
+    // Time-based rotation advances windows and rotates the 3-byte BLE tag across epochs.
+    let tag0 = mgr.generate_rotating_ble_tag_at(T0, 15);
+    let tag1 = mgr.generate_rotating_ble_tag_at(T0 + 15, 15);
+    let tag2 = mgr.generate_rotating_ble_tag_at(T0 + 30, 15);
+    assert_ne!(tag0, tag1);
+    assert_ne!(tag1, tag2);
+    assert_eq!(
+        mgr.generate_time_rotated_ble_advert_slots_at(T0, 15),
+        mgr.generate_rotating_ble_advert_slots_at(T0, (T0 / 15) as usize)
+    );
+}
+
+#[test]
+fn ci13_switch_user_sid_recovers_from_corrupted_blob_without_deadlocking_relogin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sid = "S-1-5-21-1001-2002-3003-1001";
+    let key = justdrop_identity::session_key_for_user_sid(sid).unwrap();
+
+    // Corrupt the persisted blob on disk (invalid header / garbage ciphertext).
+    let store = TestFileSecretStore::new_test_only(tmp.path());
+    let blob_path = store.blob_path(&key).unwrap();
+    std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+    std::fs::write(&blob_path, b"CORRUPTED_DPAPI_OR_TRUNCATED_BLOB").unwrap();
+
+    let mut mgr = IdentityManager::new(store);
+    // switch_user_sid MUST recover cleanly to SignedOut and delete the unreadable blob!
+    let status = mgr.switch_user_sid(sid).unwrap();
+    assert_eq!(status, IdentityStatus::SignedOut);
+    assert!(!blob_path.exists());
+
+    // Subsequent sign-in MUST succeed cleanly without being deadlocked.
+    let (cert_pem, key_pem, _) = make_pem_cert_and_key(0x74);
+    let signed_in = mgr
+        .sign_in_with_session_at(
+            VerifiedSessionInput {
+                account_dsid: "888999000".to_string(),
+                account_hint: "recovered@icloud.com".to_string(),
+                session_token: Zeroizing::new(b"fresh-token".to_vec()),
+                identity_cert: cert_pem,
+                identity_key: key_pem,
+                self_identifiers: vec![],
+                issued_at_unix: T0,
+                expires_at_unix: T0 + 14 * DAY,
+                contact_book: ContactBook::new(),
+                auto_accept_own_devices: false,
+            },
+            T0,
+        )
+        .unwrap();
+    assert!(matches!(signed_in, IdentityStatus::Active { .. }));
+    assert!(blob_path.exists());
+}
+
+#[test]
+fn ci14_ios_bidi_marks_fullwidth_idd_prefixes_and_country_code_edge_cases() {
+    // 1. iOS Contacts bidi isolates (\u{2066}..\u{2069}), Arabic Letter Mark (\u{061C}), narrow NBSP (\u{202F})
+    assert_eq!(
+        normalize_phone_e164("\u{2068}+1\u{202F}(415)\u{00A0}555\u{2011}2671\u{2069}").unwrap(),
+        "+14155552671"
+    );
+    assert_eq!(
+        normalize_phone_e164("\u{061C}\u{2066}+86 138 0013 8000\u{2069}").unwrap(),
+        "+8613800138000"
+    );
+
+    // 2. Full-width digits and symbols
+    assert_eq!(
+        normalize_phone_e164("＋８６　１３８－００１３－８０００").unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_phone("（４１５）５５５－２６７１", Some("＋１")).unwrap(),
+        "+14155552671"
+    );
+
+    // 3. International dialing prefixes: 0011 (Australia), 011 (NANP with +1), 010 (Japan with +81).
+    // Without a matching default country code, 010/011 MUST NOT be blindly stripped (prevents
+    // corrupting Korean mobile 010-xxxx-xxxx, Beijing 010-xxxxxxxx, or UK 011x numbers).
+    assert!(normalize_phone_e164("010-1234-5678").is_err());
+    assert!(normalize_phone_e164("010-82801234").is_err());
+    assert!(normalize_phone_e164("0114 496 0123").is_err());
+    assert_eq!(
+        normalize_phone("010-1234-5678", Some("+82")).unwrap(),
+        "+821012345678"
+    );
+    assert_eq!(
+        normalize_phone_e164("0011 86 138 0013 8000").unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_phone("011 44 20 7946 0958", Some("+1")).unwrap(),
+        "+442079460958"
+    );
+    assert_eq!(
+        normalize_phone("010 86 138 0013 8000", Some("+81")).unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_phone("0011 1 415 555 2671", Some("+61")).unwrap(),
+        "+14155552671"
+    );
+
+    // Ensure local Beijing 010 and UK 0114 numbers with matching local default CC are NOT treated as IDD!
+    assert_eq!(
+        normalize_phone("010-8888-9999", Some("+86")).unwrap(),
+        "+861088889999"
+    );
+    assert_eq!(
+        normalize_phone("0114 496 0123", Some("+44")).unwrap(),
+        "+441144960123"
+    );
+
+    // 4. Prevent double-prefixing country code (86138... + +86 must NOT become +8686138...)
+    assert_eq!(
+        normalize_phone("8613800138000", Some("+86")).unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_phone("14155552671", Some("+1")).unwrap(),
+        "+14155552671"
+    );
+
+    // 5. Preserve leading-zero area code in closed-numbering-plan countries (Italy +39 06...)
+    assert_eq!(
+        normalize_phone("06 1234 5678", Some("+39")).unwrap(),
+        "+390612345678"
+    );
+    assert_eq!(
+        normalize_phone("39 06 1234 5678", Some("+39")).unwrap(),
+        "+390612345678"
+    );
+
+    // 6. Email bidi marks, full-width symbols, and internationalized UTF-8 emails
+    assert_eq!(
+        normalize_email("\u{2068}\u{061C}Alice@iCloud.com\u{2069}").unwrap(),
+        "alice@icloud.com"
+    );
+    assert_eq!(
+        normalize_email("Ａｌｉｃｅ＠ｉＣｌｏｕｄ．ｃｏｍ").unwrap(),
+        "alice@icloud.com"
+    );
+    assert_eq!(
+        normalize_email("Müller@Example.DE").unwrap(),
+        "müller@example.de"
+    );
+}

@@ -14,185 +14,301 @@
 use crate::error::{CoreError, Result};
 use crate::motw::MotwWriter;
 use crate::security::{
-    LivePhotoPair, ReceiveLimits, SafeRelPath, collision_name, detect_live_photo_pairs,
-    sanitize_relative_path,
+    LivePhotoPair, ReceiveLimits, SafeRelPath, collision_name, collision_name_for_kind,
+    detect_live_photo_pairs, sanitize_relative_path,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_COLLISION_ATTEMPTS: u32 = 10_000;
 
-/// Windows NTFS mount point / directory junction reparse tag (`IO_REPARSE_TAG_MOUNT_POINT`).
-pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-/// Windows NTFS symbolic link reparse tag (`IO_REPARSE_TAG_SYMLINK`).
+/// Win32 NTFS symbolic link reparse tag (`IO_REPARSE_TAG_SYMLINK`). Always rejected.
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
-/// Windows Cloud Files base reparse tag (`IO_REPARSE_TAG_CLOUD`, `0x9000001A`..`0x9000F01A`).
+/// Win32 NTFS directory junction / volume mount point reparse tag (`IO_REPARSE_TAG_MOUNT_POINT`).
+/// Allowed ONLY on user-selected `dest_root`, rejected on any child entry.
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+/// Win32 Windows Cloud Filter base tag (`IO_REPARSE_TAG_CLOUD`, OneDrive Files On-Demand).
 pub const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
-/// Legacy Microsoft OneDrive sync-root reparse tag (`IO_REPARSE_TAG_ONEDRIVE`).
+/// Win32 mask covering `IO_REPARSE_TAG_CLOUD` through `IO_REPARSE_TAG_CLOUD_F`.
+pub const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+/// Legacy OneDrive placeholder reparse tag (`IO_REPARSE_TAG_ONEDRIVE`).
 pub const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+/// NTFS Data Deduplication reparse tag (`IO_REPARSE_TAG_DEDUP`).
+pub const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+/// Windows Overlay Filter / CompactOS reparse tag (`IO_REPARSE_TAG_WOF`).
+pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+
+pub use crate::motw::format_windows_extended_path;
 
 /// Returns `true` when `reparse_tag` identifies a Windows Cloud Files / OneDrive
-/// placeholder or sync root (`IO_REPARSE_TAG_CLOUD` / `IO_REPARSE_TAG_CLOUD_1`..`F`
-/// or `IO_REPARSE_TAG_ONEDRIVE`).
-///
-/// Windows 11 commonly backs Desktop, Documents, and Pictures with OneDrive Cloud Files
-/// reparse points; allowing these tags avoids false rejections while keeping symlinks,
-/// directory junctions, and mount points strictly blocked.
+/// placeholder or sync root (`IO_REPARSE_TAG_CLOUD`..`CLOUD_F` or `IO_REPARSE_TAG_ONEDRIVE`).
 pub const fn is_windows_cloud_reparse_tag(reparse_tag: u32) -> bool {
-    ((reparse_tag & !0x0000_F000) == IO_REPARSE_TAG_CLOUD) || reparse_tag == IO_REPARSE_TAG_ONEDRIVE
+    ((reparse_tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD)
+        || reparse_tag == IO_REPARSE_TAG_ONEDRIVE
 }
 
-/// Returns `true` when `reparse_tag` MUST be rejected as a symlink, mount point,
-/// directory junction, or unrecognized reparse point (fail-closed).
+/// Returns `true` when `reparse_tag` MUST be rejected on non-root paths (fail closed).
 pub const fn is_disallowed_windows_reparse_tag(reparse_tag: u32) -> bool {
-    if is_windows_cloud_reparse_tag(reparse_tag) {
-        return false;
-    }
-    let _ = (IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK);
-    true
+    matches!(
+        classify_windows_reparse_tag(reparse_tag, false),
+        ReparseTagDisposition::Reject
+    )
 }
 
-/// Formats an absolute Windows path with the extended-length `\\?\` (or `\\?\UNC\`)
-/// prefix whenever its UTF-16 length reaches 240 code units, avoiding `MAX_PATH`
-/// failures for deep Chinese/Unicode paths on Win32 APIs such as `MoveFileExW`.
-pub fn format_windows_extended_path(raw: &str) -> String {
-    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
-        return raw.to_string();
-    }
-    let normalized = raw.replace('/', r"\");
-    if normalized.encode_utf16().count() < 240 {
-        return normalized;
-    }
-    if let Some(unc_tail) = normalized.strip_prefix(r"\\") {
-        return format!(r"\\?\UNC\{unc_tail}");
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        return format!(r"\\?\{normalized}");
-    }
-    normalized
-}
+/// Prefix for JustDrop isolated staging temporary directories.
+pub const STAGING_DIR_PREFIX: &str = ".justdrop-staging-";
+/// Prefix for legacy/fallback JustDrop intake temporary directories.
+pub const INTAKE_DIR_PREFIX: &str = ".justdrop-intake-";
+/// Subdirectory name under `dest_root` where post-upload failed transfers are preserved for
+/// user recovery instead of silently destroying received files.
+pub const RECOVERY_QUARANTINE_DIR_NAME: &str = "JustDrop-Quarantine";
 
-/// Returns an extended-length `\\?\` path on Windows when the UTF-16 length reaches
-/// 240 code units; returns the original path borrowed without allocation on non-Windows.
-pub(crate) fn long_path_for_fs(path: &Path) -> std::borrow::Cow<'_, Path> {
-    #[cfg(windows)]
-    {
-        std::borrow::Cow::Owned(windows_long_path_buf(path))
-    }
-    #[cfg(not(windows))]
-    {
-        std::borrow::Cow::Borrowed(path)
+/// Process-local registry of live staging/intake directories so startup orphan pruning never
+/// deletes an active staging directory belonging to a concurrent engine in the same process.
+static ACTIVE_TEMP_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) fn register_active_temp_dir(path: &Path) {
+    if let Ok(mut guard) = ACTIVE_TEMP_DIRS.lock() {
+        guard.insert(path.to_path_buf());
     }
 }
 
+pub(crate) fn unregister_active_temp_dir(path: &Path) {
+    if let Ok(mut guard) = ACTIVE_TEMP_DIRS.lock() {
+        guard.remove(path);
+    }
+}
+
+/// Converts a filesystem path into a Windows `\\?\` extended-length path so `std::fs`
+/// operations succeed beyond the legacy 260-character `MAX_PATH` ceiling even when
+/// `LongPathsEnabled` is disabled in the registry.
 #[cfg(windows)]
-pub(crate) fn windows_long_path_buf(path: &Path) -> PathBuf {
-    if let Some(raw) = path.to_str() {
-        PathBuf::from(format_windows_extended_path(raw))
-    } else {
-        path.to_path_buf()
-    }
+fn fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Owned(PathBuf::from(crate::motw::to_windows_extended_path(path)))
 }
 
+#[cfg(not(windows))]
+fn fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Security classification for a Windows NTFS reparse point tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReparseTagDisposition {
+    /// Safe transparent filter / cloud placeholder (OneDrive) or root mount point.
+    Allow,
+    /// Disallowed symlink, untrusted child junction, or unknown reparse point.
+    Reject,
+}
+
+/// Classifies a Win32 `WIN32_FIND_DATAW.dwReserved0` NTFS reparse point tag.
+///
+/// - `IO_REPARSE_TAG_SYMLINK`: ALWAYS rejected (prevents arbitrary filesystem escape).
+/// - `IO_REPARSE_TAG_CLOUD*` / `ONEDRIVE` / `DEDUP` / `WOF`: allowed (prevents false
+///   `SymlinkEscape` failures and file deletions on OneDrive Known Folder Move / CompactOS).
+/// - `IO_REPARSE_TAG_MOUNT_POINT`: allowed ONLY when `is_root_dir == true` (e.g. user
+///   relocated `Downloads` to `D:\Downloads` via NTFS junction), rejected for child paths.
+/// - Any unknown reparse tag: fail closed (`Reject`).
+pub const fn classify_windows_reparse_tag(tag: u32, is_root_dir: bool) -> ReparseTagDisposition {
+    if tag == IO_REPARSE_TAG_SYMLINK {
+        return ReparseTagDisposition::Reject;
+    }
+    if (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD
+        || tag == IO_REPARSE_TAG_ONEDRIVE
+        || tag == IO_REPARSE_TAG_DEDUP
+        || tag == IO_REPARSE_TAG_WOF
+    {
+        return ReparseTagDisposition::Allow;
+    }
+    if tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return if is_root_dir {
+            ReparseTagDisposition::Allow
+        } else {
+            ReparseTagDisposition::Reject
+        };
+    }
+    ReparseTagDisposition::Reject
+}
+
+/// Inspects a Windows path's NTFS reparse tag via `FindFirstFileW` (`dwReserved0`).
 #[cfg(windows)]
-pub(crate) fn encode_windows_path_wide(path: &Path) -> Vec<u16> {
+fn read_windows_reparse_tag(path: &Path) -> io::Result<Option<u32>> {
     use std::os::windows::ffi::OsStrExt;
-
-    let extended = windows_long_path_buf(path);
-    extended
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn query_windows_reparse_tag(path: &Path) -> io::Result<u32> {
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+        FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW, WIN32_FIND_DATAW,
     };
     use windows::core::PCWSTR;
 
-    let wide = encode_windows_path_wide(path);
-    // SAFETY: `wide` is NUL-terminated UTF-16; `dwDesiredAccess = 0` queries attributes only
-    // without opening file contents or traversing the reparse point.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
+    let extended = crate::motw::to_windows_extended_path(path);
+    let mut s = extended.to_string_lossy().into_owned();
+    // Strip trailing backslashes except for bare drive roots like `\\?\C:\`.
+    while s.ends_with('\\') && s.len() > 7 {
+        s.pop();
     }
-    .map_err(|e| {
-        let code = (e.code().0 as u32) & 0xFFFF;
-        io::Error::from_raw_os_error(code as i32)
-    })?;
+    // Bare drive roots (`\\?\C:\` or `C:\`) cannot be queried by `FindFirstFileW` and are not
+    // symlink reparse escapes.
+    if s.ends_with(":\\") || s.ends_with(':') {
+        return Ok(None);
+    }
 
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: `handle` is valid and `info` matches `FileAttributeTagInfo`.
-    let res = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileAttributeTagInfo,
-            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast::<c_void>(),
-            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-        )
-    };
-    // SAFETY: `handle` was opened by `CreateFileW` above and is closed once.
-    let _ = unsafe { CloseHandle(handle) };
-
-    res.map_err(|e| {
-        let code = (e.code().0 as u32) & 0xFFFF;
-        io::Error::from_raw_os_error(code as i32)
+    let wide: Vec<u16> = std::ffi::OsStr::new(&s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut find_data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16; `find_data` is a valid out-parameter.
+    let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut find_data) }.map_err(|e| {
+        io::Error::other(format!(
+            "FindFirstFileW reparse tag query failed (0x{:08x}): {e}",
+            e.code().0 as u32
+        ))
     })?;
-    Ok(info.ReparseTag)
+    // SAFETY: `handle` was returned by `FindFirstFileW`.
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    if (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        Ok(Some(find_data.dwReserved0))
+    } else {
+        Ok(None)
+    }
 }
 
-/// Checks whether `path` / `meta` represents a symbolic link or a disallowed Windows
-/// NTFS reparse point (allowing OneDrive / Cloud Files placeholder tags).
-pub(crate) fn is_disallowed_reparse_point(path: &Path, meta: &fs::Metadata) -> bool {
+/// Checks whether `path` / `meta` represents a disallowed symlink or untrusted Windows NTFS
+/// reparse point (allowing OneDrive `IO_REPARSE_TAG_CLOUD*` placeholders and root NTFS
+/// directory junctions/mount points when `is_root_dir == true`).
+pub(crate) fn is_disallowed_reparse_or_symlink(
+    path: &Path,
+    meta: &fs::Metadata,
+    is_root_dir: bool,
+) -> Result<bool> {
     if meta.file_type().is_symlink() {
-        return true;
+        return Ok(true);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return match query_windows_reparse_tag(path) {
-                Ok(tag) => is_disallowed_windows_reparse_tag(tag),
-                Err(_) => true, // Fail closed if reparse tag cannot be inspected.
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return Ok(false);
+        }
+        match read_windows_reparse_tag(path) {
+            Ok(Some(tag)) => Ok(matches!(
+                classify_windows_reparse_tag(tag, is_root_dir),
+                ReparseTagDisposition::Reject
+            )),
+            Ok(None) => Ok(false),
+            Err(err) => {
+                // Fail closed if we cannot inspect a reparse point's tag.
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to query NTFS reparse tag; rejecting reparse point conservatively"
+                );
+                Ok(true)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, is_root_dir);
+        Ok(false)
+    }
+}
+
+/// Marks a directory or file with `FILE_ATTRIBUTE_HIDDEN` on Windows (best-effort; no-op on Unix).
+pub(crate) fn set_hidden_attribute(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+            INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+        };
+        use windows::core::PCWSTR;
+
+        let extended = crate::motw::to_windows_extended_path(path);
+        let wide: Vec<u16> = extended.encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN.0) == 0 {
+            let _ = unsafe {
+                SetFileAttributesW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_HIDDEN.0),
+                )
             };
         }
-        false
     }
     #[cfg(not(windows))]
     {
         let _ = path;
-        false
     }
 }
 
+/// Removes stale orphaned `.justdrop-intake-*` and `.justdrop-staging-*` directories left behind
+/// inside `dir` after an unclean shutdown or crash, skipping any active in-process directories
+/// and never following symlinks.
+pub fn prune_stale_staging_dirs(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(fs_path(dir)) else {
+        return 0;
+    };
+    let active_snapshot: HashSet<PathBuf> = ACTIVE_TEMP_DIRS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.starts_with(STAGING_DIR_PREFIX) && !name.starts_with(INTAKE_DIR_PREFIX) {
+            continue;
+        }
+        let path = dir.join(&name_os);
+        if active_snapshot.contains(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(fs_path(&path)) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if fs::remove_dir_all(fs_path(&path)).is_ok() {
+            removed += 1;
+            tracing::info!(
+                path = %path.display(),
+                "pruned stale orphan JustDrop staging/intake directory"
+            );
+        }
+    }
+    removed
+}
+
 /// Verifies that `root` itself and every existing path component from `root` down to
-/// `target` is free of symlinks and disallowed Windows NTFS reparse points (OneDrive
-/// Cloud Files reparse points are permitted).
+/// `target` is free of disallowed symlinks and untrusted Windows NTFS reparse points.
+///
+/// OneDrive cloud placeholders (`IO_REPARSE_TAG_CLOUD*`) and user-selected root NTFS
+/// directory junctions/mount points on `root` are allowed, while symbolic links and child
+/// reparse-point escapes are always rejected.
 pub fn verify_no_reparse_or_symlink(root: &Path, target: &Path) -> Result<()> {
-    let root_fs = long_path_for_fs(root);
     let root_meta =
-        fs::symlink_metadata(&*root_fs).map_err(|e| CoreError::io("stat dest_root", e))?;
-    if is_disallowed_reparse_point(root, &root_meta) || !root_meta.is_dir() {
+        fs::symlink_metadata(fs_path(root)).map_err(|e| CoreError::io("stat dest_root", e))?;
+    if is_disallowed_reparse_or_symlink(root, &root_meta, true)? {
+        return Err(CoreError::SymlinkEscape);
+    }
+    // Follow allowed root mount/junction when confirming `root` resolves to a directory.
+    let resolved_root_meta =
+        fs::metadata(fs_path(root)).map_err(|e| CoreError::io("stat resolved dest_root", e))?;
+    if !resolved_root_meta.is_dir() {
         return Err(CoreError::SymlinkEscape);
     }
 
@@ -207,10 +323,9 @@ pub fn verify_no_reparse_or_symlink(root: &Path, target: &Path) -> Result<()> {
         match comp {
             std::path::Component::Normal(part) => {
                 cursor.push(part);
-                let cursor_fs = long_path_for_fs(&cursor);
-                match fs::symlink_metadata(&*cursor_fs) {
+                match fs::symlink_metadata(fs_path(&cursor)) {
                     Ok(meta) => {
-                        if is_disallowed_reparse_point(&cursor, &meta) {
+                        if is_disallowed_reparse_or_symlink(&cursor, &meta, false)? {
                             return Err(CoreError::SymlinkEscape);
                         }
                     }
@@ -259,6 +374,7 @@ pub struct IsolatedStaging {
     top_level_set: HashSet<String>,
     staged_files: Vec<SafeRelPath>,
     seen_paths: HashSet<SafeRelPath>,
+    active_file: Option<(File, SafeRelPath, u64)>,
 }
 
 impl IsolatedStaging {
@@ -271,16 +387,18 @@ impl IsolatedStaging {
         motw: Arc<dyn MotwWriter>,
     ) -> Result<Self> {
         let dest_root = dest_root.as_ref().to_path_buf();
-        let dest_root_fs = long_path_for_fs(&dest_root);
-        if !dest_root_fs.exists() {
-            fs::create_dir_all(&*dest_root_fs).map_err(|e| CoreError::io("create dest_root", e))?;
+        if !fs_path(&dest_root).exists() {
+            fs::create_dir_all(fs_path(&dest_root))
+                .map_err(|e| CoreError::io("create dest_root", e))?;
         }
         verify_no_reparse_or_symlink(&dest_root, &dest_root)?;
 
         let staging_dir = tempfile::Builder::new()
-            .prefix(".justdrop-staging-")
-            .tempdir_in(&*dest_root_fs)
+            .prefix(STAGING_DIR_PREFIX)
+            .tempdir_in(&dest_root)
             .map_err(|e| CoreError::io("create staging dir", e))?;
+        set_hidden_attribute(staging_dir.path());
+        register_active_temp_dir(staging_dir.path());
 
         Ok(Self {
             dest_root,
@@ -293,7 +411,13 @@ impl IsolatedStaging {
             top_level_set: HashSet::new(),
             staged_files: Vec::new(),
             seen_paths: HashSet::new(),
+            active_file: None,
         })
+    }
+
+    /// Returns `true` if at least one file or directory has been staged.
+    pub fn has_entries(&self) -> bool {
+        !self.top_level_order.is_empty()
     }
 
     /// Returns the filesystem path of the temporary staging directory.
@@ -337,8 +461,7 @@ impl IsolatedStaging {
         let safe = sanitize_relative_path(raw_rel, &self.limits)?;
         self.record_entry(&safe)?;
         let full = safe.join_onto(self.staging_dir.path());
-        fs::create_dir_all(&*long_path_for_fs(&full))
-            .map_err(|e| CoreError::io("create staged dir", e))?;
+        fs::create_dir_all(fs_path(&full)).map_err(|e| CoreError::io("create staged dir", e))?;
         Ok(safe)
     }
 
@@ -364,7 +487,7 @@ impl IsolatedStaging {
     fn open_staged_file(&mut self, safe: SafeRelPath) -> Result<StagedFileWriter<'_>> {
         let full = safe.join_onto(self.staging_dir.path());
         if let Some(parent) = full.parent() {
-            fs::create_dir_all(&*long_path_for_fs(parent))
+            fs::create_dir_all(fs_path(parent))
                 .map_err(|e| CoreError::io("create staged parent", e))?;
         }
         let mut opts = OpenOptions::new();
@@ -375,7 +498,7 @@ impl IsolatedStaging {
             opts.mode(0o644);
         }
         let file = opts
-            .open(&*long_path_for_fs(&full))
+            .open(fs_path(&full))
             .map_err(|e| CoreError::io("create staged file", e))?;
 
         self.staged_files.push(safe.clone());
@@ -401,6 +524,63 @@ impl IsolatedStaging {
         writer.finish()
     }
 
+    /// Opens a new regular file in staging as the active streaming target (non-borrowing
+    /// companion to [`Self::begin_file`] for async receiver pipelines).
+    pub fn open_active_file(&mut self, raw_rel: &str) -> Result<SafeRelPath> {
+        self.finish_active_file()?;
+        let safe = sanitize_relative_path(raw_rel, &self.limits)?;
+        self.record_entry(&safe)?;
+        let full = safe.join_onto(self.staging_dir.path());
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(fs_path(parent))
+                .map_err(|e| CoreError::io("create staged parent", e))?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let file = opts
+            .open(fs_path(&full))
+            .map_err(|e| CoreError::io("create staged file", e))?;
+        self.staged_files.push(safe.clone());
+        self.active_file = Some((file, safe.clone(), 0));
+        Ok(safe)
+    }
+
+    /// Appends a chunk to the currently active staged file, enforcing single-file and
+    /// aggregate transfer quotas in real time.
+    pub fn write_active_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        let len = chunk.len() as u64;
+        let current_file_bytes = self
+            .active_file
+            .as_ref()
+            .ok_or_else(|| CoreError::AirDropProtocol {
+                reason: "received upload data with no active staged file".to_string(),
+            })?
+            .2;
+        let next_file = current_file_bytes.saturating_add(len);
+        let next_total = self.check_file_quotas(next_file, len)?;
+        if let Some((file, _, file_bytes)) = self.active_file.as_mut() {
+            file.write_all(chunk)
+                .map_err(|e| CoreError::io("write staged file", e))?;
+            *file_bytes = next_file;
+        }
+        self.total_bytes = next_total;
+        Ok(())
+    }
+
+    /// Flushes and closes the currently active staged file, if any.
+    pub fn finish_active_file(&mut self) -> Result<()> {
+        if let Some((mut file, _, _)) = self.active_file.take() {
+            file.flush()
+                .map_err(|e| CoreError::io("flush staged file", e))?;
+        }
+        Ok(())
+    }
+
     /// Validates and ingests extracted items from an isolated quarantine directory
     /// (such as `owly-airdrop`'s internal receive intake directory) into staging.
     ///
@@ -420,10 +600,9 @@ impl IsolatedStaging {
 
     fn ingest_path_recursive(&mut self, root: &Path, current: &Path) -> Result<()> {
         verify_no_reparse_or_symlink(root, current)?;
-        let current_fs = long_path_for_fs(current);
-        let meta = fs::symlink_metadata(&*current_fs)
+        let meta = fs::symlink_metadata(fs_path(current))
             .map_err(|e| CoreError::io("stat quarantined entry", e))?;
-        if is_disallowed_reparse_point(current, &meta) {
+        if is_disallowed_reparse_or_symlink(current, &meta, false)? {
             return Err(CoreError::UnsupportedEntryType {
                 kind: "symlink-or-reparse".to_string(),
             });
@@ -438,7 +617,7 @@ impl IsolatedStaging {
 
         if meta.is_dir() {
             self.create_dir(&rel_str)?;
-            let mut children: Vec<PathBuf> = fs::read_dir(&*current_fs)
+            let mut children: Vec<PathBuf> = fs::read_dir(fs_path(current))
                 .map_err(|e| CoreError::io("read quarantined dir", e))?
                 .map(|r| r.map(|e| current.join(e.file_name())))
                 .collect::<io::Result<Vec<_>>>()
@@ -465,18 +644,17 @@ impl IsolatedStaging {
             // 64 KiB copy on cross-volume moves or multi-link NTFS files.
             let full = safe.join_onto(self.staging_dir.path());
             if let Some(parent) = full.parent() {
-                fs::create_dir_all(&*long_path_for_fs(parent))
+                fs::create_dir_all(fs_path(parent))
                     .map_err(|e| CoreError::io("create staged parent", e))?;
             }
             if pre_nlink == 1 {
                 match move_no_clobber(current, &full) {
                     Ok(()) => {
-                        let full_fs = long_path_for_fs(&full);
                         let res = (|| -> Result<u64> {
-                            let moved = fs::symlink_metadata(&*full_fs)
+                            let moved = fs::symlink_metadata(fs_path(&full))
                                 .map_err(|e| CoreError::io("stat moved staged file", e))?;
                             let n = file_link_count(&full, &moved).unwrap_or(u64::MAX);
-                            if is_disallowed_reparse_point(&full, &moved)
+                            if is_disallowed_reparse_or_symlink(&full, &moved, false)?
                                 || !moved.is_file()
                                 || n > 1
                             {
@@ -490,7 +668,7 @@ impl IsolatedStaging {
                             self.check_file_quotas(moved.len(), moved.len())
                         })();
                         self.total_bytes = res.inspect_err(|_| {
-                            let _ = fs::remove_file(&*full_fs);
+                            let _ = fs::remove_file(fs_path(&full));
                         })?;
                         self.staged_files.push(safe);
                         return Ok(());
@@ -504,8 +682,8 @@ impl IsolatedStaging {
                 }
             }
 
-            let mut src =
-                File::open(&*current_fs).map_err(|e| CoreError::io("open quarantined file", e))?;
+            let mut src = File::open(fs_path(current))
+                .map_err(|e| CoreError::io("open quarantined file", e))?;
             let mut writer = self.open_staged_file(safe)?;
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -529,95 +707,311 @@ impl IsolatedStaging {
     /// Atomically commits all staged entries into `dest_root` without clobbering
     /// existing files, stamping every committed regular file with Mark-of-the-Web
     /// (`ZoneId=3`) before returning.
+    ///
+    /// - Assigns a shared collision suffix to top-level Apple Live Photo pairs
+    ///   (`.HEIC`/`.JPG` + `.MOV` with matching stem) so pairs are never split apart.
+    /// - Uses directory-aware collision naming (`Release 2.0` -> `Release 2.0 (1)`).
+    /// - Rolls back ALL partially moved top-level items on mid-commit failure so
+    ///   `dest_root` is never left with half-committed folders or unstamped siblings.
     pub fn commit(self) -> Result<CommitOutcome> {
-        verify_no_reparse_or_symlink(&self.dest_root, &self.dest_root)?;
+        self.commit_inner(None).map_err(|(err, _)| err)
+    }
 
-        // Pre-stamp staged files (on Windows this writes `:Zone.Identifier` prior to
-        // `MoveFileExW` so no file ever appears in `dest_root` without MotW).
-        for rel in &self.staged_files {
-            let staged_file = rel.join_onto(self.staging_dir.path());
-            self.motw.pre_commit_stamp(&staged_file)?;
-        }
+    /// Commits staged entries like [`Self::commit`], but if commit fails after upload data
+    /// has already been staged, rolls back any partially moved files from `dest_root` AND
+    /// preserves all staged files in a clearly named recovery directory under
+    /// `<dest_root>/JustDrop-Quarantine/transfer-<transfer_id>-<timestamp>/` instead of
+    /// silently deleting received user data.
+    pub fn commit_or_preserve(
+        self,
+        transfer_id: u64,
+    ) -> std::result::Result<CommitOutcome, (CoreError, Option<PathBuf>)> {
+        self.commit_inner(Some(transfer_id))
+    }
 
-        let need_post_commit_stamp = !self.motw.pre_commit_is_sufficient();
-        let live_photo_top_pairs =
-            find_top_level_live_photo_pairs(self.staging_dir.path(), &self.top_level_order);
+    fn commit_inner(
+        self,
+        preserve_transfer_id: Option<u64>,
+    ) -> std::result::Result<CommitOutcome, (CoreError, Option<PathBuf>)> {
+        let mut this = self;
+        let _ = this.finish_active_file();
+        let mut moved_back_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
-        let mut committed_by_idx: Vec<Option<PathBuf>> = vec![None; self.top_level_order.len()];
-        let mut committed_files = Vec::with_capacity(self.staged_files.len());
-        let mut handled_indices = HashSet::new();
+        let outcome_res: Result<CommitOutcome> = (|| {
+            verify_no_reparse_or_symlink(&this.dest_root, &this.dest_root)?;
 
-        for (idx, top_name) in self.top_level_order.iter().enumerate() {
-            if handled_indices.contains(&idx) {
-                continue;
+            // Pre-stamp staged files (on Windows this writes `:Zone.Identifier` prior to
+            // `MoveFileExW` so no file ever appears in `dest_root` without MotW).
+            for rel in &this.staged_files {
+                let staged_file = rel.join_onto(this.staging_dir.path());
+                this.motw.pre_commit_stamp(&staged_file)?;
             }
-            if let Some(&partner_idx) = live_photo_top_pairs.get(&idx) {
-                let partner_name = &self.top_level_order[partner_idx];
-                let src_a = self.staging_dir.path().join(top_name);
-                let src_b = self.staging_dir.path().join(partner_name);
-                let (dst_a, dst_b) = move_live_photo_pair_no_clobber(
-                    &src_a,
-                    top_name,
-                    &src_b,
-                    partner_name,
-                    &self.dest_root,
-                )?;
-                handled_indices.insert(idx);
-                handled_indices.insert(partner_idx);
 
-                for (slot_idx, final_top) in [(idx, dst_a), (partner_idx, dst_b)] {
-                    verify_no_reparse_or_symlink(&self.dest_root, &final_top)?;
-                    let mut files_for_top = Vec::new();
-                    collect_regular_files(&self.dest_root, &final_top, &mut files_for_top)?;
-                    if need_post_commit_stamp {
-                        for file_path in &files_for_top {
-                            if let Err(err) = self.motw.stamp_file(file_path) {
-                                let _ = fs::remove_file(file_path);
-                                return Err(err);
+            let need_post_commit_stamp = !this.motw.pre_commit_is_sufficient();
+            let units = group_top_level_units(this.staging_dir.path(), &this.top_level_order);
+            let mut committed_paths = Vec::with_capacity(this.top_level_order.len());
+            let mut committed_files = Vec::with_capacity(this.staged_files.len());
+
+            for unit in units {
+                match unit {
+                    TopCommitUnit::Single(top_name) => {
+                        let staged_src = this.staging_dir.path().join(&top_name);
+                        let final_top =
+                            move_unique_no_clobber(&staged_src, &this.dest_root, &top_name)?;
+                        moved_back_pairs.push((staged_src, final_top.clone()));
+
+                        verify_no_reparse_or_symlink(&this.dest_root, &final_top)?;
+                        let mut files_for_top = Vec::new();
+                        collect_regular_files(&this.dest_root, &final_top, &mut files_for_top)?;
+                        if need_post_commit_stamp {
+                            for file_path in &files_for_top {
+                                this.motw.stamp_file(file_path)?;
                             }
                         }
+                        committed_paths.push(final_top);
+                        committed_files.extend(files_for_top);
                     }
-                    committed_by_idx[slot_idx] = Some(final_top);
-                    committed_files.extend(files_for_top);
+                    TopCommitUnit::LivePhotoPair {
+                        image_name,
+                        video_name,
+                    } => {
+                        let staged_img = this.staging_dir.path().join(&image_name);
+                        let staged_vid = this.staging_dir.path().join(&video_name);
+                        let (final_img, final_vid) = move_live_photo_pair_no_clobber(
+                            &staged_img,
+                            &staged_vid,
+                            &this.dest_root,
+                            &image_name,
+                            &video_name,
+                        )?;
+                        moved_back_pairs.push((staged_img, final_img.clone()));
+                        moved_back_pairs.push((staged_vid, final_vid.clone()));
+
+                        for final_top in [&final_img, &final_vid] {
+                            verify_no_reparse_or_symlink(&this.dest_root, final_top)?;
+                            let mut files_for_top = Vec::new();
+                            collect_regular_files(&this.dest_root, final_top, &mut files_for_top)?;
+                            if need_post_commit_stamp {
+                                for file_path in &files_for_top {
+                                    this.motw.stamp_file(file_path)?;
+                                }
+                            }
+                            committed_paths.push(final_top.clone());
+                            committed_files.extend(files_for_top);
+                        }
+                    }
                 }
-                continue;
             }
 
-            let staged_src = self.staging_dir.path().join(top_name);
-            let final_top = move_unique_no_clobber(&staged_src, &self.dest_root, top_name)?;
-            verify_no_reparse_or_symlink(&self.dest_root, &final_top)?;
+            let live_photo_pairs = detect_live_photo_pairs(&committed_files);
+            let total_bytes = this.total_bytes;
 
-            let mut files_for_top = Vec::new();
-            collect_regular_files(&self.dest_root, &final_top, &mut files_for_top)?;
+            Ok(CommitOutcome {
+                committed_paths,
+                committed_files,
+                live_photo_pairs,
+                total_bytes,
+            })
+        })();
 
-            if need_post_commit_stamp {
-                for file_path in &files_for_top {
-                    if let Err(err) = self.motw.stamp_file(file_path) {
-                        // Fail closed: remove any unstamped committed file immediately.
-                        let _ = fs::remove_file(file_path);
-                        return Err(err);
+        match outcome_res {
+            Ok(outcome) => {
+                // `this` drops here, unregistering and removing the empty `.justdrop-staging-*` dir.
+                drop(this);
+                Ok(outcome)
+            }
+            Err(err) => {
+                // Roll back ALL partially moved top-level items from `dest_root` so no partial
+                // folders or unstamped sibling files remain exposed in the destination directory.
+                if let Some(transfer_id) = preserve_transfer_id {
+                    for (staged_src, final_dest) in moved_back_pairs.into_iter().rev() {
+                        if move_no_clobber(&final_dest, &staged_src).is_err() {
+                            remove_path_best_effort(&final_dest);
+                        }
                     }
+                    let recovery = if this.has_entries() {
+                        preserve_staging_dir_to_recovery(
+                            this.staging_dir.path(),
+                            &this.dest_root,
+                            transfer_id,
+                        )
+                    } else {
+                        None
+                    };
+                    drop(this);
+                    Err((err, recovery))
+                } else {
+                    for (_, final_dest) in moved_back_pairs.into_iter().rev() {
+                        remove_path_best_effort(&final_dest);
+                    }
+                    drop(this);
+                    Err((err, None))
                 }
             }
-
-            committed_by_idx[idx] = Some(final_top);
-            committed_files.extend(files_for_top);
         }
-
-        let committed_paths: Vec<PathBuf> = committed_by_idx.into_iter().flatten().collect();
-        let live_photo_pairs = detect_live_photo_pairs(&committed_files);
-        let total_bytes = self.total_bytes;
-
-        // Dropping `self.staging_dir` removes the empty `.justdrop-staging-*` directory.
-        drop(self.staging_dir);
-
-        Ok(CommitOutcome {
-            committed_paths,
-            committed_files,
-            live_photo_pairs,
-            total_bytes,
-        })
     }
+}
+
+impl Drop for IsolatedStaging {
+    fn drop(&mut self) {
+        let _ = self.active_file.take();
+        let path = self.staging_dir.path();
+        unregister_active_temp_dir(path);
+        // On Windows, `tempfile::TempDir::drop` uses unprefixed paths which fail to clean up
+        // >260-char staged trees when `LongPathsEnabled` is 0; remove via `\\?\` first.
+        #[cfg(windows)]
+        {
+            let ext = fs_path(path);
+            if ext.exists() {
+                let _ = fs::remove_dir_all(&*ext);
+            }
+        }
+    }
+}
+
+/// Preserves received files from a failed post-upload staging/quarantine directory into a
+/// clearly named recovery folder under `<dest_root>/JustDrop-Quarantine/transfer-<id>-<ts>/`
+/// so user data is never silently destroyed after an upload finishes.
+pub fn preserve_staging_dir_to_recovery(
+    staging_dir: &Path,
+    dest_root: &Path,
+    transfer_id: u64,
+) -> Option<PathBuf> {
+    let entry_names: Vec<std::ffi::OsString> = fs::read_dir(fs_path(staging_dir))
+        .ok()?
+        .filter_map(|r| r.ok().map(|e| e.file_name()))
+        .collect();
+    if entry_names.is_empty() {
+        return None;
+    }
+
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let quarantine_parent = dest_root.join(RECOVERY_QUARANTINE_DIR_NAME);
+    if fs::create_dir_all(fs_path(&quarantine_parent)).is_err() {
+        return None;
+    }
+    let recovery_dir = quarantine_parent.join(format!("transfer-{transfer_id}-{ts_ms}"));
+    if fs::create_dir_all(fs_path(&recovery_dir)).is_err() {
+        return None;
+    }
+
+    let mut moved_any = false;
+    for name in entry_names {
+        let src = staging_dir.join(&name);
+        let dst = recovery_dir.join(&name);
+        if move_no_clobber(&src, &dst).is_ok() || copy_recursive_fallback(&src, &dst).is_ok() {
+            moved_any = true;
+            remove_path_best_effort(&src);
+        }
+    }
+
+    if moved_any {
+        Some(recovery_dir)
+    } else {
+        let _ = fs::remove_dir_all(fs_path(&recovery_dir));
+        None
+    }
+}
+
+fn copy_recursive_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(fs_path(src))?;
+    if meta.is_file() {
+        fs::copy(fs_path(src), fs_path(dst))?;
+        Ok(())
+    } else if meta.is_dir() {
+        fs::create_dir_all(fs_path(dst))?;
+        for entry in fs::read_dir(fs_path(src))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            copy_recursive_fallback(&src.join(&name), &dst.join(&name))?;
+        }
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_path_best_effort(path: &Path) {
+    let ext = fs_path(path);
+    if let Ok(meta) = fs::symlink_metadata(&*ext) {
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(&*ext);
+        } else {
+            let _ = fs::remove_file(&*ext);
+        }
+    }
+}
+
+enum TopCommitUnit {
+    Single(String),
+    LivePhotoPair {
+        image_name: String,
+        video_name: String,
+    },
+}
+
+fn live_photo_role(staging_dir: &Path, top_name: &str) -> Option<(String, bool)> {
+    let full = staging_dir.join(top_name);
+    let meta = fs::symlink_metadata(fs_path(&full)).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let path = Path::new(top_name);
+    let stem = path.file_stem()?.to_str()?;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "heic" | "heif" | "jpg" | "jpeg" => Some((stem.to_ascii_lowercase(), true)),
+        "mov" => Some((stem.to_ascii_lowercase(), false)),
+        _ => None,
+    }
+}
+
+fn group_top_level_units(staging_dir: &Path, top_level_order: &[String]) -> Vec<TopCommitUnit> {
+    let mut images_by_stem: HashMap<String, String> = HashMap::new();
+    let mut videos_by_stem: HashMap<String, String> = HashMap::new();
+
+    for name in top_level_order {
+        if let Some((stem_lower, is_image)) = live_photo_role(staging_dir, name) {
+            if is_image {
+                images_by_stem
+                    .entry(stem_lower)
+                    .or_insert_with(|| name.clone());
+            } else {
+                videos_by_stem
+                    .entry(stem_lower)
+                    .or_insert_with(|| name.clone());
+            }
+        }
+    }
+
+    let mut consumed: HashSet<String> = HashSet::new();
+    let mut units = Vec::with_capacity(top_level_order.len());
+    for name in top_level_order {
+        if consumed.contains(name) {
+            continue;
+        }
+        if let Some((stem_lower, _)) = live_photo_role(staging_dir, name)
+            && let (Some(img), Some(vid)) = (
+                images_by_stem.get(&stem_lower),
+                videos_by_stem.get(&stem_lower),
+            )
+            && (name == img || name == vid)
+        {
+            consumed.insert(img.clone());
+            consumed.insert(vid.clone());
+            units.push(TopCommitUnit::LivePhotoPair {
+                image_name: img.clone(),
+                video_name: vid.clone(),
+            });
+            continue;
+        }
+        consumed.insert(name.clone());
+        units.push(TopCommitUnit::Single(name.clone()));
+    }
+    units
 }
 
 /// Streaming writer for a single staged regular file enforcing single-file and
@@ -675,16 +1069,15 @@ fn rel_path_to_unix_string(rel: &Path) -> Result<String> {
 
 fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     verify_no_reparse_or_symlink(dest_root, current)?;
-    let current_fs = long_path_for_fs(current);
-    let meta =
-        fs::symlink_metadata(&*current_fs).map_err(|e| CoreError::io("stat committed entry", e))?;
-    if is_disallowed_reparse_point(current, &meta) {
+    let meta = fs::symlink_metadata(fs_path(current))
+        .map_err(|e| CoreError::io("stat committed entry", e))?;
+    if is_disallowed_reparse_or_symlink(current, &meta, false)? {
         return Err(CoreError::SymlinkEscape);
     }
     if meta.is_file() {
         out.push(current.to_path_buf());
     } else if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(&*current_fs)
+        let mut children: Vec<PathBuf> = fs::read_dir(fs_path(current))
             .map_err(|e| CoreError::io("read committed dir", e))?
             .map(|r| r.map(|e| current.join(e.file_name())))
             .collect::<io::Result<Vec<_>>>()
@@ -701,97 +1094,25 @@ fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf
     Ok(())
 }
 
-/// Identifies top-level regular-file Apple Live Photo pairs (`.HEIC`/`.HEIF`/`.JPG`/`.JPEG`
-/// + `.MOV` with matching case-insensitive stem) so collision numbering keeps both files paired.
-fn find_top_level_live_photo_pairs(
-    staging_dir: &Path,
-    top_level_order: &[String],
-) -> HashMap<usize, usize> {
-    let mut stills: HashMap<String, usize> = HashMap::new();
-    let mut videos: HashMap<String, usize> = HashMap::new();
+/// Moves `staged_src` into `dest_root` under `base_name` (or `name (1).ext`, `name (2).ext`
+/// for files; `name (1)`, `name (2)` for directories) using atomic no-clobber semantics so an
+/// existing file or symlink is never overwritten.
+fn move_unique_no_clobber(staged_src: &Path, dest_root: &Path, base_name: &str) -> Result<PathBuf> {
+    let is_dir = fs::symlink_metadata(fs_path(staged_src))
+        .map_err(|e| CoreError::io("stat staged entry before commit", e))?
+        .is_dir();
 
-    for (idx, name) in top_level_order.iter().enumerate() {
-        let path = staging_dir.join(name);
-        let Ok(meta) = fs::symlink_metadata(&*long_path_for_fs(&path)) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let p = Path::new(name);
-        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let key = stem.to_ascii_lowercase();
-        match ext.to_ascii_lowercase().as_str() {
-            "heic" | "heif" | "jpg" | "jpeg" => {
-                stills.entry(key).or_insert(idx);
-            }
-            "mov" => {
-                videos.entry(key).or_insert(idx);
-            }
-            _ => {}
-        }
-    }
-
-    let mut pairs = HashMap::new();
-    for (key, still_idx) in stills {
-        if let Some(&video_idx) = videos.get(&key) {
-            pairs.insert(still_idx, video_idx);
-            pairs.insert(video_idx, still_idx);
-        }
-    }
-    pairs
-}
-
-/// Atomically moves a paired Live Photo still image and companion `.MOV` into `dest_root`
-/// with the exact same collision index (e.g. `IMG_0001 (1).HEIC` and `IMG_0001 (1).MOV`).
-fn move_live_photo_pair_no_clobber(
-    src_a: &Path,
-    name_a: &str,
-    src_b: &Path,
-    name_b: &str,
-    dest_root: &Path,
-) -> Result<(PathBuf, PathBuf)> {
     for attempt in 0..MAX_COLLISION_ATTEMPTS {
-        let cand_a = if attempt == 0 {
-            name_a.to_string()
+        let candidate = if attempt == 0 {
+            base_name.to_string()
         } else {
-            collision_name(name_a, attempt)
+            collision_name_for_kind(base_name, attempt, is_dir)
         };
-        let cand_b = if attempt == 0 {
-            name_b.to_string()
-        } else {
-            collision_name(name_b, attempt)
-        };
-        let target_a = dest_root.join(&cand_a);
-        let target_b = dest_root.join(&cand_b);
-
-        if fs::symlink_metadata(&*long_path_for_fs(&target_a)).is_ok()
-            || fs::symlink_metadata(&*long_path_for_fs(&target_b)).is_ok()
-        {
-            continue;
-        }
-
-        match move_no_clobber(src_a, &target_a) {
-            Ok(()) => {}
+        let target = dest_root.join(&candidate);
+        match move_no_clobber(staged_src, &target) {
+            Ok(()) => return Ok(target),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(CoreError::io("atomic commit move (live photo pair)", e)),
-        }
-
-        match move_no_clobber(src_b, &target_b) {
-            Ok(()) => return Ok((target_a, target_b)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let _ = move_no_clobber(&target_a, src_a);
-                continue;
-            }
-            Err(e) => {
-                let _ = move_no_clobber(&target_a, src_a);
-                return Err(CoreError::io("atomic commit move (live photo pair)", e));
-            }
+            Err(e) => return Err(CoreError::io("atomic commit move", e)),
         }
     }
     Err(CoreError::CollisionExhausted {
@@ -799,20 +1120,52 @@ fn move_live_photo_pair_no_clobber(
     })
 }
 
-/// Moves `staged_src` into `dest_root` under `base_name` (or `name (1).ext`, `name (2).ext`, ...)
-/// using atomic no-clobber semantics so an existing file or symlink is never overwritten.
-fn move_unique_no_clobber(staged_src: &Path, dest_root: &Path, base_name: &str) -> Result<PathBuf> {
+/// Atomically moves a Live Photo pair (`image_name` + `video_name`) into `dest_root` using
+/// one shared collision suffix so neither half is orphaned when only one half collides.
+fn move_live_photo_pair_no_clobber(
+    staged_img: &Path,
+    staged_vid: &Path,
+    dest_root: &Path,
+    image_name: &str,
+    video_name: &str,
+) -> Result<(PathBuf, PathBuf)> {
     for attempt in 0..MAX_COLLISION_ATTEMPTS {
-        let candidate = if attempt == 0 {
-            base_name.to_string()
+        let cand_img = if attempt == 0 {
+            image_name.to_string()
         } else {
-            collision_name(base_name, attempt)
+            collision_name(image_name, attempt)
         };
-        let target = dest_root.join(&candidate);
-        match move_no_clobber(staged_src, &target) {
-            Ok(()) => return Ok(target),
+        let cand_vid = if attempt == 0 {
+            video_name.to_string()
+        } else {
+            collision_name(video_name, attempt)
+        };
+        let dst_img = dest_root.join(&cand_img);
+        let dst_vid = dest_root.join(&cand_vid);
+
+        match move_no_clobber(staged_img, &dst_img) {
+            Ok(()) => match move_no_clobber(staged_vid, &dst_vid) {
+                Ok(()) => return Ok((dst_img, dst_vid)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Roll back the image back into staging so we can retry both with `attempt + 1`.
+                    if let Err(rb_err) = move_no_clobber(&dst_img, staged_img) {
+                        remove_path_best_effort(&dst_img);
+                        return Err(CoreError::io(
+                            "rollback Live Photo image during collision retry",
+                            rb_err,
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    if move_no_clobber(&dst_img, staged_img).is_err() {
+                        remove_path_best_effort(&dst_img);
+                    }
+                    return Err(CoreError::io("atomic commit move Live Photo video", e));
+                }
+            },
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(CoreError::io("atomic commit move", e)),
+            Err(e) => return Err(CoreError::io("atomic commit move Live Photo image", e)),
         }
     }
     Err(CoreError::CollisionExhausted {
@@ -832,15 +1185,18 @@ fn file_link_count(path: &Path, _: &fs::Metadata) -> Result<u64> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let file = File::open(&*long_path_for_fs(path))
-        .map_err(|e| CoreError::io("open file for link count", e))?;
+    let extended = crate::motw::to_windows_extended_path(path);
+    let file = File::open(&extended).map_err(|e| CoreError::io("open file for link count", e))?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` is a valid open handle and `info` is a valid out-parameter.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(
         |e| {
             CoreError::io(
                 "GetFileInformationByHandle",
-                io::Error::other(e.to_string()),
+                io::Error::other(format!(
+                    "GetFileInformationByHandle failed (0x{:08x}): {e}",
+                    e.code().0 as u32
+                )),
             )
         },
     )?;
@@ -852,18 +1208,19 @@ fn file_link_count(_: &Path, _: &fs::Metadata) -> Result<u64> {
     Ok(1)
 }
 
-/// Windows atomic no-clobber move via `MoveFileExW` WITHOUT `MOVEFILE_REPLACE_EXISTING`.
-///
-/// Automatically prepends `\\?\` for paths reaching 240 UTF-16 code units and preserves
-/// the underlying Win32 error code on failure.
+/// Windows atomic no-clobber move via `MoveFileExW` WITHOUT `MOVEFILE_REPLACE_EXISTING`,
+/// applying `\\?\` extended-length path prefixes so >260-character paths succeed.
 #[cfg(windows)]
 fn move_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::PCWSTR;
 
-    let from_wide = encode_windows_path_wide(from);
-    let to_wide = encode_windows_path_wide(to);
+    use std::os::windows::ffi::OsStrExt;
+    let from_ext = crate::motw::to_windows_extended_path(from);
+    let to_ext = crate::motw::to_windows_extended_path(to);
+    let from_wide: Vec<u16> = from_ext.encode_wide().chain(std::iter::once(0)).collect();
+    let to_wide: Vec<u16> = to_ext.encode_wide().chain(std::iter::once(0)).collect();
 
     // SAFETY: Both pointers reference NUL-terminated UTF-16 buffers that outlive the call.
     // Flags = 0 guarantees Windows never replaces an existing destination file or directory.
@@ -877,14 +1234,15 @@ fn move_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     match res {
         Ok(()) => Ok(()),
         Err(err) => {
-            let win_err = (err.code().0 as u32) & 0xFFFF;
+            let hr = err.code().0 as u32;
+            let win_err = hr & 0xFFFF;
             if win_err == ERROR_ALREADY_EXISTS.0 || win_err == ERROR_FILE_EXISTS.0 {
                 Err(io::Error::from(io::ErrorKind::AlreadyExists))
             } else if win_err != 0 {
                 Err(io::Error::from_raw_os_error(win_err as i32))
             } else {
                 Err(io::Error::other(format!(
-                    "Windows atomic no-clobber MoveFileExW failed: {err}"
+                    "Windows atomic no-clobber MoveFileExW failed (Win32 error {win_err} / 0x{hr:08x}): {err}"
                 )))
             }
         }

@@ -13,7 +13,8 @@ namespace JustDrop.App.ViewModels;
 
 /// <summary>
 /// ViewModel for the Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click,
-/// including pin-window state for drag-and-drop, inline error banner, and synchronized visibility.
+/// including pin-window state for Explorer drag-and-drop, actionable error/CTA banner,
+/// live Everyone countdown, and synchronized visibility.
 /// </summary>
 public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
 {
@@ -24,6 +25,8 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(PinGlyph))]
     [NotifyPropertyChangedFor(nameof(PinTooltip))]
+    [NotifyPropertyChangedFor(nameof(PinAutomationName))]
+    [NotifyPropertyChangedFor(nameof(DropZoneSubtitle))]
     private bool _isPinned;
 
     public AppStateStore Store => _store;
@@ -45,11 +48,73 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     public bool IsReceiveOnly => _store.ActiveRadio?.ReceiveOnly == true;
 
     public bool HasError => _store.LastError is not null;
-    public string ErrorHeadline => _store.LastError?.WhatHappened ?? string.Empty;
-    public string ErrorActionLabel => Loc.Get("FlyoutErrorOpenMainBtn");
+    public bool IsPcieAuthorizationRequired => _store.IsPcieAuthorizationRequired;
+    public bool IsExperimentalTier3AuthorizationRequired => _store.IsExperimentalTier3AuthorizationRequired;
+    public bool ShowErrorBanner => HasError || IsPcieAuthorizationRequired || IsExperimentalTier3AuthorizationRequired;
 
-    public string PinGlyph => IsPinned ? "\uE77A" : "\uE718";
+    public string ErrorTitle
+    {
+        get
+        {
+            if (_store.LastError is { WhatHappened: var what } && !string.IsNullOrWhiteSpace(what))
+                return what;
+            if (IsPcieAuthorizationRequired)
+                return Loc.Get("RadioStatePcieAuthRequired");
+            if (IsExperimentalTier3AuthorizationRequired)
+                return Loc.Get("RadioStateExperimentalTier3AuthRequired");
+            return string.Empty;
+        }
+    }
+
+    public string ErrorDetail
+    {
+        get
+        {
+            if (_store.LastError is { } err)
+                return !string.IsNullOrWhiteSpace(err.HowToFix) ? err.HowToFix : err.Why;
+            if (IsPcieAuthorizationRequired)
+                return Loc.Get("FlyoutPcieAuthHint");
+            if (IsExperimentalTier3AuthorizationRequired)
+                return Loc.Get("FlyoutTier3AuthHint");
+            return string.Empty;
+        }
+    }
+
+    public bool ShowPcieAuthAction => IsPcieAuthorizationRequired;
+    public bool ShowTier3AuthAction => !IsPcieAuthorizationRequired && IsExperimentalTier3AuthorizationRequired;
+    public bool ShowIdentitySettingsAction =>
+        !ShowPcieAuthAction
+        && !ShowTier3AuthAction
+        && _store.LastError?.Code == ServiceErrorCode.IdentityError;
+    public bool ShowCompatAction =>
+        !ShowPcieAuthAction
+        && !ShowTier3AuthAction
+        && !ShowIdentitySettingsAction
+        && (_store.LastError?.Code == ServiceErrorCode.PreflightRejected
+            || _store.RadioState == RadioLifecycleState.Unsupported);
+    public bool ShowGenericErrorAction =>
+        HasError
+        && !ShowPcieAuthAction
+        && !ShowTier3AuthAction
+        && !ShowIdentitySettingsAction
+        && !ShowCompatAction;
+    public bool HasErrorAction =>
+        ShowPcieAuthAction || ShowTier3AuthAction || ShowIdentitySettingsAction || ShowCompatAction || ShowGenericErrorAction;
+
+    public string PinGlyph => IsPinned ? "\uE840" : "\uE718";
     public string PinTooltip => IsPinned ? Loc.Get("FlyoutUnpinTooltip") : Loc.Get("FlyoutPinTooltip");
+    public string PinAutomationName => IsPinned ? Loc.Get("FlyoutUnpinAutomation") : Loc.Get("FlyoutPinAutomation");
+
+    public string ToggleAutomationName => Loc.Get("FlyoutToggleAutomation");
+    public string DropZoneAutomationName => Loc.Get("FlyoutDropZoneAutomation");
+    public string SendFolderAutomationName => Loc.Get("FlyoutSendFolderAutomation");
+    public string SendLinkAutomationName => Loc.Get("FlyoutSendLinkAutomation");
+
+    public string AuthorizePcieLabel => Loc.Get("OverviewAuthorizePcieBtn");
+    public string AuthorizeTier3Label => Loc.Get("OverviewAuthorizeExperimentalTier3Btn");
+    public string OpenCompatActionLabel => Loc.Get("OverviewOpenCompatBtn");
+    public string OpenSettingsActionLabel => Loc.Get("FlyoutOpenSettingsAction");
+    public string ErrorActionLabel => Loc.Get("FlyoutErrorOpenMainBtn");
 
     public string VisibilityOffLabel => Loc.Get("VisibilityOff");
     public string VisibilityContactsLabel => Loc.Get("VisibilityContactsOnly");
@@ -57,7 +122,7 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     public string RadioReceiveOnlyLabel => Loc.Get("RadioReceiveOnlyBadge");
     public string DropZoneTitle => Loc.Get("FlyoutDropZoneTitle");
     public string DropZoneSubtitle => IsPinned
-        ? Loc.Get("FlyoutDropZoneSubtitlePinned")
+        ? Loc.Get("FlyoutDropZonePinnedSubtitle")
         : Loc.Get("FlyoutDropZoneSubtitle");
     public string SendFolderLabel => Loc.Get("FlyoutBtnSendFolder");
     public string SendLinkLabel => Loc.Get("FlyoutBtnSendLink");
@@ -73,11 +138,6 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
         _store.Localization.LanguageChanged += OnLanguageChanged;
     }
 
-    partial void OnIsPinnedChanged(bool value)
-    {
-        OnPropertyChanged(nameof(DropZoneSubtitle));
-    }
-
     [RelayCommand]
     private void TogglePin()
     {
@@ -88,6 +148,7 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     private async Task ToggleAirDropAsync(bool isOn)
     {
         await _store.SetAirDropEnabledAsync(isOn);
+        RaiseAllProperties();
     }
 
     [RelayCommand]
@@ -100,6 +161,21 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
             _ => ServiceVisibilityMode.Off,
         };
         await _store.SetVisibilityAsync(mode);
+        RaiseAllProperties();
+    }
+
+    [RelayCommand]
+    private async Task AuthorizePcieAsync()
+    {
+        await _store.AuthorizeAndEnablePcieAsync();
+        RaiseAllProperties();
+    }
+
+    [RelayCommand]
+    private async Task AuthorizeExperimentalTier3Async()
+    {
+        await _store.AuthorizeAndEnableExperimentalTier3Async();
+        RaiseAllProperties();
     }
 
     [RelayCommand]

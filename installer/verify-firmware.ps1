@@ -1,25 +1,35 @@
 <#
 .SYNOPSIS
-    Downloads and cryptographically verifies upstream Realtek PCIe firmware
-    (`rtw89/rtw8852c_fw-1.bin`, `rtlwifi/rtl8821aefw_29.bin`) and its
+    Downloads and cryptographically verifies upstream Realtek USB & PCIe firmware
+    (`rtw89/rtw8852c_fw-1.bin`, `rtw89/rtw8852b_fw-1.bin`, `rtw89/rtw8922a_fw-4.bin`,
+    `rtw88/rtw8822b_fw.bin`, `rtlwifi/rtl8821aefw_29.bin`) and its
     redistributable license notice (`LICENCE.rtlwifi_firmware.txt`) from
     official linux-firmware sources at build/packaging time without ever
     committing binary firmware blobs to git.
 
 .DESCRIPTION
-    1. Downloads `rtw89/rtw8852c_fw-1.bin`, `rtlwifi/rtl8821aefw_29.bin`, and
+    1. Downloads all supported Realtek USB & PCIe firmware blobs and
        `LICENSES/LICENCE.rtlwifi_firmware.txt` from `git.kernel.org` with
        automatic fallback to the official
        `gitlab.com/kernel-firmware/linux-firmware` mirror.
     2. Verifies exact pinned SHA-256 digests BEFORE staging:
-       - `rtw89/rtw8852c_fw-1.bin`:
+       - `rtw89/rtw8852c_fw-1.bin` (RTL8852CE PCIe):
          95e4226f7a4c2a506a5ea2bb8b6247842dd12fc312639750881c5bfdec7bbec5
-       - `rtlwifi/rtl8821aefw_29.bin`:
+       - `rtw89/rtw8852b_fw-1.bin` (RTL8852BE PCIe):
+         5b68415e3bfe72715d63a70703d4471b04b5475b8ff69cfdc8cdf48233cd5d3a
+       - `rtw89/rtw8922a_fw-4.bin` (RTL8922AE PCIe / RTL8912AU USB):
+         d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea
+       - `rtw88/rtw8822b_fw.bin` (RTL8812BU / RTL8822BU USB):
+         a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418
+       - `rtlwifi/rtl8821aefw_29.bin` (RTL8821AE PCIe):
          11e7ea00504fa2fa6f5216bb59403c4f2f20eec5b676c0add0695db3b0c4a335
        - `LICENCE.rtlwifi_firmware.txt`:
          a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e
     3. Stages verified artifacts to:
        - `<OutputDir>\rtw89\rtw8852c_fw-1.bin`
+       - `<OutputDir>\rtw89\rtw8852b_fw-1.bin`
+       - `<OutputDir>\rtw89\rtw8922a_fw-4.bin`
+       - `<OutputDir>\rtw88\rtw8822b_fw.bin`
        - `<OutputDir>\rtlwifi\rtl8821aefw_29.bin`
        - `<OutputDir>\LICENCE.rtlwifi_firmware.txt`
        and optionally copies `LICENCE.rtlwifi_firmware.txt` into `-LicenseDir`.
@@ -64,6 +74,39 @@ $Artifacts = @(
         Urls           = @(
             'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852c_fw-1.bin',
             'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/rtw89/rtw8852c_fw-1.bin'
+        )
+        WriteShaFile   = $true
+        IsLicense      = $false
+    },
+    [PSCustomObject]@{
+        Label          = 'rtw89/rtw8852b_fw-1.bin'
+        RelDest        = 'rtw89\rtw8852b_fw-1.bin'
+        ExpectedSha256 = '5b68415e3bfe72715d63a70703d4471b04b5475b8ff69cfdc8cdf48233cd5d3a'
+        Urls           = @(
+            'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852b_fw-1.bin',
+            'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/rtw89/rtw8852b_fw-1.bin'
+        )
+        WriteShaFile   = $true
+        IsLicense      = $false
+    },
+    [PSCustomObject]@{
+        Label          = 'rtw89/rtw8922a_fw-4.bin'
+        RelDest        = 'rtw89\rtw8922a_fw-4.bin'
+        ExpectedSha256 = 'd11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea'
+        Urls           = @(
+            'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8922a_fw-4.bin',
+            'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/rtw89/rtw8922a_fw-4.bin'
+        )
+        WriteShaFile   = $true
+        IsLicense      = $false
+    },
+    [PSCustomObject]@{
+        Label          = 'rtw88/rtw8822b_fw.bin'
+        RelDest        = 'rtw88\rtw8822b_fw.bin'
+        ExpectedSha256 = 'a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418'
+        Urls           = @(
+            'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8822b_fw.bin',
+            'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/rtw88/rtw8822b_fw.bin'
         )
         WriteShaFile   = $true
         IsLicense      = $false
@@ -209,7 +252,7 @@ try {
         }
     }
 
-    Write-Host "[verify-firmware] Staged verified Realtek PCIe firmware bundle (rtw89 + rtlwifi) into '$OutputDir'."
+    Write-Host "[verify-firmware] Staged verified Realtek USB & PCIe firmware bundle (rtw88 + rtw89 + rtlwifi) into '$OutputDir'."
 }
 finally {
     if (Test-Path -LiteralPath $tempWorkDir) {

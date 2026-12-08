@@ -1173,6 +1173,7 @@ async fn control_plane_rpc_subcommands_roundtrip_over_duplex_transport() {
                 label: "Alice".to_string(),
                 identifier: "alice@icloud.com".to_string(),
                 kind: None,
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1192,6 +1193,7 @@ async fn control_plane_rpc_subcommands_roundtrip_over_duplex_transport() {
                 label: "Bob".to_string(),
                 identifier: "+14155550199".to_string(),
                 kind: Some(ContactKindArg::Phone),
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1255,7 +1257,6 @@ async fn control_plane_rpc_subcommands_roundtrip_over_duplex_transport() {
     drop(session);
     let _ = server_task.await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bench_live_mode_computes_accurate_delta_data_phase_speed_across_polls() {
     use justdrop_cli::commands::bench::{BenchArgs, BenchMode, run_live_with_session};
@@ -1523,7 +1524,7 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
                 "session_token": "live-test-short-lived-token",
                 "cert_pem": cert_pem,
                 "private_key_pem": key_pem,
-                "expires_at_unix": unix_now() + 86_400,
+                "expires_at_unix": unix_now() + 86_400 * 30,
             }),
         )
         .await
@@ -1535,6 +1536,7 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
                 label: "Alice".to_string(),
                 identifier: "Alice@iCloud.com".to_string(),
                 kind: None,
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1555,6 +1557,7 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
                 label: "Bob".to_string(),
                 identifier: "+14155550199".to_string(),
                 kind: Some(ContactKindArg::Phone),
+                country_code: None,
             },
             pipe: CONTROL_PIPE_PATH.to_string(),
             lang: LangArg::EnUs,
@@ -1632,6 +1635,576 @@ async fn control_plane_cli_roundtrips_against_live_service_runtime() {
                 .to_ascii_lowercase()
                 .contains("not running"),
         "expected NotRunning RPC error, got: {send_err}"
+    );
+
+    drop(session);
+    let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sc12_sc13_sc15_cli_rpc_subcommands_identity_peers_enable_disable_auto_release_and_contacts()
+ {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::control::{
+        AutoReleaseArgs, ContactsAction, ContactsArgs, DisableArgs, EnableArgs, PeersArgs,
+        run_auto_release_with_session, run_contacts_with_session, run_disable_with_session,
+        run_enable_with_session, run_peers_with_session,
+    };
+    use justdrop_cli::commands::identity_status::{IdentityStatusArgs, run_with_session};
+    use justdrop_cli::commands::receive::parse_yes_no_answer;
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_core::RecordingMotwWriter;
+    use justdrop_diag::{
+        BleCapabilities, BusType, HostMetadata, MockProbe, OsInfo, RawAdapter, RawSystemSnapshot,
+        SecurityEnvironment, TelemetrySnapshot,
+    };
+    use justdrop_identity::{InMemorySecretStore, encode_pem_block, unix_now};
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, MockFirewallManager, MockRadioProcessController, PeerInfo,
+        ServiceConfig, ServiceRuntime, serve_rpc_stream,
+    };
+
+    // SC-13: parse_yes_no_answer accepts affirmative answers and rejects empty/no/garbage.
+    assert!(parse_yes_no_answer("y"));
+    assert!(parse_yes_no_answer("YES\n"));
+    assert!(!parse_yes_no_answer("n"));
+    assert!(!parse_yes_no_answer(""));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+
+    let snapshot = RawSystemSnapshot {
+        collected_at_utc: "2026-12-07T00:00:00Z".into(),
+        os: OsInfo {
+            platform: "windows".into(),
+            product_name: "Windows 11 Pro".into(),
+            major: 10,
+            minor: 0,
+            build: 22631,
+            display_version: Some("23H2".into()),
+            arch: "x86_64".into(),
+        },
+        adapters: vec![RawAdapter {
+            friendly_name: "TP-Link Archer T3U".into(),
+            description: Some("Realtek 8812BU Wireless LAN 802.11ac USB NIC".into()),
+            manufacturer: Some("Realtek".into()),
+            hardware_ids: vec![r"USB\VID_2357&PID_012D&REV_0210".into()],
+            driver_version: Some("1030.44.1014.2024".into()),
+            driver_provider: Some("Realtek".into()),
+            bus_hint: BusType::Usb,
+            is_present: true,
+            is_enabled: true,
+            is_wireless: true,
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
+            connected_ssid: None,
+        }],
+        ble: BleCapabilities {
+            adapter_present: true,
+            adapter_name: Some("Bluetooth".into()),
+            is_low_energy_supported: true,
+            is_peripheral_role_supported: true,
+            is_advertisement_offload_supported: true,
+            is_radio_on: true,
+            bluetooth_service_running: Some(true),
+            probe_error: None,
+        },
+        conflicting_virtual_adapters: Vec::new(),
+        security: SecurityEnvironment {
+            is_elevated: false,
+            se_lock_memory_privilege: false,
+        },
+        host: HostMetadata::default(),
+        telemetry: TelemetrySnapshot::default(),
+    };
+
+    let runtime = ServiceRuntime::with_motw_and_identity(
+        cfg,
+        Arc::new(MockProbe::new(snapshot)),
+        Arc::new(MockFirewallManager::new()),
+        Arc::new(MockRadioProcessController::new()),
+        Arc::new(RecordingMotwWriter::new()),
+        Arc::new(InMemorySecretStore::new()),
+    )
+    .expect("construct live ServiceRuntime");
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_srv = Arc::clone(&runtime);
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let rt = Arc::clone(&rt_srv);
+            async move { rt.handle_rpc(req).await }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+
+    // 1. SC-12: identity-status queries live service RPC (SignedOut -> Active after SignInIdentity).
+    let id_before = run_with_session(
+        &IdentityStatusArgs {
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            json: true,
+            lang: LangArg::EnUs,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live identity-status before sign-in");
+    let id_before_json: Value = serde_json::from_str(&id_before).unwrap();
+    assert_eq!(id_before_json["store_backend"], "service_rpc");
+    let before_status: justdrop_identity::IdentityStatus =
+        serde_json::from_value(id_before_json["status"].clone()).unwrap();
+    assert_eq!(before_status, justdrop_identity::IdentityStatus::SignedOut);
+
+    let dummy_der = vec![0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+    let _ = session
+        .call_result(
+            "SignInIdentity",
+            serde_json::json!({
+                "account_hint": "alice@icloud.com",
+                "session_token": "cli-test-token",
+                "cert_pem": encode_pem_block("CERTIFICATE", &dummy_der),
+                "private_key_pem": encode_pem_block("PRIVATE KEY", &dummy_der),
+                "expires_at_unix": unix_now() + 86_400 * 30,
+            }),
+        )
+        .await
+        .expect("SignInIdentity");
+
+    let id_after = run_with_session(
+        &IdentityStatusArgs {
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            json: true,
+            lang: LangArg::EnUs,
+        },
+        &mut session,
+    )
+    .await
+    .expect("live identity-status after sign-in");
+    let id_after_json: Value = serde_json::from_str(&id_after).unwrap();
+    assert_eq!(id_after_json["store_backend"], "service_rpc");
+    let after_status: justdrop_identity::IdentityStatus =
+        serde_json::from_value(id_after_json["status"].clone()).unwrap();
+    assert!(
+        matches!(
+            after_status,
+            justdrop_identity::IdentityStatus::Active { .. }
+        ),
+        "expected Active identity status, got: {after_status:?}"
+    );
+
+    // 2. SC-13: enable / peers / disable RPC subcommands round-trip cleanly.
+    let en_out = run_enable_with_session(
+        &EnableArgs {
+            allow_pcie: false,
+            allow_experimental_tier3: false,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("enable");
+    let en_json: Value = serde_json::from_str(&en_out).unwrap();
+    assert_eq!(en_json["state"], "Running_USB");
+
+    runtime
+        .upsert_peer(PeerInfo {
+            peer_id: "peer-1".into(),
+            computer_name: "Alice's iPhone".into(),
+            model_name: Some("iPhone16,1".into()),
+            address: "[fe80::1%5]:8771".into(),
+        })
+        .unwrap();
+    let peers_out = run_peers_with_session(
+        &PeersArgs {
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("peers");
+    let peers_json: Value = serde_json::from_str(&peers_out).unwrap();
+    assert_eq!(peers_json.as_array().unwrap().len(), 1);
+    assert_eq!(peers_json[0]["peer_id"], "peer-1");
+
+    let dis_out = run_disable_with_session(
+        &DisableArgs {
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("disable");
+    let dis_json: Value = serde_json::from_str(&dis_out).unwrap();
+    assert_eq!(dis_json["state"], "Idle");
+
+    // 3. SC-15: auto-release preserves existing `enabled` when only `--idle-secs` is passed,
+    //    and preserves existing `idle_secs` when only `--disable` is passed!
+    let _ = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: true,
+            disable: false,
+            enabled: None,
+            idle_secs: Some(240),
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("initial enable auto-release");
+
+    let idle_only = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: false,
+            disable: false,
+            enabled: None,
+            idle_secs: Some(420),
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("update idle_secs only");
+    let idle_only_json: Value = serde_json::from_str(&idle_only).unwrap();
+    assert_eq!(
+        idle_only_json["enabled"], true,
+        "passing only --idle-secs must preserve enabled=true"
+    );
+    assert_eq!(idle_only_json["idle_secs"], 420);
+
+    let disable_only = run_auto_release_with_session(
+        &AutoReleaseArgs {
+            enable: false,
+            disable: true,
+            enabled: None,
+            idle_secs: None,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("update disable only");
+    let disable_only_json: Value = serde_json::from_str(&disable_only).unwrap();
+    assert_eq!(disable_only_json["enabled"], false);
+    assert_eq!(
+        disable_only_json["idle_secs"], 420,
+        "passing only --disable must preserve idle_secs=420"
+    );
+
+    // 4. SC-15: contacts list prints full 64-char hash in human text mode, and prefix remove works.
+    let added = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Charlie".to_string(),
+                identifier: "charlie@icloud.com".to_string(),
+                kind: None,
+                country_code: None,
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("add contact");
+    let full_hash = serde_json::from_str::<Value>(&added).unwrap()["hash_hex"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(full_hash.len(), 64);
+
+    let list_text = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::List,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: false,
+        },
+        &mut session,
+    )
+    .await
+    .expect("list contacts text");
+    assert!(
+        list_text.contains(&full_hash),
+        "human-readable contacts list must display full 64-char hash, got:\n{list_text}"
+    );
+
+    let rm_prefix = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Remove {
+                hash_hex: full_hash[..12].to_string(),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("remove contact by prefix");
+    let rm_json: Value = serde_json::from_str(&rm_prefix).unwrap();
+    assert_eq!(rm_json["removed"], true);
+    assert_eq!(rm_json["hash_hex"], full_hash);
+
+    drop(session);
+    let _ = server_task.await;
+}
+
+#[test]
+fn sc14_sc15_check_update_strict_verification_and_radio_probe_firmware_paths() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::check_update::{
+        ChannelArg, CheckUpdateArgs, run_with_active_transfers,
+    };
+    use justdrop_cli::commands::radio_probe::default_firmware_search_dirs;
+    use justdrop_service::{CONTROL_PIPE_PATH, default_service_data_dir};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let artifact = tmp.path().join("justdrop-setup.msi");
+    let payload = b"mock-signed-installer-payload-bytes";
+    std::fs::write(&artifact, payload).unwrap();
+    let good_sha = justdrop_service::sha256_hex_bytes(payload);
+
+    // 1. Offline check-update without --manifest-file MUST fail (never falsely claim "up to date").
+    let offline_out = run_justdrop(&["check-update", "--lang", "en-US"]);
+    assert!(
+        !offline_out.status.success(),
+        "check-update without --manifest-file must exit non-zero, stdout={}",
+        String::from_utf8_lossy(&offline_out.stdout)
+    );
+
+    // 2. Standalone --verify-artifact without --expected-sha256 or --manifest-file MUST fail!
+    let no_hash = run_justdrop(&[
+        "check-update",
+        "--verify-artifact",
+        artifact.to_str().unwrap(),
+    ]);
+    assert!(
+        !no_hash.status.success(),
+        "standalone --verify-artifact without expected hash must exit non-zero"
+    );
+
+    // 3. Standalone --verify-artifact with matching --expected-sha256 succeeds; bad hash fails!
+    let good = run_justdrop(&[
+        "check-update",
+        "--verify-artifact",
+        artifact.to_str().unwrap(),
+        "--expected-sha256",
+        &good_sha,
+        "--json",
+    ]);
+    assert!(
+        good.status.success(),
+        "expected valid SHA-256 verification to succeed: stderr={}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let bad = run_justdrop(&[
+        "check-update",
+        "--verify-artifact",
+        artifact.to_str().unwrap(),
+        "--expected-sha256",
+        &"0".repeat(64),
+    ]);
+    assert!(
+        !bad.status.success(),
+        "tampered/mismatched SHA-256 must fail verification"
+    );
+
+    // 4. Active transfer guard blocks install verification when active_transfers > 0.
+    let manifest_path = tmp.path().join("manifest.json");
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "version": "9.9.9",
+        "channel": "stable",
+        "published_at_utc": "2026-12-07T00:00:00Z",
+        "download_url": "https://downloads.justdrop.app/JustDrop-9.9.9.msi",
+        "sha256": good_sha,
+        "size_bytes": payload.len(),
+        "min_windows_build": 19041,
+        "release_notes_en": "Test release",
+        "release_notes_zh": "测试版本"
+    });
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let busy_err = run_with_active_transfers(
+        &CheckUpdateArgs {
+            channel: ChannelArg::Stable,
+            manifest_file: Some(manifest_path),
+            verify_artifact: Some(artifact),
+            expected_sha256: None,
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            json: true,
+            lang: LangArg::EnUs,
+        },
+        1,
+    )
+    .expect_err("active transfer must block update verification");
+    assert!(
+        busy_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("transfer")
+    );
+
+    // 5. SC-15: radio-probe firmware search paths include `%ProgramData%\JustDrop\firmware` (default_service_data_dir/firmware).
+    let dirs = default_firmware_search_dirs();
+    let expected_fw = default_service_data_dir().join("firmware");
+    assert!(
+        dirs.contains(&expected_fw),
+        "default_firmware_search_dirs must include {}, got {:?}",
+        expected_fw.display(),
+        dirs
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review43_send_verbatim_drive_prefix_and_contacts_country_code_roundtrip() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::control::{
+        ContactKindArg, ContactsAction, ContactsArgs, run_contacts_with_session,
+    };
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_cli::commands::send::strip_windows_verbatim_drive_prefix;
+    use justdrop_identity::{ContactHash, InMemorySecretStore};
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, CallerIdentity, ControlRpcRequest, MockFirewallManager,
+        MockRadioProcessController, RpcMethod, ServiceConfig, ServiceRuntime, serve_rpc_stream,
+        validate_user_owned_path,
+    };
+    use std::path::{Path, PathBuf};
+
+    // 1. #43 #2: Stripping `\\?\` before a Windows drive prefix produces a normal local path,
+    //    while `\\?\UNC\...` and device namespace paths stay rejected by `validate_user_owned_path`.
+    assert_eq!(
+        strip_windows_verbatim_drive_prefix(r"\\?\C:\Users\alice\photo.jpg"),
+        r"C:\Users\alice\photo.jpg"
+    );
+    assert_eq!(
+        strip_windows_verbatim_drive_prefix(r"\\?\UNC\server\share\secret.txt"),
+        r"\\?\UNC\server\share\secret.txt"
+    );
+    let test_caller = CallerIdentity {
+        is_privileged: true,
+        ..CallerIdentity::default()
+    };
+    assert!(
+        validate_user_owned_path(
+            Path::new(&strip_windows_verbatim_drive_prefix(
+                r"\\?\UNC\server\share\secret.txt"
+            )),
+            &test_caller,
+            false
+        )
+        .is_err(),
+        "verbatim UNC path must remain rejected by validate_user_owned_path"
+    );
+
+    // Real canonicalized temp file passes `validate_user_owned_path` after stripping verbatim prefix
+    // (on Windows `fs::canonicalize` always adds `\\?\C:\...`).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sample = tmp.path().join("photo.jpg");
+    std::fs::write(&sample, b"jpeg-bytes").unwrap();
+    let canon = std::fs::canonicalize(&sample).unwrap();
+    let normalized = PathBuf::from(strip_windows_verbatim_drive_prefix(
+        &canon.to_string_lossy(),
+    ));
+    validate_user_owned_path(&normalized, &test_caller, false)
+        .expect("canonicalized local file after strip_windows_verbatim_drive_prefix must pass validate_user_owned_path");
+
+    // 2. #43 #9a: `justdrop contacts add --country-code +82` forwards `default_country_code`
+    //    over Control Plane RPC and hashes Korean `010-1234-5678` to `+821012345678`.
+    let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+    cfg.bind_airdrop_engine = false;
+    let rt = Arc::new(
+        ServiceRuntime::with_motw_and_identity(
+            cfg,
+            Arc::new(justdrop_cli::commands::diag::build_mock_probe(1).unwrap()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Arc::new(justdrop_core::RecordingMotwWriter::new()),
+            Arc::new(InMemorySecretStore::new()),
+        )
+        .unwrap(),
+    );
+
+    // Sign in so AddContact can store the contact hash.
+    let cert_dir = tempfile::tempdir().unwrap();
+    let _id = justdrop_core::upstream::owly_airdrop::driver::tls::Identity::load_or_generate(
+        cert_dir.path(),
+    )
+    .unwrap();
+    let cert_pem = justdrop_identity::encode_pem_block(
+        "CERTIFICATE",
+        &std::fs::read(cert_dir.path().join("tls-cert.der")).unwrap(),
+    );
+    let key_pem = justdrop_identity::encode_pem_block(
+        "PRIVATE KEY",
+        &std::fs::read(cert_dir.path().join("tls-key.der")).unwrap(),
+    );
+    let sign_in = rt
+        .handle_rpc(ControlRpcRequest::new(
+            1,
+            RpcMethod::SignInIdentity,
+            serde_json::json!({
+                "account_hint": "alice@icloud.com",
+                "session_token": "tok-cli-contacts",
+                "cert_pem": cert_pem,
+                "private_key_pem": key_pem,
+                "expires_at_unix": 4_102_444_800u64,
+            }),
+        ))
+        .await;
+    assert!(sign_in.ok, "sign-in failed: {:?}", sign_in.error);
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let rt_srv = Arc::clone(&rt);
+    let server_task = tokio::spawn(async move {
+        serve_rpc_stream(server_stream, move |req| {
+            let rt_srv = Arc::clone(&rt_srv);
+            async move { rt_srv.handle_rpc(req).await }
+        })
+        .await
+    });
+
+    let mut session = RpcSession::new(client_stream);
+    let out = run_contacts_with_session(
+        &ContactsArgs {
+            action: ContactsAction::Add {
+                label: "Minji".into(),
+                identifier: "010-1234-5678".into(),
+                kind: Some(ContactKindArg::Phone),
+                country_code: Some("+82".into()),
+            },
+            pipe: CONTROL_PIPE_PATH.to_string(),
+            lang: LangArg::EnUs,
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("contacts add with --country-code must succeed");
+
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["hash_hex"].as_str().unwrap(),
+        ContactHash::from_phone("+821012345678", None)
+            .unwrap()
+            .to_hex()
     );
 
     drop(session);

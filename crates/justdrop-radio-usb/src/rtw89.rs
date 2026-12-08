@@ -706,7 +706,31 @@ impl Rtw89RxDesc {
 // Realtek RTL8912AU / RTL8922AU Driver Implementation
 // ---------------------------------------------------------------------------
 
+/// Environment variable enabling experimental radio backends whose silicon BB/RF/PLL bringup
+/// is incomplete (`RTL8912AU` USB). Set `JUSTDROP_EXPERIMENTAL_RADIO=1` to bypass the fail-fast
+/// guard during lab bringup.
+pub const EXPERIMENTAL_RADIO_ENV: &str = "JUSTDROP_EXPERIMENTAL_RADIO";
+
+/// Returns `true` if [`EXPERIMENTAL_RADIO_ENV`] is explicitly set to a truthy value
+/// (`1`, `true`, `yes`, or `on`, case-insensitive).
+pub fn is_experimental_radio_enabled() -> bool {
+    matches!(
+        std::env::var(EXPERIMENTAL_RADIO_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 /// Realtek RTL8912AU / RTL8922AU (`rtw89`, Wi-Fi 6/7) user-mode WinUSB radio driver.
+///
+/// **Bringup notice**: Realtek RTL8912AU USB BB/RF/PLL initialization and channel tuning are
+/// incomplete on live silicon. By default, [`UsbRadioDriver::init_and_load_firmware`],
+/// [`UsbRadioDriver::set_channel`], and [`UsbRadioDriver::start`] fail fast with an explicit
+/// error unless opted in via [`Self::with_experimental`] or `JUSTDROP_EXPERIMENTAL_RADIO=1`.
 pub struct Rtl8912auDriver<T: UsbTransport> {
     transport: T,
     initialized: AtomicBool,
@@ -718,6 +742,7 @@ pub struct Rtl8912auDriver<T: UsbTransport> {
     mac_address: Mutex<[u8; 6]>,
     efuse: Mutex<Rtw89Efuse>,
     strip_fcs: bool,
+    experimental_enabled: bool,
 }
 
 impl<T: UsbTransport> Rtl8912auDriver<T> {
@@ -734,7 +759,33 @@ impl<T: UsbTransport> Rtl8912auDriver<T> {
             mac_address: Mutex::new(RTW89_DEFAULT_MAC),
             efuse: Mutex::new(Rtw89Efuse::default()),
             strip_fcs: true,
+            experimental_enabled: false,
         }
+    }
+
+    /// Explicitly enables or disables experimental bringup-incomplete operations for this
+    /// driver instance (equivalent to setting `JUSTDROP_EXPERIMENTAL_RADIO=1` for lab/CI use).
+    pub fn with_experimental(mut self, enabled: bool) -> Self {
+        self.experimental_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` if experimental bringup mode is enabled via [`Self::with_experimental`]
+    /// or `JUSTDROP_EXPERIMENTAL_RADIO=1`.
+    pub fn is_experimental_enabled(&self) -> bool {
+        self.experimental_enabled || is_experimental_radio_enabled()
+    }
+
+    fn ensure_experimental_bringup_allowed(&self, operation: &str) -> Result<()> {
+        if self.is_experimental_enabled() {
+            return Ok(());
+        }
+        Err(UsbRadioError::InvalidState(format!(
+            "RTL8912AU USB radio bringup is incomplete (BE-MAC BB/RF/PLL initialization and RF channel \
+             tuning are not yet verified on live silicon; refusing '{operation}' to avoid silent \
+             no-op operation). Use a hardware-verified RTL8812BU / RTL8822BU Tier 1 USB adapter, \
+             or set {EXPERIMENTAL_RADIO_ENV}=1 for experimental lab bringup."
+        )))
     }
 
     /// Borrows the underlying [`UsbTransport`].
@@ -845,6 +896,7 @@ impl<T: UsbTransport> Rtl8912auDriver<T> {
     /// Runs the verified BSD-3-Clause `rtw89` USB power-off sequence.
     pub fn power_off(&mut self) -> Result<()> {
         self.running.store(false, Ordering::Release);
+        self.transport.set_rx_streaming(false);
         self.write32(regs::R_AX_RX_FLTR_OPT, 0)?;
         self.write32(regs::R_AX_CTRL_FLTR, 0)?;
         self.write32(regs::R_AX_MGNT_FLTR, 0)?;
@@ -1110,6 +1162,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
     }
 
     fn init_and_load_firmware(&mut self, fw: &VerifiedFirmware) -> Result<()> {
+        self.ensure_experimental_bringup_allowed("init_and_load_firmware")?;
         if fw.chipset != UsbChipset::Rtl8912au {
             return Err(UsbRadioError::FirmwareInvalid {
                 path: fw.source_path.clone(),
@@ -1151,9 +1204,29 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
             }
         }
 
-        // 3. Bring CMAC online, apply tight AWDL RX filter, program MAC, and tune ch 149@80.
-        self.write32(regs::R_AX_WCPU_FW_CTRL, regs::WCPU_FW_READY)?;
-        let _status = self.read32(regs::R_AX_WCPU_FW_CTRL)?;
+        // 3. Poll real WCPU firmware-ready handshake (NEVER self-write `WCPU_FW_READY` from host).
+        let mut fw_ready = false;
+        let mut last_status = 0u32;
+        for attempt in 0..200u32 {
+            let status = self.read32(regs::R_AX_WCPU_FW_CTRL)?;
+            last_status = status;
+            if (status & regs::WCPU_FW_READY) == regs::WCPU_FW_READY {
+                fw_ready = true;
+                break;
+            }
+            if attempt >= 4 {
+                std::thread::sleep(Duration::from_micros(250));
+            }
+        }
+        if !fw_ready {
+            return Err(UsbRadioError::Transport(format!(
+                "RTL8912AU WCPU firmware failed to reach WCPU_FW_READY \
+                 (R_AX_WCPU_FW_CTRL=0x{last_status:08X}, expected mask 0x{:08X}); \
+                 BE-MAC firmware boot / MFW bringup is incomplete on this adapter",
+                regs::WCPU_FW_READY
+            )));
+        }
+
         self.cmac_init()?;
 
         let mac = self
@@ -1172,6 +1245,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
     }
 
     fn set_channel(&mut self, channel: u16, bw: ChannelBandwidth) -> Result<()> {
+        self.ensure_experimental_bringup_allowed("set_channel")?;
         let cfg = compute_channel_config(channel, bw)?;
         let bw_code = bw.to_wire_byte();
 
@@ -1234,6 +1308,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
     }
 
     fn start(&mut self) -> Result<()> {
+        self.ensure_experimental_bringup_allowed("start")?;
         if !self.powered_on.load(Ordering::Acquire) {
             self.power_on()?;
             self.cmac_init()?;
@@ -1251,6 +1326,7 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
             self.write32(regs::R_AX_CMAC_FUNC_EN, regs::CMAC_ENABLE_ALL)?;
             self.apply_awdl_rx_filter()?;
         }
+        self.transport.set_rx_streaming(true);
         self.running.store(true, Ordering::Release);
         Ok(())
     }

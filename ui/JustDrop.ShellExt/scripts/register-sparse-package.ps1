@@ -113,6 +113,18 @@ function Remove-ClassicContextMenuFallback {
     }
 }
 
+function Remove-ExistingSparsePackage {
+    try {
+        $Existing = Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue
+        if ($Existing) {
+            Write-Host "[JustDrop.ShellExt] Removing existing sparse package registration..."
+            $Existing | Remove-AppxPackage
+        }
+    } catch {
+        Write-Warning "[JustDrop.ShellExt] Could not query/remove existing sparse package: $($_.Exception.Message)"
+    }
+}
+
 function Register-ClassicContextMenuFallback {
     param(
         [Parameter(Mandatory = $true)]
@@ -173,35 +185,26 @@ if ($osBuild -lt 22000) {
     exit 0
 }
 
-# Remove any prior sparse package registration cleanly before registering the new version.
-try {
-    $Existing = Get-AppxPackage -Name $PackageName -ErrorAction SilentlyContinue
-    if ($Existing) {
-        Write-Host "[JustDrop.ShellExt] Removing existing sparse package registration..."
-        $Existing | Remove-AppxPackage
-    }
-} catch {
-    Write-Warning "[JustDrop.ShellExt] Could not query/remove existing sparse package: $($_.Exception.Message)"
-}
-
-$sparseRegistered = $false
+# Validate package / loose-manifest prerequisites BEFORE removing any existing registration
+# so a prerequisite failure never leaves the user with a broken context menu.
+$UseSignedMsix = -not [string]::IsNullOrWhiteSpace($MsixPath)
+$ResolvedMsix = ""
+$ResolvedManifest = ""
+$canAttemptSparse = $false
 $fallbackReason = ""
 
-if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
-    try {
+if ($UseSignedMsix) {
+    if (Test-Path -LiteralPath $MsixPath) {
         $ResolvedMsix = (Resolve-Path -LiteralPath $MsixPath).Path
-        Write-Host "[JustDrop.ShellExt] Registering sparse MSIX '$ResolvedMsix' with ExternalLocation '$ResolvedExternal'..."
-        Add-AppxPackage -Path $ResolvedMsix -ExternalLocation $ResolvedExternal -ErrorAction Stop
-        $sparseRegistered = $true
-    } catch {
-        $fallbackReason = "Signed Sparse MSIX registration failed: $($_.Exception.Message)"
+        $canAttemptSparse = $true
+    } else {
+        $fallbackReason = "Signed Sparse MSIX '$MsixPath' not found"
     }
 } else {
     $devMode = $null
-    try {
-        $devMode = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
-    } catch {
-        $devMode = $null
+    $unlockProps = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
+    if ($null -ne $unlockProps -and $null -ne $unlockProps.PSObject.Properties["AllowDevelopmentWithoutDevLicense"]) {
+        $devMode = $unlockProps.AllowDevelopmentWithoutDevLicense
     }
 
     if ($devMode -ne 1) {
@@ -209,8 +212,24 @@ if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
     } elseif (-not (Test-Path -LiteralPath $ManifestPath)) {
         $fallbackReason = "Sparse manifest '$ManifestPath' not found"
     } else {
+        $ResolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
+        $canAttemptSparse = $true
+    }
+}
+
+$sparseRegistered = $false
+if ($canAttemptSparse) {
+    Remove-ExistingSparsePackage
+    if ($UseSignedMsix) {
         try {
-            $ResolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
+            Write-Host "[JustDrop.ShellExt] Registering sparse MSIX '$ResolvedMsix' with ExternalLocation '$ResolvedExternal'..."
+            Add-AppxPackage -Path $ResolvedMsix -ExternalLocation $ResolvedExternal -ErrorAction Stop
+            $sparseRegistered = $true
+        } catch {
+            $fallbackReason = "Signed Sparse MSIX registration failed: $($_.Exception.Message)"
+        }
+    } else {
+        try {
             Write-Host "[JustDrop.ShellExt] Registering developer sparse manifest '$ResolvedManifest' with ExternalLocation '$ResolvedExternal'..."
             Add-AppxPackage -Register $ResolvedManifest -ExternalLocation $ResolvedExternal -ErrorAction Stop
             $sparseRegistered = $true
@@ -233,5 +252,7 @@ if ($DisableClassicFallback) {
     throw "$fallbackReason. Enable Windows Developer Mode (Settings -> System -> For developers), provide a signed JustDrop.ShellExt.msix (-MsixPath), or omit -DisableClassicFallback."
 }
 
+# Remove any stale prior Sparse MSIX registration only when falling back to classic HKCU.
+Remove-ExistingSparsePackage
 Register-ClassicContextMenuFallback -DllPath $TargetDll -Reason $fallbackReason
 exit 0

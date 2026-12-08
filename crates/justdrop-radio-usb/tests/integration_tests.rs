@@ -2,22 +2,24 @@
 
 use justdrop_radio_proto::{
     AWDL_BSSID, BROADCAST_MAC, BackendKind, Band, BlockAckConfig, BlockAckDirection,
-    ChannelBandwidth, DEFAULT_RING_CAPACITY, FrameFlags, FrameMeta, InMemoryControlChannel,
-    InMemoryControlClient, IpcRadioClient, MAX_FRAME_PAYLOAD_LEN, RadioBackend, RadioError,
-    build_dot11_frame, create_default_duplex_rings,
+    ChannelBandwidth, ControlEvent, DEFAULT_RING_CAPACITY, FrameFlags, FrameMeta,
+    InMemoryControlChannel, InMemoryControlClient, IpcRadioClient, MAX_FRAME_PAYLOAD_LEN,
+    RadioBackend, RadioError, build_dot11_frame, create_default_duplex_rings,
 };
 use justdrop_radio_usb::{
-    CBW_SIGNATURE, CBW_SIZE, CSW_SIGNATURE, CSW_SIZE, DaemonSummary, FirmwareManifest,
-    FirmwareSpec, FirmwareStore, MockUsbTransport, REALTEK_FIRMWARE_LICENSE_FILE,
-    RTW88_8822B_FW_PATH, RTW88_MAX_TX_AGG_NUM, RTW88_PHY_STATUS_UNITS, RTW88_RX_DESC_SIZE,
-    RTW88_TX_DESC_SIZE, RTW89_8922A_FW_PATH, RTW89_RX_DESC_SHORT_SIZE, RTW89_RX_DESC_SIZE,
+    AsyncRxPump, CBW_SIGNATURE, CBW_SIZE, CSW_SIGNATURE, CSW_SIZE, DaemonSummary,
+    EXPERIMENTAL_RADIO_ENV, FirmwareManifest, FirmwareSpec, FirmwareStore, MockUsbTransport,
+    REALTEK_FIRMWARE_LICENSE_FILE, RTW88_8822B_FW_PATH, RTW88_8822B_FW_SHA256,
+    RTW88_MAX_TX_AGG_NUM, RTW88_PHY_STATUS_UNITS, RTW88_RX_DESC_SIZE, RTW88_TX_DESC_SIZE,
+    RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256, RTW89_RX_DESC_SHORT_SIZE, RTW89_RX_DESC_SIZE,
     RTW89_TX_DESC_SIZE, Rtl8812buDriver, Rtl8912auDriver, Rtw88Qsel, Rtw88RxDesc, Rtw88TxDesc,
     Rtw89ChDma, Rtw89RxDesc, Rtw89TxDesc, UsbChipset, UsbDeviceInfo, UsbEndpointInfo,
     UsbRadioAdapter, UsbRadioDaemon, UsbRadioDriver, UsbRadioError, UsbTransport, VendorDirection,
     VerifiedFirmware, build_realtek_modeswitch_cbw, build_scsi_eject_cbw, compute_channel_config,
     compute_sha256_hex, decode_realtek_logical_efuse, decode_rtw89_logical_efuse,
-    encode_realtek_physical_efuse, encode_rtw89_physical_efuse, lookup_usb_device,
-    modeswitch_device, parse_vid_pid_from_path, rtw88, rtw89,
+    encode_realtek_physical_efuse, encode_rtw89_physical_efuse, format_non_winusb_driver_error,
+    is_disconnect_win32_code, lookup_usb_device, modeswitch_device, parse_vid_pid_from_path, rtw88,
+    rtw89,
 };
 use std::fs;
 use std::time::Duration;
@@ -466,7 +468,7 @@ fn rtw89_tx_and_rx_descriptor_roundtrip_with_he_rates() {
     assert_eq!(Rtw89RxDesc::decode(&rx_raw).unwrap(), rx_desc);
 
     let transport = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
-    let mut driver = Rtl8912auDriver::new(transport);
+    let mut driver = Rtl8912auDriver::new(transport).with_experimental(true);
     driver.set_channel(44, ChannelBandwidth::Mhz80).unwrap();
 
     // Aggregated Bulk IN buffer with PPDU_STAT + valid frame (shift=1 => 2B pad) + CRC error frame.
@@ -656,7 +658,7 @@ fn rtw88_and_rtw89_register_programming_over_mock_usb() {
 
     // RTL8912AU
     let mock89 = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
-    let mut drv89 = Rtl8912auDriver::new(mock89);
+    let mut drv89 = Rtl8912auDriver::new(mock89).with_experimental(true);
     let fw89 =
         VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0x22; 5000]).unwrap();
     // Wrong chipset firmware rejected
@@ -873,7 +875,7 @@ fn rtw88_and_rtw89_efuse_read_extracts_factory_mac_and_rf_calibration() {
     let phy89 = encode_rtw89_physical_efuse(&log89, rtw89::RTW89_SEC_CTRL_EFUSE_SIZE);
     let mock89 = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
     mock89.set_physical_efuse(phy89);
-    let mut drv89 = Rtl8912auDriver::new(mock89);
+    let mut drv89 = Rtl8912auDriver::new(mock89).with_experimental(true);
     let fw89 =
         VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0x44; 4096]).unwrap();
     drv89.init_and_load_firmware(&fw89).unwrap();
@@ -975,7 +977,7 @@ fn awdl_action_and_data_batch_send_aggregates_rtw88_and_dispatches_rtw89() {
 
     // --- RTL8912AU: single-lock batch send routing Data -> BE and AWDL Action -> HI ---
     let mock89 = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
-    let mut drv89 = Rtl8912auDriver::new(mock89.clone());
+    let mut drv89 = Rtl8912auDriver::new(mock89.clone()).with_experimental(true);
     let fw89 =
         VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0x88; 4096]).unwrap();
     drv89.init_and_load_firmware(&fw89).unwrap();
@@ -1086,7 +1088,13 @@ fn run_usb_daemon_loopback(
 ) -> DaemonSummary {
     let is_89 = chipset == UsbChipset::Rtl8912au;
     let (mock, client, thread) = if is_89 {
-        spawn_usb_daemon(chipset, Rtl8912auDriver::new, fw_fill, true, 32)
+        spawn_usb_daemon(
+            chipset,
+            |t| Rtl8912auDriver::new(t).with_experimental(true),
+            fw_fill,
+            true,
+            32,
+        )
     } else {
         spawn_usb_daemon(chipset, Rtl8812buDriver::new, fw_fill, true, 32)
     };
@@ -1269,15 +1277,25 @@ fn full_ral_daemon_ipc_loopback_rtl8812bu() {
 
 #[test]
 fn usb_disconnect_stops_daemon_cleanly() {
-    let (mock, client, server_thread) =
-        spawn_usb_daemon(UsbChipset::Rtl8912au, Rtl8912auDriver::new, 0x33, false, 16);
+    let (mock, client, server_thread) = spawn_usb_daemon(
+        UsbChipset::Rtl8912au,
+        |t| Rtl8912auDriver::new(t).with_experimental(true),
+        0x33,
+        false,
+        16,
+    );
     client.start().unwrap();
 
-    // Simulate physical USB unplug; daemon must exit its loop cleanly without panicking.
+    // Simulate physical USB unplug; daemon must emit DeviceDisconnected and exit cleanly.
     mock.set_disconnected(true);
-    let _summary = server_thread
+    let summary = server_thread
         .join()
         .expect("daemon exited cleanly on USB unplug");
+    assert!(summary.device_disconnected);
+    assert!(matches!(
+        client.try_recv_event().unwrap(),
+        Some(ControlEvent::DeviceDisconnected { .. })
+    ));
 }
 
 #[test]
@@ -1400,7 +1418,7 @@ fn batch_send_partial_error_and_ipc_burst_over_spsc_rings() {
 
     // Partial error reporting on send_frames_batch when encountering an empty frame after valid ones.
     let mock89 = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
-    let mut drv89 = Rtl8912auDriver::new(mock89.clone());
+    let mut drv89 = Rtl8912auDriver::new(mock89.clone()).with_experimental(true);
     let fw89 =
         VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0x99; 4096]).unwrap();
     drv89.init_and_load_firmware(&fw89).unwrap();
@@ -1593,7 +1611,7 @@ fn rtw88_and_rtw89_efuse_handles_blank_zero_ff_and_rejects_malformed() {
 
         let mock89 = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
         mock89.set_physical_efuse(vec![fill; rtw89::RTW89_PHYSICAL_EFUSE_SIZE]);
-        let mut drv89 = Rtl8912auDriver::new(mock89);
+        let mut drv89 = Rtl8912auDriver::new(mock89).with_experimental(true);
         drv89.init_and_load_firmware(&fw89).unwrap();
         assert!(!drv89.efuse().valid);
         assert_eq!(drv89.capabilities().mac_address, rtw89::RTW89_DEFAULT_MAC);
@@ -1697,7 +1715,7 @@ fn rtw88_and_rtw89_efuse_handles_blank_zero_ff_and_rejects_malformed() {
 #[test]
 fn rtw89_short_rxd_ppdu_stat_demux_and_filtered_only_trailing_padding() {
     let mock89 = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
-    let mut drv89 = Rtl8912auDriver::new(mock89);
+    let mut drv89 = Rtl8912auDriver::new(mock89).with_experimental(true);
     drv89.set_channel(149, ChannelBandwidth::Mhz80).unwrap();
 
     // Verify 16-byte short RXD roundtrip.
@@ -1933,9 +1951,202 @@ fn firmware_download_rejects_short_bulk_out_writes() {
         VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0x22; 4096]).unwrap();
     let mut drv89 = Rtl8912auDriver::new(ShortBulkOutWrapper(MockUsbTransport::new_for_chipset(
         UsbChipset::Rtl8912au,
-    )));
+    )))
+    .with_experimental(true);
     assert!(matches!(
         drv89.init_and_load_firmware(&fw89),
         Err(UsbRadioError::Transport(_))
     ));
+}
+
+#[test]
+fn id01_usb_firmware_hashes_match_upstream_and_missing_error_lists_dirs() {
+    // Verified upstream linux-firmware SHA-256 digests (rtw8922a matches justdrop-radio-pcie).
+    assert_eq!(
+        RTW88_8822B_FW_SHA256,
+        "a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418"
+    );
+    assert_eq!(
+        RTW89_8922A_FW_SHA256,
+        "d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea"
+    );
+    let spec88 = FirmwareSpec::default_for_chipset(UsbChipset::Rtl8812bu).unwrap();
+    assert_eq!(spec88.allowed_sha256, vec![RTW88_8822B_FW_SHA256]);
+    let spec89 = FirmwareSpec::default_for_chipset(UsbChipset::Rtl8912au).unwrap();
+    assert_eq!(spec89.allowed_sha256, vec![RTW89_8922A_FW_SHA256]);
+
+    let d1 = TempDir::new().unwrap();
+    let d2 = TempDir::new().unwrap();
+    let store = FirmwareStore::new(vec![d1.path().to_path_buf(), d2.path().to_path_buf()]);
+    let err = store.load_verified(UsbChipset::Rtl8812bu).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains(RTW88_8822B_FW_PATH), "msg={msg}");
+    assert!(msg.contains(&d1.path().display().to_string()), "msg={msg}");
+    assert!(msg.contains(&d2.path().display().to_string()), "msg={msg}");
+    assert!(msg.contains("verify-firmware.ps1"), "msg={msg}");
+}
+
+#[test]
+fn id05_tier1_usb_catalog_includes_all_diag_recommended_rtl8912au_ids() {
+    for (vid, pid) in [
+        (0x0BDA, 0x8912),
+        (0x2357, 0x0146), // TP-Link BE6500UA
+        (0x2357, 0x0141), // TP-Link Archer TXE (RTL8912AU OEM)
+        (0x35BC, 0x0108), // OEM RTL8912AU
+    ] {
+        let entry = lookup_usb_device(vid, pid)
+            .unwrap_or_else(|| panic!("expected {vid:04X}:{pid:04X} in TIER1_USB_CATALOG"));
+        assert_eq!(entry.chipset, UsbChipset::Rtl8912au);
+    }
+}
+
+#[test]
+fn id06_non_winusb_driver_error_guidance_for_usbstor_and_vendor_drivers() {
+    let cdrom =
+        UsbDeviceInfo::from_vid_pid(0x0BDA, 0x1A2B, r"\\?\usb#vid_0bda&pid_1a2b#0").unwrap();
+    let err = format_non_winusb_driver_error(&cdrom, Some("USBSTOR"), "not winusb");
+    assert!(matches!(err, UsbRadioError::ModeswitchFailed { .. }));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("USBSTOR") && msg.contains("CD-ROM"),
+        "msg={msg}"
+    );
+
+    let wifi = UsbDeviceInfo::from_vid_pid(0x2357, 0x012E, r"\\?\usb#vid_2357&pid_012e#0").unwrap();
+    let err = format_non_winusb_driver_error(&wifi, Some("rtwlanu"), "WinUsb_Initialize failed");
+    assert!(matches!(err, UsbRadioError::Transport(_)));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rtwlanu") && msg.contains("winusb.sys"),
+        "msg={msg}"
+    );
+}
+
+#[test]
+fn id07_async_rx_pump_is_non_blocking_and_propagates_unplug() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let unplug = Arc::new(AtomicBool::new(false));
+    let send_pkt = Arc::new(AtomicBool::new(false));
+    let abort_calls = Arc::new(AtomicUsize::new(0));
+
+    let u = Arc::clone(&unplug);
+    let s = Arc::clone(&send_pkt);
+    let a = Arc::clone(&abort_calls);
+
+    let pump = AsyncRxPump::spawn(
+        4096,
+        move |buf| {
+            if u.load(Ordering::Acquire) {
+                return Err(UsbRadioError::Disconnected("unplugged".to_string()));
+            }
+            if s.swap(false, Ordering::AcqRel) {
+                let data = b"AWDL-FRAME-PAYLOAD";
+                buf[..data.len()].copy_from_slice(data);
+                return Ok(data.len());
+            }
+            // Simulate a slow 250 ms blocking WinUsb_ReadPipe idle wait on the background thread.
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(0)
+        },
+        move || {
+            a.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    pump.set_streaming(true);
+
+    // Caller must NEVER block waiting on the background reader thread.
+    let start = Instant::now();
+    assert_eq!(pump.try_pop(4096).unwrap(), None);
+    assert!(
+        start.elapsed() < Duration::from_millis(15),
+        "try_pop must be non-blocking, took {:?}",
+        start.elapsed()
+    );
+
+    // Background thread pushes a packet into the bounded queue.
+    send_pkt.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut got = None;
+    while Instant::now() < deadline {
+        if let Some(pkt) = pump.try_pop(4096).unwrap() {
+            got = Some(pkt);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(got.as_deref(), Some(b"AWDL-FRAME-PAYLOAD".as_slice()));
+
+    // Disabling streaming invokes abort hook and clears streaming cleanly without disconnect.
+    pump.set_streaming(false);
+    assert!(abort_calls.load(Ordering::Relaxed) >= 1);
+    assert!(!pump.has_fatal_disconnect());
+
+    // Re-enabling streaming and triggering unplug latches Disconnected cleanly.
+    pump.set_streaming(true);
+    unplug.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut saw_disconnect = false;
+    while Instant::now() < deadline {
+        if matches!(pump.try_pop(4096), Err(UsbRadioError::Disconnected(_))) {
+            saw_disconnect = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_disconnect, "expected Disconnected from AsyncRxPump");
+}
+
+#[test]
+fn id08_rtl8912au_fails_fast_by_default_and_polls_real_wcpu_ready() {
+    let mock = MockUsbTransport::new_for_chipset(UsbChipset::Rtl8912au);
+    let fw = VerifiedFirmware::synthetic_for_mock(UsbChipset::Rtl8912au, vec![0xAA; 4096]).unwrap();
+    let mut drv = Rtl8912auDriver::new(mock.clone());
+
+    // Without experimental flag, init / set_channel / start all fail fast with actionable error.
+    for res in [
+        drv.init_and_load_firmware(&fw),
+        drv.set_channel(149, ChannelBandwidth::Mhz80),
+        drv.start(),
+    ] {
+        let err = res.expect_err("RTL8912AU must fail fast without experimental opt-in");
+        assert!(matches!(err, UsbRadioError::InvalidState(_)), "err={err:?}");
+        assert!(
+            err.to_string().contains(EXPERIMENTAL_RADIO_ENV),
+            "err={err}"
+        );
+    }
+
+    // Even with experimental opt-in, host must NEVER fake WCPU_FW_READY: if hardware never
+    // asserts R_AX_WCPU_FW_CTRL ready bits, init_and_load_firmware fails with a timeout error.
+    mock.set_auto_fw_ready(false);
+    let mut exp_drv = Rtl8912auDriver::new(mock).with_experimental(true);
+    let err = exp_drv
+        .init_and_load_firmware(&fw)
+        .expect_err("must fail when WCPU never sets WCPU_FW_READY");
+    assert!(matches!(err, UsbRadioError::Transport(_)), "err={err:?}");
+    assert!(err.to_string().contains("WCPU_FW_READY"), "err={err}");
+}
+
+#[test]
+fn id13_disconnect_win32_codes_cover_all_hot_unplug_errors() {
+    for code in [
+        2,    // ERROR_FILE_NOT_FOUND
+        21,   // ERROR_NOT_READY
+        22,   // ERROR_BAD_COMMAND
+        31,   // ERROR_GEN_FAILURE
+        433,  // ERROR_NO_SUCH_DEVICE
+        995,  // ERROR_OPERATION_ABORTED
+        1167, // ERROR_DEVICE_NOT_CONNECTED
+    ] {
+        assert!(
+            is_disconnect_win32_code(code),
+            "Win32 code {code} must map to Disconnected"
+        );
+    }
+    assert!(!is_disconnect_win32_code(121)); // ERROR_SEM_TIMEOUT is normal idle timeout
+    assert!(!is_disconnect_win32_code(5)); // ERROR_ACCESS_DENIED is not hot unplug
 }

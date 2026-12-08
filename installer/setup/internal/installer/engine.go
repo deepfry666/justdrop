@@ -473,7 +473,9 @@ func Uninstall(ctx context.Context, plat Platform, opts UninstallOptions, report
 		// STEP 1 (FIRST!): Restore Windows Wi-Fi and clean firewall rules while
 		// justdrop-restore-wifi.exe and rollback scripts are still present.
 		emit(0.20, "正在恢复 Windows Wi-Fi 与清理网络规则…", "确保卸载后系统无线网络完全正常")
-		_ = plat.RestoreWifiAndFirewall(dir)
+		if err := plat.RestoreWifiAndFirewall(dir); err != nil {
+			return fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败，已安全中止卸载以保留恢复工具与网络回滚记录（请先运行「JustDrop — 恢复 Windows Wi-Fi」确认无线网络恢复后再重试卸载）：%w", err)
+		}
 
 		// STEP 2: Stop and delete JustDropService cleanly so binaries unlock.
 		emit(0.34, "正在停止并移除后台服务…", ServiceName)

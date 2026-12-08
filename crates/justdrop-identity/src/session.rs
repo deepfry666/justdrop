@@ -22,6 +22,7 @@ use crate::policy::{
 };
 use crate::secret_store::SecretStore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +75,10 @@ pub fn contacts_key_for_user_sid(user_sid: &str) -> Result<String> {
 
 /// Default renewal lead time before certificate/session expiry (7 days).
 pub const DEFAULT_RENEWAL_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Default BLE advertisement rotation period (seconds) for rotating contact short-hash
+/// windows and rolling 3-byte BLE tags.
+pub const DEFAULT_BLE_ROTATION_PERIOD_SECS: u64 = 15;
 
 /// Schema version tag embedded in persisted session blobs for forward compatibility.
 const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -227,6 +232,41 @@ struct StoredIdentitySession {
     #[zeroize(skip)]
     contact_book: ContactBook,
     auto_accept_own_devices: bool,
+    /// Optional Apple-signed CMS `SenderRecordData` blob attached to outbound `/Discover` and
+    /// `/Ask` requests so "Contacts Only" Apple devices recognize this signed-in account.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_bytes_b64"
+    )]
+    sender_record_cms: Option<Vec<u8>>,
+}
+
+mod opt_bytes_b64 {
+    use crate::cert::{decode_base64, encode_base64};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_some(&encode_base64(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Vec<u8>>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt {
+            Some(encoded) => decode_base64(&encoded)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
 }
 
 mod zeroizing_bytes_b64 {
@@ -362,7 +402,12 @@ impl<S: SecretStore> IdentityManager<S> {
     }
 
     /// Switches the active [`SecretStore`] keys to a specific Windows user SID, clearing any
-    /// cached in-memory session/contacts from a previous user and loading the new user's data.
+    /// cached in-memory session/contacts from a previous user and loading the new user's persisted
+    /// state.
+    ///
+    /// If a persisted blob for `user_sid` is corrupted or can no longer be decrypted (for
+    /// example after a Windows password reset or DPAPI scope transition), the unreadable blob is
+    /// wiped and the manager resets cleanly instead of deadlocking subsequent sign-in attempts.
     pub fn switch_user_sid(&mut self, user_sid: &str) -> Result<IdentityStatus> {
         let next_key = session_key_for_user_sid(user_sid)?;
         let next_contacts_key = contacts_key_for_user_sid(user_sid)?;
@@ -372,7 +417,60 @@ impl<S: SecretStore> IdentityManager<S> {
             self.secret_key = next_key;
             self.contacts_secret_key = next_contacts_key;
         }
-        self.load_session()
+        self.load_session_recovering()
+    }
+
+    /// Selects the active [`SecretStore`] keys for `user_sid` without attempting to decrypt any
+    /// previous blob, clearing any in-memory session/contacts so a fresh
+    /// [`Self::sign_in_with_session`] can cleanly overwrite broken persisted state.
+    pub fn select_user_sid_for_sign_in(&mut self, user_sid: &str) -> Result<()> {
+        let next_key = session_key_for_user_sid(user_sid)?;
+        let next_contacts_key = contacts_key_for_user_sid(user_sid)?;
+        if self.secret_key != next_key || self.contacts_secret_key != next_contacts_key {
+            self.session = None;
+            self.local_contacts = ContactBook::new();
+            self.secret_key = next_key;
+            self.contacts_secret_key = next_contacts_key;
+        }
+        Ok(())
+    }
+
+    /// Loads any persisted session and standalone local contacts for the active keys, gracefully
+    /// wiping corrupted or undecryptable credential blobs so users can re-sign-in without manual
+    /// file deletion.
+    pub fn load_session_recovering(&mut self) -> Result<IdentityStatus> {
+        self.load_session_recovering_at(unix_now())
+    }
+
+    /// Deterministic-clock variant of [`Self::load_session_recovering`].
+    pub fn load_session_recovering_at(&mut self, now_unix: u64) -> Result<IdentityStatus> {
+        if let Err(err) = self.load_local_contacts() {
+            if err.is_unrecoverable_credential_error() {
+                tracing::warn!(
+                    key = %self.contacts_secret_key,
+                    error = %err,
+                    "persisted local trusted contacts blob is corrupted or undecryptable; clearing it"
+                );
+                self.local_contacts = ContactBook::new();
+                let _ = self.store.delete(&self.contacts_secret_key);
+            } else {
+                return Err(err);
+            }
+        }
+        match self.load_session_record_at(now_unix) {
+            Ok(status) => Ok(status),
+            Err(err) if err.is_unrecoverable_credential_error() => {
+                tracing::warn!(
+                    key = %self.secret_key,
+                    error = %err,
+                    "persisted identity credential blob is corrupted or undecryptable; clearing it and resetting to SignedOut"
+                );
+                self.session = None;
+                let _ = self.store.delete(&self.secret_key);
+                Ok(IdentityStatus::SignedOut)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns a shared reference to the underlying [`SecretStore`].
@@ -435,6 +533,7 @@ impl<S: SecretStore> IdentityManager<S> {
             expires_at_unix: input.expires_at_unix,
             contact_book: input.contact_book.clone(),
             auto_accept_own_devices: input.auto_accept_own_devices,
+            sender_record_cms: None,
         };
 
         self.persist_record(&record)?;
@@ -454,7 +553,11 @@ impl<S: SecretStore> IdentityManager<S> {
 
     /// Deterministic-clock variant of [`Self::load_session`].
     pub fn load_session_at(&mut self, now_unix: u64) -> Result<IdentityStatus> {
-        // Always load standalone local trusted contacts for the active user scope.
+        self.load_local_contacts()?;
+        self.load_session_record_at(now_unix)
+    }
+
+    fn load_local_contacts(&mut self) -> Result<()> {
         if let Some(raw_contacts) = self.store.load(&self.contacts_secret_key)? {
             let book: ContactBook = serde_json::from_slice(&raw_contacts).map_err(|_| {
                 IdentityError::Serialization {
@@ -465,7 +568,10 @@ impl<S: SecretStore> IdentityManager<S> {
         } else {
             self.local_contacts = ContactBook::new();
         }
+        Ok(())
+    }
 
+    fn load_session_record_at(&mut self, now_unix: u64) -> Result<IdentityStatus> {
         let Some(raw) = self.store.load(&self.secret_key)? else {
             self.session = None;
             return Ok(IdentityStatus::SignedOut);
@@ -604,6 +710,7 @@ impl<S: SecretStore> IdentityManager<S> {
             expires_at_unix: rotation.expires_at_unix,
             contact_book: existing.contact_book.clone(),
             auto_accept_own_devices: existing.auto_accept_own_devices,
+            sender_record_cms: existing.sender_record_cms.clone(),
         };
 
         // Persist first so a storage error does not corrupt in-memory state.
@@ -648,6 +755,7 @@ impl<S: SecretStore> IdentityManager<S> {
     ) -> AccessDecision {
         let ctx = self.session.as_ref().map(|sess| ActivePolicyContext {
             account_dsid: &sess.account_dsid,
+            self_identifiers: &sess.self_identifiers,
             contact_book: &sess.contact_book,
             auto_accept_own_devices: sess.auto_accept_own_devices,
             is_expired: now_unix >= sess.expires_at_unix,
@@ -735,6 +843,87 @@ impl<S: SecretStore> IdentityManager<S> {
     /// Deterministic-clock variant of [`Self::generate_active_ble_advert_slots`].
     pub fn generate_active_ble_advert_slots_at(&self, now_unix: u64) -> [[u8; 2]; 4] {
         hashes_to_advert_slots(self.generate_active_ble_short_hashes_at(now_unix))
+    }
+
+    /// Returns the number of 4-slot rotation windows needed to broadcast all active self +
+    /// trusted contact BLE short hashes without static truncation.
+    pub fn ble_advert_window_count_at(&self, now_unix: u64) -> usize {
+        let total = self.generate_active_ble_short_hashes_at(now_unix).len();
+        if total == 0 { 1 } else { total.div_ceil(4) }
+    }
+
+    /// Returns the 4-slot BLE advert window at `window_index` across all active self + trusted
+    /// contact short hashes (rotating cleanly instead of permanently truncating after 4 entries).
+    pub fn generate_rotating_ble_advert_slots_at(
+        &self,
+        now_unix: u64,
+        window_index: usize,
+    ) -> [[u8; 2]; 4] {
+        let all = self.generate_active_ble_short_hashes_at(now_unix);
+        hashes_to_rotating_advert_slots(&all, window_index)
+    }
+
+    /// Returns the time-rotated 4-slot BLE advert window at `now_unix`, advancing windows every
+    /// `rotation_period_secs` seconds (minimum 1 second).
+    pub fn generate_time_rotated_ble_advert_slots_at(
+        &self,
+        now_unix: u64,
+        rotation_period_secs: u64,
+    ) -> [[u8; 2]; 4] {
+        let period = rotation_period_secs.max(1);
+        let window_index = usize::try_from(now_unix / period).unwrap_or(0);
+        self.generate_rotating_ble_advert_slots_at(now_unix, window_index)
+    }
+
+    /// Computes a rotating 3-byte Apple Continuity BLE advert tag for `now_unix` and
+    /// `rotation_period_secs` so the 3-byte tag changes periodically rather than staying static.
+    pub fn generate_rotating_ble_tag_at(
+        &self,
+        now_unix: u64,
+        rotation_period_secs: u64,
+    ) -> [u8; 3] {
+        let period = rotation_period_secs.max(1);
+        let epoch = now_unix / period;
+        let mut hasher = Sha256::new();
+        hasher.update(b"JustDrop.BleTag.v1");
+        hasher.update(epoch.to_be_bytes());
+        if let Some(sess) = self.session.as_ref() {
+            hasher.update(sess.cert_fingerprint_sha256.as_bytes());
+        } else {
+            hasher.update(self.secret_key.as_bytes());
+        }
+        let digest = hasher.finalize();
+        [digest[0], digest[1], digest[2]]
+    }
+
+    /// Returns the signed-in user's own canonicalized contact hashes, if signed in.
+    pub fn self_identifiers(&self) -> &[ContactHash] {
+        self.session
+            .as_ref()
+            .map(|s| s.self_identifiers.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns whether cryptographic own-device auto-accept is enabled for the active session.
+    pub fn auto_accept_own_devices(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.auto_accept_own_devices)
+    }
+
+    /// Returns the active Apple-signed CMS `SenderRecordData` blob, if present.
+    pub fn identity_sender_record(&self) -> Option<&[u8]> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.sender_record_cms.as_deref())
+    }
+
+    /// Stores or clears the Apple-signed CMS `SenderRecordData` blob for outbound authenticated
+    /// AirDrop `/Discover` and `/Ask` requests, persisting it via [`SecretStore`].
+    pub fn set_identity_sender_record(&mut self, record: Option<Vec<u8>>) -> Result<()> {
+        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
+        sess.sender_record_cms = record.filter(|b| !b.is_empty());
+        self.persist_current()
     }
 
     /// Returns the active session's Apple ID DSID, if signed in.
@@ -965,6 +1154,27 @@ fn hashes_to_advert_slots(hashes: Vec<BleShortHash>) -> [[u8; 2]; 4] {
     let mut slots = [[0u8; 2]; 4];
     for (slot, hash) in slots.iter_mut().zip(hashes) {
         *slot = hash.into_bytes();
+    }
+    slots
+}
+
+fn hashes_to_rotating_advert_slots(hashes: &[BleShortHash], window_index: usize) -> [[u8; 2]; 4] {
+    if hashes.is_empty() {
+        return [[0u8; 2]; 4];
+    }
+    if hashes.len() <= 4 {
+        let mut slots = [[0u8; 2]; 4];
+        for (slot, hash) in slots.iter_mut().zip(hashes.iter().copied()) {
+            *slot = hash.into_bytes();
+        }
+        return slots;
+    }
+    let num_windows = hashes.len().div_ceil(4);
+    let start = (window_index % num_windows) * 4;
+    let mut slots = [[0u8; 2]; 4];
+    for (offset, slot) in slots.iter_mut().enumerate() {
+        let idx = (start + offset) % hashes.len();
+        *slot = hashes[idx].into_bytes();
     }
     slots
 }

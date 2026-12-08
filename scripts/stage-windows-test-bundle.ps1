@@ -178,6 +178,9 @@ and run:
 This downloads and SHA-256 verifies:
   - .\firmware\rtlwifi\rtl8821aefw_29.bin  (Realtek RTL8821AE)
   - .\firmware\rtw89\rtw8852c_fw-1.bin     (Realtek RTL8852CE)
+  - .\firmware\rtw89\rtw8852b_fw-1.bin     (Realtek RTL8852BE)
+  - .\firmware\rtw89\rtw8922a_fw-4.bin     (Realtek RTL8922AE / RTL8912AU)
+  - .\firmware\rtw88\rtw8822b_fw.bin       (Realtek RTL8812BU / RTL8822BU)
   - .\firmware\LICENCE.rtlwifi_firmware.txt
 
 Both justdrop-radio-pcie.exe and justdrop-service.exe automatically search
@@ -185,6 +188,35 @@ Both justdrop-radio-pcie.exe and justdrop-service.exe automatically search
 
 Optional (only needed if testing full AirDrop networking in Step 5):
   .\installer\verify-wintun.ps1 -OutputDir .
+
+1B. Prerequisite: SeLockMemoryPrivilege (REQUIRED BEFORE STEP 3 IF RUNNING --sniff OR --console)
+------------------------------------------------------------------------------------------------
+UMDF 2 `regproxy` allocates physically contiguous PCIe DMA buffers in user mode
+using Windows AWE (`AllocateUserPhysicalPages`), which requires the Windows
+"Lock pages in memory" right (`SeLockMemoryPrivilege`).
+
+IMPORTANT: Even an elevated Administrator PowerShell token does NOT hold
+`SeLockMemoryPrivilege` by default (only `LocalSystem` holds it automatically).
+If you skip this step, `--sniff` or `--console` will fail with Win32 error 1300
+(`ERROR_NOT_ALL_ASSIGNED`) AFTER your Wi-Fi has already been disconnected!
+
+Choose ONE of the two paths BEFORE binding regproxy in Step 3:
+
+  Path 1 (Recommended for end-to-end app testing — ZERO policy edits):
+    Run `justdrop-service.exe` as a Windows Service under `obj= LocalSystem`
+    (Step 5 Option B below). `LocalSystem` already holds `SeLockMemoryPrivilege`.
+
+  Path 2 (Required to run interactive `justdrop-radio-pcie.exe --sniff` or
+          `justdrop-service.exe --console` from an Administrator PowerShell):
+    Grant "Lock pages in memory" (`SeLockMemoryPrivilege`) to your account:
+      a) Press Win+R -> run `secpol.msc`
+      b) Navigate to: Local Policies -> User Rights Assignment -> Lock pages in memory
+      c) Add your Windows user account (or `Administrators`) and click OK
+      d) SIGN OUT of Windows and SIGN BACK IN (or reboot) so the new token takes effect!
+      e) Verify in an elevated PowerShell: `whoami /priv | findstr SeLockMemoryPrivilege`
+         (must show `SeLockMemoryPrivilege` in the table before continuing).
+    (On Windows Home editions without `secpol.msc`, you can grant it via `secedit`
+     or run the test via Step 5 Option B `LocalSystem` service instead.)
 
 2. Unprivileged Pre-Check (Read-Only, Before Touching Any Driver)
 -----------------------------------------------------------------
@@ -205,8 +237,9 @@ Expected --probe output includes RTL8821AE hardware registers (SYS_CFG, chip
 cut/foundry, BAR, CR, PCIE_CTRL), eFuse MAC/VID:DID/crystal/RFE, and
 verified=true for rtlwifi/rtl8821aefw_29.bin.
 
-4. Run Live RF --sniff Diagnostic (Administrator PowerShell)
-------------------------------------------------------------
+4. Run Live RF --sniff Diagnostic (Administrator PowerShell with SeLockMemoryPrivilege)
+---------------------------------------------------------------------------------------
+  # Prerequisite: confirm `whoami /priv | findstr SeLockMemoryPrivilege` succeeded (Step 1B Path 2)!
   # Listen on 5 GHz AWDL channel 149 (80 MHz) for 15 seconds:
   .\justdrop-radio-pcie.exe --sniff 15 --channel 149 --bw 80
 
@@ -218,15 +251,15 @@ verified=true for rtlwifi/rtl8821aefw_29.bin.
 Ensure .\firmware and .\wintun.dll are fetched (Step 1), then start the
 service and launch the desktop app:
 
-  # Option A (quick UI / RPC / compatibility check in foreground):
-  #   In an Administrator PowerShell window:
-  .\justdrop-service.exe --console
-
-  # Option B (full live Wintun + automatic regproxy takeover via Windows SCM):
+  # Option B (RECOMMENDED — full live Wintun + automatic regproxy takeover + LocalSystem SeLockMemoryPrivilege):
   #   In an Administrator PowerShell window (replace <BUNDLE_DIR> with full path):
   sc.exe create JustDropService binPath= "\"<BUNDLE_DIR>\justdrop-service.exe\"" start= demand obj= LocalSystem
   sc.exe start JustDropService
   #   (When done testing: sc.exe stop JustDropService ; sc.exe delete JustDropService)
+
+  # Option A (foreground debugging — requires Step 1B Path 2 SeLockMemoryPrivilege for PCIe DMA):
+  #   In an Administrator PowerShell window:
+  .\justdrop-service.exe --console
 
 Then launch the WinUI 3 client (standard user):
   .\app\JustDrop.App.exe

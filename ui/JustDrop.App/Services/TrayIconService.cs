@@ -25,7 +25,9 @@ public sealed class TrayIconService : IDisposable
     /// </summary>
     public const uint WmAppGracefulExit = 0x8000 + 43;
     private const uint WmDestroy = 0x0002;
+    private const uint WmLButtonUp = 0x0202;
     private const uint WmLButtonDblClk = 0x0203;
+    private const uint WmRButtonUp = 0x0205;
     private const uint WmContextMenu = 0x007B;
     private const uint NinSelect = 0x0400;
     private const uint NinKeySelect = 0x0401;
@@ -40,7 +42,6 @@ public sealed class TrayIconService : IDisposable
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
     private const uint NifInfo = 0x00000010;
-
     private const uint NiifInfo = 0x00000001;
     private const uint NiifError = 0x00000003;
 
@@ -57,7 +58,7 @@ public sealed class TrayIconService : IDisposable
     private readonly AppStateStore _store;
     private readonly WndProcDelegate _wndProcDelegate;
     private IntPtr _hwnd;
-    private uint _wmTaskbarCreated;
+    private uint _taskbarCreatedMsg;
     private IntPtr _iconStopped;
     private IntPtr _iconReady;
     private IntPtr _iconActive;
@@ -65,6 +66,7 @@ public sealed class TrayIconService : IDisposable
     private bool _ownsReadyIcon;
     private bool _ownsActiveIcon;
     private bool _iconAdded;
+    private bool _isVersion4;
     private bool _disposed;
 
     public event EventHandler<(int X, int Y)>? LeftClicked;
@@ -83,7 +85,7 @@ public sealed class TrayIconService : IDisposable
     {
         if (_hwnd != IntPtr.Zero) return;
 
-        _wmTaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
+        _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
 
         var className = "JustDropTrayMessageHost_" + Guid.NewGuid().ToString("N");
         var hInstance = GetModuleHandleW(null);
@@ -120,6 +122,18 @@ public sealed class TrayIconService : IDisposable
         RegisterTrayIcon();
     }
 
+    private void RegisterTrayIcon()
+    {
+        if (_disposed || _hwnd == IntPtr.Zero) return;
+
+        AddOrUpdateNotifyIcon(NimAdd);
+        _iconAdded = true;
+
+        var versionData = CreateBaseIconData();
+        versionData.uTimeoutOrVersion = NotifyIconVersion4;
+        _isVersion4 = Shell_NotifyIconW(NimSetVersion, ref versionData);
+    }
+
     public void UpdateTrayVisual()
     {
         if (!_iconAdded || _disposed) return;
@@ -127,8 +141,8 @@ public sealed class TrayIconService : IDisposable
     }
 
     /// <summary>
-    /// Displays a native Windows tray notification banner (used for tray-triggered actions
-    /// such as "Restore Windows Wi-Fi").
+    /// Displays a native Windows tray notification banner (<c>NIF_INFO</c>) used for
+    /// tray-triggered actions and errors (such as "Restore Windows Wi-Fi").
     /// </summary>
     public void ShowBalloonNotification(string title, string message, bool isError = false)
     {
@@ -143,18 +157,11 @@ public sealed class TrayIconService : IDisposable
         Shell_NotifyIconW(NimModify, ref data);
     }
 
-    private void RegisterTrayIcon()
-    {
-        if (_hwnd == IntPtr.Zero || _disposed) return;
-
-        AddOrUpdateNotifyIcon(NimAdd);
-        _iconAdded = true;
-
-        var versionData = CreateBaseIconData();
-        versionData.uTimeoutOrVersion = NotifyIconVersion4;
-        Shell_NotifyIconW(NimSetVersion, ref versionData);
-    }
-
+    /// <summary>
+    /// Alias for <see cref="ShowBalloonNotification"/>.
+    /// </summary>
+    public void ShowNotification(string title, string message, bool isError = false) =>
+        ShowBalloonNotification(title, message, isError);
     private void AddOrUpdateNotifyIcon(uint message)
     {
         var data = CreateBaseIconData();
@@ -176,13 +183,16 @@ public sealed class TrayIconService : IDisposable
         cbSize = (uint)Marshal.SizeOf<NotifyIconDataW>(),
         hWnd = _hwnd,
         uID = 1,
+        szTip = string.Empty,
+        szInfo = string.Empty,
+        szInfoTitle = string.Empty,
     };
 
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
-        if (_wmTaskbarCreated != 0 && msg == _wmTaskbarCreated)
+        if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
         {
-            // Explorer restarted: recreate tray icon automatically
+            // Explorer restarted: recreate tray icon cleanly
             _iconAdded = false;
             RegisterTrayIcon();
             return IntPtr.Zero;
@@ -204,20 +214,40 @@ public sealed class TrayIconService : IDisposable
                 return IntPtr.Zero;
             }
 
-            if (notifyEvent is NinSelect or NinKeySelect)
+            if (_isVersion4)
             {
-                var anchor = ResolveAnchorPoint(wParam);
-                LeftClicked?.Invoke(this, anchor);
-                return IntPtr.Zero;
-            }
+                // Under NOTIFYICON_VERSION_4, NIN_SELECT fires on mouse left-click & Spacebar,
+                // NIN_KEYSELECT fires on Win+B keyboard Enter, and WM_CONTEXTMENU fires once on
+                // both right-click and Shift+F10 / Apps key (never handle WM_RBUTTONUP as well).
+                if (notifyEvent is NinSelect or NinKeySelect)
+                {
+                    var anchor = ExtractAnchorPoint(wParam);
+                    LeftClicked?.Invoke(this, anchor);
+                    return IntPtr.Zero;
+                }
 
-            // Under NOTIFYICON_VERSION_4, respond ONLY to WM_CONTEXTMENU (never WM_RBUTTONUP)
-            // to avoid popping up the context menu twice on a single right-click.
-            if (notifyEvent == WmContextMenu)
+                if (notifyEvent == WmContextMenu)
+                {
+                    var anchor = ExtractAnchorPoint(wParam);
+                    ContextMenuRequested?.Invoke(this, anchor);
+                    return IntPtr.Zero;
+                }
+            }
+            else
             {
-                var anchor = ResolveAnchorPoint(wParam);
-                ContextMenuRequested?.Invoke(this, anchor);
-                return IntPtr.Zero;
+                if (notifyEvent == WmLButtonUp)
+                {
+                    GetCursorPos(out var pt);
+                    LeftClicked?.Invoke(this, (pt.X, pt.Y));
+                    return IntPtr.Zero;
+                }
+
+                if (notifyEvent == WmRButtonUp)
+                {
+                    GetCursorPos(out var pt);
+                    ContextMenuRequested?.Invoke(this, (pt.X, pt.Y));
+                    return IntPtr.Zero;
+                }
             }
         }
         else if (msg == WmDestroy)
@@ -228,11 +258,11 @@ public sealed class TrayIconService : IDisposable
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
-    private static (int X, int Y) ResolveAnchorPoint(IntPtr wParam)
+    private static (int X, int Y) ExtractAnchorPoint(IntPtr wParam)
     {
         var raw = wParam.ToInt64();
-        var x = (short)(raw & 0xFFFF);
-        var y = (short)((raw >> 16) & 0xFFFF);
+        var x = unchecked((short)(raw & 0xFFFF));
+        var y = unchecked((short)((raw >> 16) & 0xFFFF));
         if (x == 0 && y == 0 && GetCursorPos(out var pt))
         {
             return (pt.X, pt.Y);
@@ -248,10 +278,12 @@ public sealed class TrayIconService : IDisposable
         _iconAdded = false;
     }
 
-    private static string TruncateString(string text, int maxLen) =>
-        string.IsNullOrEmpty(text)
-            ? string.Empty
-            : text.Length <= maxLen ? text : text[..maxLen];
+    private static string TruncateString(string? text, int maxLength)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+        return text.Length <= maxLength ? text : text[..maxLength];
+    }
 
     public void Dispose()
     {

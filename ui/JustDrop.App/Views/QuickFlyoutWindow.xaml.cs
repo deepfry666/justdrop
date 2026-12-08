@@ -7,7 +7,9 @@ using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.System;
 using WinRT.Interop;
 
 namespace JustDrop.App.Views;
@@ -134,6 +136,20 @@ public sealed partial class QuickFlyoutWindow : Window
             && !_isPickerOpen
             && !ViewModel.IsPinned)
         {
+            _ = DismissGracefullyAsync();
+        }
+    }
+
+    private void OnPinToggleClicked(object sender, RoutedEventArgs e)
+    {
+        ViewModel.IsPinned = PinFlyoutButton.IsChecked == true;
+    }
+
+    private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
             _ = DismissGracefullyAsync();
         }
     }

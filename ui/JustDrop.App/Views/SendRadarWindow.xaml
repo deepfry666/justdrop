@@ -92,7 +92,7 @@
                         Height="18"
                         VerticalAlignment="Center"
                         IsActive="{x:Bind ViewModel.IsScanning, Mode=OneWay}"
-                        AutomationProperties.Name="Scanning nearby Apple devices" />
+                        AutomationProperties.Name="{x:Bind ViewModel.ScanningAutomationName, Mode=OneWay}" />
                 </Grid>
 
                 <!-- Payload Section: Selected Files / Folder OR Send Link Input -->
@@ -131,7 +131,7 @@
                                 Padding="6,4"
                                 Click="OnAddFilesClicked"
                                 ToolTipService.ToolTip="{x:Bind ViewModel.AddFilesBtnLabel, Mode=OneWay}"
-                                AutomationProperties.Name="Add more files to send">
+                                AutomationProperties.Name="{x:Bind ViewModel.AddFilesAutomationName, Mode=OneWay}">
                                 <FontIcon Glyph="&#xE710;" FontSize="12.5" />
                             </Button>
                             <Button
@@ -140,7 +140,7 @@
                                 Padding="6,4"
                                 Click="OnPickFilesClicked"
                                 ToolTipService.ToolTip="{x:Bind ViewModel.SendFilesModeLabel, Mode=OneWay}"
-                                AutomationProperties.Name="Reselect files to send">
+                                AutomationProperties.Name="{x:Bind ViewModel.PickFilesAutomationName, Mode=OneWay}">
                                 <FontIcon Glyph="&#xE8A5;" FontSize="12.5" />
                             </Button>
                             <Button
@@ -149,7 +149,7 @@
                                 Padding="6,4"
                                 Click="OnPickFolderClicked"
                                 ToolTipService.ToolTip="{x:Bind ViewModel.SendFolderBtnLabel, Mode=OneWay}"
-                                AutomationProperties.Name="Pick folder to send">
+                                AutomationProperties.Name="{x:Bind ViewModel.PickFolderAutomationName, Mode=OneWay}">
                                 <FontIcon Glyph="&#xE8B7;" FontSize="12.5" />
                             </Button>
                             <Button
@@ -158,7 +158,7 @@
                                 Padding="6,4"
                                 Click="OnSwitchToLinkModeClicked"
                                 ToolTipService.ToolTip="{x:Bind ViewModel.SendLinkModeLabel, Mode=OneWay}"
-                                AutomationProperties.Name="Switch to Send Link mode">
+                                AutomationProperties.Name="{x:Bind ViewModel.SwitchLinkAutomationName, Mode=OneWay}">
                                 <FontIcon Glyph="&#xE71B;" FontSize="12.5" />
                             </Button>
                         </Grid>
@@ -185,14 +185,14 @@
                                     FontSize="12"
                                     CornerRadius="{StaticResource JustDropControlCornerRadius}"
                                     KeyDown="OnUrlInputKeyDown"
-                                    AutomationProperties.Name="Web link URL to send via AirDrop" />
+                                    AutomationProperties.Name="{x:Bind ViewModel.UrlInputAutomationName, Mode=OneWay}" />
                                 <Button
                                     Grid.Column="1"
                                     Style="{StaticResource JustDropSecondaryButtonStyle}"
                                     Padding="8,6"
                                     Click="OnPasteLinkClicked"
                                     ToolTipService.ToolTip="{x:Bind ViewModel.PasteLinkLabel, Mode=OneWay}"
-                                    AutomationProperties.Name="Paste URL from clipboard">
+                                    AutomationProperties.Name="{x:Bind ViewModel.PasteUrlAutomationName, Mode=OneWay}">
                                     <FontIcon Glyph="&#xE77F;" FontSize="13" />
                                 </Button>
                                 <Button
@@ -201,7 +201,7 @@
                                     Padding="6,6"
                                     Click="OnPickFilesClicked"
                                     ToolTipService.ToolTip="{x:Bind ViewModel.SendFilesModeLabel, Mode=OneWay}"
-                                    AutomationProperties.Name="Pick files to send instead">
+                                    AutomationProperties.Name="{x:Bind ViewModel.PickFilesAutomationName, Mode=OneWay}">
                                     <FontIcon Glyph="&#xE8A5;" FontSize="13" />
                                 </Button>
                                 <Button
@@ -210,7 +210,7 @@
                                     Padding="6,6"
                                     Click="OnPickFolderClicked"
                                     ToolTipService.ToolTip="{x:Bind ViewModel.SendFolderBtnLabel, Mode=OneWay}"
-                                    AutomationProperties.Name="Pick folder to send instead">
+                                    AutomationProperties.Name="{x:Bind ViewModel.PickFolderAutomationName, Mode=OneWay}">
                                     <FontIcon Glyph="&#xE8B7;" FontSize="13" />
                                 </Button>
                             </Grid>
@@ -251,7 +251,7 @@
                                 Content="{x:Bind ViewModel.EnableAirDropBtnLabel, Mode=OneWay}"
                                 Command="{x:Bind ViewModel.EnableAirDropNowCommand}"
                                 VerticalAlignment="Center"
-                                AutomationProperties.Name="Turn on AirDrop now" />
+                                AutomationProperties.Name="{x:Bind ViewModel.EnableAirDropAutomationName, Mode=OneWay}" />
                         </Grid>
                     </Border>
 
@@ -299,7 +299,7 @@
                     SelectionMode="None"
                     ItemClick="OnPeerItemClicked"
                     ContainerContentChanging="OnPeersContainerContentChanging"
-                    AutomationProperties.Name="Discovered nearby Apple devices">
+                    AutomationProperties.Name="{x:Bind ViewModel.PeersListAutomationName, Mode=OneWay}">
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -400,14 +400,14 @@
                         Style="{StaticResource JustDropSecondaryButtonStyle}"
                         Content="{x:Bind ViewModel.RefreshLabel, Mode=OneWay}"
                         Command="{x:Bind ViewModel.RescanCommand}"
-                        AutomationProperties.Name="Rescan nearby Apple devices" />
+                        AutomationProperties.Name="{x:Bind ViewModel.RescanAutomationName, Mode=OneWay}" />
 
                     <Button
                         Grid.Column="1"
                         Style="{StaticResource JustDropSecondaryButtonStyle}"
                         Content="{x:Bind ViewModel.CloseLabel, Mode=OneWay}"
                         Click="OnCloseClicked"
-                        AutomationProperties.Name="Close device radar" />
+                        AutomationProperties.Name="{x:Bind ViewModel.CloseAutomationName, Mode=OneWay}" />
                 </Grid>
             </Grid>
         </Border>
