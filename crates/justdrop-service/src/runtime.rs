@@ -1100,7 +1100,7 @@ impl ServiceRuntime {
     }
 
     fn emit_event(&self, event: ServiceEvent) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.lock_inner() {
             self.record_event_locked(&mut guard, event);
         } else {
             let _ = self.event_tx.send(event);
@@ -1368,7 +1368,7 @@ impl ServiceRuntime {
                 })
                 .await;
                 let (next_deadline, is_shutdown, mut awdl_failed_rx) = {
-                    let guard = match runtime.inner.lock() {
+                    let guard = match runtime.lock_inner() {
                         Ok(g) => g,
                         Err(_) => break,
                     };
@@ -3429,7 +3429,7 @@ impl ServiceRuntime {
                 let rt_prog = Arc::clone(self);
                 guard.airdrop_rx_progress_task = Some(tokio::spawn(async move {
                     while let Some((transfer_id, prog)) = rx_prog_rx.recv().await {
-                        if let Ok(mut g) = rt_prog.inner.lock() {
+                        if let Ok(mut g) = rt_prog.lock_inner() {
                             let now = Instant::now();
                             if let Some(active) = g.active_incoming_transfers.get_mut(&transfer_id)
                             {
@@ -4286,7 +4286,7 @@ impl ServiceRuntime {
     }
 
     fn rollback_probe_to_idle(&self, reason: &str) {
-        if let Ok(mut guard) = self.inner.lock()
+        if let Ok(mut guard) = self.lock_inner()
             && guard.state_machine.state() == RadioLifecycleState::Probing
         {
             let _ = self.transition_locked(&mut guard, RadioLifecycleState::Idle, reason);
@@ -4315,7 +4315,7 @@ impl ServiceRuntime {
                 // real cryptographically verified SenderRecordData CMS claims AND live mTLS peer
                 // certificate proof-of-possession when present (`CI-02`); unauthenticated,
                 // unsigned, untrusted blobs and spoofed names are NEVER trusted.
-                let decision = if let Ok(mut guard) = self.inner.lock() {
+                let decision = if let Ok(mut guard) = self.lock_inner() {
                     let claim =
                         build_peer_identity_claim_from_offer(&guard, &offer, unix_now() as i64);
                     self.evaluate_incoming_peer_locked(&mut guard, &claim)
@@ -4348,7 +4348,7 @@ impl ServiceRuntime {
                             urls: offer.urls.clone(),
                             thumbnail_base64,
                         };
-                        if let Ok(mut guard) = self.inner.lock() {
+                        if let Ok(mut guard) = self.lock_inner() {
                             let now = Instant::now();
                             guard.last_activity_at = now;
                             guard
@@ -4376,7 +4376,7 @@ impl ServiceRuntime {
                             urls: offer.urls.clone(),
                             thumbnail_base64,
                         };
-                        if let Ok(mut guard) = self.inner.lock() {
+                        if let Ok(mut guard) = self.lock_inner() {
                             guard.last_activity_at = Instant::now();
                             guard
                                 .transfer_senders
@@ -4394,7 +4394,7 @@ impl ServiceRuntime {
                     transfer_id: id,
                     reason: "sender withdrew or offer timed out".to_string(),
                 };
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Ok(mut guard) = self.lock_inner() {
                     let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
                     guard.pending_offers.remove(&id);
                     guard.active_incoming_transfers.remove(&id);
@@ -4409,7 +4409,7 @@ impl ServiceRuntime {
                 self.visibility_wake.notify_one();
             }
             EngineEvent::TransferReceived(done) => {
-                let was_cancelled = self.inner.lock().ok().is_some_and(|mut guard| {
+                let was_cancelled = self.lock_inner().ok().is_some_and(|mut guard| {
                     let cancelled = guard.cancelled_incoming_transfers.remove(&done.id);
                     if cancelled {
                         guard.active_incoming_transfers.remove(&done.id);
@@ -4442,7 +4442,7 @@ impl ServiceRuntime {
                         .collect(),
                     total_bytes: done.total_bytes,
                 };
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Ok(mut guard) = self.lock_inner() {
                     guard.active_incoming_transfers.remove(&done.id);
                     guard.transfer_senders.remove(&done.id);
                     guard.last_activity_at = Instant::now();
@@ -4457,7 +4457,7 @@ impl ServiceRuntime {
                     transfer_id: id,
                     reason,
                 };
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Ok(mut guard) = self.lock_inner() {
                     let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
                     guard.active_incoming_transfers.remove(&id);
                     guard.transfer_senders.remove(&id);
@@ -4475,7 +4475,7 @@ impl ServiceRuntime {
                     transfer_id: id,
                     reason: error.to_string(),
                 };
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Ok(mut guard) = self.lock_inner() {
                     let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
                     guard.active_incoming_transfers.remove(&id);
                     guard.transfer_senders.remove(&id);
@@ -4489,7 +4489,7 @@ impl ServiceRuntime {
                 self.visibility_wake.notify_one();
             }
             EngineEvent::UrlsReceived { id, urls } => {
-                if let Ok(mut guard) = self.inner.lock() {
+                if let Ok(mut guard) = self.lock_inner() {
                     let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
                     guard.active_incoming_transfers.remove(&id);
                     let sender_name = guard.transfer_senders.remove(&id).unwrap_or_default();
@@ -4558,7 +4558,7 @@ impl ServiceRuntime {
     }
 
     fn authorize_contacts_only_discover(&self, info: &justdrop_core::DiscoverPeerInfo<'_>) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.lock_inner() else {
             return false;
         };
         let claim = build_peer_identity_claim_from_parts(
@@ -4575,11 +4575,48 @@ impl ServiceRuntime {
         )
     }
 
+    /// Locks the shared [`RuntimeInner`] state. This is the ONLY place that may lock
+    /// `self.inner`.
+    ///
+    /// A poisoned mutex means some thread panicked mid-mutation, so the radio state
+    /// machine, visibility deadline, auto-release timer and transfer tables can no longer
+    /// be trusted. Previously every caller treated poisoning as a soft error, which left a
+    /// "zombie" service: the process stayed alive (so SCM never restarted it) while every
+    /// RPC failed and the background timer loop silently exited — the 10-minute
+    /// "Everyone" visibility fallback and PCIe auto-release stopped firing.
+    ///
+    /// Instead we fail fast: log and terminate the process. Recovery is already wired up
+    /// for crashes: the radio daemon dies with its Job Object (`KILL_ON_JOB_CLOSE`), SCM
+    /// restarts the service (installer recovery actions), and the startup crash marker
+    /// check restores OEM Wi-Fi.
+    ///
+    /// Never returns `Err`; the `Result` return type is kept so existing `?` /
+    /// `if let Ok(..)` call sites stay unchanged.
     fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, RuntimeInner>> {
-        self.inner.lock().map_err(|_| ServiceError::Watchdog {
-            reason: "service runtime mutex poisoned".into(),
-        })
+        match self.inner.lock() {
+            Ok(guard) => Ok(guard),
+            Err(_) => terminate_on_poisoned_runtime(),
+        }
     }
+}
+
+/// Process exit code used when the runtime state mutex is found poisoned
+/// (`EX_SOFTWARE`). Any non-zero exit makes SCM run its recovery actions.
+pub const RUNTIME_POISONED_EXIT_CODE: i32 = 70;
+
+#[cold]
+#[inline(never)]
+fn terminate_on_poisoned_runtime() -> ! {
+    tracing::error!(
+        exit_code = RUNTIME_POISONED_EXIT_CODE,
+        "service runtime mutex poisoned (a thread panicked while holding it); \
+         terminating so SCM restarts the service and startup crash recovery restores Wi-Fi"
+    );
+    // Unit tests observe the fail-fast path as a panic instead of killing the test runner.
+    #[cfg(test)]
+    panic!("service runtime mutex poisoned: fail-fast termination requested");
+    #[cfg(not(test))]
+    std::process::exit(RUNTIME_POISONED_EXIT_CODE);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5170,7 +5207,7 @@ impl std::fmt::Debug for ActiveOutboundTransferGuard {
 
 impl Drop for ActiveOutboundTransferGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.runtime.inner.lock() {
+        if let Ok(mut guard) = self.runtime.lock_inner() {
             if let Some(count) = guard.active_outbound_ips.get_mut(&self.ip) {
                 if *count <= 1 {
                     guard.active_outbound_ips.remove(&self.ip);
@@ -7344,5 +7381,59 @@ mod tests {
             }
             other => panic!("unexpected event variant: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn poisoned_runtime_mutex_fails_fast_instead_of_zombie_state() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = false;
+        let rt = ServiceRuntime::with_pcie_backends(
+            cfg,
+            Arc::new(MockProbe::tier1_ready()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Some(Arc::new(MockOemWifiDriverRestorer::new())),
+            None,
+        )
+        .unwrap();
+
+        // Healthy mutex: lock_inner hands out the guard.
+        assert!(rt.lock_inner().is_ok());
+
+        // Poison it: a thread panics while holding the runtime state lock.
+        let rt_poison = Arc::clone(&rt);
+        let joined = std::thread::spawn(move || {
+            let _guard = rt_poison.inner.lock().unwrap();
+            panic!("simulated panic while holding RuntimeInner");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(rt.inner.is_poisoned());
+
+        // Every access path must hit the fail-fast terminator (a panic under cfg(test),
+        // `process::exit(RUNTIME_POISONED_EXIT_CODE)` in production) instead of
+        // degrading into an error-returning zombie.
+        let lock_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(rt.lock_inner());
+        }));
+        let payload = lock_attempt.expect_err("poisoned lock_inner must not return");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(message.contains("fail-fast termination"), "{message}");
+
+        let emit_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.emit_event(ServiceEvent::VisibilityChanged {
+                mode: ServiceVisibilityMode::Off,
+                expires_at_unix_ms: None,
+                reason: "test".into(),
+            });
+        }));
+        assert!(emit_attempt.is_err(), "emit_event must fail fast on poison");
+
+        assert_eq!(RUNTIME_POISONED_EXIT_CODE, 70);
     }
 }
