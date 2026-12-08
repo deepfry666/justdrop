@@ -74,6 +74,13 @@ const MAX_EVENT_HISTORY: usize = 256;
 /// Minimum interval between consecutive outbound `TransferProgress` events (10 Hz cap).
 const OUTBOUND_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Default idle timeout before an accepted incoming transfer with no `/Upload` progress is
+/// reaped so it cannot permanently lock `is_pcie_idle()`, `SetDeviceName`, or auto-updates.
+pub const DEFAULT_STALE_INCOMING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum incoming `FileIcon` thumbnail payload encoded as base64 in `TransferIncoming` (512 KiB).
+const MAX_THUMBNAIL_ICON_BYTES: usize = 512 * 1024;
+
 /// Periodic poll interval while in `RunningUsb`/`RunningPcie` to detect dead radio subprocesses
 /// or disconnected USB hardware promptly (`SC-02`).
 const RADIO_LIVENESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -241,13 +248,13 @@ pub struct PowerEventOutcome {
     pub event: PowerEvent,
     /// `true` if an active PCIe `regproxy` radio was halted and released back to OEM Wi-Fi.
     pub pcie_released: bool,
+    /// `true` if an active Tier 1 USB radio was cleanly torn down before suspend.
+    #[serde(default)]
+    pub usb_released: bool,
     /// `true` if AirDrop (PCIe or USB) is scheduled to restore automatically upon wake.
     pub resume_after_wake: bool,
     /// `true` if PCIe AirDrop was restored after resume.
     pub pcie_restored: bool,
-    /// `true` if an active Tier 1 USB radio was cleanly torn down before suspend.
-    #[serde(default)]
-    pub usb_released: bool,
     /// `true` if Tier 1 USB AirDrop was re-acquired cleanly after resume.
     #[serde(default)]
     pub usb_restored: bool,
@@ -265,7 +272,9 @@ struct PersistedServiceSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_release_idle_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    receive_dir: Option<String>,
+    receive_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_salt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_identity_sid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,14 +438,38 @@ impl<C: ral::ControlClient> RalEventPoller for ral::IpcRadioClient<C> {
     }
 }
 
+struct ActiveIncomingTransfer {
+    last_activity: Instant,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl ActiveIncomingTransfer {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_activity: now,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_flag(now: Instant, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            last_activity: now,
+            cancel_flag,
+        }
+    }
+}
+
 struct RuntimeInner {
     state_machine: RadioStateMachine,
     visibility: VisibilityController,
     identity: IdentityManager<SharedSecretStore>,
     device_name: String,
+    node_salt: String,
     receive_dir: PathBuf,
     airdrop_engine: Option<Arc<AirDropEngine>>,
     airdrop_event_task: Option<JoinHandle<()>>,
+    airdrop_rx_progress_task: Option<JoinHandle<()>>,
     mdns_browse_task: Option<JoinHandle<()>>,
     awdl_peer_probe_task: Option<JoinHandle<()>>,
     #[cfg(windows)]
@@ -448,13 +481,14 @@ struct RuntimeInner {
     #[cfg(windows)]
     high_res_timer: Option<HighResTimerGuard>,
     pending_offers: HashMap<u64, IncomingOffer>,
-    active_incoming_transfers: HashMap<u64, Arc<AtomicBool>>,
+    active_incoming_transfers: HashMap<u64, ActiveIncomingTransfer>,
     cancelled_incoming_transfers: HashSet<u64>,
     transfer_senders: HashMap<u64, String>,
     active_outbound_cancels: HashMap<u64, Arc<AtomicBool>>,
     active_outbound_ips: HashMap<Ipv6Addr, usize>,
     peers: Vec<PeerInfo>,
     peer_flags: HashMap<String, u32>,
+    peer_aliases: HashMap<String, Ipv6Addr>,
     last_diagnostic_report: Option<DiagnosticReport>,
     startup_recovery: Option<RestoreReport>,
     shutdown_requested: bool,
@@ -485,16 +519,20 @@ impl RuntimeInner {
         for cancel in self.active_outbound_cancels.values() {
             cancel.store(true, Ordering::Release);
         }
-        for cancel in self.active_incoming_transfers.values() {
-            cancel.store(true, Ordering::Release);
+        for active in self.active_incoming_transfers.values() {
+            active.cancel_flag.store(true, Ordering::Release);
         }
         for (_, offer) in self.pending_offers.drain() {
             offer.decline();
         }
         if let Some(engine) = self.airdrop_engine.take() {
+            engine.set_receive_progress_sender(None);
             engine.stop();
         }
         if let Some(task) = self.airdrop_event_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.airdrop_rx_progress_task.take() {
             task.abort();
         }
         if let Some(task) = self.mdns_browse_task.take() {
@@ -524,6 +562,7 @@ impl RuntimeInner {
         let had_peers = !self.peers.is_empty();
         self.peers.clear();
         self.peer_flags.clear();
+        self.peer_aliases.clear();
         had_peers
     }
 
@@ -536,9 +575,25 @@ impl RuntimeInner {
             && self.active_outbound_ips.is_empty()
     }
 
+    fn is_everyone_window_active_at(&self, now: Instant) -> bool {
+        self.visibility.mode() == ServiceVisibilityMode::Everyone
+            && self
+                .visibility
+                .next_deadline()
+                .is_some_and(|deadline| now < deadline)
+    }
+
     fn auto_release_deadline(&self) -> Option<Instant> {
         if self.auto_release_enabled && self.is_pcie_idle() {
-            Some(self.last_activity_at + Duration::from_secs(self.auto_release_idle_secs))
+            let idle_dl = self.last_activity_at + Duration::from_secs(self.auto_release_idle_secs);
+            if self.visibility.mode() == ServiceVisibilityMode::Everyone
+                && let Some(vis_dl) = self.visibility.next_deadline()
+            {
+                // Never tear down the radio mid-way through an active 10-minute Everyone window;
+                // defer idle auto-release until the visibility countdown finishes.
+                return Some(idle_dl.max(vis_dl));
+            }
+            Some(idle_dl)
         } else {
             None
         }
@@ -624,10 +679,8 @@ impl RuntimeInner {
             device_name: Some(self.device_name.clone()),
             auto_release_enabled: Some(self.auto_release_enabled),
             auto_release_idle_secs: Some(self.auto_release_idle_secs),
-            receive_dir: self
-                .persisted_receive_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            receive_dir: self.persisted_receive_dir.clone(),
+            node_salt: Some(self.node_salt.clone()),
             last_identity_sid: self.last_identity_sid.clone(),
             auto_accept_own_devices: Some(self.auto_accept_own_devices),
             sender_id: Some(self.sender_id.clone()),
@@ -774,17 +827,6 @@ impl ServiceRuntime {
             restorer = restorer.with_oem_restorer(oem);
         }
         let (event_tx, _) = broadcast::channel(128);
-        // Issue #1: Purge any leftover private `.outbound_staging` files from a prior crash
-        // before accepting new transfers.
-        if let Some(data_root) = config.crash_marker_path.parent()
-            && !data_root.as_os_str().is_empty()
-        {
-            let stale_staging = data_root.join(".outbound_staging");
-            if stale_staging.exists() {
-                let _ = std::fs::remove_dir_all(&stale_staging);
-            }
-        }
-
         let persisted = load_persisted_settings(&config.settings_path);
         let persisted_last_sid = persisted
             .last_identity_sid
@@ -810,6 +852,13 @@ impl ServiceRuntime {
             .as_deref()
             .and_then(|s| validate_device_name(s).ok())
             .unwrap_or_else(|| config.device_name.clone());
+        let initial_node_salt = persisted
+            .node_salt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_host_node_salt(&config.settings_path));
         let initial_auto_release_enabled = persisted
             .auto_release_enabled
             .unwrap_or(config.auto_release_enabled);
@@ -819,18 +868,27 @@ impl ServiceRuntime {
             .clamp(MIN_AUTO_RELEASE_IDLE_SECS, MAX_AUTO_RELEASE_IDLE_SECS);
         let persisted_receive_dir = persisted
             .receive_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .as_ref()
             .filter(|p| {
-                is_strictly_absolute_path(p)
+                !p.as_os_str().is_empty()
+                    && is_strictly_absolute_path(p)
                     && !p.components().any(|c| matches!(c, Component::ParentDir))
                     && !is_restricted_system_path(p)
-            });
+                    && (!p.exists() || verify_no_reparse_or_symlink(p, p).is_ok())
+            })
+            .cloned();
         let initial_receive_dir = persisted_receive_dir
             .clone()
             .unwrap_or_else(|| config.receive_dir.clone());
+
+        // Clean up orphan `.outbound_staging`, `.justdrop-intake-*`, `.justdrop-staging-*`,
+        // and `.owly-staging-*` directories left behind by any previous crash.
+        let data_root_opt = config
+            .crash_marker_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        cleanup_orphan_staging_dirs(data_root_opt, &[&initial_receive_dir, &config.receive_dir]);
+
         let initial_auto_accept_own_devices = persisted
             .auto_accept_own_devices
             .unwrap_or_else(|| identity.auto_accept_own_devices());
@@ -881,9 +939,11 @@ impl ServiceRuntime {
             visibility,
             identity,
             device_name: initial_device_name,
+            node_salt: initial_node_salt,
             receive_dir: initial_receive_dir,
             airdrop_engine: None,
             airdrop_event_task: None,
+            airdrop_rx_progress_task: None,
             mdns_browse_task: None,
             awdl_peer_probe_task: None,
             #[cfg(windows)]
@@ -902,6 +962,7 @@ impl ServiceRuntime {
             active_outbound_ips: HashMap::new(),
             peers: Vec::new(),
             peer_flags: HashMap::new(),
+            peer_aliases: HashMap::new(),
             last_diagnostic_report: None,
             startup_recovery: None,
             shutdown_requested: false,
@@ -1266,10 +1327,13 @@ impl ServiceRuntime {
             loop {
                 let rt_poll = Arc::clone(&runtime);
                 let _ = tokio::task::spawn_blocking(move || {
+                    let now = Instant::now();
+                    let _ = rt_poll
+                        .reap_stale_incoming_transfers_at(now, DEFAULT_STALE_INCOMING_TIMEOUT);
                     if let Err(err) = rt_poll.poll_radio_liveness() {
                         tracing::error!(error = %err, "radio liveness recovery failed");
                     }
-                    let _ = rt_poll.poll_auto_release_at(Instant::now());
+                    let _ = rt_poll.poll_auto_release_at(now);
                     let _ = rt_poll.poll_ble_rotation_at(unix_now());
                 })
                 .await;
@@ -1280,7 +1344,9 @@ impl ServiceRuntime {
                     };
                     let vis_dl = guard.visibility.next_deadline();
                     let rel_dl = guard.auto_release_deadline();
-                    let liveness_dl = if guard.state_machine.state().is_running() {
+                    let liveness_dl = if guard.state_machine.state().is_running()
+                        || !guard.active_incoming_transfers.is_empty()
+                    {
                         Some(Instant::now() + RADIO_LIVENESS_POLL_INTERVAL)
                     } else {
                         None
@@ -1330,12 +1396,66 @@ impl ServiceRuntime {
         })
     }
 
+    /// Reaps accepted incoming transfers that have had no `/Upload` progress for at least
+    /// `max_idle`, cancelling any lingering engine connection so orphan records cannot
+    /// permanently block `is_pcie_idle()`, `SetDeviceName`, or auto-updates.
+    pub fn reap_stale_incoming_transfers_at(
+        &self,
+        now: Instant,
+        max_idle: Duration,
+    ) -> Result<Vec<u64>> {
+        let reaped = {
+            let mut guard = self.lock_inner()?;
+            let stale: Vec<u64> = guard
+                .active_incoming_transfers
+                .iter()
+                .filter_map(|(&id, active)| {
+                    (now.saturating_duration_since(active.last_activity) >= max_idle).then_some(id)
+                })
+                .collect();
+            if stale.is_empty() {
+                return Ok(Vec::new());
+            }
+            let engine_opt = guard.airdrop_engine.clone();
+            for &id in &stale {
+                if let Some(active) = guard.active_incoming_transfers.remove(&id) {
+                    active.cancel_flag.store(true, Ordering::Release);
+                }
+                guard.transfer_senders.remove(&id);
+                let signalled = engine_opt
+                    .as_ref()
+                    .is_some_and(|e| e.cancel_incoming_transfer(id));
+                if !signalled {
+                    self.record_event_locked(
+                        &mut guard,
+                        ServiceEvent::TransferFailed {
+                            transfer_id: id,
+                            reason: "incoming transfer timed out waiting for sender upload"
+                                .to_string(),
+                        },
+                    );
+                }
+            }
+            guard.last_activity_at = now;
+            stale
+        };
+        self.visibility_wake.notify_one();
+        Ok(reaped)
+    }
+
+    /// Checks whether the active radio daemon process, RAL event stream, and AWDL node handle
+    /// are still healthy (delegates to [`Self::poll_radio_liveness`]).
+    pub fn poll_radio_health(&self) -> Result<bool> {
+        self.poll_radio_liveness()
+    }
+
     /// Polls visibility expiry and evaluates single-card PCIe on-demand auto-release at `now`.
     ///
     /// Atomically stops the dataplane and transitions `RunningPcie -> Restoring` under the
     /// same runtime lock so no concurrent `SendFiles` / `IncomingOffer` can race into a
-    /// half-released radio. Only triggers early release on visibility expiry if visibility
-    /// fell back to [`ServiceVisibilityMode::Off`] (not `ContactsOnly`).
+    /// half-released radio. Defers idle auto-release while a user-initiated 10-minute
+    /// `Everyone` countdown is still active, and synchronizes visibility to `Off` whenever
+    /// idle auto-release stops the radio.
     ///
     /// Returns `Ok(true)` if an idle `RunningPcie` adapter was automatically released back to
     /// Windows OEM Wi-Fi (`auto_released_pcie` is recorded for seamless re-acquire).
@@ -1345,7 +1465,8 @@ impl ServiceRuntime {
             let vis_expired = self.poll_visibility_locked_at(&mut guard, now);
             let vis_expired_to_off =
                 vis_expired && guard.visibility.mode() == ServiceVisibilityMode::Off;
-            if guard.auto_release_enabled && guard.is_pcie_idle() {
+            let everyone_active = guard.is_everyone_window_active_at(now);
+            if guard.auto_release_enabled && guard.is_pcie_idle() && !everyone_active {
                 let idle_reached = now.saturating_duration_since(guard.last_activity_at)
                     >= Duration::from_secs(guard.auto_release_idle_secs);
                 if vis_expired_to_off || idle_reached {
@@ -1357,6 +1478,22 @@ impl ServiceRuntime {
                     }
                     guard.auto_release_peer_cache = cache;
                     guard.auto_released_pcie = true;
+                    if guard.visibility.mode() != ServiceVisibilityMode::Off {
+                        let _ = guard.visibility.set_mode(
+                            ServiceVisibilityMode::Off,
+                            None,
+                            now,
+                            SystemTime::now(),
+                        );
+                        self.record_event_locked(
+                            &mut guard,
+                            ServiceEvent::VisibilityChanged {
+                                mode: ServiceVisibilityMode::Off,
+                                expires_at_unix_ms: None,
+                                reason: "pcie_auto_released_idle".to_string(),
+                            },
+                        );
+                    }
                     self.stop_dataplane_locked(&mut guard);
                     self.transition_locked(
                         &mut guard,
@@ -1446,9 +1583,9 @@ impl ServiceRuntime {
                         Ok(PowerEventOutcome {
                             event,
                             pcie_released: true,
+                            usb_released: false,
                             resume_after_wake: true,
                             pcie_restored: false,
-                            usb_released: false,
                             usb_restored: false,
                             restore_report: Some(report),
                         })
@@ -1468,9 +1605,9 @@ impl ServiceRuntime {
                         Ok(PowerEventOutcome {
                             event,
                             pcie_released: false,
+                            usb_released: true,
                             resume_after_wake: true,
                             pcie_restored: false,
-                            usb_released: true,
                             usb_restored: false,
                             restore_report: Some(report),
                         })
@@ -1478,9 +1615,9 @@ impl ServiceRuntime {
                     None => Ok(PowerEventOutcome {
                         event,
                         pcie_released: false,
+                        usb_released: false,
                         resume_after_wake,
                         pcie_restored: false,
-                        usb_released: false,
                         usb_restored: false,
                         restore_report: None,
                     }),
@@ -1540,13 +1677,13 @@ impl ServiceRuntime {
                             "allow_experimental_tier3": allow_tier3,
                         });
                         match self.rpc_enable_airdrop(params).await {
-                            Ok(_) => Ok(PowerEventOutcome {
+                            Ok(status) => Ok(PowerEventOutcome {
                                 event,
                                 pcie_released: false,
-                                resume_after_wake: false,
-                                pcie_restored: true,
                                 usb_released: false,
-                                usb_restored: false,
+                                resume_after_wake: false,
+                                pcie_restored: status.state == RadioLifecycleState::RunningPcie,
+                                usb_restored: status.state == RadioLifecycleState::RunningUsb,
                                 restore_report: None,
                             }),
                             Err(err) => {
@@ -1580,13 +1717,13 @@ impl ServiceRuntime {
                             "allow_experimental_tier3": false,
                         });
                         match self.rpc_enable_airdrop(params).await {
-                            Ok(_) => Ok(PowerEventOutcome {
+                            Ok(status) => Ok(PowerEventOutcome {
                                 event,
                                 pcie_released: false,
-                                resume_after_wake: false,
-                                pcie_restored: false,
                                 usb_released: false,
-                                usb_restored: true,
+                                resume_after_wake: false,
+                                pcie_restored: status.state == RadioLifecycleState::RunningPcie,
+                                usb_restored: status.state == RadioLifecycleState::RunningUsb,
                                 restore_report: None,
                             }),
                             Err(err) => {
@@ -1613,9 +1750,9 @@ impl ServiceRuntime {
                     ResumePlan::None => Ok(PowerEventOutcome {
                         event,
                         pcie_released: false,
+                        usb_released: false,
                         resume_after_wake: false,
                         pcie_restored: false,
-                        usb_released: false,
                         usb_restored: false,
                         restore_report: None,
                     }),
@@ -1670,15 +1807,15 @@ impl ServiceRuntime {
     }
 
     /// Registers or updates a discovered AirDrop peer together with its optional TXT `flags`,
-    /// deduplicating by `peer_id` or IPv6 host address so the same device never appears twice.
-    pub fn upsert_discovered_peer(&self, peer: PeerInfo, flags: Option<u32>) -> Result<()> {
+    /// unifying mDNS instance IDs and direct AWDL MAC probes onto one canonical IPv6-backed
+    /// entry while maintaining stable alias mappings so `BrowseEvent::Lost` and `SendFiles`
+    /// never suffer peer_id clobbering.
+    pub fn upsert_discovered_peer(&self, mut peer: PeerInfo, flags: Option<u32>) -> Result<()> {
         let mut guard = self.lock_inner()?;
-        if let Some(f) = flags
-            && f != 0
-        {
-            guard.peer_flags.insert(peer.address.clone(), f);
-        }
-        let new_ip = peer.address.parse::<SocketAddrV6>().ok().map(|a| *a.ip());
+        let new_parsed = peer.address.parse::<SocketAddrV6>().ok();
+        let new_ip = new_parsed.map(|a| *a.ip());
+        let incoming_is_mac = is_mac_peer_id(&peer.peer_id);
+
         let existing_idx = guard.peers.iter().position(|p| {
             p.peer_id == peer.peer_id
                 || p.address == peer.address
@@ -1689,7 +1826,36 @@ impl ServiceRuntime {
                         .is_some_and(|a| *a.ip() == ip)
                 })
         });
+
         let changed = if let Some(idx) = existing_idx {
+            let existing_peer_id = guard.peers[idx].peer_id.clone();
+            let existing_address = guard.peers[idx].address.clone();
+            if let Some(ip) = new_ip.or_else(|| {
+                existing_address
+                    .parse::<SocketAddrV6>()
+                    .ok()
+                    .map(|a| *a.ip())
+            }) {
+                guard.peer_aliases.insert(existing_peer_id.clone(), ip);
+                guard.peer_aliases.insert(peer.peer_id.clone(), ip);
+            }
+            // Do not let an AWDL MAC probe overwrite an authoritative mDNS peer_id or non-8770 port.
+            if incoming_is_mac && !is_mac_peer_id(&existing_peer_id) {
+                peer.peer_id = existing_peer_id;
+                let existing_port = existing_address
+                    .parse::<SocketAddrV6>()
+                    .ok()
+                    .map(|a| a.port());
+                let incoming_port = new_parsed.map(|a| a.port());
+                if existing_port.is_some_and(|p| p != 8770) && incoming_port == Some(8770) {
+                    peer.address = existing_address;
+                }
+            }
+            if let Some(f) = flags
+                && f != 0
+            {
+                guard.peer_flags.insert(peer.address.clone(), f);
+            }
             if guard.peers[idx] == peer {
                 false
             } else {
@@ -1697,6 +1863,14 @@ impl ServiceRuntime {
                 true
             }
         } else {
+            if let Some(ip) = new_ip {
+                guard.peer_aliases.insert(peer.peer_id.clone(), ip);
+            }
+            if let Some(f) = flags
+                && f != 0
+            {
+                guard.peer_flags.insert(peer.address.clone(), f);
+            }
             guard.peers.push(peer);
             true
         };
@@ -1718,15 +1892,22 @@ impl ServiceRuntime {
         }
         let before = guard.peers.len();
         let mut removed_addrs = Vec::new();
+        let mut removed_ips = Vec::new();
         guard.peers.retain(|p| {
             let remove = predicate(p);
             if remove {
                 removed_addrs.push(p.address.clone());
+                if let Ok(a) = p.address.parse::<SocketAddrV6>() {
+                    removed_ips.push(*a.ip());
+                }
             }
             !remove
         });
         for addr in removed_addrs {
             guard.peer_flags.remove(&addr);
+        }
+        if !removed_ips.is_empty() {
+            guard.peer_aliases.retain(|_, ip| !removed_ips.contains(ip));
         }
         if guard.peers.len() != before {
             let snapshot = guard.peers.clone();
@@ -1735,9 +1916,21 @@ impl ServiceRuntime {
         Ok(())
     }
 
-    /// Removes a peer that withdrew or expired from mDNS/AWDL discovery.
+    /// Removes a peer that withdrew or expired from mDNS/AWDL discovery (resolving aliases).
     pub fn remove_peer(&self, peer_id: &str) -> Result<()> {
-        self.remove_peers_where(None, |p| p.peer_id == peer_id)
+        let alias_ip = self
+            .lock_inner()
+            .ok()
+            .and_then(|g| g.peer_aliases.get(peer_id).copied());
+        self.remove_peers_where(None, |p| {
+            p.peer_id == peer_id
+                || alias_ip.is_some_and(|ip| {
+                    p.address
+                        .parse::<SocketAddrV6>()
+                        .ok()
+                        .is_some_and(|a| *a.ip() == ip)
+                })
+        })
     }
 
     /// Removes any discovered peer matching `target_ip` (used when an AWDL peer goes offline),
@@ -1752,10 +1945,17 @@ impl ServiceRuntime {
         })
     }
 
-    /// Atomically removes `peer_id` only if no outbound transfer to `target_ip` is active.
+    /// Atomically removes `peer_id` (or its aliased IP entry) only if no outbound transfer to
+    /// `target_ip` is active.
     #[cfg(windows)]
     fn remove_peer_if_no_active_outbound(&self, peer_id: &str, target_ip: Ipv6Addr) -> Result<()> {
-        self.remove_peers_where(Some(target_ip), |p| p.peer_id == peer_id)
+        self.remove_peers_where(Some(target_ip), |p| {
+            p.peer_id == peer_id
+                || p.address
+                    .parse::<SocketAddrV6>()
+                    .ok()
+                    .is_some_and(|a| *a.ip() == target_ip)
+        })
     }
 
     /// Acquires a refcounted RAII guard marking an outbound AirDrop transfer to `ip` as active.
@@ -1792,15 +1992,37 @@ impl ServiceRuntime {
             .unwrap_or(0)
     }
 
-    /// Looks up the current socket address string for `peer_id`, if listed.
+    /// Looks up the current socket address string for `peer_id` (or alias), if listed.
     #[cfg(windows)]
     fn peer_address_by_id(&self, peer_id: &str) -> Option<String> {
+        self.lock_inner().ok().and_then(|guard| {
+            let alias_ip = guard.peer_aliases.get(peer_id).copied();
+            guard
+                .peers
+                .iter()
+                .find(|p| {
+                    p.peer_id == peer_id
+                        || alias_ip.is_some_and(|ip| {
+                            p.address
+                                .parse::<SocketAddrV6>()
+                                .ok()
+                                .is_some_and(|a| *a.ip() == ip)
+                        })
+                })
+                .map(|p| p.address.clone())
+        })
+    }
+
+    /// Looks up the known AirDrop TCP port for a discovered peer IP, if already listed via mDNS.
+    #[cfg(windows)]
+    fn peer_port_by_ip(&self, target_ip: Ipv6Addr) -> Option<u16> {
         self.lock_inner().ok().and_then(|guard| {
             guard
                 .peers
                 .iter()
-                .find(|p| p.peer_id == peer_id)
-                .map(|p| p.address.clone())
+                .filter_map(|p| p.address.parse::<SocketAddrV6>().ok())
+                .find(|a| *a.ip() == target_ip)
+                .map(|a| a.port())
         })
     }
 
@@ -2000,9 +2222,10 @@ impl ServiceRuntime {
             RpcMethod::RemoveOwnDevice => {
                 into_rpc_resp(id, self.rpc_remove_own_device(request.params, &caller))
             }
-            RpcMethod::SetAutoAcceptOwnDevices => {
-                into_rpc_resp(id, self.rpc_set_auto_accept_own_devices(request.params))
-            }
+            RpcMethod::SetAutoAcceptOwnDevices => into_rpc_resp(
+                id,
+                self.rpc_set_auto_accept_own_devices(request.params, &caller),
+            ),
         }
     }
 
@@ -2121,7 +2344,9 @@ impl ServiceRuntime {
                 guard
                     .visibility
                     .set_fallback_mode(self.config.fallback_visibility);
-                if guard.visibility.mode() == ServiceVisibilityMode::ContactsOnly {
+                if guard.visibility.mode() == ServiceVisibilityMode::ContactsOnly
+                    && !guard.identity.has_local_contacts()
+                {
                     let now = Instant::now();
                     let tr = guard.visibility.set_mode(
                         ServiceVisibilityMode::Off,
@@ -2158,14 +2383,16 @@ impl ServiceRuntime {
     fn rpc_set_auto_accept_own_devices(
         &self,
         params: serde_json::Value,
+        caller: &CallerIdentity,
     ) -> Result<SetAutoAcceptOwnDevicesResult> {
         let parsed: SetAutoAcceptOwnDevicesParams =
             parse_params(params, "SetAutoAcceptOwnDevices")?;
         let persisted_settings = {
             let mut guard = self.lock_inner()?;
+            Self::switch_identity_for_caller_locked(&mut guard, caller)?;
             guard.auto_accept_own_devices = parsed.enabled;
             if guard.identity.account_dsid().is_some() {
-                let _ = guard.identity.set_auto_accept_own_devices(parsed.enabled);
+                guard.identity.set_auto_accept_own_devices(parsed.enabled)?;
             }
             guard.persisted_settings()
         };
@@ -2308,10 +2535,10 @@ impl ServiceRuntime {
                 let mut probe =
                     IdentityManager::for_user_sid(guard.identity.secret_store().clone(), sid)?;
                 let _ = probe.load_session_recovering()?;
-                return Ok(contact_book_to_result(probe.contact_book()));
+                return Ok(identity_contacts_to_result(&probe));
             }
         }
-        Ok(contact_book_to_result(guard.identity.contact_book()))
+        Ok(identity_contacts_to_result(&guard.identity))
     }
 
     fn rpc_add_contact(
@@ -2321,16 +2548,22 @@ impl ServiceRuntime {
     ) -> Result<ContactSummary> {
         let parsed: AddContactParams = parse_params(params, "AddContact")?;
         let label = validate_contact_label(&parsed.label)?;
-        let default_cc = resolve_default_country_code(
-            parsed.default_country_code.as_deref(),
-            self.config.locale,
-        );
+        let fallback_cc = resolve_default_country_code(None, self.config.locale);
         let (hash, kind_str) = match parsed.kind {
             ContactIdentifierKind::Email => (ContactHash::from_email(&parsed.identifier)?, "email"),
-            ContactIdentifierKind::Phone => (
-                ContactHash::from_phone(&parsed.identifier, Some(default_cc))?,
-                "phone",
-            ),
+            ContactIdentifierKind::Phone => {
+                let effective_cc = parsed
+                    .default_country_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| infer_default_country_code(&parsed.identifier))
+                    .unwrap_or(fallback_cc);
+                (
+                    ContactHash::from_phone(&parsed.identifier, Some(effective_cc))?,
+                    "phone",
+                )
+            }
         };
         let hash_hex = hash.to_hex();
         let ble_short_hash_hex = hash.ble_short_hash().to_hex();
@@ -2363,14 +2596,15 @@ impl ServiceRuntime {
         let hash = if raw_hex.len() == 64 {
             ContactHash::from_hex(&raw_hex)?
         } else if raw_hex.len() >= 8 && raw_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            // Support unambiguous hex prefix matching (`SC-15`) alongside full 64-char SHA-256 hex.
-            let Some(book) = guard.identity.contact_book() else {
+            // Support unambiguous hex prefix matching (`SC-15`) alongside full 64-char SHA-256 hex,
+            // covering both signed-in session contacts and standalone local contacts.
+            let all_contacts = guard.identity.all_trusted_contacts();
+            if guard.identity.contact_book().is_none() && all_contacts.is_empty() {
                 return Err(IdentityError::NotSignedIn.into());
-            };
-            let matches: Vec<ContactHash> = book
-                .contacts()
-                .iter()
-                .flat_map(|c| c.identifier_hashes.iter().copied())
+            }
+            let matches: Vec<ContactHash> = all_contacts
+                .into_iter()
+                .flat_map(|c| c.identifier_hashes.into_iter())
                 .filter(|h| h.to_hex().starts_with(&raw_hex))
                 .collect();
             match matches.as_slice() {
@@ -2564,6 +2798,7 @@ impl ServiceRuntime {
                 file_names: o.files.iter().map(|f| f.name.clone()).collect(),
                 urls: o.urls.clone(),
                 total_bytes: o.files.iter().filter_map(|f| f.size).sum(),
+                thumbnail_base64: encode_offer_thumbnail_base64(o.file_icon.as_deref()),
             })
             .collect();
         items.sort_by_key(|i| i.transfer_id);
@@ -2621,6 +2856,7 @@ impl ServiceRuntime {
             caller.create_dir_all(&parsed.path)?;
         }
         verify_no_reparse_or_symlink(&parsed.path, &parsed.path)?;
+        probe_directory_writable(&parsed.path)?;
 
         let persisted_settings = {
             let mut guard = self.lock_inner()?;
@@ -2632,6 +2868,7 @@ impl ServiceRuntime {
             guard.persisted_settings()
         };
         save_persisted_settings(&self.config.settings_path, &persisted_settings)?;
+
         Ok(SetReceiveDirectoryResult {
             receive_dir: parsed.path,
         })
@@ -2718,13 +2955,24 @@ impl ServiceRuntime {
     ) -> Result<VisibilityStatusResult> {
         let parsed: SetVisibilityParams = parse_params(params, "SetVisibility")?;
 
+        // If PCIe radio was previously auto-released while idle and the user switches
+        // visibility back to Everyone or ContactsOnly, seamlessly re-acquire the radio!
+        if matches!(
+            parsed.mode,
+            ServiceVisibilityMode::Everyone | ServiceVisibilityMode::ContactsOnly
+        ) {
+            self.ensure_radio_for_outbound().await?;
+        }
+
         let requested_duration = parsed.duration_secs.map(Duration::from_secs);
         let (transition, max_timeout, should_reacquire_pcie) = {
             let mut guard = self.lock_inner()?;
             if parsed.mode == ServiceVisibilityMode::ContactsOnly {
                 match guard.identity.status(unix_now()) {
                     IdentityStatus::SignedOut => {
-                        return Err(ServiceError::Identity(IdentityError::NotSignedIn));
+                        if !guard.identity.has_local_contacts() {
+                            return Err(ServiceError::Identity(IdentityError::NotSignedIn));
+                        }
                     }
                     IdentityStatus::Expired {
                         expires_at_unix, ..
@@ -3121,6 +3369,29 @@ impl ServiceRuntime {
         {
             let mut guard = self.lock_inner()?;
             if let Some((engine, mut engine_rx)) = started_engine {
+                let (rx_prog_tx, mut rx_prog_rx) = tokio::sync::mpsc::unbounded_channel();
+                engine.set_receive_progress_sender(Some(rx_prog_tx));
+                let rt_prog = Arc::clone(self);
+                guard.airdrop_rx_progress_task = Some(tokio::spawn(async move {
+                    while let Some((transfer_id, prog)) = rx_prog_rx.recv().await {
+                        if let Ok(mut g) = rt_prog.inner.lock() {
+                            let now = Instant::now();
+                            if let Some(active) = g.active_incoming_transfers.get_mut(&transfer_id)
+                            {
+                                active.last_activity = now;
+                            }
+                            g.last_activity_at = now;
+                            rt_prog.record_event_locked(
+                                &mut g,
+                                ServiceEvent::TransferProgress {
+                                    transfer_id,
+                                    bytes_transferred: prog.bytes_transferred,
+                                    total_bytes: prog.total_bytes,
+                                },
+                            );
+                        }
+                    }
+                }));
                 guard.airdrop_engine = Some(engine);
                 let rt = Arc::clone(self);
                 guard.airdrop_event_task = Some(tokio::spawn(async move {
@@ -3196,6 +3467,11 @@ impl ServiceRuntime {
 
         match current {
             RadioLifecycleState::Idle => self.status(),
+            RadioLifecycleState::Restoring => {
+                // Allow DisableAirDrop to break out of a stalled/partial Restoring state cleanly.
+                let _ = self.finish_restore_wifi_from_restoring(RestoreTrigger::ManualRequest);
+                self.status()
+            }
             RadioLifecycleState::Unsupported => {
                 let mut guard = self.lock_inner()?;
                 self.transition_locked(
@@ -3212,24 +3488,19 @@ impl ServiceRuntime {
                 self.status()
             }
             RadioLifecycleState::RunningUsb => {
+                // Transition RunningUsb -> Restoring under the runtime lock before releasing
+                // the child radio process so the 3s `poll_radio_health` watchdog cannot race
+                // into a half-stopped USB session.
                 {
                     let mut guard = self.lock_inner()?;
                     self.stop_dataplane_locked(&mut guard);
+                    self.transition_locked(
+                        &mut guard,
+                        RadioLifecycleState::Restoring,
+                        "stopping AirDrop USB backend",
+                    )?;
                 }
-                let restore_res = self.restorer.restore_wifi(RestoreTrigger::Shutdown);
-                let reason = match &restore_res {
-                    Ok(_) => "AirDrop USB backend stopped cleanly".to_string(),
-                    Err(err) => {
-                        format!("AirDrop USB backend stopped (cleanup reported error: {err})")
-                    }
-                };
-                {
-                    let mut guard = self.lock_inner()?;
-                    if guard.state_machine.state() == RadioLifecycleState::RunningUsb {
-                        self.transition_locked(&mut guard, RadioLifecycleState::Idle, reason)?;
-                    }
-                }
-                restore_res?;
+                let _ = self.finish_restore_wifi_from_restoring(RestoreTrigger::Shutdown)?;
                 self.status()
             }
             other => Err(ServiceError::InvalidStateTransition {
@@ -3263,12 +3534,12 @@ impl ServiceRuntime {
                     action: "cancelled".to_string(),
                 });
             }
-            if let Some(cancel_flag) = guard.active_incoming_transfers.get(&parsed.transfer_id)
+            if let Some(active) = guard.active_incoming_transfers.get(&parsed.transfer_id)
                 && !guard
                     .cancelled_incoming_transfers
                     .contains(&parsed.transfer_id)
             {
-                cancel_flag.store(true, Ordering::Release);
+                active.cancel_flag.store(true, Ordering::Release);
                 guard
                     .cancelled_incoming_transfers
                     .insert(parsed.transfer_id);
@@ -3305,9 +3576,10 @@ impl ServiceRuntime {
         };
         let action = match decision {
             TransferDecision::Accept => {
-                guard
-                    .active_incoming_transfers
-                    .insert(parsed.transfer_id, Arc::new(AtomicBool::new(false)));
+                guard.active_incoming_transfers.insert(
+                    parsed.transfer_id,
+                    ActiveIncomingTransfer::new(Instant::now()),
+                );
                 offer.accept();
                 "accepted"
             }
@@ -3347,10 +3619,20 @@ impl ServiceRuntime {
                     state: guard.state_machine.state().to_string(),
                 });
             }
+            let alias_ip = guard.peer_aliases.get(target).copied();
             let matched = guard
                 .peers
                 .iter()
-                .find(|p| p.peer_id == target || p.address == target)
+                .find(|p| {
+                    p.peer_id == target
+                        || p.address == target
+                        || alias_ip.is_some_and(|ip| {
+                            p.address
+                                .parse::<SocketAddrV6>()
+                                .ok()
+                                .is_some_and(|a| *a.ip() == ip)
+                        })
+                })
                 .map(|p| p.address.clone())
                 .or_else(|| {
                     lookup_auto_release_cache(&guard.auto_release_peer_cache, target)
@@ -3436,10 +3718,20 @@ impl ServiceRuntime {
                     state: guard.state_machine.state().to_string(),
                 });
             }
+            let alias_ip = guard.peer_aliases.get(target).copied();
             let matched_live = guard
                 .peers
                 .iter()
-                .find(|p| p.peer_id == target || p.address == target)
+                .find(|p| {
+                    p.peer_id == target
+                        || p.address == target
+                        || alias_ip.is_some_and(|ip| {
+                            p.address
+                                .parse::<SocketAddrV6>()
+                                .ok()
+                                .is_some_and(|a| *a.ip() == ip)
+                        })
+                })
                 .map(|p| {
                     let flags = guard.peer_flags.get(&p.address).copied();
                     (p.address.clone(), flags, false)
@@ -3625,6 +3917,21 @@ impl ServiceRuntime {
         })??;
         let opened_files = collected.opened_files;
         let top_level_names = collected.top_level_names;
+        let required_staging_bytes = collected.total_bytes;
+
+        let staging_base = self
+            .config
+            .crash_marker_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(".outbound_staging"))
+            .unwrap_or_else(|| std::env::temp_dir().join("justdrop-outbound-staging"));
+
+        // Pre-check available disk space on the outbound staging volume BEFORE tearing down
+        // OEM Wi-Fi or copying gigabytes of data.
+        if let Some(avail_bytes) = available_disk_space_bytes(&staging_base) {
+            check_required_disk_space(required_staging_bytes, avail_bytes)?;
+        }
 
         // Seamless on-demand PCIe re-acquire if previously auto-released while idle.
         let did_reacquire = self.ensure_radio_for_outbound().await?;
@@ -3656,13 +3963,6 @@ impl ServiceRuntime {
                 .insert(transfer_id, Arc::clone(&cancel_flag));
         }
 
-        let staging_base = self
-            .config
-            .crash_marker_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join(".outbound_staging"))
-            .unwrap_or_else(|| std::env::temp_dir().join("justdrop-outbound-staging"));
         let staging_root = staging_base.join(format!("tx-{}-{transfer_id}", self.instance_id));
 
         let runtime = Arc::clone(self);
@@ -3883,7 +4183,7 @@ impl ServiceRuntime {
                 {
                     let mut guard = self.lock_inner()?;
                     if guard.state_machine.state() == RadioLifecycleState::Restoring {
-                        let reason = if report.is_oem_recovery_verified() {
+                        let reason = if report.succeeded && report.is_oem_recovery_verified() {
                             "Wi-Fi restored and verified ready".to_string()
                         } else {
                             "Wi-Fi restore completed with OEM rollback warning; returned to Idle for retry"
@@ -3982,6 +4282,8 @@ impl ServiceRuntime {
                     }
                     AccessDecision::AutoAcceptOwnDevice { .. } => {
                         let total_bytes: u64 = offer.files.iter().filter_map(|f| f.size).sum();
+                        let thumbnail_base64 =
+                            encode_offer_thumbnail_base64(offer.file_icon.as_deref());
                         let ev = ServiceEvent::TransferIncoming {
                             transfer_id: offer.id,
                             sender_name: offer.sender_computer_name.clone(),
@@ -3989,12 +4291,14 @@ impl ServiceRuntime {
                             files: offer.files.iter().map(|f| f.name.clone()).collect(),
                             total_bytes,
                             urls: offer.urls.clone(),
+                            thumbnail_base64,
                         };
                         if let Ok(mut guard) = self.inner.lock() {
-                            guard.last_activity_at = Instant::now();
+                            let now = Instant::now();
+                            guard.last_activity_at = now;
                             guard
                                 .active_incoming_transfers
-                                .insert(offer.id, Arc::new(AtomicBool::new(false)));
+                                .insert(offer.id, ActiveIncomingTransfer::new(now));
                             guard
                                 .transfer_senders
                                 .insert(offer.id, offer.sender_computer_name.clone());
@@ -4006,6 +4310,8 @@ impl ServiceRuntime {
                     }
                     AccessDecision::RequireUserPrompt { .. } => {
                         let total_bytes: u64 = offer.files.iter().filter_map(|f| f.size).sum();
+                        let thumbnail_base64 =
+                            encode_offer_thumbnail_base64(offer.file_icon.as_deref());
                         let ev = ServiceEvent::TransferIncoming {
                             transfer_id: offer.id,
                             sender_name: offer.sender_computer_name.clone(),
@@ -4013,6 +4319,7 @@ impl ServiceRuntime {
                             files: offer.files.iter().map(|f| f.name.clone()).collect(),
                             total_bytes,
                             urls: offer.urls.clone(),
+                            thumbnail_base64,
                         };
                         if let Ok(mut guard) = self.inner.lock() {
                             guard.last_activity_at = Instant::now();
@@ -4274,15 +4581,17 @@ fn identity_is_active(identity: &IdentityManager<SharedSecretStore>) -> bool {
     )
 }
 
-fn contact_book_to_result(book: Option<&ContactBook>) -> ListContactsResult {
-    let Some(book) = book else {
-        return ListContactsResult::default();
-    };
+fn identity_contacts_to_result(
+    identity: &IdentityManager<SharedSecretStore>,
+) -> ListContactsResult {
     let mut contacts = Vec::new();
-    for c in book.contacts() {
+    for c in identity.all_trusted_contacts() {
         let label = c
             .label_redacted
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
             .unwrap_or_else(|| c.contact_id.clone());
         let kind = match c.identifier_kind.as_deref() {
             Some("phone") => ContactIdentifierKind::Phone,
@@ -4297,17 +4606,24 @@ fn contact_book_to_result(book: Option<&ContactBook>) -> ListContactsResult {
             });
         }
     }
-    let own_devices = book
-        .own_devices()
-        .iter()
-        .map(|d| OwnDeviceSummary {
-            device_name: d
-                .display_name_hint
-                .clone()
-                .unwrap_or_else(|| "Verified Device".to_string()),
-            cert_fingerprint_sha256: d.cert_fingerprint.to_hex(),
+    let own_devices = identity
+        .contact_book()
+        .map(|book| {
+            book.own_devices()
+                .iter()
+                .map(|d| OwnDeviceSummary {
+                    device_name: d
+                        .display_name_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| "Verified Device".to_string()),
+                    cert_fingerprint_sha256: d.cert_fingerprint.to_hex(),
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     ListContactsResult {
         contacts,
         own_devices,
@@ -4813,13 +5129,295 @@ impl Drop for ActiveOutboundTransferGuard {
     }
 }
 
-/// RAII cleanup guard deleting a private outbound send staging directory on drop.
+/// RAII cleanup guard deleting a private outbound send staging directory on drop,
+/// retrying briefly on transient Windows antivirus / handle-release delays.
 struct OutboundStagingGuard(PathBuf);
 
 impl Drop for OutboundStagingGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        remove_dir_all_with_retry(&self.0);
     }
+}
+
+fn remove_dir_all_with_retry(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    for attempt in 0..5u32 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt + 1)));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "failed to remove staging directory after retries: {err}"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Derives a machine-unique 12-hex lowercase AirDrop `sender_id` from `node_salt` and
+/// `device_name`, avoiding dual-PC collisions on identical NIC models.
+pub fn derive_unique_sender_id(node_salt: &str, device_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"justdrop-sender-id-v1:");
+    hasher.update(node_salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(device_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 6];
+    bytes.copy_from_slice(&digest[..6]);
+    if bytes.iter().all(|&b| b == 0) {
+        bytes[5] = 1;
+    }
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    )
+}
+
+/// Derives a machine-unique locally-administered unicast AWDL MAC address (`0x02:...`)
+/// from `node_salt` and `hardware_id` so two identical-NIC PCs never collide on `awdl0`.
+pub fn derive_unique_awdl_mac(node_salt: &str, hardware_id: &str) -> [u8; 6] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"justdrop-awdl-mac-v1:");
+    hasher.update(node_salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(hardware_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&digest[..6]);
+    // Set locally-administered bit (bit 1) and clear multicast bit (bit 0).
+    mac[0] = (mac[0] & 0xFE) | 0x02;
+    if mac[1..].iter().all(|&b| b == 0) {
+        mac[5] = 1;
+    }
+    mac
+}
+
+fn default_host_node_salt(settings_path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"justdrop-node-salt-v1:");
+    for var in [
+        "COMPUTERNAME",
+        "HOSTNAME",
+        "USERDOMAIN",
+        "PROCESSOR_IDENTIFIER",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            hasher.update(var.as_bytes());
+            hasher.update(b"=");
+            hasher.update(val.as_bytes());
+            hasher.update(b";");
+        }
+    }
+    hasher.update(settings_path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Checks whether `peer_id` looks like a colon-separated 6-byte MAC address (`aa:bb:cc:dd:ee:ff`).
+fn is_mac_peer_id(peer_id: &str) -> bool {
+    let mut parts = peer_id.split(':');
+    let mut count = 0usize;
+    for part in &mut parts {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 6
+}
+
+/// Auto-infers `"+86"` for 11-digit China mainland mobile numbers (`1[3-9]xxxxxxxxx`) entered
+/// without an international dialing prefix (`+` or `00`).
+pub fn infer_default_country_code(raw_phone: &str) -> Option<&'static str> {
+    let trimmed = raw_phone.trim();
+    if trimmed.starts_with('+') || trimmed.starts_with("00") {
+        return None;
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 11 {
+        let b = digits.as_bytes();
+        if b[0] == b'1' && matches!(b[1], b'3'..=b'9') {
+            return Some("+86");
+        }
+    }
+    None
+}
+
+/// Encodes an incoming AirDrop `FileIcon` preview thumbnail into standard Base64,
+/// enforcing the same non-empty and `MAX_THUMBNAIL_ICON_BYTES` guard across
+/// `TransferIncoming` events and `ListPendingTransfers` summaries.
+fn encode_offer_thumbnail_base64(file_icon: Option<&[u8]>) -> Option<String> {
+    file_icon
+        .filter(|b| !b.is_empty() && b.len() <= MAX_THUMBNAIL_ICON_BYTES)
+        .map(encode_standard_base64)
+}
+
+/// Standard RFC 4648 base64 encoder (zero extra dependencies) for incoming `FileIcon` previews.
+fn encode_standard_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Verifies `dir` is actually writable right now by atomically creating and deleting a
+/// unique probe file without following symlinks/reparse points.
+fn probe_directory_writable(dir: &Path) -> Result<()> {
+    use std::io::Write;
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(
+        ".justdrop-write-probe-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(&probe_path)
+        .map_err(|e| ServiceError::io("verify receive directory is writable", e))?;
+    let write_res = file.write_all(b"ok");
+    drop(file);
+    let _ = std::fs::remove_file(&probe_path);
+    write_res.map_err(|e| ServiceError::io("verify receive directory is writable", e))
+}
+
+/// Removes orphan staging directories left behind by a previous unclean exit:
+/// - `<data_root>/.outbound_staging`
+/// - `<receive_dir>/.justdrop-intake-*`, `.justdrop-staging-*`, `.owly-staging-*`
+///
+/// Never follows symbolic links.
+pub fn cleanup_orphan_staging_dirs(data_root: Option<&Path>, receive_dirs: &[&Path]) {
+    if let Some(root) = data_root {
+        let outbound = root.join(".outbound_staging");
+        if let Ok(meta) = std::fs::symlink_metadata(&outbound)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            remove_dir_all_with_retry(&outbound);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    for dir in receive_dirs {
+        if !seen.insert((*dir).to_path_buf()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let is_orphan_prefix = name_str.starts_with(".justdrop-intake-")
+                || name_str.starts_with(".justdrop-staging-")
+                || name_str.starts_with(".owly-staging-");
+            if !is_orphan_prefix {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                remove_dir_all_with_retry(&path);
+            }
+        }
+    }
+}
+
+/// Queries free bytes available to the caller on the volume containing `path` (or its nearest
+/// existing ancestor). Returns `None` on non-Windows hosts where `GetDiskFreeSpaceExW` is absent.
+pub fn available_disk_space_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::PCWSTR;
+
+        let mut probe = path.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() {
+                break;
+            }
+        }
+        if probe.as_os_str().is_empty() {
+            return None;
+        }
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail = 0u64;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `free_avail` is a valid out-pointer.
+        unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None).ok()?;
+        }
+        Some(free_avail)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Checks whether `available_bytes` satisfies `required_bytes` plus a small safety headroom
+/// (5% + 32 MiB) before staging an outbound transfer, returning a clear bilingual-mapped error.
+pub fn check_required_disk_space(required_bytes: u64, available_bytes: u64) -> Result<()> {
+    const HEADROOM_MIN_BYTES: u64 = 32 * 1024 * 1024;
+    let needed = required_bytes
+        .saturating_add(required_bytes / 20)
+        .saturating_add(HEADROOM_MIN_BYTES);
+    if available_bytes < needed {
+        return Err(ServiceError::io(
+            format!(
+                "insufficient disk space for outbound staging (need {} MiB, available {} MiB)",
+                needed.div_ceil(1024 * 1024),
+                available_bytes / (1024 * 1024),
+            ),
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ));
+    }
+    Ok(())
 }
 
 struct StagedOutboundFiles {
@@ -5313,6 +5911,7 @@ struct SendCollectCtx<'a> {
 struct CollectedSendEntries {
     opened_files: Vec<(std::fs::File, PathBuf)>,
     top_level_names: Vec<String>,
+    total_bytes: u64,
 }
 
 fn collect_send_entries(
@@ -5389,6 +5988,7 @@ fn collect_send_entries(
     Ok(CollectedSendEntries {
         opened_files: ctx.opened,
         top_level_names,
+        total_bytes: ctx.total_bytes,
     })
 }
 
@@ -5510,6 +6110,12 @@ fn stage_opened_files_for_send(
     let mut buf = vec![0u8; 1024 * 1024];
 
     for (mut src_file, rel_path) in opened_files {
+        if cancel_flag.load(Ordering::Acquire) {
+            drop(src_file);
+            return Err(ServiceError::Watchdog {
+                reason: "transfer cancelled by user during staging".into(),
+            });
+        }
         let dest = staging_dir.join(&rel_path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
@@ -5523,6 +6129,8 @@ fn stage_opened_files_for_send(
 
         loop {
             if cancel_flag.load(Ordering::Acquire) {
+                drop(out_file);
+                drop(src_file);
                 return Err(ServiceError::Watchdog {
                     reason: "transfer cancelled by user during staging".into(),
                 });
@@ -5535,6 +6143,8 @@ fn stage_opened_files_for_send(
             }
             total_bytes = total_bytes.saturating_add(n as u64);
             if total_bytes > MAX_OUTBOUND_STAGE_BYTES {
+                drop(out_file);
+                drop(src_file);
                 return Err(invalid_params(
                     "outbound SendFiles batch exceeds 16 GiB safety limit",
                 ));
@@ -5543,6 +6153,8 @@ fn stage_opened_files_for_send(
                 .write_all(&buf[..n])
                 .map_err(|e| ServiceError::io("write staged outbound file", e))?;
         }
+        drop(out_file);
+        drop(src_file);
     }
 
     let staged_paths = top_level_names
@@ -5911,9 +6523,9 @@ async fn probe_airdrop_discover(
     }
 }
 
-/// Periodically probes active AWDL L2 peers directly on Apple AirDrop port `8770` (`DISC-5`),
-/// complementing mDNS for iOS devices that open `:8770` after BLE wake without keeping `_airdrop._tcp`
-/// mDNS records alive.
+/// Periodically probes active AWDL L2 peers concurrently (bounded parallelism) on their known
+/// mDNS port or Apple AirDrop port `8770` (`DISC-5`), complementing mDNS for iOS devices that
+/// open `:8770` after BLE wake without keeping `_airdrop._tcp` mDNS records alive.
 #[cfg(windows)]
 async fn run_awdl_peer_discover_loop(
     runtime: Arc<ServiceRuntime>,
@@ -5931,6 +6543,7 @@ async fn run_awdl_peer_discover_loop(
     const RETRY_UNANSWERED: Duration = Duration::from_secs(4);
     const REVERIFY_LISTED: Duration = Duration::from_secs(12);
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    const MAX_CONCURRENT_PROBES: usize = 6;
 
     let mut states: HashMap<MacAddr, ProbeState> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -5948,8 +6561,9 @@ async fn run_awdl_peer_discover_loop(
 
         let current_macs: Vec<MacAddr> = awdl_peers_rx.borrow().iter().map(|p| p.mac).collect();
 
-        // Remove any peer that has disappeared from the AWDL L2 peer table, unless an
-        // outbound transfer to it is actively in flight.
+        // Remove any peer that has disappeared from the AWDL L2 peer table (including non-8770
+        // mDNS peers that never entered `states.listed = true`), unless an outbound transfer
+        // to it is actively in flight.
         let gone: Vec<MacAddr> = states
             .keys()
             .copied()
@@ -5965,18 +6579,16 @@ async fn run_awdl_peer_discover_loop(
                 );
                 continue;
             }
-            let was_listed = states.remove(&mac).is_some_and(|s| s.listed);
-            if was_listed {
-                tracing::info!(mac = %mac, "AWDL peer left channel; removing from AirDrop peer list");
-                let _ = runtime.remove_peer_by_ip(peer_ip);
-            }
+            states.remove(&mac);
+            tracing::info!(mac = %mac, ip = %peer_ip, "AWDL peer left channel; ensuring removal from AirDrop peer list");
+            let _ = runtime.remove_peer_by_ip(peer_ip);
         }
 
         let now = Instant::now();
+        let mut due_targets: Vec<(MacAddr, SocketAddrV6)> = Vec::new();
         for mac in current_macs {
             let peer_ip = mac.link_local();
             if runtime.is_outbound_transfer_active(peer_ip) {
-                // Never open competing `/Discover` TLS probes or delist a peer mid-upload.
                 if let Some(st) = states.get_mut(&mac) {
                     st.last_probed = now;
                     st.consecutive_failures = 0;
@@ -5995,8 +6607,35 @@ async fn run_awdl_peer_discover_loop(
                 continue;
             }
 
-            let addr = SocketAddrV6::new(peer_ip, APPLE_AIRDROP_PORT, 0, scope_id);
-            let answered = probe_airdrop_discover(&runtime, addr, PROBE_TIMEOUT).await;
+            let port = runtime
+                .peer_port_by_ip(peer_ip)
+                .unwrap_or(APPLE_AIRDROP_PORT);
+            let addr = SocketAddrV6::new(peer_ip, port, 0, scope_id);
+            due_targets.push((mac, addr));
+        }
+
+        if due_targets.is_empty() {
+            continue;
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (mac, addr) in due_targets {
+            let sem_clone = Arc::clone(&sem);
+            let rt_probe = Arc::clone(&runtime);
+            join_set.spawn(async move {
+                let _permit = sem_clone.acquire_owned().await;
+                let answered = probe_airdrop_discover(&rt_probe, addr, PROBE_TIMEOUT).await;
+                (mac, addr, answered)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let Ok((mac, addr, answered)) = joined else {
+                continue;
+            };
+            let peer_ip = *addr.ip();
             let entry = states.entry(mac).or_insert(ProbeState {
                 last_probed: Instant::now(),
                 listed: false,
@@ -6018,7 +6657,6 @@ async fn run_awdl_peer_discover_loop(
                             "discovered AirDrop peer via direct AWDL /Discover"
                         );
                     }
-                    // Only supply default Apple DVZip flags if mDNS has not already cached exact TXT flags.
                     let default_flags =
                         newly_listed.then_some(ad_mdns::RECEIVER_FLAGS | ad_mdns::SUPPORTS_DVZIP);
                     let _ = runtime.upsert_discovered_peer(
@@ -6041,7 +6679,9 @@ async fn run_awdl_peer_discover_loop(
                         );
                     } else {
                         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                        if entry.listed && entry.consecutive_failures >= 2 {
+                        let is_currently_listed =
+                            entry.listed || runtime.peer_port_by_ip(peer_ip).is_some();
+                        if is_currently_listed && entry.consecutive_failures >= 2 {
                             entry.listed = false;
                             tracing::info!(
                                 mac = %mac,
@@ -6158,7 +6798,7 @@ mod tests {
             assert!(guard.pending_offers.is_empty());
             guard
                 .active_incoming_transfers
-                .insert(42, Arc::new(AtomicBool::new(false)));
+                .insert(42, ActiveIncomingTransfer::new(Instant::now()));
             assert!(!guard.is_pcie_idle());
         }
         assert_eq!(rt.active_transfer_count().unwrap(), 1);
@@ -6181,6 +6821,288 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+    }
+
+    #[tokio::test]
+    async fn stale_incoming_transfer_is_reaped_and_restoring_never_deadlocks_on_oem_error() {
+        use crate::watchdog::{OemDriverRestoreResult, OemWifiDriverRestorer};
+
+        struct FailingOemRestorer {
+            fail_with_err: bool,
+            reboot: bool,
+        }
+        impl OemWifiDriverRestorer for FailingOemRestorer {
+            fn restore_oem_driver(&self, _: Option<&str>) -> Result<OemDriverRestoreResult> {
+                if self.fail_with_err {
+                    Err(ServiceError::Watchdog {
+                        reason: "simulated OEM script spawn failure".into(),
+                    })
+                } else {
+                    Ok(OemDriverRestoreResult {
+                        attempted: true,
+                        restored: false,
+                        reboot_required: self.reboot,
+                        method: "mock-fail".into(),
+                        detail: "simulated OEM rollback failure".into(),
+                    })
+                }
+            }
+        }
+
+        // 1. Orphan incoming transfer reaper clears stale IDs and unblocks SetDeviceName.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = false;
+        let rt = ServiceRuntime::with_pcie_backends(
+            cfg,
+            Arc::new(MockProbe::tier1_ready()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Some(Arc::new(FailingOemRestorer {
+                fail_with_err: false,
+                reboot: true,
+            })),
+            None,
+        )
+        .unwrap();
+        let accepted_at = Instant::now();
+        {
+            let mut guard = rt.lock_inner().unwrap();
+            guard
+                .active_incoming_transfers
+                .insert(99, ActiveIncomingTransfer::new(accepted_at));
+        }
+        assert_eq!(rt.active_transfer_count().unwrap(), 1);
+        assert!(
+            rt.reap_stale_incoming_transfers_at(
+                accepted_at + Duration::from_secs(30),
+                DEFAULT_STALE_INCOMING_TIMEOUT,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let reaped = rt
+            .reap_stale_incoming_transfers_at(
+                accepted_at + Duration::from_secs(125),
+                DEFAULT_STALE_INCOMING_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(reaped, vec![99]);
+        assert_eq!(rt.active_transfer_count().unwrap(), 0);
+
+        // RestoreWifi returns succeeded=false and reboot_required=true when OEM rollback fails.
+        let resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                1,
+                RpcMethod::RestoreWifi,
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(resp.ok);
+        let report: RestoreReport = serde_json::from_value(resp.result.unwrap()).unwrap();
+        assert!(!report.succeeded);
+        assert!(report.reboot_required);
+        assert_eq!(rt.status().unwrap().state, RadioLifecycleState::Idle);
+
+        // 2. When restore_wifi returns Err(_), state machine MUST recover from Restoring -> Idle (never deadlock!).
+        let tmp2 = TempDir::new().unwrap();
+        let mut cfg2 = ServiceConfig::with_data_dir(tmp2.path());
+        cfg2.bind_airdrop_engine = false;
+        let rt2 = ServiceRuntime::with_pcie_backends(
+            cfg2,
+            Arc::new(MockProbe::tier1_ready()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Some(Arc::new(FailingOemRestorer {
+                fail_with_err: true,
+                reboot: false,
+            })),
+            None,
+        )
+        .unwrap();
+        let resp2 = rt2
+            .handle_rpc(ControlRpcRequest::new(
+                2,
+                RpcMethod::RestoreWifi,
+                serde_json::json!({}),
+            ))
+            .await;
+        assert!(!resp2.ok);
+        assert_eq!(
+            rt2.status().unwrap().state,
+            RadioLifecycleState::Idle,
+            "state machine must never remain deadlocked in Restoring after restore error"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_offer_summary_populates_and_serializes_thumbnail_base64() {
+        use justdrop_core::upstream::owly_airdrop::proto::mdns::RECEIVER_FLAGS;
+        use justdrop_core::{AirDropConfig, AirDropEngine, RecordingMotwWriter, SendOutcome};
+        use std::net::{Ipv6Addr, SocketAddrV6};
+
+        // 1. Direct helper bounds & PendingOfferSummary serde compatibility checks.
+        let sample_png = b"\x89PNG\r\n\x1a\n";
+        let expected_b64 = encode_standard_base64(sample_png);
+        assert_eq!(expected_b64, "iVBORw0KGgo=");
+        assert_eq!(
+            encode_offer_thumbnail_base64(Some(sample_png)).as_deref(),
+            Some("iVBORw0KGgo=")
+        );
+        assert_eq!(encode_offer_thumbnail_base64(None), None);
+        assert_eq!(encode_offer_thumbnail_base64(Some(&[])), None);
+        let oversized = vec![0xFFu8; MAX_THUMBNAIL_ICON_BYTES + 1];
+        assert_eq!(encode_offer_thumbnail_base64(Some(&oversized)), None);
+
+        let with_thumb = PendingOfferSummary {
+            transfer_id: 7,
+            sender_name: "Alice's iPhone".into(),
+            sender_model: Some("iPhone17,2".into()),
+            file_names: vec!["IMG_0001.HEIC".into()],
+            urls: vec![],
+            total_bytes: 1234,
+            thumbnail_base64: Some(expected_b64.clone()),
+        };
+        let encoded = serde_json::to_value(&with_thumb).unwrap();
+        assert_eq!(encoded["thumbnail_base64"], "iVBORw0KGgo=");
+        let decoded: PendingOfferSummary = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_thumb);
+
+        // Missing thumbnail_base64 omits field on serialization and deserializes to None.
+        let without_thumb = PendingOfferSummary {
+            thumbnail_base64: None,
+            ..with_thumb.clone()
+        };
+        let encoded_none = serde_json::to_value(&without_thumb).unwrap();
+        assert!(encoded_none.get("thumbnail_base64").is_none());
+        let decoded_none: PendingOfferSummary = serde_json::from_value(encoded_none).unwrap();
+        assert_eq!(decoded_none.thumbnail_base64, None);
+
+        // 2. Live ListPendingTransfers RPC encodes offer.file_icon identically to TransferIncoming.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = true;
+        let rt = ServiceRuntime::new(
+            cfg,
+            Arc::new(MockProbe::tier1_ready()),
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+        )
+        .unwrap();
+
+        let enable_resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                1,
+                RpcMethod::EnableAirDrop,
+                serde_json::Value::Null,
+            ))
+            .await;
+        assert!(enable_resp.ok);
+        let status: ServiceStatus = serde_json::from_value(enable_resp.result.unwrap()).unwrap();
+        let target: SocketAddrV6 = status.airdrop_local_addr.unwrap().parse().unwrap();
+
+        let vis_resp = rt
+            .handle_rpc(ControlRpcRequest::new(
+                2,
+                RpcMethod::SetVisibility,
+                serde_json::json!({ "mode": "everyone", "duration_secs": 300 }),
+            ))
+            .await;
+        assert!(vis_resp.ok);
+
+        let sender_dir = TempDir::new().unwrap();
+        let src_dir = TempDir::new().unwrap();
+        let sample = src_dir.path().join("preview.jpg");
+        std::fs::write(&sample, b"fake-jpeg-data").unwrap();
+
+        let (sender, _) = AirDropEngine::start(
+            AirDropConfig::new(
+                "Sender iPhone",
+                sender_dir.path(),
+                SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            ),
+            Arc::new(RecordingMotwWriter::new()),
+        )
+        .await
+        .unwrap();
+
+        let mut ev_rx = rt.subscribe_events();
+        let send_fut = sender.send_files(target, vec![sample], RECEIVER_FLAGS, None);
+        let check_fut = async {
+            let mut saw_pending = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+                else {
+                    break;
+                };
+                if let ServiceEvent::TransferIncoming { transfer_id, .. } = ev {
+                    {
+                        let mut guard = rt.lock_inner().unwrap();
+                        let offer = guard
+                            .pending_offers
+                            .get_mut(&transfer_id)
+                            .expect("offer recorded in pending_offers");
+                        offer.file_icon = Some(sample_png.to_vec());
+                    }
+
+                    let list_resp = rt
+                        .handle_rpc(ControlRpcRequest::new(
+                            3,
+                            RpcMethod::ListPendingTransfers,
+                            serde_json::Value::Null,
+                        ))
+                        .await;
+                    assert!(list_resp.ok);
+                    let list: Vec<PendingOfferSummary> =
+                        serde_json::from_value(list_resp.result.unwrap()).unwrap();
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0].transfer_id, transfer_id);
+                    assert_eq!(list[0].thumbnail_base64.as_deref(), Some("iVBORw0KGgo="));
+
+                    // Oversized icons are omitted rather than sent over IPC.
+                    {
+                        let mut guard = rt.lock_inner().unwrap();
+                        guard
+                            .pending_offers
+                            .get_mut(&transfer_id)
+                            .unwrap()
+                            .file_icon = Some(vec![0xAAu8; MAX_THUMBNAIL_ICON_BYTES + 1]);
+                    }
+                    let list_resp2 = rt
+                        .handle_rpc(ControlRpcRequest::new(
+                            4,
+                            RpcMethod::ListPendingTransfers,
+                            serde_json::Value::Null,
+                        ))
+                        .await;
+                    assert!(list_resp2.ok);
+                    let list2: Vec<PendingOfferSummary> =
+                        serde_json::from_value(list_resp2.result.unwrap()).unwrap();
+                    assert_eq!(list2.len(), 1);
+                    assert_eq!(list2[0].thumbnail_base64, None);
+
+                    let decline_resp = rt
+                        .handle_rpc(ControlRpcRequest::new(
+                            5,
+                            RpcMethod::DeclineTransfer,
+                            serde_json::json!({ "transfer_id": transfer_id }),
+                        ))
+                        .await;
+                    assert!(decline_resp.ok);
+                    saw_pending = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_pending,
+                "expected TransferIncoming to inspect pending offer"
+            );
+        };
+
+        let (send_res, ()) = tokio::join!(send_fut, check_fut);
+        assert_eq!(send_res.unwrap(), SendOutcome::Declined);
+        sender.shutdown();
     }
 
     #[tokio::test]
@@ -6257,9 +7179,10 @@ mod tests {
         let incoming_flag = Arc::new(AtomicBool::new(false));
         {
             let mut guard = rt.lock_inner().unwrap();
-            guard
-                .active_incoming_transfers
-                .insert(99, Arc::clone(&incoming_flag));
+            guard.active_incoming_transfers.insert(
+                99,
+                ActiveIncomingTransfer::with_flag(Instant::now(), Arc::clone(&incoming_flag)),
+            );
         }
         let cancel_resp = rt
             .handle_rpc(ControlRpcRequest::new(
@@ -6342,6 +7265,7 @@ mod tests {
             files: vec!["photo.heic".into()],
             total_bytes: 1_234_567,
             urls: vec!["https://apple.com".into()],
+            thumbnail_base64: None,
         };
         let encoded = serde_json::to_value(&ev).unwrap();
         assert_eq!(encoded["total_bytes"], 1_234_567);

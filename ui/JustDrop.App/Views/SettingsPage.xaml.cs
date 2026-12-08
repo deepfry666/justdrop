@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
@@ -76,10 +77,20 @@ public sealed partial class SettingsPage : Page, IReleasablePage
     private void OnLanguageChanged(object? sender, string locale)
     {
         if (!_isReleased)
-            ApplyLocalizedText();
+            ApplyLocalizedText(refreshComboDisplays: true);
     }
 
-    private void ApplyLocalizedText()
+    private void OnSuccessInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearSuccessFeedback();
+    }
+
+    private void OnErrorInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearErrorFeedback();
+    }
+
+    private void ApplyLocalizedText(bool refreshComboDisplays = false)
     {
         var loc = ViewModel.Loc;
         PageTitleText.Text = loc.Get("SettingsTitle.Text");
@@ -93,6 +104,12 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
         AutoStartRow.Title = loc.Get("SettingsAutoStart.Header");
         AutoStartRow.Description = loc.Get("SettingsAutoStartDesc.Text");
+
+        CloseBehaviorRow.Title = loc.Get("SettingsCloseBehavior.Header");
+        CloseBehaviorRow.Description = loc.Get("SettingsCloseBehaviorDesc.Text");
+        CloseToTrayItem.Content = loc.Get("SettingsCloseToTray");
+        CloseExitAppItem.Content = loc.Get("SettingsCloseExitApp");
+
         SaveDirRow.Title = loc.Get("SettingsSaveDir.Header");
         BrowseDirButton.Content = loc.Get("SettingsBrowseBtn.Content");
         AutoOpenRow.Title = loc.Get("SettingsAutoOpenFolder.Header");
@@ -126,6 +143,12 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         DefVisContactsItem.Content = loc.Get("VisibilityContactsOnly");
         DefVisEveryoneItem.Content = loc.Get("VisibilityEveryone10Min");
 
+        ContactsCardTitle.Text = loc.Get("SettingsContactsTitle.Text");
+        ContactsCardDesc.Text = loc.Get("SettingsContactsDesc.Text");
+        AddContactBtn.Content = loc.Get("SettingsAddContactBtn.Content");
+        ContactsEmptyText.Text = loc.Get("SettingsContactsEmpty.Text");
+
+        NetworkAdvancedHeaderText.Text = loc.Get("SettingsNetworkAdvancedHeader");
         AllowPcieRow.Title = loc.Get("SettingsAllowPcie.Header");
         AllowPcieRow.Description = loc.Get("SettingsAllowPcieWarning.Text");
         AllowExperimentalTier3Row.Title = loc.Get("SettingsAllowExperimentalTier3.Header");
@@ -149,23 +172,17 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         SignOutAppleIdBtn.Content = loc.Get("SettingsAppleIdSignOutBtn.Content");
         AutoAcceptOwnRow.Title = loc.Get("SettingsAutoAcceptOwnDevices.Header");
 
-        ContactsCardTitle.Text = loc.Get("SettingsContactsTitle.Text");
-        ContactsCardDesc.Text = loc.Get("SettingsContactsDesc.Text");
-        AddContactBtn.Content = loc.Get("SettingsAddContactBtn.Content");
-        ContactsEmptyText.Text = loc.Get("SettingsContactsEmpty.Text");
-
         OwnDevicesCardTitle.Text = loc.Get("SettingsOwnDevicesTitle.Text");
         OwnDevicesCardDesc.Text = loc.Get("SettingsOwnDevicesDesc.Text");
         RegisterOwnDeviceBtn.Content = loc.Get("SettingsRegisterOwnDeviceBtn.Content");
         OwnDevicesEmptyText.Text = loc.Get("SettingsOwnDevicesEmpty.Text");
 
-        var requiresSignInTip = loc.Get("SettingsRequiresSignInTooltip");
-        ToolTipService.SetToolTip(AddContactBtn, requiresSignInTip);
-        ToolTipService.SetToolTip(RegisterOwnDeviceBtn, requiresSignInTip);
+        ToolTipService.SetToolTip(RegisterOwnDeviceBtn, loc.Get("SettingsRequiresSignInTooltip"));
 
         AutomationProperties.SetName(DeviceNameTextBox, loc.Get("SettingsDeviceName.Header"));
         AutomationProperties.SetName(SaveDeviceNameBtn, loc.Get("SettingsDeviceNameSaveBtn.Content"));
         AutomationProperties.SetName(AutoStartToggle, loc.Get("SettingsAutoStart.Header"));
+        AutomationProperties.SetName(CloseBehaviorCombo, loc.Get("SettingsCloseBehavior.Header"));
         AutomationProperties.SetName(BrowseDirButton, loc.Get("SettingsBrowseBtn.Content"));
         AutomationProperties.SetName(AutoOpenToggle, loc.Get("SettingsAutoOpenFolder.Header"));
         AutomationProperties.SetName(AutoCopyImageToggle, loc.Get("SettingsAutoCopyImage.Header"));
@@ -175,25 +192,39 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         AutomationProperties.SetName(LanguageCombo, loc.Get("SettingsLanguage.Header"));
         AutomationProperties.SetName(CardCornerCombo, loc.Get("SettingsCardCorner.Header"));
         AutomationProperties.SetName(DefaultVisCombo, loc.Get("SettingsDefaultVisibility.Header"));
+        AutomationProperties.SetName(AddContactBtn, loc.Get("SettingsAddContactBtn.Content"));
+        AutomationProperties.SetName(NetworkAdvancedExpander, loc.Get("SettingsNetworkAdvancedHeader"));
         AutomationProperties.SetName(AllowPcieToggle, loc.Get("SettingsAllowPcie.Header"));
         AutomationProperties.SetName(AllowExperimentalTier3Toggle, loc.Get("SettingsAllowExperimentalTier3.Header"));
         AutomationProperties.SetName(AutoReleaseToggle, loc.Get("SettingsAutoRelease.Header"));
         AutomationProperties.SetName(AutoReleaseIdleCombo, loc.Get("SettingsAutoReleaseIdle.Header"));
+        AutomationProperties.SetName(DeveloperIdentityExpander, loc.Get("SettingsAppleIdHeader.Text"));
         AutomationProperties.SetName(SignInAppleIdBtn, loc.Get("SettingsAppleIdSignInBtn.Content"));
         AutomationProperties.SetName(SignOutAppleIdBtn, loc.Get("SettingsAppleIdSignOutBtn.Content"));
         AutomationProperties.SetName(AutoAcceptOwnToggle, loc.Get("SettingsAutoAcceptOwnDevices.Header"));
-        AutomationProperties.SetName(AddContactBtn, loc.Get("SettingsAddContactBtn.Content"));
         AutomationProperties.SetName(RegisterOwnDeviceBtn, loc.Get("SettingsRegisterOwnDeviceBtn.Content"));
+
+        if (refreshComboDisplays)
+        {
+            // Force WinUI 3 closed ComboBox ContentPresenters to refresh updated ComboBoxItem labels
+            RefreshComboBoxSelectedDisplay(CloseBehaviorCombo);
+            RefreshComboBoxSelectedDisplay(ThemeCombo);
+            RefreshComboBoxSelectedDisplay(AccentCombo);
+            RefreshComboBoxSelectedDisplay(LanguageCombo);
+            RefreshComboBoxSelectedDisplay(CardCornerCombo);
+            RefreshComboBoxSelectedDisplay(DefaultVisCombo);
+            RefreshComboBoxSelectedDisplay(AutoReleaseIdleCombo);
+        }
     }
 
-    private void OnSuccessFeedbackClosed(InfoBar sender, object args)
+    private static void RefreshComboBoxSelectedDisplay(ComboBox combo)
     {
-        ViewModel?.ClearSuccessFeedback();
-    }
-
-    private void OnErrorFeedbackClosed(InfoBar sender, object args)
-    {
-        ViewModel?.ClearErrorFeedback();
+        var idx = combo.SelectedIndex;
+        if (idx >= 0 && idx < combo.Items.Count)
+        {
+            combo.SelectedIndex = -1;
+            combo.SelectedIndex = idx;
+        }
     }
 
     private void OnRemoveContactButtonLoaded(object sender, RoutedEventArgs e)
@@ -214,7 +245,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnDeviceNameKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Enter && ViewModel.CanSaveDeviceName)
+        if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
             await ViewModel.SaveDeviceNameAsync();
@@ -227,7 +258,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         var folderPath = await FilePickerHelper.PickSingleFolderAsync(hwnd);
         if (!string.IsNullOrWhiteSpace(folderPath))
         {
-            ViewModel.SaveDirectory = folderPath;
+            await ViewModel.ChangeSaveDirectoryAsync(folderPath);
         }
     }
 
@@ -317,6 +348,16 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     keyPemBox.Text = text.Trim();
             };
 
+            var senderRecordBox = new TextBox
+            {
+                Header = loc.Get("SettingsDialogSenderRecordHeader"),
+                PlaceholderText = loc.Get("SettingsDialogSenderRecordPlaceholder"),
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                Height = 72,
+            };
+            ScrollViewer.SetVerticalScrollBarVisibility(senderRecordBox, ScrollBarVisibility.Auto);
+
             var autoAcceptCheck = new CheckBox
             {
                 Content = loc.Get("SettingsAutoAcceptOwnDevices.Header"),
@@ -340,6 +381,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
             panel.Children.Add(loadCertBtn);
             panel.Children.Add(keyPemBox);
             panel.Children.Add(loadKeyBtn);
+            panel.Children.Add(senderRecordBox);
             panel.Children.Add(autoAcceptCheck);
             panel.Children.Add(busyBar);
             panel.Children.Add(validationText);
@@ -347,7 +389,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
             var scroll = new ScrollViewer
             {
                 Content = panel,
-                MaxHeight = 460,
+                MaxHeight = 480,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Padding = new Thickness(0, 0, 8, 0),
             };
@@ -389,6 +431,9 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     var selfIdentifiers = accountHint.Contains('@', StringComparison.Ordinal)
                         ? new List<string> { accountHint }
                         : null;
+                    var senderRecord = string.IsNullOrWhiteSpace(senderRecordBox.Text)
+                        ? null
+                        : senderRecordBox.Text.Trim();
 
                     var (ok, errorText) = await ViewModel.SignInIdentityForDialogAsync(new SignInIdentityParams
                     {
@@ -399,6 +444,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                         ExpiresAtUnix = expiresAtUnix,
                         SelfIdentifiers = selfIdentifiers,
                         AutoAcceptOwnDevices = autoAcceptCheck.IsChecked == true,
+                        SenderRecordB64 = senderRecord,
                     });
 
                     if (!ok)
@@ -437,7 +483,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnAddContactClicked(object sender, RoutedEventArgs e)
     {
-        if (_isDialogOpen || XamlRoot is null || !ViewModel.IsAppleIdSignedIn)
+        if (_isDialogOpen || XamlRoot is null)
             return;
 
         _isDialogOpen = true;
@@ -451,25 +497,51 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 PlaceholderText = loc.Get("SettingsDialogContactLabelPlaceholder"),
             };
 
-            var kindCombo = new ComboBox
-            {
-                Header = loc.Get("SettingsDialogContactKindHeader"),
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-            };
-            kindCombo.Items.Add(new ComboBoxItem { Content = loc.Get("SettingsContactKindEmail"), Tag = "email" });
-            kindCombo.Items.Add(new ComboBoxItem { Content = loc.Get("SettingsContactKindPhone"), Tag = "phone" });
-            kindCombo.SelectedIndex = 0;
-
+            // Unified email / phone input with automatic type detection & +86 default for China / 11-digit numbers
             var identifierBox = new TextBox
             {
                 Header = loc.Get("SettingsDialogContactIdentifierHeader"),
-                PlaceholderText = "alice@icloud.com",
+                PlaceholderText = loc.Get("SettingsDialogContactIdentifierPlaceholder"),
             };
 
-            kindCombo.SelectionChanged += (_, _) =>
+            var detectedHint = new TextBlock
             {
-                var isPhone = kindCombo.SelectedItem is ComboBoxItem { Tag: "phone" };
-                identifierBox.PlaceholderText = isPhone ? "+14155550100" : "alice@icloud.com";
+                Text = loc.Get("SettingsDialogContactAutoDetectHint"),
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 12,
+                Opacity = 0.78,
+            };
+
+            identifierBox.TextChanged += (_, _) =>
+            {
+                var input = identifierBox.Text ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(input))
+                {
+                    detectedHint.Text = loc.Get("SettingsDialogContactAutoDetectHint");
+                    return;
+                }
+
+                if (TryParseContactIdentifier(input, loc.IsChinese, out var kind, out var countryCode, out _, out var missingCountryCode))
+                {
+                    if (kind == "email")
+                    {
+                        detectedHint.Text = loc.Get("SettingsDialogContactDetectedEmail");
+                    }
+                    else if (!string.IsNullOrEmpty(countryCode))
+                    {
+                        detectedHint.Text = loc.Format("SettingsDialogContactDetectedPhoneDefaultCodeFmt", countryCode);
+                    }
+                    else
+                    {
+                        detectedHint.Text = loc.Get("SettingsDialogContactDetectedPhone");
+                    }
+                }
+                else
+                {
+                    detectedHint.Text = missingCountryCode
+                        ? loc.Get("SettingsDialogContactPhoneCountryCodeHint")
+                        : loc.Get("SettingsDialogContactInvalidHint");
+                }
             };
 
             var hashNote = new TextBlock
@@ -477,7 +549,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Text = loc.Get("SettingsDialogContactHashNote"),
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
-                Opacity = 0.78,
+                Opacity = 0.72,
             };
 
             var busyBar = new ProgressBar
@@ -490,8 +562,8 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 360 };
             panel.Children.Add(labelBox);
-            panel.Children.Add(kindCombo);
             panel.Children.Add(identifierBox);
+            panel.Children.Add(detectedHint);
             panel.Children.Add(hashNote);
             panel.Children.Add(busyBar);
             panel.Children.Add(validationText);
@@ -517,17 +589,33 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                     return;
                 }
 
+                if (!TryParseContactIdentifier(
+                        identifierBox.Text,
+                        loc.IsChinese,
+                        out var parsedKind,
+                        out var parsedCountryCode,
+                        out var parsedIdentifier,
+                        out var missingCountryCode))
+                {
+                    args.Cancel = true;
+                    validationText.Text = missingCountryCode
+                        ? loc.Get("SettingsDialogContactPhoneCountryCodeHint")
+                        : loc.Get("SettingsDialogContactInvalidHint");
+                    validationText.Visibility = Visibility.Visible;
+                    return;
+                }
+
                 var deferral = args.GetDeferral();
                 dialog.IsPrimaryButtonEnabled = false;
                 busyBar.Visibility = Visibility.Visible;
                 validationText.Visibility = Visibility.Collapsed;
                 try
                 {
-                    var kind = kindCombo.SelectedItem is ComboBoxItem { Tag: string tag } ? tag : "email";
                     var (ok, errorText) = await ViewModel.AddContactForDialogAsync(
                         labelBox.Text.Trim(),
-                        identifierBox.Text.Trim(),
-                        kind);
+                        parsedIdentifier,
+                        parsedKind,
+                        parsedCountryCode);
                     if (!ok)
                     {
                         args.Cancel = true;
@@ -558,6 +646,90 @@ public sealed partial class SettingsPage : Page, IReleasablePage
         {
             _isDialogOpen = false;
         }
+    }
+
+    private static bool TryParseContactIdentifier(
+        string raw,
+        bool isChineseLocale,
+        out string kind,
+        out string? defaultCountryCode,
+        out string normalized,
+        out bool missingCountryCode)
+    {
+        kind = "email";
+        defaultCountryCode = null;
+        normalized = string.Empty;
+        missingCountryCode = false;
+
+        var trimmed = raw.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return false;
+
+        // Email address detection
+        var atIdx = trimmed.IndexOf('@');
+        if (atIdx > 0 && atIdx < trimmed.Length - 2 && trimmed.IndexOf('.', atIdx) > atIdx + 1 && !trimmed.Contains(' '))
+        {
+            kind = "email";
+            normalized = trimmed;
+            return true;
+        }
+
+        // Phone number detection (strip common formatting separators)
+        var sb = new StringBuilder(trimmed.Length);
+        foreach (var ch in trimmed)
+        {
+            if (ch is ' ' or '-' or '(' or ')' or '\t')
+                continue;
+            if (ch == '+' && sb.Length == 0)
+            {
+                sb.Append(ch);
+                continue;
+            }
+            if (char.IsAsciiDigit(ch))
+            {
+                sb.Append(ch);
+                continue;
+            }
+            return false;
+        }
+
+        var cleaned = sb.ToString();
+        if (cleaned.StartsWith('+'))
+        {
+            if (cleaned.Length < 7 || cleaned.Length > 16)
+                return false;
+            kind = "phone";
+            defaultCountryCode = null;
+            normalized = cleaned;
+            return true;
+        }
+
+        // 11-digit mainland China mobile number (13x-19x) -> default +86
+        if (cleaned.Length == 11 && cleaned[0] == '1' && cleaned[1] >= '3' && cleaned[1] <= '9')
+        {
+            kind = "phone";
+            defaultCountryCode = "+86";
+            normalized = cleaned;
+            return true;
+        }
+
+        if (cleaned.Length >= 7 && cleaned.Length <= 15)
+        {
+            if (isChineseLocale)
+            {
+                kind = "phone";
+                defaultCountryCode = "+86";
+                normalized = cleaned;
+                return true;
+            }
+
+            // Outside Chinese locale, require an explicit E.164 country code prefix (e.g. +1, +86)
+            // so the backend never rejects an ambiguous bare local phone number.
+            missingCountryCode = true;
+            return false;
+        }
+
+        return false;
     }
 
     private async void OnRemoveContactClicked(object sender, RoutedEventArgs e)

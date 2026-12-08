@@ -12,7 +12,9 @@ using JustDrop.App.Services;
 namespace JustDrop.App.ViewModels;
 
 /// <summary>
-/// ViewModel for the 336px Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click.
+/// ViewModel for the Acrylic <c>QuickFlyoutWindow</c> opened on tray left-click,
+/// including pin-window state for Explorer drag-and-drop, actionable error/CTA banner,
+/// live Everyone countdown, and synchronized visibility.
 /// </summary>
 public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
 {
@@ -32,7 +34,7 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
 
     public string DeviceName => _store.Settings.DeviceName;
     public bool IsAirDropEnabled => _store.IsAirDropEnabled;
-    public bool IsRadioReady => _store.IsServiceConnected && _store.RadioState is RadioLifecycleState.RunningUsb or RadioLifecycleState.RunningPcie;
+    public bool IsRadioReady => _store.IsRadioReady;
     public bool AreAnimationsEnabled => _store.Theme.AreAnimationsEnabled;
     public int SelectedVisibilityIndex => _store.VisibilityMode switch
     {
@@ -40,9 +42,6 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
         ServiceVisibilityMode.Everyone => 2,
         _ => 0,
     };
-    public bool IsOffSelected => _store.VisibilityMode == ServiceVisibilityMode.Off;
-    public bool IsContactsSelected => _store.VisibilityMode == ServiceVisibilityMode.ContactsOnly;
-    public bool IsEveryoneSelected => _store.VisibilityMode == ServiceVisibilityMode.Everyone;
     public bool IsCountdownVisible => _store.IsEveryoneCountdownVisible;
     public string CountdownText => _store.EveryoneCountdownText;
     public string RadioModeLabel => _store.BuildRadioModeLabel();
@@ -93,8 +92,14 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
         && !ShowIdentitySettingsAction
         && (_store.LastError?.Code == ServiceErrorCode.PreflightRejected
             || _store.RadioState == RadioLifecycleState.Unsupported);
+    public bool ShowGenericErrorAction =>
+        HasError
+        && !ShowPcieAuthAction
+        && !ShowTier3AuthAction
+        && !ShowIdentitySettingsAction
+        && !ShowCompatAction;
     public bool HasErrorAction =>
-        ShowPcieAuthAction || ShowTier3AuthAction || ShowIdentitySettingsAction || ShowCompatAction;
+        ShowPcieAuthAction || ShowTier3AuthAction || ShowIdentitySettingsAction || ShowCompatAction || ShowGenericErrorAction;
 
     public string PinGlyph => IsPinned ? "\uE840" : "\uE718";
     public string PinTooltip => IsPinned ? Loc.Get("FlyoutUnpinTooltip") : Loc.Get("FlyoutPinTooltip");
@@ -109,6 +114,7 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     public string AuthorizeTier3Label => Loc.Get("OverviewAuthorizeExperimentalTier3Btn");
     public string OpenCompatActionLabel => Loc.Get("OverviewOpenCompatBtn");
     public string OpenSettingsActionLabel => Loc.Get("FlyoutOpenSettingsAction");
+    public string ErrorActionLabel => Loc.Get("FlyoutErrorOpenMainBtn");
 
     public string VisibilityOffLabel => Loc.Get("VisibilityOff");
     public string VisibilityContactsLabel => Loc.Get("VisibilityContactsOnly");
@@ -130,6 +136,12 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
         _windows = windows;
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.Localization.LanguageChanged += OnLanguageChanged;
+    }
+
+    [RelayCommand]
+    private void TogglePin()
+    {
+        IsPinned = !IsPinned;
     }
 
     [RelayCommand]
@@ -164,6 +176,13 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     {
         await _store.AuthorizeAndEnableExperimentalTier3Async();
         RaiseAllProperties();
+    }
+
+    [RelayCommand]
+    private void OpenMainForError()
+    {
+        _windows.CloseQuickFlyout();
+        _windows.ShowMainWindow("Overview");
     }
 
     [RelayCommand]

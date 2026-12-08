@@ -12,6 +12,16 @@ use std::sync::{Arc, Mutex};
 /// Canonical Mark-of-the-Web `Zone.Identifier` payload (ZoneId=3 = Internet zone).
 pub const MOTW_ZONE_CONTENT: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
 
+/// Win32 error codes returned when the target volume does not support NTFS Alternate
+/// Data Streams (e.g., exFAT, FAT32, or certain network shares):
+/// - `1` (`ERROR_INVALID_FUNCTION`)
+/// - `50` (`ERROR_NOT_SUPPORTED`)
+/// - `123` (`ERROR_INVALID_NAME`)
+/// - `282` (`ERROR_EAS_NOT_SUPPORTED`)
+pub const fn is_ads_unsupported_win32_error(raw_os_error: i32) -> bool {
+    matches!(raw_os_error, 1 | 50 | 123 | 282)
+}
+
 /// Win32 `GetVolumeInformationW` filesystem flag indicating Alternate Data Stream support
 /// (`FILE_NAMED_STREAMS`, `0x00040000`).
 pub const FILE_NAMED_STREAMS_FLAG: u32 = 0x0004_0000;
@@ -146,7 +156,16 @@ pub trait MotwWriter: Send + Sync {
         Ok(())
     }
 
-    /// Stamps `path` with Mark-of-the-Web (`ZoneId=3`). Must fail closed on error.
+    /// Returns `true` when [`Self::pre_commit_stamp`] already durably stamps the file
+    /// across a same-volume atomic move (such as NTFS `:Zone.Identifier` on Windows),
+    /// allowing [`crate::staging::IsolatedStaging::commit`] to avoid redundant
+    /// post-move ADS writes.
+    fn pre_commit_is_sufficient(&self) -> bool {
+        false
+    }
+
+    /// Stamps `path` with Mark-of-the-Web (`ZoneId=3`). Must fail closed on error
+    /// on NTFS volumes.
     fn stamp_file(&self, path: &Path) -> Result<()>;
 }
 
@@ -205,18 +224,40 @@ impl WindowsMotwWriter {
             return Ok(());
         }
 
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&ads_path)
-            .map_err(|e| CoreError::MotwFailed {
-                reason: format!("unable to open Zone.Identifier stream: {e}"),
-            })?;
-        file.write_all(MOTW_ZONE_CONTENT.as_bytes())
-            .map_err(|e| CoreError::MotwFailed {
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error().is_some_and(is_ads_unsupported_win32_error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    win32_error = ?e.raw_os_error(),
+                    "target volume does not support NTFS Alternate Data Streams (e.g. exFAT/FAT32); skipping Zone.Identifier Mark-of-the-Web stamp"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(CoreError::MotwFailed {
+                    reason: format!("unable to open Zone.Identifier stream: {e}"),
+                });
+            }
+        };
+        if let Err(e) = file.write_all(MOTW_ZONE_CONTENT.as_bytes()) {
+            if e.raw_os_error().is_some_and(is_ads_unsupported_win32_error) {
+                tracing::warn!(
+                    path = %path.display(),
+                    win32_error = ?e.raw_os_error(),
+                    "target volume rejected NTFS Alternate Data Stream write; skipping Zone.Identifier Mark-of-the-Web stamp"
+                );
+                return Ok(());
+            }
+            return Err(CoreError::MotwFailed {
                 reason: format!("unable to write Zone.Identifier payload: {e}"),
-            })?;
+            });
+        }
         file.flush().map_err(|e| CoreError::MotwFailed {
             reason: format!("unable to flush Zone.Identifier stream: {e}"),
         })?;
@@ -228,6 +269,10 @@ impl WindowsMotwWriter {
 impl MotwWriter for WindowsMotwWriter {
     fn pre_commit_stamp(&self, staged_path: &Path) -> Result<()> {
         Self::write_ads(staged_path, false)
+    }
+
+    fn pre_commit_is_sufficient(&self) -> bool {
+        true
     }
 
     fn stamp_file(&self, path: &Path) -> Result<()> {

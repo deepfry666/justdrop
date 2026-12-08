@@ -31,7 +31,7 @@ public sealed partial class AboutPage : Page, IReleasablePage
             ReleaseResources();
             _isReleased = false;
             _store = ctx.Item1;
-            ViewModel = new AboutViewModel(ctx.Item1);
+            ViewModel = new AboutViewModel(ctx.Item1, ctx.Item2.RequestExitApplication);
             ApplyLocalizedText();
             _store.Localization.LanguageChanged += OnLanguageChanged;
         }
@@ -72,6 +72,15 @@ public sealed partial class AboutPage : Page, IReleasablePage
             ApplyLocalizedText();
     }
 
+    private void OnUpdateErrorInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args) =>
+        ViewModel.ClearUpdateError();
+
+    private void OnActionWarningInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args) =>
+        ViewModel.ClearActionWarning();
+
+    private void OnActionFeedbackInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args) =>
+        ViewModel.ClearActionFeedback();
+
     private void ApplyLocalizedText()
     {
         var loc = ViewModel.Loc;
@@ -95,15 +104,5 @@ public sealed partial class AboutPage : Page, IReleasablePage
         AutomationProperties.SetName(ViewReleaseBtn, loc.Get("AboutUpdateViewReleaseBtn"));
         AutomationProperties.SetName(RestoreWifiBtn, loc.Get("AboutRestoreWifiBtn.Content"));
         AutomationProperties.SetName(RepoLink, loc.Get("AboutRepoLink.Content"));
-    }
-
-    private void OnUpdateErrorClosed(InfoBar sender, object args)
-    {
-        ViewModel?.ClearUpdateError();
-    }
-
-    private void OnActionFeedbackClosed(InfoBar sender, object args)
-    {
-        ViewModel?.ClearActionFeedback();
     }
 }

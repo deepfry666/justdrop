@@ -2,7 +2,6 @@
 
 using System;
 using System.ComponentModel;
-using JustDrop.App.Models;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI;
@@ -16,11 +15,17 @@ namespace JustDrop.App.Views;
 
 public sealed partial class OverviewPage : Page, IReleasablePage
 {
+    private const double TwoColumnThresholdDip = 780.0;
+
     public OverviewViewModel ViewModel { get; private set; } = null!;
     private AppStateStore? _store;
     private bool _suppressToggle;
     private bool _isReleased;
+    private bool _animationsPaused;
+    private bool _lastHaloActive;
+    private bool _lastHaloAnimEnabled;
     private bool _isDialogOpen;
+    private bool? _isTwoColumnLayout;
 
     public OverviewPage()
     {
@@ -36,12 +41,14 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         {
             ReleaseResources();
             _isReleased = false;
+            _animationsPaused = false;
             _store = ctx.Item1;
             ViewModel = new OverviewViewModel(ctx.Item1, ctx.Item2);
             ApplyLocalizedText();
             _store.Localization.LanguageChanged += OnLanguageChanged;
             _store.PropertyChanged += OnStorePropertyChanged;
-            UpdateStatusHalo();
+            _store.Theme.ThemeOrMotionChanged += OnThemeOrMotionChanged;
+            UpdateStatusHalo(forceRefresh: true);
         }
     }
 
@@ -49,6 +56,12 @@ public sealed partial class OverviewPage : Page, IReleasablePage
     {
         base.OnNavigatedFrom(e);
         ReleaseResources();
+    }
+
+    public void SetAnimationsPaused(bool paused)
+    {
+        _animationsPaused = paused;
+        UpdateStatusHalo(forceRefresh: true);
     }
 
     public void ReleaseResources()
@@ -61,6 +74,7 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         {
             _store.Localization.LanguageChanged -= OnLanguageChanged;
             _store.PropertyChanged -= OnStorePropertyChanged;
+            _store.Theme.ThemeOrMotionChanged -= OnThemeOrMotionChanged;
         }
         ViewModel?.Dispose();
         FluentMotion.StopPulseRing(HeroStatusHalo);
@@ -72,8 +86,48 @@ public sealed partial class OverviewPage : Page, IReleasablePage
     {
         if (_store is not null && !_isReleased)
         {
+            ApplyResponsiveLayout(ContentStack.ActualWidth);
             FluentMotion.AnimatePageEntrance(ContentStack, _store.Theme.AreAnimationsEnabled);
-            UpdateStatusHalo();
+            UpdateStatusHalo(forceRefresh: true);
+        }
+    }
+
+    private void OnLayoutSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveLayout(e.NewSize.Width);
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 1.0)
+            return;
+
+        var twoCol = width >= TwoColumnThresholdDip;
+        if (_isTwoColumnLayout == twoCol)
+            return;
+        _isTwoColumnLayout = twoCol;
+
+        if (twoCol)
+        {
+            LeftColumnDef.Width = new GridLength(1.08, GridUnitType.Star);
+            RightColumnDef.Width = new GridLength(0.92, GridUnitType.Star);
+            Grid.SetRow(LeftColumnStack, 0);
+            Grid.SetColumn(LeftColumnStack, 0);
+            Grid.SetColumnSpan(LeftColumnStack, 1);
+            Grid.SetRow(RecentTransfersCard, 0);
+            Grid.SetColumn(RecentTransfersCard, 1);
+            Grid.SetColumnSpan(RecentTransfersCard, 1);
+        }
+        else
+        {
+            LeftColumnDef.Width = new GridLength(1, GridUnitType.Star);
+            RightColumnDef.Width = new GridLength(0, GridUnitType.Pixel);
+            Grid.SetRow(LeftColumnStack, 0);
+            Grid.SetColumn(LeftColumnStack, 0);
+            Grid.SetColumnSpan(LeftColumnStack, 2);
+            Grid.SetRow(RecentTransfersCard, 1);
+            Grid.SetColumn(RecentTransfersCard, 0);
+            Grid.SetColumnSpan(RecentTransfersCard, 2);
         }
     }
 
@@ -83,17 +137,35 @@ public sealed partial class OverviewPage : Page, IReleasablePage
             ApplyLocalizedText();
     }
 
-    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) => UpdateStatusHalo();
+    private void OnThemeOrMotionChanged(object? sender, EventArgs e)
+    {
+        if (!_isReleased)
+            UpdateStatusHalo(forceRefresh: true);
+    }
 
-    private void UpdateStatusHalo()
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppStateStore.RadioState)
+            or nameof(AppStateStore.IsServiceConnected)
+            or "")
+        {
+            UpdateStatusHalo(forceRefresh: false);
+        }
+    }
+
+    private void UpdateStatusHalo(bool forceRefresh)
     {
         if (_isReleased || !IsLoaded || _store is null || ViewModel is null)
             return;
 
-        FluentMotion.StartStatusBreathing(
-            HeroStatusHalo,
-            ViewModel.IsRadioReady,
-            _store.Theme.AreAnimationsEnabled);
+        var shouldPulse = ViewModel.IsRadioReady && !_animationsPaused;
+        var animEnabled = _store.Theme.AreAnimationsEnabled;
+        if (forceRefresh || _lastHaloActive != shouldPulse || _lastHaloAnimEnabled != animEnabled)
+        {
+            _lastHaloActive = shouldPulse;
+            _lastHaloAnimEnabled = animEnabled;
+            FluentMotion.StartStatusBreathing(HeroStatusHalo, shouldPulse, animEnabled);
+        }
     }
 
     private void ApplyLocalizedText()
@@ -101,12 +173,16 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         var loc = ViewModel.Loc;
         PageTitleText.Text = loc.Get("OverviewTitle.Text");
         PageSubtitleText.Text = loc.Get("OverviewSubtitle.Text");
+        OnboardingTitleText.Text = loc.Get("OverviewOnboardingTitle");
+        OnboardingDescText.Text = loc.Get("OverviewOnboardingDesc");
+        OnboardingEnableBtn.Content = loc.Get("OverviewOnboardingEnableBtn");
         RadioCardTitle.Text = loc.Get("OverviewRadioCardTitle.Text");
         PcieNoticeText.Text = loc.Get("OverviewEnablePcieNotice.Text");
         AuthorizePcieBtn.Content = loc.Get("OverviewAuthorizePcieBtn");
         AuthorizeExperimentalTier3Btn.Content = loc.Get("OverviewAuthorizeExperimentalTier3Btn");
         OpenCompatFromErrorBtn.Content = loc.Get("OverviewOpenCompatBtn");
-        MainRadioSwitch.Header = loc.Get("OverviewAirDropSwitch.Header");
+        MainRadioSwitch.OnContent = loc.Get("SwitchStateOn");
+        MainRadioSwitch.OffContent = loc.Get("SwitchStateOff");
         VisibilityCardTitle.Text = loc.Get("OverviewVisibilityCardTitle.Text");
         VisibilitySegment.OffLabel = loc.Get("VisibilityOff");
         VisibilitySegment.ContactsLabel = loc.Get("VisibilityContactsOnly");
@@ -121,6 +197,8 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         OpenFolderButton.Content = loc.Get("OverviewOpenFolderBtn.Content");
         RecentEmptyText.Text = loc.Get("OverviewRecentTransfersEmpty.Text");
 
+        AutomationProperties.SetName(OnboardingEnableBtn, loc.Get("OverviewOnboardingEnableBtn"));
+        AutomationProperties.SetName(OnboardingDismissBtn, loc.Get("OverviewOnboardingDismissAutomation"));
         AutomationProperties.SetName(AuthorizePcieBtn, loc.Get("OverviewAuthorizePcieBtn"));
         AutomationProperties.SetName(AuthorizeExperimentalTier3Btn, loc.Get("OverviewAuthorizeExperimentalTier3Btn"));
         AutomationProperties.SetName(OpenCompatFromErrorBtn, loc.Get("OverviewOpenCompatBtn"));
@@ -152,12 +230,115 @@ public sealed partial class OverviewPage : Page, IReleasablePage
 
     private async void OnVisibilitySelectionRequested(object? sender, string modeName)
     {
+        if (string.Equals(modeName, "ContactsOnly", StringComparison.Ordinal) && _store is not null)
+        {
+            if (!_store.HasContactsOrIdentity)
+            {
+                await _store.RefreshIdentityAndContactsAsync();
+            }
+
+            if (!_store.HasContactsOrIdentity)
+            {
+                VisibilitySegment.SelectedIndex = ViewModel.SelectedVisibilityIndex;
+                await ShowContactsSetupGuideDialogAsync();
+                return;
+            }
+        }
+
         await ViewModel.SetVisibilityCommand.ExecuteAsync(modeName);
+    }
+
+    private async System.Threading.Tasks.Task ShowContactsSetupGuideDialogAsync()
+    {
+        if (_isDialogOpen || XamlRoot is null)
+            return;
+
+        _isDialogOpen = true;
+        try
+        {
+            var loc = ViewModel.Loc;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
+                Title = loc.Get("ContactsSetupGuideTitle"),
+                Content = new TextBlock
+                {
+                    Text = loc.Get("ContactsSetupGuideBody"),
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                PrimaryButtonText = loc.Get("ContactsSetupGuideActionBtn"),
+                CloseButtonText = loc.Get("RadarBtnCancel"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary)
+            {
+                ViewModel.OpenSettingsCommand.Execute(null);
+            }
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
+    private async void OnClearHistoryClicked(object sender, RoutedEventArgs e)
+    {
+        if (_isDialogOpen || XamlRoot is null || ViewModel.RecentTransfers.Count == 0)
+            return;
+
+        _isDialogOpen = true;
+        try
+        {
+            var loc = ViewModel.Loc;
+            var count = ViewModel.RecentTransfers.Count;
+            var body = count == 1
+                ? loc.Get("OverviewClearHistoryDialogBodySingle")
+                : loc.Format("OverviewClearHistoryDialogBodyFmt", count);
+
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
+                Title = loc.Get("OverviewClearHistoryDialogTitle"),
+                Content = new TextBlock
+                {
+                    Text = body,
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                PrimaryButtonText = loc.Get("OverviewClearHistoryConfirmBtn"),
+                CloseButtonText = loc.Get("RadarBtnCancel"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary)
+            {
+                ViewModel.ConfirmClearHistory();
+            }
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
+    private void OnNoticeInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        if (ViewModel is not null)
+        {
+            ViewModel.NoticeBannerMessage = null;
+        }
     }
 
     private void OnDropZoneDragEnter(object sender, DragEventArgs e)
     {
-        SetDropZoneHighlight(active: true);
+        if (FilePickerHelper.CanAcceptDragData(e.DataView))
+        {
+            SetDropZoneHighlight(active: true);
+        }
     }
 
     private void OnDropZoneDragOver(object sender, DragEventArgs e) =>
@@ -171,25 +352,36 @@ public sealed partial class OverviewPage : Page, IReleasablePage
     private async void OnDropZoneDrop(object sender, DragEventArgs e)
     {
         SetDropZoneHighlight(active: false);
-        var paths = await FilePickerHelper.ExtractDroppedPathsAsync(e);
-        if (paths is not null)
-            ViewModel.SendDroppedFiles(paths);
+        var payload = await FilePickerHelper.ExtractDroppedPayloadAsync(e);
+        if (payload.HasFiles && payload.FilePaths is not null)
+        {
+            ViewModel.SendDroppedFiles(payload.FilePaths);
+        }
+        else if (payload.HasUrl)
+        {
+            ViewModel.OpenSendLinkRadar(payload.Url);
+        }
     }
 
     private void SetDropZoneHighlight(bool active)
     {
         var animEnabled = _store?.Theme.AreAnimationsEnabled ?? true;
         FluentMotion.AnimateSpringScale(DropZoneBorder, active ? 1.015f : 1.0f, animEnabled);
-        FluentMotion.AnimateSpringScale(DropZoneIconBadge, active ? 1.12f : 1.0f, animEnabled);
+        FluentMotion.AnimateSpringScale(DropZoneIconBadge, active ? 1.10f : 1.0f, animEnabled);
 
-        if (_store is not null)
+        if (active && _store is not null)
         {
             var accent = _store.Theme.ResolveActiveAccentColor();
             var isDark = _store.Theme.IsEffectiveDarkTheme();
-            byte bgAlpha = active ? (isDark ? (byte)0x2A : (byte)0x1C) : (isDark ? (byte)0x12 : (byte)0x08);
-            byte borderAlpha = active ? (byte)0xFF : (isDark ? (byte)0x59 : (byte)0x4D);
+            byte bgAlpha = isDark ? (byte)0x28 : (byte)0x1A;
             DropZoneBorder.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
-            DropZoneBorder.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(borderAlpha, accent.R, accent.G, accent.B));
+            DropZoneBorder.BorderBrush = new SolidColorBrush(accent);
+        }
+        else
+        {
+            // Clear local values so Style ThemeResources remain live across theme & accent hot switches
+            DropZoneBorder.ClearValue(Border.BackgroundProperty);
+            DropZoneBorder.ClearValue(Border.BorderBrushProperty);
         }
     }
 
@@ -198,42 +390,6 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         if (e.ClickedItem is TransferHistoryDisplayItem item)
         {
             ViewModel.RevealTransferItem(item.Source);
-        }
-    }
-
-    private async void OnClearHistoryClicked(object sender, RoutedEventArgs e)
-    {
-        if (_isDialogOpen || XamlRoot is null || ViewModel.RecentTransfers.Count == 0)
-            return;
-
-        _isDialogOpen = true;
-        try
-        {
-            var loc = ViewModel.Loc;
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                RequestedTheme = ActualTheme,
-                Title = loc.Get("OverviewClearHistoryDialogTitle"),
-                Content = new TextBlock
-                {
-                    Text = loc.Format("OverviewClearHistoryDialogBodyFmt", ViewModel.RecentTransfers.Count),
-                    TextWrapping = TextWrapping.Wrap,
-                },
-                PrimaryButtonText = loc.Get("OverviewClearHistoryConfirmBtn"),
-                CloseButtonText = loc.Get("TransferBtnCancel"),
-                DefaultButton = ContentDialogButton.Close,
-            };
-
-            var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary)
-            {
-                ViewModel.ClearHistoryCommand.Execute(null);
-            }
-        }
-        finally
-        {
-            _isDialogOpen = false;
         }
     }
 

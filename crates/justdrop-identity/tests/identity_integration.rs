@@ -381,6 +381,92 @@ fn active_ble_slots_combine_self_and_contact_hashes_and_remove_by_hash() {
 }
 
 #[test]
+fn standalone_trusted_contacts_work_without_apple_id_session_and_preserve_security_redlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestFileSecretStore::new_test_only(dir.path());
+    let mut mgr = IdentityManager::for_user_sid(store, "S-1-5-21-1001").unwrap();
+    assert_eq!(mgr.status(T0), IdentityStatus::SignedOut);
+
+    // 1. Signed out with NO local contacts still rejects ContactsOnly with IdentitySignedOut.
+    let cn_phone = ContactHash::from_phone("13800138000", Some("+86")).unwrap();
+    let cms_claim =
+        PeerIdentityClaim::verified_cms(vec![cn_phone], ContactHash::from_bytes([0x55; 32]));
+    assert_eq!(
+        mgr.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &cms_claim, T0),
+        AccessDecision::Reject(RejectReason::IdentitySignedOut)
+    );
+
+    // 2. Adding a standalone local trusted contact works while signed out and persists encrypted.
+    mgr.upsert_trusted_contact(
+        TrustedContact::new(cn_phone.to_hex(), vec![cn_phone])
+            .with_redacted_label("+86***8000")
+            .with_identifier_kind("phone"),
+    )
+    .unwrap();
+    assert_eq!(mgr.all_trusted_contacts().len(), 1);
+    assert_eq!(
+        mgr.generate_active_ble_advert_slots_at(T0)[0],
+        cn_phone.ble_short_hash().into_bytes()
+    );
+
+    // 3. Reloading from SecretStore restores standalone local contacts (isolated per user SID).
+    let mut reloaded = IdentityManager::for_user_sid(
+        TestFileSecretStore::new_test_only(dir.path()),
+        "S-1-5-21-1001",
+    )
+    .unwrap();
+    assert_eq!(
+        reloaded.load_session_at(T0).unwrap(),
+        IdentityStatus::SignedOut
+    );
+    assert_eq!(reloaded.all_trusted_contacts().len(), 1);
+
+    let mut other_user = IdentityManager::for_user_sid(
+        TestFileSecretStore::new_test_only(dir.path()),
+        "S-1-5-21-1002",
+    )
+    .unwrap();
+    assert_eq!(
+        other_user.load_session_at(T0).unwrap(),
+        IdentityStatus::SignedOut
+    );
+    assert!(other_user.all_trusted_contacts().is_empty());
+
+    // 4. ContactsOnly with verified CMS hash matches local contact -> RequireUserPrompt (never auto-accept!).
+    assert_eq!(
+        reloaded.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &cms_claim, T0),
+        AccessDecision::RequireUserPrompt {
+            matched_contact_id: Some(cn_phone.to_hex()),
+            is_verified_own_device: false,
+        }
+    );
+
+    // 5. Unverified spoofed device name is STILL rejected even with local contacts configured.
+    let spoof = PeerIdentityClaim::unauthenticated("My iPhone");
+    assert_eq!(
+        reloaded.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &spoof, T0),
+        AccessDecision::Reject(RejectReason::UnverifiedPeerIdentity)
+    );
+
+    // 6. Verified CMS peer whose hash does NOT match local contacts -> Reject(UnknownSender).
+    let stranger_hash = ContactHash::from_email("stranger@example.com").unwrap();
+    let stranger =
+        PeerIdentityClaim::verified_cms(vec![stranger_hash], ContactHash::from_bytes([0x66; 32]));
+    assert_eq!(
+        reloaded.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &stranger, T0),
+        AccessDecision::Reject(RejectReason::UnknownSender)
+    );
+
+    // 7. Removing the standalone local contact returns ContactsOnly to Reject(IdentitySignedOut).
+    assert!(reloaded.remove_trusted_contact_by_hash(&cn_phone).unwrap());
+    assert!(reloaded.all_trusted_contacts().is_empty());
+    assert_eq!(
+        reloaded.evaluate_incoming_peer_at(VisibilityMode::ContactsOnly, &cms_claim, T0),
+        AccessDecision::Reject(RejectReason::IdentitySignedOut)
+    );
+}
+
+#[test]
 fn ci02_contacts_only_accepts_self_identifiers_and_persists_auto_accept_and_sender_record() {
     let tmp = tempfile::tempdir().unwrap();
     let (cert_pem, key_pem, _) = make_pem_cert_and_key(0x71);

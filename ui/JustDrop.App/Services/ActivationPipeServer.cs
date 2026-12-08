@@ -15,7 +15,7 @@ using JustDrop.App.Models;
 namespace JustDrop.App.Services;
 
 /// <summary>
-/// Enforces single-instance desktop execution and listens on
+/// Enforces single-instance desktop execution and listens concurrently on
 /// <c>\\.\pipe\JustDrop.App.Activation.v1</c> for <see cref="ShellSendRequest"/> JSON frames
 /// dispatched by <c>ui/JustDrop.ShellExt</c> (4-byte LE length prefix + UTF-8 JSON, max 4 MiB,
 /// max 256 deduplicated paths) as well as cold-start <c>--send-manifest "&lt;temp.json&gt;"</c>.
@@ -23,8 +23,8 @@ namespace JustDrop.App.Services;
 public sealed class ActivationPipeServer : IDisposable
 {
     private const string SingleInstanceMutexName = @"Local\JustDrop.App.SingleInstance.v1";
-    private const int MaxServerInstances = 4;
     private const int ConcurrentListenerCount = 3;
+    private const int MaxServerInstances = 8;
     private const int ForwardMaxAttempts = 5;
 
     private Mutex? _instanceMutex;
@@ -66,7 +66,7 @@ public sealed class ActivationPipeServer : IDisposable
     /// <summary>
     /// Reads and sanitizes cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments WITHOUT
     /// deleting the file yet, so callers can safely delete it via <see cref="DeleteTempManifest"/>
-    /// only after single-instance forwarding or primary startup succeeds.
+    /// or <see cref="TryDeleteTempManifest"/> only after single-instance forwarding or primary startup succeeds.
     /// </summary>
     public static ShellSendRequest? TryReadColdStartManifest(string[] args, out string? manifestPath)
     {
@@ -97,6 +97,13 @@ public sealed class ActivationPipeServer : IDisposable
         }
         return null;
     }
+
+    /// <summary>
+    /// Alias for <see cref="TryReadColdStartManifest"/> preserving cold-start manifest file
+    /// until the caller explicitly deletes it.
+    /// </summary>
+    public static ShellSendRequest? TryParseColdStartManifest(string[] args, out string? manifestPath) =>
+        TryReadColdStartManifest(args, out manifestPath);
 
     /// <summary>
     /// Parses cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments passed by
@@ -228,29 +235,15 @@ public sealed class ActivationPipeServer : IDisposable
                 server = CreateCurrentUserPipeServer();
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                readCts.CancelAfter(TimeSpan.FromSeconds(5));
-                var raw = await ControlPipeClient.ReadFrameAsync<ShellSendRequest>(server, readCts.Token).ConfigureAwait(false);
-                var sanitized = SanitizeRequest(raw);
-                if (sanitized is not null)
-                {
-                    if (sanitized.Paths.Count > 0)
-                    {
-                        SendRequested?.Invoke(this, sanitized);
-                    }
-                    else if (string.Equals(sanitized.Source, "focus", StringComparison.OrdinalIgnoreCase))
-                    {
-                        FocusMainWindowRequested?.Invoke(this, EventArgs.Empty);
-                    }
-                }
+                // Hand off the connected stream to an independent task and immediately return
+                // to listening so concurrent Explorer activations never hit ERROR_PIPE_BUSY.
+                var accepted = server;
+                server = null;
+                _ = Task.Run(() => HandleConnectedClientAsync(accepted, ct), ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
-            }
-            catch (OperationCanceledException)
-            {
-                LogPipeWarning("Activation pipe client timed out while sending activation frame.");
             }
             catch (Exception ex)
             {
@@ -271,6 +264,43 @@ public sealed class ActivationPipeServer : IDisposable
                     try { server.Dispose(); } catch { /* ignore */ }
                 }
             }
+        }
+    }
+
+    private async Task HandleConnectedClientAsync(NamedPipeServerStream server, CancellationToken ct)
+    {
+        try
+        {
+            using (server)
+            {
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(TimeSpan.FromSeconds(5));
+                var raw = await ControlPipeClient.ReadFrameAsync<ShellSendRequest>(server, readCts.Token).ConfigureAwait(false);
+                var sanitized = SanitizeRequest(raw);
+                if (sanitized is not null)
+                {
+                    if (sanitized.Paths.Count > 0)
+                    {
+                        SendRequested?.Invoke(this, sanitized);
+                    }
+                    else if (string.Equals(sanitized.Source, "focus", StringComparison.OrdinalIgnoreCase))
+                    {
+                        FocusMainWindowRequested?.Invoke(this, EventArgs.Empty);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Shutting down
+        }
+        catch (OperationCanceledException)
+        {
+            LogPipeWarning("Activation pipe client timed out while sending activation frame.");
+        }
+        catch (Exception ex)
+        {
+            LogPipeWarning($"Activation pipe client read error: {ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -325,8 +355,11 @@ public sealed class ActivationPipeServer : IDisposable
         }
     }
 
-    private static void TryDeleteTempManifest(string path)
+    public static void TryDeleteTempManifest(string? path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
         try
         {
             var fullTemp = Path.GetFullPath(Path.GetTempPath());
@@ -338,7 +371,10 @@ public sealed class ActivationPipeServer : IDisposable
             if (fullPath.StartsWith(fullTemp, StringComparison.OrdinalIgnoreCase)
                 || fullPath.StartsWith(fullActivationDir, StringComparison.OrdinalIgnoreCase))
             {
-                File.Delete(fullPath);
+                if (File.Exists(fullPath))
+                {
+                    File.Delete(fullPath);
+                }
             }
         }
         catch

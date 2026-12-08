@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
-using JustDrop.App.Models;
 using JustDrop.App.Services;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -13,7 +12,8 @@ using Microsoft.UI.Xaml;
 namespace JustDrop.App;
 
 /// <summary>
-/// Application entry point managing single-instance activation, tray residency,
+/// Application entry point managing single-instance activation, tray residency (including
+/// hidden <see cref="Views.MainWindow"/> keep-alive for <c>--tray</c> silent launches),
 /// <c>\\.\pipe\JustDrop.Control.v1</c> connectivity, and Explorer <c>ShellSendRequest</c> handoff.
 /// </summary>
 public partial class App : Application
@@ -85,15 +85,19 @@ public partial class App : Application
         _theme = new ThemeService();
         _rpcClient = new ControlPipeClient(_localization);
         _stateStore = new AppStateStore(_rpcClient, _localization, _theme);
-        _windowLifecycle = new WindowLifecycleService(_stateStore);
+        _windowLifecycle = new WindowLifecycleService(_stateStore, ShutdownGracefully);
         _trayIcon = new TrayIconService(_stateStore);
 
-        WireTrayEvents();
+        WireTrayAndStoreEvents();
         WireActivationEvents();
 
         _trayIcon.Initialize();
         _activationServer.StartListening();
         _stateStore.StartBackgroundMonitoring();
+
+        // Always keep a hidden MainWindow host alive so WinUI 3 never terminates the message loop
+        // in --tray startup or when overlay windows close.
+        _windowLifecycle.EnsureHiddenMainWindowHost();
 
         if (coldStartRequest is { Paths.Count: > 0 })
         {
@@ -105,7 +109,7 @@ public partial class App : Application
         }
     }
 
-    private void WireTrayEvents()
+    private void WireTrayAndStoreEvents()
     {
         if (_trayIcon is null || _windowLifecycle is null || _stateStore is null)
             return;
@@ -113,83 +117,31 @@ public partial class App : Application
         _trayIcon.LeftClicked += (_, anchor) =>
             RunOnUiThread(() => _windowLifecycle.ToggleQuickFlyout(anchor.X, anchor.Y));
 
-        _trayIcon.VisibilitySelected += (_, mode) =>
-            RunOnUiThread(() => _ = HandleTrayVisibilitySelectedAsync(mode));
-
-        _trayIcon.OpenDownloadsRequested += (_, _) =>
-            RunOnUiThread(() => _stateStore.OpenDownloadsFolder());
-
-        _trayIcon.OpenCompatibilityRequested += (_, _) =>
-            RunOnUiThread(() => _windowLifecycle.ShowMainWindow("Compatibility"));
-
-        _trayIcon.RestoreWifiRequested += (_, _) =>
-            RunOnUiThread(() => _ = HandleTrayRestoreWifiAsync());
-
-        _trayIcon.OpenSettingsRequested += (_, _) =>
-            RunOnUiThread(() => _windowLifecycle.ShowMainWindow("Settings"));
-
-        _trayIcon.OpenMainWindowRequested += (_, _) =>
+        _trayIcon.DoubleClicked += (_, _) =>
             RunOnUiThread(() => _windowLifecycle.ShowMainWindow("Overview"));
+
+        _trayIcon.ContextMenuRequested += (_, anchor) =>
+            RunOnUiThread(() => _windowLifecycle.ShowTrayContextMenu(anchor.X, anchor.Y));
 
         _trayIcon.ExitRequested += (_, _) =>
             RunOnUiThread(ShutdownGracefully);
-    }
 
-    private async Task HandleTrayVisibilitySelectedAsync(ServiceVisibilityMode mode)
-    {
-        if (_stateStore is null || _trayIcon is null) return;
-        try
-        {
-            var ok = await _stateStore.SetVisibilityAsync(mode);
-            if (!ok && _stateStore.LastError is { } err)
-            {
-                _trayIcon.ShowNotification(
-                    err.WhatHappened,
-                    FormatErrorBody(err),
-                    isError: true);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogUnhandledError("Tray SetVisibilityAsync failed", ex);
-        }
-    }
+        _stateStore.UserNotificationRequested += (_, note) =>
+            RunOnUiThread(() => _trayIcon.ShowBalloonNotification(note.Title, note.Message, note.IsError));
 
-    private async Task HandleTrayRestoreWifiAsync()
-    {
-        if (_stateStore is null || _trayIcon is null || _localization is null) return;
-        try
-        {
-            var report = await _stateStore.RestoreWifiAsync();
-            if (report is not null)
+        _stateStore.ContactsSetupRequired += (_, _) =>
+            RunOnUiThread(() =>
             {
-                var summary = _localization.IsChinese ? report.SummaryZh : report.SummaryEn;
-                _trayIcon.ShowNotification(
-                    _localization.Get("TrayMenuRestoreWifi"),
-                    string.IsNullOrWhiteSpace(summary) ? _localization.Get("AboutRestoreWifiSuccess") : summary,
+                var loc = _stateStore.Localization;
+                _trayIcon.ShowBalloonNotification(
+                    loc.Get("ContactsSetupGuideTitle"),
+                    loc.Get("ContactsSetupGuideBody"),
                     isError: false);
-            }
-            else if (_stateStore.LastError is { } err)
-            {
-                _trayIcon.ShowNotification(
-                    err.WhatHappened,
-                    FormatErrorBody(err),
-                    isError: true);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogUnhandledError("Tray RestoreWifiAsync failed", ex);
-        }
-    }
+                _windowLifecycle.ShowMainWindow("Settings");
+            });
 
-    private static string FormatErrorBody(UserFriendlyError err)
-    {
-        if (string.IsNullOrWhiteSpace(err.Why))
-            return err.HowToFix;
-        if (string.IsNullOrWhiteSpace(err.HowToFix))
-            return err.Why;
-        return $"{err.Why} {err.HowToFix}";
+        _windowLifecycle.MainWindowExitedApplication += (_, _) =>
+            RunOnUiThread(ShutdownGracefully);
     }
 
     private void WireActivationEvents()
@@ -213,6 +165,23 @@ public partial class App : Application
         else
         {
             action();
+        }
+    }
+
+    /// <summary>
+    /// Requests a clean, UI-thread-marshalled application shutdown from anywhere in the app
+    /// (e.g., after launching a verified silent upgrade installer), ensuring the tray icon is
+    /// removed immediately and main window geometry is saved before exiting.
+    /// </summary>
+    public static void RequestGracefulShutdown()
+    {
+        if (Current is App app)
+        {
+            app.RunOnUiThread(app.ShutdownGracefully);
+        }
+        else
+        {
+            Current?.Exit();
         }
     }
 
@@ -258,7 +227,7 @@ public partial class App : Application
         }
     }
 
-    private void ShutdownGracefully()
+    public void ShutdownGracefully()
     {
         if (_isShuttingDown) return;
         _isShuttingDown = true;

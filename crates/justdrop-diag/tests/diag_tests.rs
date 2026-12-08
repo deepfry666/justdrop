@@ -1240,6 +1240,136 @@ fn classify_rtl8821ae_as_tier3_experimental_bringup_ready() {
     assert_eq!(nic.validation, ValidationStatus::BringupReady);
 }
 
+#[test]
+fn i18n_user_facing_strings_contain_no_internal_engineering_jargon() {
+    use justdrop_diag::i18n;
+
+    let forbidden = [
+        "M1",
+        "M3",
+        "M3+",
+        "Tier 1",
+        "Tier 2",
+        "Tier 3",
+        "Tier 4",
+        "UMDF",
+        "regproxy",
+        "DMA",
+        "SeLockMemoryPrivilege",
+        "awdl0",
+        "fe80::/64",
+        "原始 802.11 帧",
+        "raw 802.11",
+        "WinUSB",
+        "Wintun",
+        "WinRT",
+        "bthserv",
+        "Peripheral Role",
+    ];
+
+    let mut texts = Vec::new();
+    for locale in [Locale::ZhCn, Locale::EnUs] {
+        for tier in [
+            SupportTier::Tier1,
+            SupportTier::Tier2,
+            SupportTier::Tier3,
+            SupportTier::Tier4,
+        ] {
+            texts.push(i18n::tier_label(tier, locale).to_string());
+        }
+        for mode in [
+            RadioMode::DedicatedUsb,
+            RadioMode::BuiltInOnDemand,
+            RadioMode::ExperimentalBuiltIn,
+            RadioMode::Unsupported,
+        ] {
+            texts.push(i18n::radio_mode_label(mode, locale).to_string());
+        }
+        for stage in [
+            MilestoneStage::M1,
+            MilestoneStage::M3,
+            MilestoneStage::M3Plus,
+            MilestoneStage::None,
+        ] {
+            texts.push(i18n::milestone_label(stage, locale).to_string());
+        }
+        for verdict in [
+            OverallVerdict::Ready,
+            OverallVerdict::ReceiveOnly,
+            OverallVerdict::NeedsCompatibleAdapter,
+            OverallVerdict::UnsupportedOs,
+        ] {
+            texts.push(i18n::verdict_badge(verdict, locale).to_string());
+        }
+        for action in [
+            NextAction::EnableDedicatedUsb,
+            NextAction::SwitchUsbAdapterMode,
+            NextAction::EnableBuiltInOnDemand,
+            NextAction::EnableExperimentalBuiltIn,
+            NextAction::TurnOnBluetooth,
+            NextAction::CleanConflictingVirtualAdapters,
+            NextAction::AcquireTier1UsbAdapter,
+            NextAction::UpgradeWindows,
+        ] {
+            texts.push(i18n::next_action_label(action, locale).to_string());
+        }
+
+        let items = vec![
+            i18n::guidance_unsupported_os("Windows 10", "x86_64", locale),
+            i18n::guidance_win10_upgrade_hint(19045, locale),
+            i18n::guidance_tier1_ready("RTL8812BU", "USB\\VID_2357&PID_012E", locale),
+            i18n::guidance_tier1_needs_modeswitch("USB\\VID_0BDA&PID_1A2B", locale),
+            i18n::guidance_tier2_builtin("AX210", "PCI\\VEN_8086&DEV_2725", false, locale),
+            i18n::guidance_tier2_builtin("AX210", "PCI\\VEN_8086&DEV_2725", true, locale),
+            i18n::guidance_tier3_experimental("BE200", "PCI\\VEN_8086&DEV_272B", locale),
+            i18n::guidance_tier4_unsupported(
+                "Qualcomm",
+                "PCI\\VEN_17CB&DEV_1107",
+                UnsupportedReason::QualcommNoUserspaceDriver,
+                locale,
+            ),
+            i18n::guidance_tier4_unsupported(
+                "Broadcom",
+                "PCI\\VEN_14E4&DEV_43A0",
+                UnsupportedReason::BroadcomNoUserspaceDriver,
+                locale,
+            ),
+            i18n::guidance_tier4_unsupported(
+                "Legacy",
+                "PCI\\VEN_8086&DEV_0888",
+                UnsupportedReason::LegacyWifiStandard,
+                locale,
+            ),
+            i18n::guidance_tier4_unsupported(
+                "Unknown",
+                "USB\\VID_1234&PID_5678",
+                UnsupportedReason::UnknownAdapter,
+                locale,
+            ),
+            i18n::guidance_no_wireless_adapter(locale),
+            i18n::guidance_ble_radio_off(locale),
+            i18n::guidance_ble_peripheral_unsupported(locale),
+            i18n::guidance_ble_missing(locale),
+            i18n::guidance_ble_service_stopped(locale),
+            i18n::guidance_conflicting_virtual_adapters(&["VirtualAdapter".to_string()], locale),
+            i18n::guidance_missing_lock_memory(locale),
+        ];
+        for g in items {
+            texts.push(g.what_happened);
+            texts.push(g.why);
+            texts.push(g.how_to_fix);
+        }
+    }
+
+    for text in &texts {
+        for jargon in &forbidden {
+            assert!(
+                !text.contains(jargon),
+                "user-facing diagnostic copy must not contain internal jargon '{jargon}': {text}"
+            );
+        }
+    }
+}
 // =============================================================================
 // 6. Usability Audit Regression Tests (ID-03, ID-08, ID-12, ID-14, ID-15)
 // =============================================================================

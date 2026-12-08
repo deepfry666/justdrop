@@ -86,6 +86,7 @@
                         Padding="0"
                         CornerRadius="{StaticResource JustDropControlCornerRadius}"
                         VerticalAlignment="Center"
+                        IsChecked="{x:Bind ViewModel.IsPinned, Mode=OneWay}"
                         Click="OnPinToggleClicked"
                         ToolTipService.ToolTip="{x:Bind ViewModel.PinTooltip, Mode=OneWay}"
                         AutomationProperties.Name="{x:Bind ViewModel.PinAutomationName, Mode=OneWay}">
@@ -141,7 +142,7 @@
                         SelectionRequested="OnVisibilitySelectionRequested" />
                 </StackPanel>
 
-                <!-- Radio Mode Status Surface -->
+                <!-- Natural Status Surface -->
                 <Border Grid.Row="2" Style="{StaticResource JustDropNestedCardStyle}" Padding="12,10">
                     <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
@@ -172,7 +173,7 @@
                     </Grid>
                 </Border>
 
-                <!-- Compact Actionable Error / Authorization Banner (PCIe / Tier 3 / Identity / Offline) -->
+                <!-- Actionable Error / Authorization Banner (PCIe / Tier 3 / Identity / Offline) -->
                 <Border
                     Grid.Row="3"
                     Visibility="{x:Bind ViewModel.ShowErrorBanner, Mode=OneWay}"
@@ -250,11 +251,19 @@
                                 Content="{x:Bind ViewModel.OpenCompatActionLabel, Mode=OneWay}"
                                 Command="{x:Bind ViewModel.OpenCompatibilityCommand}"
                                 AutomationProperties.Name="{x:Bind ViewModel.OpenCompatActionLabel, Mode=OneWay}" />
+                            <Button
+                                Visibility="{x:Bind ViewModel.ShowGenericErrorAction, Mode=OneWay}"
+                                Style="{StaticResource JustDropSecondaryButtonStyle}"
+                                Padding="10,4"
+                                FontSize="11.5"
+                                Content="{x:Bind ViewModel.ErrorActionLabel, Mode=OneWay}"
+                                Command="{x:Bind ViewModel.OpenMainForErrorCommand}"
+                                AutomationProperties.Name="{x:Bind ViewModel.ErrorActionLabel, Mode=OneWay}" />
                         </StackPanel>
                     </StackPanel>
                 </Border>
 
-                <!-- Interactive Drag-and-Drop Send Zone + Send Folder / Send Link Quick Actions -->
+                <!-- Interactive Click / Drag-Drop Send Zone + Send Folder / Send Link -->
                 <Grid Grid.Row="4" RowSpacing="8">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*" />
@@ -264,13 +273,7 @@
                     <Button
                         x:Name="DropSendButton"
                         Grid.Row="0"
-                        HorizontalAlignment="Stretch"
-                        VerticalAlignment="Stretch"
-                        HorizontalContentAlignment="Center"
-                        CornerRadius="{StaticResource JustDropCardCornerRadius}"
-                        Background="{ThemeResource JustDropDropZoneBackgroundBrush}"
-                        BorderBrush="{ThemeResource JustDropDropZoneBorderBrush}"
-                        BorderThickness="1.2"
+                        Style="{StaticResource JustDropFlyoutDropButtonStyle}"
                         Padding="12,10"
                         Click="OnPickFilesClicked"
                         AutomationProperties.Name="{x:Bind ViewModel.DropZoneAutomationName, Mode=OneWay}">
@@ -341,7 +344,7 @@
                     </Grid>
                 </Grid>
 
-                <!-- Native Quick Settings Style Bottom Action Strip (Proportional widths prevent English clipping) -->
+                <!-- Bottom Quick Strip (Proportional widths prevent English clipping for "Hardware Check") -->
                 <StackPanel Grid.Row="5" Spacing="6">
                     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
                     <Grid ColumnSpacing="2">

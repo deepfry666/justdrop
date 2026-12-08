@@ -580,6 +580,161 @@ async fn airdrop_e2e_live_device_rename_and_url_share_loopback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn airdrop_e2e_discover_shielded_when_off_and_receive_progress_and_cancel() {
+    let rx_dest1 = tempfile::tempdir().unwrap();
+    let rx_dest2 = tempfile::tempdir().unwrap();
+    let tx_dest = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+
+    let rx_cfg = loopback_cfg("Shielded PC", rx_dest1.path(), VisibilityMode::Off)
+        .with_hide_discover_when_off(true);
+    let tx_cfg = loopback_cfg("Sender Mac", tx_dest.path(), VisibilityMode::Off);
+
+    let (receiver, mut rx_events) =
+        AirDropEngine::start(rx_cfg, Arc::new(RecordingMotwWriter::new()))
+            .await
+            .unwrap();
+    let (sender, _tx_events) = AirDropEngine::start(tx_cfg, Arc::new(RecordingMotwWriter::new()))
+        .await
+        .unwrap();
+    let target = receiver.local_addr();
+
+    // 1. VisibilityMode::Off + hide_discover_when_off shields `/Discover` over the wire (returns None).
+    let hidden = sender.discover(target).await.unwrap();
+    assert!(
+        hidden.is_none(),
+        "/Discover must return None when VisibilityMode::Off"
+    );
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::Discovered { .. }
+    ));
+
+    // 2. Switching to Everyone immediately restores `/Discover` visibility.
+    receiver.set_visibility(VisibilityMode::everyone_default());
+    let visible = sender
+        .discover(target)
+        .await
+        .unwrap()
+        .expect("discoverable once Everyone");
+    assert_eq!(visible.computer_name, "Shielded PC");
+    assert!(matches!(
+        next_event(&mut rx_events, 5).await,
+        EngineEvent::Discovered { .. }
+    ));
+
+    // 3. Receive progress side-channel & dynamic `set_receive_dir` staging switch.
+    let (rx_prog_tx, mut rx_prog_rx) = mpsc::unbounded_channel();
+    receiver.set_receive_progress_sender(Some(rx_prog_tx));
+    receiver
+        .set_receive_dir(rx_dest2.path().to_path_buf())
+        .unwrap();
+
+    let payload_file = src_dir.path().join("progress_sample.bin");
+    let data = vec![0x5Au8; 256 * 1024];
+    fs::write(&payload_file, &data).unwrap();
+
+    let (send_res, received) = tokio::join!(
+        sender.send_files(target, vec![payload_file.clone()], RECEIVER_FLAGS, None),
+        accept_next_transfer(&mut rx_events, None),
+    );
+    assert_eq!(send_res.unwrap(), SendOutcome::Delivered);
+    assert_eq!(received.total_bytes, data.len() as u64);
+    assert!(rx_dest2.path().join("progress_sample.bin").exists());
+    assert!(!rx_dest1.path().join("progress_sample.bin").exists());
+
+    let mut saw_progress = false;
+    let mut final_bytes = 0;
+    while let Ok((tid, prog)) = rx_prog_rx.try_recv() {
+        assert_eq!(tid, received.id);
+        saw_progress = true;
+        final_bytes = final_bytes.max(prog.bytes_transferred);
+    }
+    assert!(saw_progress, "expected receive-side progress updates");
+    assert_eq!(final_bytes, data.len() as u64);
+
+    // 4. Real receive-side cancellation aborts an accepted incoming transfer cleanly.
+    let big_file = src_dir.path().join("cancel_me.bin");
+    // Uncompressible-ish data so upload streams across multiple chunks.
+    let big_data: Vec<u8> = (0..(4 * 1024 * 1024u32))
+        .map(|i| ((i.wrapping_mul(2654435761) >> 24) & 0xFF) as u8)
+        .collect();
+    fs::write(&big_file, &big_data).unwrap();
+
+    let (cancel_send, cancel_ev) = tokio::join!(
+        sender.send_files(target, vec![big_file], RECEIVER_FLAGS, None),
+        async {
+            let EngineEvent::IncomingOffer(offer) = next_event(&mut rx_events, 10).await else {
+                panic!("expected IncomingOffer");
+            };
+            let id = offer.id;
+            offer.accept();
+            // Cancel immediately after accept (covers both pre-upload and mid-upload cancel).
+            assert!(receiver.cancel_incoming_transfer(id));
+            next_event(&mut rx_events, 10).await
+        }
+    );
+    assert!(
+        !matches!(cancel_send, Ok(SendOutcome::Delivered)),
+        "cancelled incoming transfer must not report Delivered to sender"
+    );
+    assert!(
+        matches!(cancel_ev, EngineEvent::TransferFailed { .. }),
+        "expected TransferFailed after cancel, got {cancel_ev:?}"
+    );
+    assert!(
+        !rx_dest2.path().join("cancel_me.bin").exists(),
+        "cancelled incoming file must never be committed"
+    );
+
+    // Verify no leftover `.justdrop-intake-*` or `.justdrop-staging-*` sandbox remains after cancel.
+    let leftover_sandboxes: Vec<_> = fs::read_dir(rx_dest2.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.starts_with(".justdrop-intake-") || n.starts_with(".justdrop-staging-")
+            })
+        })
+        .collect();
+    assert!(
+        leftover_sandboxes.is_empty(),
+        "cancelled upload must clean up staging dir, found {leftover_sandboxes:?}"
+    );
+
+    // 5. Full >= 2 MiB (3 MiB) high-entropy incompressible upload exercises rustls 16 KiB
+    //    received_plaintext draining without overflowing `read_tls()` and matches SHA-256.
+    let hi_entropy_file = src_dir.path().join("high_entropy_3mib.bin");
+    let hi_size = 3 * 1024 * 1024usize;
+    let mut hi_bytes = Vec::with_capacity(hi_size);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    while hi_bytes.len() < hi_size {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        hi_bytes.extend_from_slice(&z.to_le_bytes());
+    }
+    hi_bytes.truncate(hi_size);
+    fs::write(&hi_entropy_file, &hi_bytes).unwrap();
+    let expected_sha = sha256_file(&hi_entropy_file);
+
+    let (hi_send, hi_recv) = tokio::join!(
+        sender.send_files(target, vec![hi_entropy_file], RECEIVER_FLAGS, None),
+        accept_next_transfer(&mut rx_events, None),
+    );
+    assert_eq!(hi_send.unwrap(), SendOutcome::Delivered);
+    assert_eq!(hi_recv.total_bytes, hi_size as u64);
+    let committed_hi = rx_dest2.path().join("high_entropy_3mib.bin");
+    assert!(committed_hi.exists());
+    assert_eq!(sha256_file(&committed_hi), expected_sha);
+
+    receiver.shutdown();
+    sender.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ci02_ci03_e2e_outbound_identity_delivers_live_mtls_cert_and_sender_record() {
     let rx_dest = tempfile::tempdir().unwrap();
     let tx_dest = tempfile::tempdir().unwrap();
