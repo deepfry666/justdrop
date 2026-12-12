@@ -133,6 +133,12 @@ impl RadioStateMachine {
         self.active_radio.as_ref()
     }
 
+    /// Returns mutable metadata for the active radio adapter, if running (used to update
+    /// `receive_only` after background BLE capability refresh).
+    pub fn active_radio_mut(&mut self) -> Option<&mut ActiveRadioInfo> {
+        self.active_radio.as_mut()
+    }
+
     /// Returns the diagnostic explanation if currently in [`RadioLifecycleState::Unsupported`].
     pub fn unsupported_reason(&self) -> Option<&str> {
         self.unsupported_reason.as_deref()

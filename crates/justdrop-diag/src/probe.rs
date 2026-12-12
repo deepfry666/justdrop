@@ -489,6 +489,21 @@ pub struct RawSystemSnapshot {
 pub trait SystemProbe {
     /// Collect a fresh snapshot of the local host environment without requiring admin privileges.
     fn probe(&self) -> Result<RawSystemSnapshot, DiagError>;
+
+    /// Optional fast targeted presence check for a previously validated adapter hardware ID.
+    ///
+    /// Returns `Some(true)` if the cached adapter is confirmed present & enabled (with no
+    /// higher-priority adapter change), `Some(false)` if absent/disabled/superseded, or
+    /// `None` if this probe does not support fast presence checks (caller runs full `probe()`).
+    fn fast_check_adapter_present(&self, _hardware_id: &str, _is_pcie: bool) -> Option<bool> {
+        None
+    }
+
+    /// Optional fast BLE-only capability probe used to refresh `receive_only` asynchronously
+    /// without re-scanning PCIe/USB network adapters or IP Helper tables.
+    fn probe_ble_only(&self) -> Option<BleCapabilities> {
+        None
+    }
 }
 
 /// Portable in-memory mock probe for hardware-free CI tests and dry-run diagnostics.
@@ -679,6 +694,29 @@ impl SystemProbe for NativeProbe {
             Ok(probe_non_windows_fallback())
         }
     }
+
+    fn fast_check_adapter_present(&self, hardware_id: &str, is_pcie: bool) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            crate::windows_probe::fast_check_adapter_present(hardware_id, is_pcie)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hardware_id, is_pcie);
+            None
+        }
+    }
+
+    fn probe_ble_only(&self) -> Option<BleCapabilities> {
+        #[cfg(windows)]
+        {
+            Some(crate::windows_probe::probe_ble_capabilities_only())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -727,8 +765,11 @@ fn probe_non_windows_fallback() -> RawSystemSnapshot {
 /// Removes exact `(short_id, friendly_name)` duplicates as well as duplicate entries for the
 /// same PCIe `short_id` when a device is transiently reported under both `NET` and `RegProxy`.
 pub fn dedup_raw_adapters(adapters: &mut Vec<RawAdapter>) {
-    let mut seen_name_keys = Vec::<(Option<String>, String)>::new();
-    let mut seen_pci_short_ids = Vec::<String>::new();
+    use std::collections::HashSet;
+
+    let mut seen_name_keys: HashSet<(Option<String>, String)> =
+        HashSet::with_capacity(adapters.len());
+    let mut seen_pci_short_ids: HashSet<String> = HashSet::new();
 
     adapters.retain(|adapter| {
         let parsed = HardwareId::parse_best(adapter.hardware_ids.iter().map(String::as_str));
@@ -752,15 +793,12 @@ pub fn dedup_raw_adapters(adapters: &mut Vec<RawAdapter>) {
         }
 
         let name_key = (short_id.clone(), adapter.friendly_name.to_ascii_lowercase());
-        if seen_name_keys.contains(&name_key) {
+        if !seen_name_keys.insert(name_key) {
             return false;
         }
-        seen_name_keys.push(name_key);
         if is_pci {
             if let Some(sid) = short_id {
-                if !seen_pci_short_ids.contains(&sid) {
-                    seen_pci_short_ids.push(sid);
-                }
+                seen_pci_short_ids.insert(sid);
             }
         }
         true

@@ -1,6 +1,9 @@
 #![cfg(windows)]
 
-use crate::database::{is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId};
+use crate::database::{
+    is_known_usb_wifi_or_modeswitch, lookup_exact, BusType, HardwareId, SupportTier,
+    ValidationStatus,
+};
 use crate::error::DiagError;
 use crate::probe::{
     classify_virtual_adapter_conflict_with_context, current_utc_timestamp, dedup_raw_adapters,
@@ -31,8 +34,7 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_InstanceId, DEVPKEY_Device_ProblemCode, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
-    LUID, WIN32_ERROR,
+    CloseHandle, DEVPROPKEY, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, HANDLE, LUID, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
@@ -125,15 +127,19 @@ fn ensure_com_mta() -> Result<(), String> {
 
 /// Collect a full Windows system diagnostic snapshot using read-only, unprivileged Win32 & WinRT APIs.
 pub fn probe_windows_system() -> Result<RawSystemSnapshot, DiagError> {
+    // Open a single read-only SCM handle shared across JustDropService & bthserv checks.
+    let scm = open_scm_connect();
+    let scm_handle = scm.as_ref().map(|g| g.0);
+
     let os = probe_os_info();
-    let (ip_map, conflicting_virtual_adapters) = probe_ip_helper();
+    let (ip_map, conflicting_virtual_adapters) = probe_ip_helper(scm_handle);
     let mut adapters = probe_setupapi_adapters(&ip_map);
 
     // Deduplicate any adapter enumerated across NET, USB, and UMDF 2 regproxy device interfaces.
     dedup_raw_adapters(&mut adapters);
 
-    let ble = probe_ble_capabilities();
-    let security = probe_security_environment();
+    let ble = probe_ble_capabilities_with_scm(scm_handle);
+    let security = probe_security_environment(scm_handle);
     let host = probe_host_metadata();
 
     Ok(RawSystemSnapshot {
@@ -146,6 +152,152 @@ pub fn probe_windows_system() -> Result<RawSystemSnapshot, DiagError> {
         host,
         telemetry: TelemetrySnapshot::default(),
     })
+}
+
+/// Fast read-only BLE-only capability probe (skips SetupAPI NICs, IP Helper, and OS registry).
+pub fn probe_ble_capabilities_only() -> BleCapabilities {
+    let scm = open_scm_connect();
+    probe_ble_capabilities_with_scm(scm.as_ref().map(|g| g.0))
+}
+
+/// Standard Windows `GUID_DEVCLASS_BLUETOOTH` (`{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}`).
+const GUID_DEVCLASS_BLUETOOTH: windows::core::GUID =
+    windows::core::GUID::from_u128(0xe0cb_f06c_cd8b_4647_bb8a_263b_43f0_f974);
+
+/// Fast targeted SetupAPI presence check for a cached adapter hardware ID.
+///
+/// Avoids `DIGCF_ALLCLASSES`, `GetAdaptersAddresses`, and WinRT `BluetoothAdapter` entirely.
+/// For cached PCIe adapters, also quickly inspects `GUID_DEVCLASS_NET` and
+/// `GUID_DEVCLASS_USBDEVICE` so plugging in a higher-priority Tier 1 USB dongle invalidates
+/// the PCIe cache automatically.
+pub fn fast_check_adapter_present(hardware_id: &str, is_pcie: bool) -> Option<bool> {
+    let target = HardwareId::parse(hardware_id)?;
+    let target_ven = target.vendor_id();
+    let target_dev = target.device_id();
+    let target_bus = target.bus();
+
+    let mut found_target = false;
+    let check_set = |guid: &windows::core::GUID,
+                     flags: SETUP_DI_GET_CLASS_DEVS_FLAGS,
+                     is_regproxy_iface: bool,
+                     detect_new_tier1_usb: bool,
+                     found: &mut bool|
+     -> bool {
+        let Ok(dev_info) = (unsafe { SetupDiGetClassDevsW(Some(guid), None, None, flags) }) else {
+            return false;
+        };
+        let _guard = DevInfoGuard(dev_info);
+        let mut index = 0u32;
+        loop {
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) }.is_err() {
+                break;
+            }
+            index += 1;
+
+            let hw_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_HARDWAREID);
+            let Some(parsed) = HardwareId::parse_best(hw_ids.iter().map(String::as_str)) else {
+                continue;
+            };
+
+            let enabled = is_devnode_enabled(dev_info, &dev_data, is_regproxy_iface);
+            if !enabled {
+                continue;
+            }
+
+            if detect_new_tier1_usb
+                && parsed.bus() == BusType::Usb
+                && lookup_exact(&parsed).is_some_and(|e| {
+                    e.tier == SupportTier::Tier1
+                        && !e.needs_modeswitch
+                        && matches!(
+                            e.validation,
+                            ValidationStatus::HardwareVerified | ValidationStatus::BringupReady
+                        )
+                })
+            {
+                // A ready Tier 1 USB dongle is present; invalidate cached PCIe choice!
+                return true;
+            }
+
+            if parsed.bus() == target_bus
+                && parsed.vendor_id() == target_ven
+                && parsed.device_id() == target_dev
+            {
+                *found = true;
+                if !detect_new_tier1_usb {
+                    return false;
+                }
+            }
+        }
+        false
+    };
+
+    if is_pcie {
+        // 1. Check regproxy interface first (already bound PCIe NIC lives in Class=System).
+        let _ = check_set(
+            &GUID_DEVINTERFACE_JUSTDROP_REGPROXY,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            true,
+            false,
+            &mut found_target,
+        );
+        // 2. Check GUID_DEVCLASS_NET (OEM PCIe NIC or newly plugged USB NIC).
+        if check_set(
+            &GUID_DEVCLASS_NET,
+            DIGCF_PRESENT,
+            false,
+            true,
+            &mut found_target,
+        ) {
+            return Some(false);
+        }
+        // 3. Check GUID_DEVCLASS_USBDEVICE (WinUSB-bound Tier 1 USB dongle).
+        if check_set(
+            &GUID_DEVCLASS_USBDEVICE,
+            DIGCF_PRESENT,
+            false,
+            true,
+            &mut found_target,
+        ) {
+            return Some(false);
+        }
+        Some(found_target)
+    } else {
+        for guid in [
+            &GUID_DEVCLASS_USBDEVICE,
+            &GUID_DEVCLASS_NET,
+            &GUID_DEVCLASS_USB,
+        ] {
+            let _ = check_set(guid, DIGCF_PRESENT, false, false, &mut found_target);
+            if found_target {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+fn is_devnode_enabled(
+    dev_info: HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+    default_if_unknown: bool,
+) -> bool {
+    let devnode_status = get_devprop_u32(dev_info, dev_data, &DEVPKEY_Device_DevNodeStatus);
+    let problem_code = get_devprop_u32(dev_info, dev_data, &DEVPKEY_Device_ProblemCode);
+    let has_blocking_problem = problem_code == Some(CM_PROB_DISABLED)
+        || (devnode_status.is_some_and(|s| (s & DN_HAS_PROBLEM) != 0)
+            && problem_code.is_some_and(|p| p != 0));
+    if has_blocking_problem {
+        false
+    } else if let Some(status) = devnode_status {
+        (status & DN_STARTED) != 0
+    } else {
+        default_if_unknown
+    }
 }
 
 fn probe_os_info() -> OsInfo {
@@ -276,7 +428,9 @@ struct IpAdapterRuntimeInfo {
     ipv6_addresses: Vec<String>,
 }
 
-fn probe_ip_helper() -> (
+fn probe_ip_helper(
+    scm: Option<SC_HANDLE>,
+) -> (
     HashMap<String, IpAdapterRuntimeInfo>,
     Vec<VirtualAdapterConflict>,
 ) {
@@ -317,7 +471,7 @@ fn probe_ip_helper() -> (
         return (map, conflicts);
     }
 
-    let justdrop_session_active = is_justdrop_radio_session_active();
+    let justdrop_session_active = is_justdrop_radio_session_active(scm);
     let mut current = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !current.is_null() {
         // SAFETY: `current` points within `buf` populated by `GetAdaptersAddresses`.
@@ -498,15 +652,7 @@ fn enumerate_device_set(
             ..Default::default()
         };
         // SAFETY: `dev_data.cbSize` is initialized and `dev_info` is valid.
-        let ok = unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) };
-        if let Err(err) = ok {
-            let _ = err;
-            // SAFETY: Break on `ERROR_NO_MORE_ITEMS` or any enumeration failure.
-            if WIN32_ERROR::from_error(&windows::core::Error::from_thread())
-                == Some(ERROR_NO_MORE_ITEMS)
-            {
-                break;
-            }
+        if unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) }.is_err() {
             break;
         }
         index += 1;
@@ -589,18 +735,11 @@ fn enumerate_device_set(
 
         // Determine actual Device Manager enabled state from live PnP DevNodeStatus & ProblemCode
         // rather than `ip_info.is_none_or(...)` (which falsely treated disabled NICs as enabled).
-        let devnode_status = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_DevNodeStatus);
-        let problem_code = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_ProblemCode);
-        let has_blocking_problem = problem_code == Some(CM_PROB_DISABLED)
-            || (devnode_status.is_some_and(|s| (s & DN_HAS_PROBLEM) != 0)
-                && problem_code.is_some_and(|p| p != 0));
-        let is_enabled = if has_blocking_problem {
-            false
-        } else if let Some(status) = devnode_status {
-            (status & DN_STARTED) != 0
-        } else {
-            ip_info.is_some_and(|i| i.is_up) || is_regproxy || bus_hint == BusType::Usb
-        };
+        let is_enabled = is_devnode_enabled(
+            dev_info,
+            &dev_data,
+            ip_info.is_some_and(|i| i.is_up) || is_regproxy || bus_hint == BusType::Usb,
+        );
 
         out.push(RawAdapter {
             friendly_name,
@@ -650,46 +789,55 @@ fn looks_wireless_name(name: &str) -> bool {
         || lower.contains("be201")
 }
 
+/// Reads raw bytes from a SetupAPI query using a 512-byte stack buffer first to cut
+/// Win32 kernel calls in half for typical property values, falling back to a single heap
+/// allocation only when the property exceeds 512 bytes.
+fn read_setupapi_utf16<F>(mut query: F) -> Option<Vec<u16>>
+where
+    F: FnMut(Option<&mut [u8]>, &mut u32) -> bool,
+{
+    let mut stack = [0u8; 512];
+    let mut required = 0u32;
+    if query(Some(&mut stack), &mut required) {
+        let len = (required as usize).min(stack.len());
+        return Some(bytes_to_utf16_le(&stack[..len]));
+    }
+    if required == 0 || (required as usize) <= stack.len() {
+        return None;
+    }
+    let mut heap = vec![0u8; required as usize];
+    let mut actual = 0u32;
+    if !query(Some(&mut heap), &mut actual) {
+        return None;
+    }
+    let len = if actual > 0 {
+        (actual as usize).min(heap.len())
+    } else {
+        heap.len()
+    };
+    Some(bytes_to_utf16_le(&heap[..len]))
+}
+
+fn bytes_to_utf16_le(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect()
+}
+
 fn get_reg_sz(
     dev_info: HDEVINFO,
     dev_data: &SP_DEVINFO_DATA,
     prop: SETUP_DI_REGISTRY_PROPERTY,
 ) -> Option<String> {
-    let mut required = 0u32;
-    // SAFETY: Query required buffer size.
-    let _ = unsafe {
-        SetupDiGetDeviceRegistryPropertyW(dev_info, dev_data, prop, None, None, Some(&mut required))
-    };
-    if required == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; required as usize];
-    // SAFETY: `buf` is sized to `required` bytes.
-    let ok = unsafe {
-        SetupDiGetDeviceRegistryPropertyW(
-            dev_info,
-            dev_data,
-            prop,
-            None,
-            Some(&mut buf),
-            Some(&mut required),
-        )
-    };
-    if ok.is_err() {
-        return None;
-    }
-    let utf16: Vec<u16> = buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
+    let utf16 = read_setupapi_utf16(|buf, req| {
+        unsafe { SetupDiGetDeviceRegistryPropertyW(dev_info, dev_data, prop, None, buf, Some(req)) }
+            .is_ok()
+    })?;
     let s = utf16_z_to_string(&utf16);
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    (!s.is_empty()).then_some(s)
 }
 
 fn get_reg_multi_sz(
@@ -697,36 +845,12 @@ fn get_reg_multi_sz(
     dev_data: &SP_DEVINFO_DATA,
     prop: SETUP_DI_REGISTRY_PROPERTY,
 ) -> Vec<String> {
-    let mut required = 0u32;
-    // SAFETY: Query required buffer size.
-    let _ = unsafe {
-        SetupDiGetDeviceRegistryPropertyW(dev_info, dev_data, prop, None, None, Some(&mut required))
-    };
-    if required == 0 {
+    let Some(utf16) = read_setupapi_utf16(|buf, req| {
+        unsafe { SetupDiGetDeviceRegistryPropertyW(dev_info, dev_data, prop, None, buf, Some(req)) }
+            .is_ok()
+    }) else {
         return Vec::new();
-    }
-    let mut buf = vec![0u8; required as usize];
-    // SAFETY: `buf` is sized to `required` bytes.
-    let ok = unsafe {
-        SetupDiGetDeviceRegistryPropertyW(
-            dev_info,
-            dev_data,
-            prop,
-            None,
-            Some(&mut buf),
-            Some(&mut required),
-        )
     };
-    if ok.is_err() {
-        return Vec::new();
-    }
-    let utf16: Vec<u16> = buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-
     utf16
         .split(|&c| c == 0)
         .filter(|slice| !slice.is_empty())
@@ -739,51 +863,15 @@ fn get_devprop_string(
     dev_data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
 ) -> Option<String> {
-    let mut prop_type = DEVPROPTYPE::default();
-    let mut required = 0u32;
-    // SAFETY: Query required buffer size for `DEVPROPKEY`.
-    let _ = unsafe {
-        SetupDiGetDevicePropertyW(
-            dev_info,
-            dev_data,
-            key,
-            &mut prop_type,
-            None,
-            Some(&mut required),
-            0,
-        )
-    };
-    if required == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; required as usize];
-    // SAFETY: `buf` is sized to `required` bytes.
-    let ok = unsafe {
-        SetupDiGetDevicePropertyW(
-            dev_info,
-            dev_data,
-            key,
-            &mut prop_type,
-            Some(&mut buf),
-            Some(&mut required),
-            0,
-        )
-    };
-    if ok.is_err() {
-        return None;
-    }
-    let utf16: Vec<u16> = buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
+    let utf16 = read_setupapi_utf16(|buf, req| {
+        let mut prop_type = DEVPROPTYPE::default();
+        unsafe {
+            SetupDiGetDevicePropertyW(dev_info, dev_data, key, &mut prop_type, buf, Some(req), 0)
+        }
+        .is_ok()
+    })?;
     let s = utf16_z_to_string(&utf16);
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    (!s.is_empty()).then_some(s)
 }
 
 fn finalize_ble_capabilities(mut caps: BleCapabilities) -> BleCapabilities {
@@ -824,14 +912,18 @@ fn probe_bluetooth_radio_state_fallback() -> Option<String> {
     best.map(ToOwned::to_owned)
 }
 
-fn probe_bluetooth_pnp_device() -> Option<BluetoothPnpStatus> {
-    // SAFETY: Read-only enumeration of all present PnP devices (`DIGCF_ALLCLASSES | DIGCF_PRESENT`)
-    // so driverless/unknown USB Bluetooth radios (`USB\Class_E0&SubClass_01&Prot_01`) are seen
-    // alongside standard `{e0cbf06c-...}` Bluetooth class devices without admin privileges.
-    let dev_info =
-        unsafe { SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT) }.ok()?;
+fn collect_bluetooth_pnp_candidates(
+    class_guid_filter: Option<&windows::core::GUID>,
+    flags: SETUP_DI_GET_CLASS_DEVS_FLAGS,
+) -> Option<Vec<BluetoothPnpRawCandidate>> {
+    // SAFETY: Read-only SetupAPI enumeration of present PnP devices.
+    let dev_info = unsafe {
+        SetupDiGetClassDevsW(class_guid_filter.map(std::ptr::from_ref), None, None, flags)
+    }
+    .ok()?;
     let _guard = DevInfoGuard(dev_info);
 
+    let known_bt_class = class_guid_filter.is_some();
     let mut candidates = Vec::new();
     let mut index = 0u32;
     loop {
@@ -839,31 +931,31 @@ fn probe_bluetooth_pnp_device() -> Option<BluetoothPnpStatus> {
             cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
             ..Default::default()
         };
-        // SAFETY: `dev_data.cbSize` is initialized and `dev_info` is a valid device info set.
-        let ok = unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) };
-        if ok.is_err() {
+        if unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) }.is_err() {
             break;
         }
         index += 1;
 
-        let class_guid = get_reg_sz(dev_info, &dev_data, SPDRP_CLASSGUID);
         let hardware_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_HARDWAREID);
-        let compatible_ids = get_reg_multi_sz(dev_info, &dev_data, SPDRP_COMPATIBLEIDS);
-
-        let is_bt_class = class_guid.as_deref().is_some_and(|g| {
-            g.trim()
-                .trim_matches(|c| c == '{' || c == '}')
-                .eq_ignore_ascii_case(BLUETOOTH_CLASS_GUID_STR)
-        });
+        let compatible_ids = if known_bt_class {
+            Vec::new()
+        } else {
+            get_reg_multi_sz(dev_info, &dev_data, SPDRP_COMPATIBLEIDS)
+        };
         let is_bt_compat = hardware_ids
             .iter()
             .chain(compatible_ids.iter())
             .any(|id| is_bluetooth_compatible_id(id));
 
-        if !is_bt_class && !is_bt_compat {
+        if !known_bt_class && !is_bt_compat {
             continue;
         }
 
+        let class_guid = if known_bt_class {
+            Some(format!("{{{BLUETOOTH_CLASS_GUID_STR}}}"))
+        } else {
+            get_reg_sz(dev_info, &dev_data, SPDRP_CLASSGUID)
+        };
         let device_name = get_reg_sz(dev_info, &dev_data, SPDRP_FRIENDLYNAME)
             .or_else(|| get_reg_sz(dev_info, &dev_data, SPDRP_DEVICEDESC));
         let status_flags = get_devprop_u32(dev_info, &dev_data, &DEVPKEY_Device_DevNodeStatus);
@@ -878,13 +970,30 @@ fn probe_bluetooth_pnp_device() -> Option<BluetoothPnpStatus> {
             problem_code,
         });
     }
-
-    Some(select_best_bluetooth_pnp_device(&candidates))
+    Some(candidates)
 }
 
-fn probe_ble_capabilities() -> BleCapabilities {
+fn probe_bluetooth_pnp_device() -> Option<BluetoothPnpStatus> {
+    // Fast path: enumerate ONLY `GUID_DEVCLASS_BLUETOOTH` first so normal PCs skip a
+    // full-machine `DIGCF_ALLCLASSES` PnP scan (~200+ unrelated devices).
+    if let Some(bt_candidates) =
+        collect_bluetooth_pnp_candidates(Some(&GUID_DEVCLASS_BLUETOOTH), DIGCF_PRESENT)
+    {
+        let best = select_best_bluetooth_pnp_device(&bt_candidates);
+        if best.device_present {
+            return Some(best);
+        }
+    }
+
+    // Fallback: scan all present PnP classes ONLY when no physical Bluetooth class device was
+    // found, so driverless/unknown USB BT radios (`USB\Class_E0&SubClass_01&Prot_01`) are detected.
+    let all_candidates = collect_bluetooth_pnp_candidates(None, DIGCF_ALLCLASSES | DIGCF_PRESENT)?;
+    Some(select_best_bluetooth_pnp_device(&all_candidates))
+}
+
+fn probe_ble_capabilities_with_scm(scm: Option<SC_HANDLE>) -> BleCapabilities {
     let (bluetooth_service_running, bluetooth_service_start_type, bluetooth_service_state) =
-        query_bluetooth_service_info();
+        query_bluetooth_service_info(scm);
     let pnp_device = probe_bluetooth_pnp_device();
 
     // Ensure a process-lifetime COM MTA exists before calling WinRT `FactoryCache` APIs.
@@ -994,11 +1103,39 @@ fn get_devprop_u32(
     }
 }
 
-fn query_service_running(service_name: PCWSTR) -> Option<bool> {
-    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`).
-    let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?;
-    let _scm_guard = ScHandleGuard(scm);
-    // SAFETY: Read-only query of the requested service.
+fn open_scm_connect() -> Option<ScHandleGuard> {
+    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT`).
+    unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
+        .ok()
+        .map(ScHandleGuard)
+}
+
+fn query_service_config_buf(svc: SC_HANDLE) -> Option<Vec<u64>> {
+    let mut needed = 0u32;
+    // SAFETY: Measure required `QUERY_SERVICE_CONFIGW` buffer size.
+    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
+    if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() || needed > 64 * 1024 {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let cap = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes for `QUERY_SERVICE_CONFIGW`.
+    unsafe {
+        QueryServiceConfigW(
+            svc,
+            Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
+            cap,
+            &mut needed,
+        )
+    }
+    .ok()?;
+    Some(buf)
+}
+
+fn query_service_running(scm: Option<SC_HANDLE>, service_name: PCWSTR) -> Option<bool> {
+    let scm = scm?;
+    // SAFETY: Read-only query of the requested service on an open SCM handle.
     let svc = unsafe { OpenServiceW(scm, service_name, SERVICE_QUERY_STATUS) }.ok()?;
     let _svc_guard = ScHandleGuard(svc);
     let mut status = SERVICE_STATUS::default();
@@ -1007,16 +1144,16 @@ fn query_service_running(service_name: PCWSTR) -> Option<bool> {
     Some(status.dwCurrentState == SERVICE_RUNNING)
 }
 
-fn query_bluetooth_service_info() -> (
+fn query_bluetooth_service_info(
+    scm: Option<SC_HANDLE>,
+) -> (
     Option<bool>,
     Option<BluetoothServiceStartType>,
     Option<String>,
 ) {
-    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT`).
-    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+    let Some(scm) = scm else {
         return (None, None, None);
     };
-    let _scm_guard = ScHandleGuard(scm);
 
     // Prefer `SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG`, falling back to `SERVICE_QUERY_STATUS`
     // if an unusually hardened ACL blocks config inspection.
@@ -1055,7 +1192,18 @@ fn query_bluetooth_service_info() -> (
     };
 
     let start_type = if can_query_config {
-        query_service_start_type(svc)
+        query_service_config_buf(svc).map(|buf| {
+            // SAFETY: `query_service_config_buf` populated `QUERY_SERVICE_CONFIGW` at `buf`.
+            let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+            match cfg.dwStartType {
+                SERVICE_AUTO_START | SERVICE_BOOT_START | SERVICE_SYSTEM_START => {
+                    BluetoothServiceStartType::Auto
+                }
+                SERVICE_DEMAND_START => BluetoothServiceStartType::Manual,
+                SERVICE_DISABLED => BluetoothServiceStartType::Disabled,
+                _ => BluetoothServiceStartType::Unknown,
+            }
+        })
     } else {
         None
     };
@@ -1063,45 +1211,8 @@ fn query_bluetooth_service_info() -> (
     (running, start_type, state_str)
 }
 
-fn query_service_start_type(svc: SC_HANDLE) -> Option<BluetoothServiceStartType> {
-    let mut needed = 0u32;
-    // SAFETY: Measure required `QUERY_SERVICE_CONFIGW` buffer size.
-    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
-    if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() || needed > 64 * 1024 {
-        return None;
-    }
-
-    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
-    let mut buf = vec![0u64; words];
-    let cap = (buf.len() * std::mem::size_of::<u64>()) as u32;
-    // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes for `QUERY_SERVICE_CONFIGW`.
-    if unsafe {
-        QueryServiceConfigW(
-            svc,
-            Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
-            cap,
-            &mut needed,
-        )
-    }
-    .is_err()
-    {
-        return None;
-    }
-
-    // SAFETY: `QueryServiceConfigW` succeeded and populated `QUERY_SERVICE_CONFIGW` at `buf`.
-    let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
-    Some(match cfg.dwStartType {
-        SERVICE_AUTO_START | SERVICE_BOOT_START | SERVICE_SYSTEM_START => {
-            BluetoothServiceStartType::Auto
-        }
-        SERVICE_DEMAND_START => BluetoothServiceStartType::Manual,
-        SERVICE_DISABLED => BluetoothServiceStartType::Disabled,
-        _ => BluetoothServiceStartType::Unknown,
-    })
-}
-
-fn is_justdrop_radio_session_active() -> bool {
-    if query_service_running(w!("JustDropService")) == Some(true) {
+fn is_justdrop_radio_session_active(scm: Option<SC_HANDLE>) -> bool {
+    if query_service_running(scm, w!("JustDropService")) == Some(true) {
         return true;
     }
     let marker = std::env::var_os("ProgramData")
@@ -1112,43 +1223,19 @@ fn is_justdrop_radio_session_active() -> bool {
     marker.is_file()
 }
 
-fn is_justdrop_service_local_system() -> bool {
-    // SAFETY: Read-only SCM query (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_CONFIG`),
-    // allowed for standard Authenticated Users on Windows services.
-    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+fn is_justdrop_service_local_system(scm: Option<SC_HANDLE>) -> bool {
+    let Some(scm) = scm else {
         return false;
     };
-    let _scm_guard = ScHandleGuard(scm);
     let Ok(svc) = (unsafe { OpenServiceW(scm, w!("JustDropService"), SERVICE_QUERY_CONFIG) })
     else {
         return false;
     };
     let _svc_guard = ScHandleGuard(svc);
-
-    let mut needed = 0u32;
-    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
-    if (needed as usize) < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() || needed > 64 * 1024 {
+    let Some(buf) = query_service_config_buf(svc) else {
         return false;
-    }
-
-    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
-    let mut buf = vec![0u64; words];
-    let cap = (buf.len() * std::mem::size_of::<u64>()) as u32;
-    // SAFETY: `buf` is 8-byte aligned and sized >= `needed` bytes for `QUERY_SERVICE_CONFIGW`.
-    if unsafe {
-        QueryServiceConfigW(
-            svc,
-            Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
-            cap,
-            &mut needed,
-        )
-    }
-    .is_err()
-    {
-        return false;
-    }
-
-    // SAFETY: `QueryServiceConfigW` succeeded and populated `QUERY_SERVICE_CONFIGW` at `buf`.
+    };
+    // SAFETY: `query_service_config_buf` populated `QUERY_SERVICE_CONFIGW` at `buf`.
     let cfg = unsafe { &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
     let account = pwstr_to_string(cfg.lpServiceStartName);
     let trimmed = account.trim();
@@ -1157,8 +1244,8 @@ fn is_justdrop_service_local_system() -> bool {
         || trimmed.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
 }
 
-fn probe_security_environment() -> SecurityEnvironment {
-    let service_handles_lock_memory = is_justdrop_service_local_system();
+fn probe_security_environment(scm: Option<SC_HANDLE>) -> SecurityEnvironment {
+    let service_handles_lock_memory = is_justdrop_service_local_system(scm);
 
     let mut token = HANDLE::default();
     // SAFETY: Opening current process token with read-only `TOKEN_QUERY`.

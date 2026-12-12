@@ -72,8 +72,14 @@ use zeroize::Zeroizing;
 /// for `WaitEvents` long-polling clients (Issue #5).
 const MAX_EVENT_HISTORY: usize = 256;
 
-/// Minimum interval between consecutive outbound `TransferProgress` events (10 Hz cap).
+/// Minimum interval between consecutive `TransferProgress` events (10 Hz cap for both inbound and outbound).
 const OUTBOUND_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Maximum age of cached BLE `receive_only` state before `EnableAirDrop` refreshes it asynchronously.
+const BLE_PREFLIGHT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Minimum supported Windows 10 build for cached hardware preflight fingerprints.
+const MIN_SUPPORTED_WINDOWS_BUILD: u32 = 19041;
 
 /// Default idle timeout before an accepted incoming transfer with no `/Upload` progress is
 /// reaped so it cannot permanently lock `is_pcie_idle()`, `SetDeviceName`, or auto-updates.
@@ -264,6 +270,49 @@ pub struct PowerEventOutcome {
     pub restore_report: Option<RestoreReport>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedAdapterFingerprint {
+    mode: RadioTakeoverKind,
+    adapter_name: String,
+    chipset: String,
+    hardware_id: String,
+    tier: justdrop_diag::SupportTier,
+    receive_only: bool,
+    os_build: u32,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPreflight {
+    fingerprint: PersistedAdapterFingerprint,
+    ble_probed_at: Option<Instant>,
+}
+
+impl CachedPreflight {
+    fn satisfies(&self, policy: PreflightPolicy) -> bool {
+        if self.fingerprint.os_build < MIN_SUPPORTED_WINDOWS_BUILD {
+            return false;
+        }
+        match self.fingerprint.mode {
+            RadioTakeoverKind::Usb => true,
+            RadioTakeoverKind::Pcie => {
+                policy.allow_pcie_takeover
+                    && (self.fingerprint.tier == justdrop_diag::SupportTier::Tier2
+                        || (policy.allow_experimental_tier3
+                            && self.fingerprint.tier == justdrop_diag::SupportTier::Tier3))
+            }
+        }
+    }
+
+    fn to_radio_info(&self) -> ActiveRadioInfo {
+        ActiveRadioInfo {
+            adapter_name: self.fingerprint.adapter_name.clone(),
+            chipset: self.fingerprint.chipset.clone(),
+            hardware_id: self.fingerprint.hardware_id.clone(),
+            receive_only: self.fingerprint.receive_only,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedServiceSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +333,8 @@ struct PersistedServiceSettings {
     sender_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awdl_mac: Option<[u8; 6]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_adapter: Option<PersistedAdapterFingerprint>,
 }
 
 /// Response payload returned by `RunDiagnostics`.
@@ -461,6 +512,50 @@ impl ActiveIncomingTransfer {
     }
 }
 
+#[derive(Clone)]
+struct OutboundCancelHandle {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl OutboundCancelHandle {
+    fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn trigger(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct RuntimeInner {
     state_machine: RadioStateMachine,
     visibility: VisibilityController,
@@ -479,18 +574,21 @@ struct RuntimeInner {
     ral_event_poller: Option<Arc<dyn RalEventPoller>>,
     ble_advertiser: Option<Arc<dyn BleAdvertiser>>,
     last_ble_advert: Option<Advert>,
+    last_ble_rotation_bucket: Option<u64>,
     #[cfg(windows)]
     high_res_timer: Option<HighResTimerGuard>,
     pending_offers: HashMap<u64, IncomingOffer>,
     active_incoming_transfers: HashMap<u64, ActiveIncomingTransfer>,
     cancelled_incoming_transfers: HashSet<u64>,
     transfer_senders: HashMap<u64, String>,
-    active_outbound_cancels: HashMap<u64, Arc<AtomicBool>>,
+    active_outbound_cancels: HashMap<u64, OutboundCancelHandle>,
     active_outbound_ips: HashMap<Ipv6Addr, usize>,
     peers: Vec<PeerInfo>,
     peer_flags: HashMap<String, u32>,
     peer_aliases: HashMap<String, Ipv6Addr>,
     last_diagnostic_report: Option<DiagnosticReport>,
+    preflight_cache: Option<CachedPreflight>,
+    persisted_cached_adapter: Option<PersistedAdapterFingerprint>,
     startup_recovery: Option<RestoreReport>,
     shutdown_requested: bool,
     auto_release_enabled: bool,
@@ -518,7 +616,7 @@ impl RuntimeInner {
     /// if the peer list was non-empty prior to clearing (so callers can emit `PeersUpdated`).
     fn stop_dataplane(&mut self) -> bool {
         for cancel in self.active_outbound_cancels.values() {
-            cancel.store(true, Ordering::Release);
+            cancel.trigger();
         }
         for active in self.active_incoming_transfers.values() {
             active.cancel_flag.store(true, Ordering::Release);
@@ -551,6 +649,7 @@ impl RuntimeInner {
             node.stop();
         }
         self.last_ble_advert = None;
+        self.last_ble_rotation_bucket = None;
         if let Some(ble) = self.ble_advertiser.as_ref() {
             let _ = ble.stop();
         }
@@ -559,6 +658,7 @@ impl RuntimeInner {
             self.high_res_timer = None;
         }
         self.active_incoming_transfers.clear();
+        self.cancelled_incoming_transfers.clear();
         self.transfer_senders.clear();
         let had_peers = !self.peers.is_empty();
         self.peers.clear();
@@ -634,6 +734,7 @@ impl RuntimeInner {
     fn refresh_ble_advert_at(&mut self, now_unix: u64) -> bool {
         let Some(ble) = self.ble_advertiser.as_ref() else {
             self.last_ble_advert = None;
+            self.last_ble_rotation_bucket = None;
             return false;
         };
         // Never advertise Apple Continuity AirDrop wake packets when receiving is Off or stopped.
@@ -641,6 +742,7 @@ impl RuntimeInner {
             || !self.state_machine.state().is_running()
         {
             self.last_ble_advert = None;
+            self.last_ble_rotation_bucket = None;
             if ble.is_advertising() {
                 if let Err(err) = ble.stop() {
                     tracing::warn!("failed to stop BLE wake advertisement payload: {err}");
@@ -650,8 +752,16 @@ impl RuntimeInner {
             }
             return false;
         }
+        let bucket = now_unix / DEFAULT_BLE_ROTATION_PERIOD_SECS;
+        if ble.is_advertising()
+            && self.last_ble_advert.is_some()
+            && self.last_ble_rotation_bucket == Some(bucket)
+        {
+            return false;
+        }
         let advert = self.build_ble_advert_at(now_unix);
         if ble.is_advertising() {
+            self.last_ble_rotation_bucket = Some(bucket);
             if self.last_ble_advert == Some(advert) {
                 return false;
             }
@@ -667,11 +777,13 @@ impl RuntimeInner {
                 return false;
             }
             self.last_ble_advert = Some(advert);
+            self.last_ble_rotation_bucket = Some(bucket);
             true
         }
     }
 
     fn refresh_ble_advert(&mut self) {
+        self.last_ble_rotation_bucket = None;
         let _ = self.refresh_ble_advert_at(unix_now());
     }
 
@@ -686,6 +798,7 @@ impl RuntimeInner {
             auto_accept_own_devices: Some(self.auto_accept_own_devices),
             sender_id: Some(self.sender_id.clone()),
             awdl_mac: Some(self.awdl_mac),
+            cached_adapter: self.persisted_cached_adapter.clone(),
         }
     }
 }
@@ -697,7 +810,7 @@ pub struct ServiceRuntime {
     instance_id: String,
     probe: Arc<dyn SystemProbe + Send + Sync>,
     firewall: Arc<dyn FirewallManager>,
-    restorer: WifiRestorer,
+    restorer: Arc<WifiRestorer>,
     pcie_binder: Option<Arc<dyn PcieRegproxyBinder>>,
     motw: Arc<dyn MotwWriter>,
     bt_service_starter: Arc<dyn BluetoothServiceStarter>,
@@ -962,6 +1075,14 @@ impl ServiceRuntime {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
+        let initial_cached_adapter = persisted
+            .cached_adapter
+            .clone()
+            .filter(|fp| fp.os_build >= MIN_SUPPORTED_WINDOWS_BUILD && !fp.hardware_id.is_empty());
+        let initial_preflight_cache = initial_cached_adapter.clone().map(|fp| CachedPreflight {
+            fingerprint: fp,
+            ble_probed_at: None,
+        });
         let settings_path_for_init = config.settings_path.clone();
         let initial_inner = RuntimeInner {
             state_machine: RadioStateMachine::new(),
@@ -981,6 +1102,7 @@ impl ServiceRuntime {
             ral_event_poller: None,
             ble_advertiser: None,
             last_ble_advert: None,
+            last_ble_rotation_bucket: None,
             #[cfg(windows)]
             high_res_timer: None,
             pending_offers: HashMap::new(),
@@ -993,6 +1115,8 @@ impl ServiceRuntime {
             peer_flags: HashMap::new(),
             peer_aliases: HashMap::new(),
             last_diagnostic_report: None,
+            preflight_cache: initial_preflight_cache,
+            persisted_cached_adapter: initial_cached_adapter,
             startup_recovery: None,
             shutdown_requested: false,
             auto_release_enabled: initial_auto_release_enabled,
@@ -1029,7 +1153,7 @@ impl ServiceRuntime {
             instance_id,
             probe,
             firewall,
-            restorer,
+            restorer: Arc::new(restorer),
             pcie_binder,
             motw,
             bt_service_starter,
@@ -1329,6 +1453,7 @@ impl ServiceRuntime {
             if !guard.state_machine.state().is_running() {
                 None
             } else {
+                guard.preflight_cache = None;
                 guard.auto_released_pcie = false;
                 guard.resume_after_wake = false;
                 guard.resume_usb_after_wake = false;
@@ -1598,44 +1723,24 @@ impl ServiceRuntime {
                     }
                 };
                 match suspended_mode {
-                    Some(RadioTakeoverKind::Pcie) => {
-                        tracing::info!(
-                            "OS suspend received while Running_PCIe; halting radio/DMA and restoring OEM Wi-Fi"
-                        );
-                        let rt = Arc::clone(self);
-                        let report = tokio::task::spawn_blocking(move || {
-                            rt.finish_restore_wifi_from_restoring(RestoreTrigger::Shutdown)
-                        })
-                        .await
-                        .map_err(|e| ServiceError::Watchdog {
-                            reason: format!("suspend OEM Wi-Fi restore task panicked: {e}"),
-                        })??;
+                    Some(kind) => {
+                        let is_pcie = kind == RadioTakeoverKind::Pcie;
+                        if is_pcie {
+                            tracing::info!(
+                                "OS suspend received while Running_PCIe; halting radio/DMA and restoring OEM Wi-Fi"
+                            );
+                        } else {
+                            tracing::info!(
+                                "OS suspend received while Running_USB; releasing USB radio cleanly before sleep"
+                            );
+                        }
+                        let report = self
+                            .finish_restore_wifi_from_restoring_async(RestoreTrigger::Shutdown)
+                            .await?;
                         Ok(PowerEventOutcome {
                             event,
-                            pcie_released: true,
-                            usb_released: false,
-                            resume_after_wake: true,
-                            pcie_restored: false,
-                            usb_restored: false,
-                            restore_report: Some(report),
-                        })
-                    }
-                    Some(RadioTakeoverKind::Usb) => {
-                        tracing::info!(
-                            "OS suspend received while Running_USB; releasing USB radio cleanly before sleep"
-                        );
-                        let rt = Arc::clone(self);
-                        let report = tokio::task::spawn_blocking(move || {
-                            rt.finish_restore_wifi_from_restoring(RestoreTrigger::Shutdown)
-                        })
-                        .await
-                        .map_err(|e| ServiceError::Watchdog {
-                            reason: format!("suspend USB teardown task panicked: {e}"),
-                        })??;
-                        Ok(PowerEventOutcome {
-                            event,
-                            pcie_released: false,
-                            usb_released: true,
+                            pcie_released: is_pcie,
+                            usb_released: !is_pcie,
                             resume_after_wake: true,
                             pcie_restored: false,
                             usb_restored: false,
@@ -1700,83 +1805,6 @@ impl ServiceRuntime {
                     }
                 };
                 match plan {
-                    ResumePlan::Pcie { allow_tier3 } => {
-                        tracing::info!("OS resume received; restoring PCIe AirDrop session");
-                        let params = serde_json::json!({
-                            "allow_pcie_takeover": true,
-                            "allow_experimental_tier3": allow_tier3,
-                        });
-                        match self.rpc_enable_airdrop(params).await {
-                            Ok(status) => Ok(PowerEventOutcome {
-                                event,
-                                pcie_released: false,
-                                usb_released: false,
-                                resume_after_wake: false,
-                                pcie_restored: status.state == RadioLifecycleState::RunningPcie,
-                                usb_restored: status.state == RadioLifecycleState::RunningUsb,
-                                restore_report: None,
-                            }),
-                            Err(err) => {
-                                // Preserve retry eligibility for a follow-up PBT_APMRESUMESUSPEND
-                                // when PBT_APMRESUMEAUTOMATIC fires before PCIe PnP finishes
-                                // enumerating the Wi-Fi adapter.
-                                if let Ok(mut guard) = self.lock_inner()
-                                    && !guard.shutdown_requested
-                                {
-                                    if guard.state_machine.state()
-                                        == RadioLifecycleState::Unsupported
-                                    {
-                                        let _ = self.transition_locked(
-                                            &mut guard,
-                                            RadioLifecycleState::Idle,
-                                            "deferring PCIe restore after transient early-wake PnP miss",
-                                        );
-                                    }
-                                    if guard.state_machine.state() == RadioLifecycleState::Idle {
-                                        guard.resume_after_wake = true;
-                                    }
-                                }
-                                Err(err)
-                            }
-                        }
-                    }
-                    ResumePlan::Usb => {
-                        tracing::info!("OS resume received; re-acquiring USB AirDrop session");
-                        let params = serde_json::json!({
-                            "allow_pcie_takeover": false,
-                            "allow_experimental_tier3": false,
-                        });
-                        match self.rpc_enable_airdrop(params).await {
-                            Ok(status) => Ok(PowerEventOutcome {
-                                event,
-                                pcie_released: false,
-                                usb_released: false,
-                                resume_after_wake: false,
-                                pcie_restored: status.state == RadioLifecycleState::RunningPcie,
-                                usb_restored: status.state == RadioLifecycleState::RunningUsb,
-                                restore_report: None,
-                            }),
-                            Err(err) => {
-                                if let Ok(mut guard) = self.lock_inner()
-                                    && !guard.shutdown_requested
-                                {
-                                    if guard.state_machine.state()
-                                        == RadioLifecycleState::Unsupported
-                                    {
-                                        let _ = self.transition_locked(
-                                            &mut guard,
-                                            RadioLifecycleState::Idle,
-                                            "deferring USB restore after transient early-wake PnP miss",
-                                        );
-                                    }
-                                    if guard.state_machine.state() == RadioLifecycleState::Idle {
-                                        guard.resume_usb_after_wake = true;
-                                    }
-                                }
-                                Err(err)
-                            }
-                        }
-                    }
                     ResumePlan::None => Ok(PowerEventOutcome {
                         event,
                         pcie_released: false,
@@ -1786,7 +1814,61 @@ impl ServiceRuntime {
                         usb_restored: false,
                         restore_report: None,
                     }),
+                    ResumePlan::Pcie { allow_tier3 } => {
+                        self.resume_radio_after_wake(event, true, allow_tier3).await
+                    }
+                    ResumePlan::Usb => self.resume_radio_after_wake(event, false, false).await,
                 }
+            }
+        }
+    }
+
+    async fn resume_radio_after_wake(
+        self: &Arc<Self>,
+        event: PowerEvent,
+        is_pcie: bool,
+        allow_tier3: bool,
+    ) -> Result<PowerEventOutcome> {
+        let label = if is_pcie { "PCIe" } else { "USB" };
+        tracing::info!("OS resume received; restoring {label} AirDrop session");
+        let params = serde_json::json!({
+            "allow_pcie_takeover": is_pcie,
+            "allow_experimental_tier3": allow_tier3,
+        });
+        match self.rpc_enable_airdrop(params).await {
+            Ok(status) => Ok(PowerEventOutcome {
+                event,
+                pcie_released: false,
+                usb_released: false,
+                resume_after_wake: false,
+                pcie_restored: status.state == RadioLifecycleState::RunningPcie,
+                usb_restored: status.state == RadioLifecycleState::RunningUsb,
+                restore_report: None,
+            }),
+            Err(err) => {
+                // Preserve retry eligibility for a follow-up PBT_APMRESUMESUSPEND when
+                // PBT_APMRESUMEAUTOMATIC fires before PnP finishes enumerating the adapter.
+                if let Ok(mut guard) = self.lock_inner()
+                    && !guard.shutdown_requested
+                {
+                    if guard.state_machine.state() == RadioLifecycleState::Unsupported {
+                        let _ = self.transition_locked(
+                            &mut guard,
+                            RadioLifecycleState::Idle,
+                            format!(
+                                "deferring {label} restore after transient early-wake PnP miss"
+                            ),
+                        );
+                    }
+                    if guard.state_machine.state() == RadioLifecycleState::Idle {
+                        if is_pcie {
+                            guard.resume_after_wake = true;
+                        } else {
+                            guard.resume_usb_after_wake = true;
+                        }
+                    }
+                }
+                Err(err)
             }
         }
     }
@@ -2107,7 +2189,7 @@ impl ServiceRuntime {
     }
 
     /// Executes a full cleanup and marks shutdown requested (called by RPC `Shutdown` or SCM stop).
-    pub async fn request_shutdown(&self) -> Result<Option<RestoreReport>> {
+    pub async fn request_shutdown(self: &Arc<Self>) -> Result<Option<RestoreReport>> {
         let needs_cleanup = {
             let mut guard = self.lock_inner()?;
             guard.shutdown_requested = true;
@@ -2125,7 +2207,7 @@ impl ServiceRuntime {
         };
 
         let report = if needs_cleanup {
-            let report = self.restore_wifi_internal(RestoreTrigger::Shutdown)?;
+            let report = self.restore_wifi_async(RestoreTrigger::Shutdown).await?;
             Some(report)
         } else {
             None
@@ -2180,18 +2262,19 @@ impl ServiceRuntime {
         match method {
             RpcMethod::GetStatus => into_rpc_resp(id, self.status()),
             RpcMethod::RunDiagnostics => {
-                into_rpc_resp(id, self.rpc_run_diagnostics(request.params))
+                into_rpc_resp(id, self.rpc_run_diagnostics(request.params).await)
             }
-            RpcMethod::ExportRedactedDiagnostics => {
-                into_rpc_resp(id, self.rpc_export_redacted_diagnostics(request.params))
-            }
+            RpcMethod::ExportRedactedDiagnostics => into_rpc_resp(
+                id,
+                self.rpc_export_redacted_diagnostics(request.params).await,
+            ),
             RpcMethod::SetVisibility => {
                 into_rpc_resp(id, self.rpc_set_visibility(request.params).await)
             }
             RpcMethod::EnableAirDrop => {
                 into_rpc_resp(id, self.rpc_enable_airdrop(request.params).await)
             }
-            RpcMethod::DisableAirDrop => into_rpc_resp(id, self.rpc_disable_airdrop()),
+            RpcMethod::DisableAirDrop => into_rpc_resp(id, self.rpc_disable_airdrop().await),
             RpcMethod::ListPeers => into_rpc_resp(id, self.rpc_list_peers()),
             RpcMethod::ListPendingTransfers => into_rpc_resp(id, self.rpc_list_pending_transfers()),
             RpcMethod::WaitEvents => into_rpc_resp(id, self.rpc_wait_events(request.params).await),
@@ -2215,7 +2298,7 @@ impl ServiceRuntime {
             }
             RpcMethod::RestoreWifi => into_rpc_resp(
                 id,
-                self.restore_wifi_internal(RestoreTrigger::ManualRequest),
+                self.restore_wifi_async(RestoreTrigger::ManualRequest).await,
             ),
             RpcMethod::Shutdown => into_rpc_resp(
                 id,
@@ -2741,7 +2824,7 @@ impl ServiceRuntime {
                     .ok()
                     .is_some_and(|g| g.state_machine.state() == RadioLifecycleState::RunningPcie);
                 if is_pcie {
-                    let _ = self.restore_wifi_internal(RestoreTrigger::WatchdogFault);
+                    let _ = self.restore_wifi_async(RestoreTrigger::WatchdogFault).await;
                 } else if let Ok(mut guard) = self.lock_inner() {
                     self.stop_dataplane_locked(&mut guard);
                     if guard.state_machine.state().is_running() {
@@ -2920,19 +3003,22 @@ impl ServiceRuntime {
         .await
     }
 
-    fn rpc_run_diagnostics(&self, params: serde_json::Value) -> Result<DiagnosticsRpcResult> {
+    async fn rpc_run_diagnostics(&self, params: serde_json::Value) -> Result<DiagnosticsRpcResult> {
         let parsed: RunDiagnosticsParams = parse_opt_params(params, "RunDiagnostics")?;
         let options = EvalOptions {
             allow_builtin_tier2: !parsed.m1_usb_only,
             allow_experimental_tier3: parsed.allow_experimental_tier3,
         };
         let locale = parse_locale(parsed.locale.as_deref(), self.config.locale);
-        let report = self.evaluate_diagnostics(options)?;
+        let report = self.evaluate_diagnostics_async(options).await?;
         let verdict_badge = report.verdict_badge(locale).to_string();
         let guidance = report.guidance(locale);
 
         {
             let mut guard = self.lock_inner()?;
+            // Explicit RunDiagnostics always invalidates the preflight cache so the next
+            // EnableAirDrop reflects fresh hardware/BLE state.
+            guard.preflight_cache = None;
             guard.last_diagnostic_report = Some(report.clone());
         }
 
@@ -2959,14 +3045,21 @@ impl ServiceRuntime {
             });
         }
         let starter = Arc::clone(&self.bt_service_starter);
-        tokio::task::spawn_blocking(move || starter.start_bthserv())
+        let res = tokio::task::spawn_blocking(move || starter.start_bthserv())
             .await
             .map_err(|err| ServiceError::WindowsService {
                 reason: format!("StartBluetoothService worker failed: {err}"),
-            })?
+            })??;
+        if res.started
+            && let Ok(mut guard) = self.lock_inner()
+            && let Some(cache) = guard.preflight_cache.as_mut()
+        {
+            cache.ble_probed_at = None;
+        }
+        Ok(res)
     }
 
-    fn rpc_export_redacted_diagnostics(
+    async fn rpc_export_redacted_diagnostics(
         &self,
         params: serde_json::Value,
     ) -> Result<ExportedDiagnosticsResult> {
@@ -2980,28 +3073,39 @@ impl ServiceRuntime {
         };
         let raw_report = match raw_report {
             Some(r) => r,
-            None => self.evaluate_diagnostics(EvalOptions::default())?,
+            None => {
+                self.evaluate_diagnostics_async(EvalOptions::default())
+                    .await?
+            }
         };
 
-        let redacted = redact_report(&raw_report, locale);
-        let json = redacted.to_json_pretty()?;
-        let markdown = redacted.to_markdown(locale);
+        let export_root = self.config.diagnostics_export_dir.clone();
+        let output_dir = parsed.output_dir;
+        tokio::task::spawn_blocking(move || {
+            let redacted = redact_report(&raw_report, locale);
+            let json = redacted.to_json_pretty()?;
+            let markdown = redacted.to_markdown(locale);
 
-        let (written_json_path, written_markdown_path) = if let Some(dir) = parsed.output_dir {
-            let safe_dir = resolve_confined_export_dir(&self.config.diagnostics_export_dir, &dir)?;
-            let paths = redacted.write_bundle_dir(&safe_dir, locale)?;
-            (Some(paths.json_path), Some(paths.markdown_path))
-        } else {
-            (None, None)
-        };
+            let (written_json_path, written_markdown_path) = if let Some(dir) = output_dir {
+                let safe_dir = resolve_confined_export_dir(&export_root, &dir)?;
+                let paths = redacted.write_bundle_dir(&safe_dir, locale)?;
+                (Some(paths.json_path), Some(paths.markdown_path))
+            } else {
+                (None, None)
+            };
 
-        Ok(ExportedDiagnosticsResult {
-            report: redacted,
-            json,
-            markdown,
-            written_json_path,
-            written_markdown_path,
+            Ok(ExportedDiagnosticsResult {
+                report: redacted,
+                json,
+                markdown,
+                written_json_path,
+                written_markdown_path,
+            })
         })
+        .await
+        .map_err(|e| ServiceError::Watchdog {
+            reason: format!("ExportRedactedDiagnostics worker panicked: {e}"),
+        })?
     }
 
     async fn rpc_set_visibility(
@@ -3009,6 +3113,29 @@ impl ServiceRuntime {
         params: serde_json::Value,
     ) -> Result<VisibilityStatusResult> {
         let parsed: SetVisibilityParams = parse_params(params, "SetVisibility")?;
+
+        // Validate ContactsOnly identity prerequisites BEFORE re-acquiring an auto-released PCIe
+        // radio so a rejected SetVisibility call never disrupts the user's OEM Wi-Fi.
+        if parsed.mode == ServiceVisibilityMode::ContactsOnly {
+            let guard = self.lock_inner()?;
+            match guard.identity.status(unix_now()) {
+                IdentityStatus::SignedOut => {
+                    if !guard.identity.has_local_contacts() {
+                        return Err(ServiceError::Identity(IdentityError::NotSignedIn));
+                    }
+                }
+                IdentityStatus::Expired {
+                    expires_at_unix, ..
+                } => {
+                    return Err(ServiceError::Identity(IdentityError::InvalidSession {
+                        reason: format!(
+                            "Apple ID identity session expired at unix timestamp {expires_at_unix}; sign in again before enabling Contacts Only"
+                        ),
+                    }));
+                }
+                IdentityStatus::Active { .. } | IdentityStatus::ExpiringSoon { .. } => {}
+            }
+        }
 
         // If PCIe radio was previously auto-released while idle and the user switches
         // visibility back to Everyone or ContactsOnly, seamlessly re-acquire the radio!
@@ -3020,27 +3147,8 @@ impl ServiceRuntime {
         }
 
         let requested_duration = parsed.duration_secs.map(Duration::from_secs);
-        let (transition, max_timeout, should_reacquire_pcie) = {
+        let (transition, max_timeout) = {
             let mut guard = self.lock_inner()?;
-            if parsed.mode == ServiceVisibilityMode::ContactsOnly {
-                match guard.identity.status(unix_now()) {
-                    IdentityStatus::SignedOut => {
-                        if !guard.identity.has_local_contacts() {
-                            return Err(ServiceError::Identity(IdentityError::NotSignedIn));
-                        }
-                    }
-                    IdentityStatus::Expired {
-                        expires_at_unix, ..
-                    } => {
-                        return Err(ServiceError::Identity(IdentityError::InvalidSession {
-                            reason: format!(
-                                "Apple ID identity session expired at unix timestamp {expires_at_unix}; sign in again before enabling Contacts Only"
-                            ),
-                        }));
-                    }
-                    IdentityStatus::Active { .. } | IdentityStatus::ExpiringSoon { .. } => {}
-                }
-            }
             let now = Instant::now();
             guard.last_activity_at = now;
             let tr =
@@ -3053,16 +3161,7 @@ impl ServiceRuntime {
             // Start/update BLE wake advertising when discoverable (`Everyone`/`ContactsOnly`),
             // and stop it immediately when `Off` (`SC-10`).
             guard.refresh_ble_advert();
-            let need_reacquire = matches!(
-                parsed.mode,
-                ServiceVisibilityMode::Everyone | ServiceVisibilityMode::ContactsOnly
-            ) && guard.state_machine.state() == RadioLifecycleState::Idle
-                && guard.auto_released_pcie;
-            (
-                tr,
-                guard.visibility.everyone_timeout().as_secs(),
-                need_reacquire,
-            )
+            (tr, guard.visibility.everyone_timeout().as_secs())
         };
 
         self.emit_event(ServiceEvent::VisibilityChanged {
@@ -3071,14 +3170,6 @@ impl ServiceRuntime {
             reason: transition.reason,
         });
         self.visibility_wake.notify_one();
-
-        if should_reacquire_pcie {
-            tracing::info!(
-                mode = ?transition.mode,
-                "re-acquiring auto-released PCIe radio after SetVisibility enabled receiving"
-            );
-            let _ = self.ensure_radio_for_outbound().await?;
-        }
 
         Ok(VisibilityStatusResult {
             mode: transition.mode,
@@ -3101,6 +3192,7 @@ impl ServiceRuntime {
             let was_auto = guard.auto_released_pcie;
             let auto_tier3 = was_auto && guard.last_pcie_tier3;
             if guard.state_machine.state() == RadioLifecycleState::Unsupported {
+                guard.preflight_cache = None;
                 self.transition_locked(
                     &mut guard,
                     RadioLifecycleState::Idle,
@@ -3115,7 +3207,9 @@ impl ServiceRuntime {
             (was_auto, auto_tier3)
         };
 
-        // 2. Run mandatory hardware preflight via justdrop-diag.
+        // 2. Hardware preflight gate: attempt fast targeted presence check against cached
+        //    validated adapter fingerprint FIRST (skips full DIGCF_ALLCLASSES PnP scan &
+        //    synchronous WinRT BLE probe), falling back to full `justdrop-diag` on miss.
         let mut policy = self.config.preflight_policy;
         if parsed.allow_pcie_takeover || was_auto_released_pcie {
             policy.allow_pcie_takeover = true;
@@ -3128,95 +3222,248 @@ impl ServiceRuntime {
             allow_builtin_tier2: policy.allow_pcie_takeover,
             allow_experimental_tier3: policy.allow_experimental_tier3,
         };
-        let report = match self.evaluate_diagnostics(eval_opts) {
-            Ok(r) => r,
-            Err(err) => {
-                let mut guard = self.lock_inner()?;
-                self.transition_locked(
-                    &mut guard,
-                    RadioLifecycleState::Idle,
-                    format!("diagnostics probe failed: {err}"),
-                )?;
-                return Err(err);
-            }
+
+        let cached_candidate = if !policy.reject_on_virtual_conflict {
+            let guard = self.lock_inner()?;
+            guard
+                .preflight_cache
+                .as_ref()
+                .filter(|c| c.satisfies(policy))
+                .cloned()
+        } else {
+            None
         };
 
-        let decision = {
-            let mut guard = self.lock_inner()?;
-            guard.last_diagnostic_report = Some(report.clone());
-            match guard.state_machine.apply_preflight(&report, policy) {
-                Ok(d) => d,
+        let mut need_async_ble_refresh = false;
+        let fast_hit = if let Some(cached) = cached_candidate {
+            let probe = Arc::clone(&self.probe);
+            let hwid = cached.fingerprint.hardware_id.clone();
+            let is_pcie = cached.fingerprint.mode == RadioTakeoverKind::Pcie;
+            let present = tokio::task::spawn_blocking(move || {
+                probe.fast_check_adapter_present(&hwid, is_pcie)
+            })
+            .await
+            .ok()
+            .flatten();
+            if present == Some(true) {
+                need_async_ble_refresh = cached
+                    .ble_probed_at
+                    .is_none_or(|t| t.elapsed() >= BLE_PREFLIGHT_CACHE_TTL);
+                let kind = cached.fingerprint.mode;
+                let target_state = match kind {
+                    RadioTakeoverKind::Usb => RadioLifecycleState::RunningUsb,
+                    RadioTakeoverKind::Pcie => RadioLifecycleState::RunningPcie,
+                };
+                tracing::info!(
+                    hardware_id = %cached.fingerprint.hardware_id,
+                    mode = ?kind,
+                    ble_refresh_async = need_async_ble_refresh,
+                    "preflight fast-path cache hit; skipped full hardware/WinRT probe"
+                );
+                Some((kind, target_state, cached.to_radio_info()))
+            } else {
+                // Hardware presence changed or probe does not support fast presence check;
+                // invalidate cache and perform full diagnostics below.
+                let persist_cleared = {
+                    let mut guard = self.lock_inner()?;
+                    guard.preflight_cache = None;
+                    if present == Some(false) && guard.persisted_cached_adapter.take().is_some() {
+                        Some(guard.persisted_settings())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(settings) = persist_cleared {
+                    self.persist_settings_async(settings);
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        let (takeover_kind, target_state, radio_info) = if let Some(hit) = fast_hit {
+            hit
+        } else {
+            let report = match self.evaluate_diagnostics_async(eval_opts).await {
+                Ok(r) => r,
                 Err(err) => {
-                    self.record_event_locked(
+                    let mut guard = self.lock_inner()?;
+                    guard.preflight_cache = None;
+                    self.transition_locked(
                         &mut guard,
-                        ServiceEvent::StateChanged {
-                            from: RadioLifecycleState::Probing,
-                            to: RadioLifecycleState::Unsupported,
-                            reason: err.to_string(),
-                        },
-                    );
+                        RadioLifecycleState::Idle,
+                        format!("diagnostics probe failed: {err}"),
+                    )?;
                     return Err(err);
                 }
-            }
-        };
+            };
 
-        let (takeover_kind, target_state, radio_info) = match decision {
-            PreflightDecision::AllowUsb(info) => (
-                RadioTakeoverKind::Usb,
-                RadioLifecycleState::RunningUsb,
-                info,
-            ),
-            PreflightDecision::AllowPcie(info) => (
-                RadioTakeoverKind::Pcie,
-                RadioLifecycleState::RunningPcie,
-                info,
-            ),
-            PreflightDecision::Reject { verdict, reason } => {
-                return Err(ServiceError::PreflightRejected { verdict, reason });
+            let (decision, settings_to_persist) = {
+                let mut guard = self.lock_inner()?;
+                guard.last_diagnostic_report = Some(report.clone());
+                match guard.state_machine.apply_preflight(&report, policy) {
+                    Ok(d) => {
+                        let maybe_persist = match &d {
+                            PreflightDecision::AllowUsb(info)
+                            | PreflightDecision::AllowPcie(info) => {
+                                let mode = if matches!(d, PreflightDecision::AllowPcie(_)) {
+                                    RadioTakeoverKind::Pcie
+                                } else {
+                                    RadioTakeoverKind::Usb
+                                };
+                                let default_tier = if mode == RadioTakeoverKind::Pcie {
+                                    justdrop_diag::SupportTier::Tier2
+                                } else {
+                                    justdrop_diag::SupportTier::Tier1
+                                };
+                                let tier = report
+                                    .adapters
+                                    .iter()
+                                    .find(|a| {
+                                        a.hardware_id_display
+                                            .eq_ignore_ascii_case(&info.hardware_id)
+                                    })
+                                    .map(|a| a.tier)
+                                    .unwrap_or(default_tier);
+                                let fp = PersistedAdapterFingerprint {
+                                    mode,
+                                    adapter_name: info.adapter_name.clone(),
+                                    chipset: info.chipset.clone(),
+                                    hardware_id: info.hardware_id.clone(),
+                                    tier,
+                                    receive_only: info.receive_only,
+                                    os_build: report.os.build,
+                                };
+                                guard.preflight_cache = Some(CachedPreflight {
+                                    fingerprint: fp.clone(),
+                                    ble_probed_at: Some(Instant::now()),
+                                });
+                                if guard.persisted_cached_adapter.as_ref() != Some(&fp) {
+                                    guard.persisted_cached_adapter = Some(fp);
+                                    Some(guard.persisted_settings())
+                                } else {
+                                    None
+                                }
+                            }
+                            PreflightDecision::Reject { .. } => None,
+                        };
+                        (d, maybe_persist)
+                    }
+                    Err(err) => {
+                        guard.preflight_cache = None;
+                        let clear_persist = guard
+                            .persisted_cached_adapter
+                            .take()
+                            .map(|_| guard.persisted_settings());
+                        self.record_event_locked(
+                            &mut guard,
+                            ServiceEvent::StateChanged {
+                                from: RadioLifecycleState::Probing,
+                                to: RadioLifecycleState::Unsupported,
+                                reason: err.to_string(),
+                            },
+                        );
+                        drop(guard);
+                        if let Some(settings) = clear_persist {
+                            self.persist_settings_async(settings);
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+            if let Some(settings) = settings_to_persist {
+                self.persist_settings_async(settings);
+            }
+
+            match decision {
+                PreflightDecision::AllowUsb(info) => (
+                    RadioTakeoverKind::Usb,
+                    RadioLifecycleState::RunningUsb,
+                    info,
+                ),
+                PreflightDecision::AllowPcie(info) => (
+                    RadioTakeoverKind::Pcie,
+                    RadioLifecycleState::RunningPcie,
+                    info,
+                ),
+                PreflightDecision::Reject { verdict, reason } => {
+                    return Err(ServiceError::PreflightRejected { verdict, reason });
+                }
             }
         };
 
         // 3a. In real-radio PCIe mode, verify required Realtek rtw89 firmware is present BEFORE
         //     touching the host's Windows Wi-Fi driver or writing a takeover crash marker.
         if self.config.enable_real_radio_dataplane && takeover_kind == RadioTakeoverKind::Pcie {
-            verify_pcie_firmware_present(
-                &radio_info.hardware_id,
-                &self.config.firmware_search_dirs,
-            )
-            .map_err(|e| {
-                self.fail_enable_airdrop(false, "PCIe firmware preflight check failed", e)
-            })?;
+            let hwid = radio_info.hardware_id.clone();
+            let search_dirs = self.config.firmware_search_dirs.clone();
+            let fw_res = tokio::task::spawn_blocking(move || {
+                verify_pcie_firmware_present(&hwid, &search_dirs)
+            })
+            .await
+            .map_err(|e| ServiceError::Watchdog {
+                reason: format!("PCIe firmware check task panicked: {e}"),
+            })
+            .and_then(|r| r);
+            if let Err(e) = fw_res {
+                return Err(self
+                    .fail_enable_airdrop_async(false, "PCIe firmware preflight check failed", e)
+                    .await);
+            }
         }
 
         // 3b. Persist CrashMarker FIRST (before binding regproxy, taking over radio, or touching
         //     firewall rules — zero-brick guarantee on crash/restart).
-        let mut marker = CrashMarker::new(
+        let marker = CrashMarker::new(
             takeover_kind,
             &radio_info.adapter_name,
             &radio_info.hardware_id,
             None,
         );
-        self.restorer
-            .marker_store()
-            .write(&marker)
-            .map_err(|e| self.fail_enable_airdrop(false, "failed to persist crash marker", e))?;
+        {
+            let restorer = Arc::clone(&self.restorer);
+            let marker_to_write = marker.clone();
+            let write_res = tokio::task::spawn_blocking(move || {
+                restorer.marker_store().write(&marker_to_write)
+            })
+            .await
+            .map_err(|e| ServiceError::Watchdog {
+                reason: format!("crash marker write task panicked: {e}"),
+            })
+            .and_then(|r| r);
+            if let Err(e) = write_res {
+                return Err(self
+                    .fail_enable_airdrop_async(false, "failed to persist crash marker", e)
+                    .await);
+            }
+        }
 
         // 3c. For built-in PCIe adapters, bind UMDF 2 regproxy AFTER CrashMarker is persisted and
-        //     BEFORE opening Wintun, applying firewall rules, or spawning justdrop-radio-pcie.
+        //     BEFORE spawning justdrop-radio-pcie, opening Wintun, or applying firewall rules.
         if takeover_kind == RadioTakeoverKind::Pcie
             && let Some(binder) = self.pcie_binder.clone()
         {
             let bind_hwid = radio_info.hardware_id.clone();
-            let bind_report = tokio::task::spawn_blocking(move || binder.bind_regproxy(&bind_hwid))
+            let bind_res = tokio::task::spawn_blocking(move || binder.bind_regproxy(&bind_hwid))
                 .await
                 .map_err(|e| ServiceError::Watchdog {
                     reason: format!("PCIe regproxy bind task panicked: {e}"),
                 })
-                .and_then(|r| r)
-                .map_err(|e| {
+                .and_then(|r| r);
+            let bind_report = match bind_res {
+                Ok(r) => r,
+                Err(e) => {
                     tracing::error!(error = %e, "PCIe UMDF 2 regproxy binding failed; rolling back");
-                    self.fail_enable_airdrop(true, "failed to bind PCIe adapter to regproxy", e)
-                })?;
+                    return Err(self
+                        .fail_enable_airdrop_async(
+                            true,
+                            "failed to bind PCIe adapter to regproxy",
+                            e,
+                        )
+                        .await);
+                }
+            };
             tracing::info!(
                 hardware_id = %bind_report.hardware_id,
                 already_bound = bind_report.already_bound,
@@ -3226,119 +3473,210 @@ impl ServiceRuntime {
             );
         }
 
-        // 4. In production Windows real-radio mode, bring up Wintun `awdl0` FIRST so
-        //    `New-NetFirewallRule -InterfaceAlias 'awdl0'` succeeds (Issues #2/#3/#4).
-        #[cfg(windows)]
-        let mut live_wintun_netif: Option<justdrop_core::WintunNetif> = None;
-        #[cfg(windows)]
-        let mut live_scope_id: Option<u32> = None;
-        #[cfg(windows)]
-        let mut live_mac = owly_awdl::MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x01]);
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut effective_bind_addr = self.config.airdrop_bind_addr;
-
-        #[cfg(windows)]
-        if self.config.enable_real_radio_dataplane {
-            let dll_path = self
-                .config
-                .wintun_dll_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("wintun.dll"));
-            live_mac = owly_awdl::MacAddr(self.awdl_mac());
-            let wintun_cfg = justdrop_core::WintunConfig::for_current_arch(dll_path, live_mac);
-            let netif = justdrop_core::WintunNetif::open(wintun_cfg).map_err(|e| {
-                self.fail_enable_airdrop(true, "failed to open Wintun awdl0 adapter", e)
-            })?;
-            let scope = netif.interface_index();
-            effective_bind_addr = SocketAddrV6::new(
-                netif.local_ipv6(),
-                justdrop_core::DEFAULT_AIRDROP_PORT,
-                0,
-                scope,
-            );
-            live_scope_id = Some(scope);
-            live_wintun_netif = Some(netif);
-        }
-
-        // 5. Install strict awdl0 / fe80::/64 firewall rules (now after `awdl0` exists!).
-        let rules = FirewallRuleSpec::justdrop_default_rules();
-        self.firewall
-            .ensure_rules(&rules)
-            .map_err(|e| self.fail_enable_airdrop(true, "failed to configure awdl0 firewall", e))?;
-
-        // 6. Spawn child radio process (enclosed in Windows Job Object on Windows).
-        let pid = self
-            .restorer
-            .process_controller()
-            .spawn_radio(takeover_kind, &radio_info.hardware_id)
-            .map_err(|e| self.fail_enable_airdrop(true, "failed to start radio backend", e))?;
-        if pid.is_some() {
-            marker.radio_pid = pid;
-            let _ = self.restorer.marker_store().write(&marker);
-        }
-
-        // 7. Start justdrop-core AirDropEngine (+ visibility-aware mDNS & AWDL bridge on live awdl0).
-        let started_engine = if self.config.bind_airdrop_engine {
-            let (
-                core_vis,
-                active_receive_dir,
-                active_device_name,
-                active_sender_id,
-                is_default_dir,
-                active_outbound_identity,
-            ) = {
-                let guard = self.lock_inner()?;
-                (
-                    guard.visibility.to_core_visibility(),
-                    guard.receive_dir.clone(),
-                    guard.device_name.clone(),
-                    guard.sender_id.clone(),
-                    guard.persisted_receive_dir.is_none(),
-                    build_outbound_identity(&guard.identity),
-                )
-            };
-            if is_default_dir && is_shared_windows_fallback_dir(&active_receive_dir) {
-                let _ = ensure_user_writable_receive_dir(&active_receive_dir);
-            }
-            let weak_rt = Arc::downgrade(self);
-            let mut engine_cfg =
-                AirDropConfig::new(active_device_name, active_receive_dir, effective_bind_addr)
-                    .with_hide_discover_when_off(self.config.hide_discover_when_off)
-                    .with_discover_authorizer(justdrop_core::DiscoverAuthorizer::new(
-                        move |info| {
-                            weak_rt
-                                .upgrade()
-                                .is_some_and(|rt| rt.authorize_contacts_only_discover(info))
-                        },
-                    ));
-            engine_cfg.sender_id = active_sender_id;
-            engine_cfg.visibility = core_vis;
-            engine_cfg.delegate_contacts_only = true;
-            let has_outbound = active_outbound_identity.is_some();
-            if let Some(outbound) = active_outbound_identity {
-                engine_cfg = engine_cfg.with_outbound_identity(outbound);
-            }
-            let started_res = match AirDropEngine::start(engine_cfg.clone(), Arc::clone(&self.motw))
+        // 4-7. Overlap radio daemon startup/firmware init IN PARALLEL with Wintun `awdl0` open ->
+        //      COM `INetFwPolicy2` firewall rules -> `AirDropEngine::start`, keeping all blocking
+        //      OS calls off Tokio worker threads so `GetStatus`/`WaitEvents`/`CancelTransfer` stay
+        //      responsive throughout bring-up!
+        let radio_spawn_fut = {
+            let restorer = Arc::clone(&self.restorer);
+            let hwid = radio_info.hardware_id.clone();
+            let mut marker_with_pid = marker;
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let pid = restorer
+                        .process_controller()
+                        .spawn_radio(takeover_kind, &hwid)?;
+                    if pid.is_some() {
+                        marker_with_pid.radio_pid = pid;
+                        let _ = restorer.marker_store().write(&marker_with_pid);
+                    }
+                    Ok::<Option<u32>, ServiceError>(pid)
+                })
                 .await
-            {
-                Ok(started) => Ok(started),
-                Err(justdrop_core::CoreError::TlsError { ref reason }) if has_outbound => {
-                    tracing::warn!(
-                        reason = %reason,
-                        "could not start AirDropEngine with persisted Apple ID outbound TLS identity; retrying with anonymous outbound TLS"
-                    );
-                    let mut fallback_cfg = engine_cfg;
-                    fallback_cfg.outbound_identity = None;
-                    AirDropEngine::start(fallback_cfg, Arc::clone(&self.motw)).await
-                }
-                Err(err) => Err(err),
-            };
-            let (engine, engine_rx) = started_res
-                .map_err(|e| self.fail_enable_airdrop(true, "failed to start AirDropEngine", e))?;
-            Some((Arc::new(engine), engine_rx))
-        } else {
-            None
+                .map_err(|e| ServiceError::Watchdog {
+                    reason: format!("radio spawn task panicked: {e}"),
+                })?
+            }
         };
+
+        let net_and_engine_fut = async {
+            #[cfg(windows)]
+            let mut live_wintun_netif: Option<justdrop_core::WintunNetif> = None;
+            #[cfg(windows)]
+            let mut live_scope_id: Option<u32> = None;
+            #[cfg(windows)]
+            let mut live_mac = owly_awdl::MacAddr([0x02, 0x4A, 0x44, 0x00, 0x00, 0x01]);
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut effective_bind_addr = self.config.airdrop_bind_addr;
+
+            #[cfg(windows)]
+            if self.config.enable_real_radio_dataplane {
+                let dll_path = self
+                    .config
+                    .wintun_dll_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("wintun.dll"));
+                live_mac = owly_awdl::MacAddr(self.awdl_mac());
+                let wintun_cfg = justdrop_core::WintunConfig::for_current_arch(dll_path, live_mac);
+                let netif = tokio::task::spawn_blocking(move || {
+                    justdrop_core::WintunNetif::open(wintun_cfg)
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        "failed to open Wintun awdl0 adapter",
+                        ServiceError::Watchdog {
+                            reason: format!("Wintun open task panicked: {e}"),
+                        },
+                    )
+                })?
+                .map_err(|e| ("failed to open Wintun awdl0 adapter", ServiceError::from(e)))?;
+                let scope = netif.interface_index();
+                effective_bind_addr = SocketAddrV6::new(
+                    netif.local_ipv6(),
+                    justdrop_core::DEFAULT_AIRDROP_PORT,
+                    0,
+                    scope,
+                );
+                live_scope_id = Some(scope);
+                live_wintun_netif = Some(netif);
+            }
+
+            // Install strict awdl0 / fe80::/64 firewall rules (now after `awdl0` exists!).
+            {
+                let firewall = Arc::clone(&self.firewall);
+                let rules = FirewallRuleSpec::justdrop_default_rules();
+                tokio::task::spawn_blocking(move || firewall.ensure_rules(&rules))
+                    .await
+                    .map_err(|e| {
+                        (
+                            "failed to configure awdl0 firewall",
+                            ServiceError::Watchdog {
+                                reason: format!("firewall setup task panicked: {e}"),
+                            },
+                        )
+                    })?
+                    .map_err(|e| ("failed to configure awdl0 firewall", e))?;
+            }
+
+            let started_engine = if self.config.bind_airdrop_engine {
+                let (
+                    core_vis,
+                    active_receive_dir,
+                    active_device_name,
+                    active_sender_id,
+                    is_default_dir,
+                    active_outbound_identity,
+                ) = {
+                    let guard = self
+                        .lock_inner()
+                        .map_err(|e| ("failed to start AirDropEngine", e))?;
+                    (
+                        guard.visibility.to_core_visibility(),
+                        guard.receive_dir.clone(),
+                        guard.device_name.clone(),
+                        guard.sender_id.clone(),
+                        guard.persisted_receive_dir.is_none(),
+                        build_outbound_identity(&guard.identity),
+                    )
+                };
+                if is_default_dir && is_shared_windows_fallback_dir(&active_receive_dir) {
+                    let dir_acl = active_receive_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = ensure_user_writable_receive_dir(&dir_acl);
+                    })
+                    .await;
+                }
+                let weak_rt = Arc::downgrade(self);
+                let mut engine_cfg =
+                    AirDropConfig::new(active_device_name, active_receive_dir, effective_bind_addr)
+                        .with_hide_discover_when_off(self.config.hide_discover_when_off)
+                        .with_discover_authorizer(justdrop_core::DiscoverAuthorizer::new(
+                            move |info| {
+                                weak_rt
+                                    .upgrade()
+                                    .is_some_and(|rt| rt.authorize_contacts_only_discover(info))
+                            },
+                        ));
+                engine_cfg.sender_id = active_sender_id;
+                engine_cfg.visibility = core_vis;
+                engine_cfg.delegate_contacts_only = true;
+                let has_outbound = active_outbound_identity.is_some();
+                if let Some(outbound) = active_outbound_identity {
+                    engine_cfg = engine_cfg.with_outbound_identity(outbound);
+                }
+                let started_res = match AirDropEngine::start(
+                    engine_cfg.clone(),
+                    Arc::clone(&self.motw),
+                )
+                .await
+                {
+                    Ok(started) => Ok(started),
+                    Err(justdrop_core::CoreError::TlsError { ref reason }) if has_outbound => {
+                        tracing::warn!(
+                            reason = %reason,
+                            "could not start AirDropEngine with persisted Apple ID outbound TLS identity; retrying with anonymous outbound TLS"
+                        );
+                        let mut fallback_cfg = engine_cfg;
+                        fallback_cfg.outbound_identity = None;
+                        AirDropEngine::start(fallback_cfg, Arc::clone(&self.motw)).await
+                    }
+                    Err(err) => Err(err),
+                };
+                let (engine, engine_rx) = started_res
+                    .map_err(|e| ("failed to start AirDropEngine", ServiceError::from(e)))?;
+                Some((Arc::new(engine), engine_rx))
+            } else {
+                None
+            };
+
+            #[cfg(windows)]
+            {
+                Ok::<_, (&'static str, ServiceError)>((
+                    started_engine,
+                    live_wintun_netif,
+                    live_scope_id,
+                    live_mac,
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                Ok::<_, (&'static str, ServiceError)>(started_engine)
+            }
+        };
+
+        let (radio_res, net_res) = tokio::join!(radio_spawn_fut, net_and_engine_fut);
+
+        #[cfg(windows)]
+        let (started_engine, mut live_wintun_netif, live_scope_id, live_mac) = match net_res {
+            Ok(v) => v,
+            Err((ctx, e)) => {
+                return Err(self.fail_enable_airdrop_async(true, ctx, e).await);
+            }
+        };
+        #[cfg(not(windows))]
+        let started_engine = match net_res {
+            Ok(v) => v,
+            Err((ctx, e)) => {
+                return Err(self.fail_enable_airdrop_async(true, ctx, e).await);
+            }
+        };
+
+        let pid = match radio_res {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some((engine, _)) = started_engine {
+                    engine.stop();
+                }
+                #[cfg(windows)]
+                drop(live_wintun_netif);
+                return Err(self
+                    .fail_enable_airdrop_async(true, "failed to start radio backend", e)
+                    .await);
+            }
+        };
+        #[cfg(not(windows))]
+        let _ = pid;
 
         #[cfg(windows)]
         let mut live_mdns_browse: Option<ad_mdns_drv::Browse> = None;
@@ -3381,11 +3719,13 @@ impl ServiceRuntime {
                         if let Some((engine, _)) = started_engine {
                             engine.stop();
                         }
-                        return Err(self.fail_enable_airdrop(
-                            true,
-                            "failed to connect RAL radio backend or start AWDL node",
-                            e,
-                        ));
+                        return Err(self
+                            .fail_enable_airdrop_async(
+                                true,
+                                "failed to connect RAL radio backend or start AWDL node",
+                                e,
+                            )
+                            .await);
                     }
                 }
             }
@@ -3395,7 +3735,11 @@ impl ServiceRuntime {
                     interval: Duration::from_millis(500),
                     pause: Duration::from_secs(3),
                 };
-                match engine.start_mdns_advertising(scope_id, Some(burst)).await {
+                let (adv_res, browse_res) = tokio::join!(
+                    engine.start_mdns_advertising(scope_id, Some(burst)),
+                    engine.browse_mdns(scope_id),
+                );
+                match adv_res {
                     Ok(()) => {
                         tracing::info!(
                             scope_id,
@@ -3408,7 +3752,7 @@ impl ServiceRuntime {
                         );
                     }
                 }
-                match engine.browse_mdns(scope_id).await {
+                match browse_res {
                     Ok(browse) => {
                         tracing::info!(scope_id, "mDNS _airdrop._tcp browser started on awdl0");
                         live_mdns_browse = Some(browse);
@@ -3428,22 +3772,38 @@ impl ServiceRuntime {
                 engine.set_receive_progress_sender(Some(rx_prog_tx));
                 let rt_prog = Arc::clone(self);
                 guard.airdrop_rx_progress_task = Some(tokio::spawn(async move {
+                    // Throttle incoming TransferProgress events to at most 10 Hz per transfer
+                    // (always forwarding first + final chunk) so high-speed receives cannot flood
+                    // the 256-entry event_history ring buffer.
+                    let mut last_emit: HashMap<u64, Instant> = HashMap::new();
                     while let Some((transfer_id, prog)) = rx_prog_rx.recv().await {
+                        let now = Instant::now();
+                        let is_final = prog.bytes_transferred >= prog.total_bytes;
+                        let due = is_final
+                            || last_emit.get(&transfer_id).is_none_or(|prev| {
+                                now.saturating_duration_since(*prev) >= OUTBOUND_PROGRESS_INTERVAL
+                            });
+                        if is_final {
+                            last_emit.remove(&transfer_id);
+                        } else if due {
+                            last_emit.insert(transfer_id, now);
+                        }
                         if let Ok(mut g) = rt_prog.lock_inner() {
-                            let now = Instant::now();
                             if let Some(active) = g.active_incoming_transfers.get_mut(&transfer_id)
                             {
                                 active.last_activity = now;
                             }
                             g.last_activity_at = now;
-                            rt_prog.record_event_locked(
-                                &mut g,
-                                ServiceEvent::TransferProgress {
-                                    transfer_id,
-                                    bytes_transferred: prog.bytes_transferred,
-                                    total_bytes: prog.total_bytes,
-                                },
-                            );
+                            if due {
+                                rt_prog.record_event_locked(
+                                    &mut g,
+                                    ServiceEvent::TransferProgress {
+                                        transfer_id,
+                                        bytes_transferred: prog.bytes_transferred,
+                                        total_bytes: prog.total_bytes,
+                                    },
+                                );
+                            }
                         }
                     }
                 }));
@@ -3506,10 +3866,14 @@ impl ServiceRuntime {
         }
         self.visibility_wake.notify_one();
 
+        if need_async_ble_refresh {
+            self.spawn_async_ble_refresh();
+        }
+
         self.status()
     }
 
-    fn rpc_disable_airdrop(&self) -> Result<ServiceStatus> {
+    async fn rpc_disable_airdrop(self: &Arc<Self>) -> Result<ServiceStatus> {
         let current = {
             let mut guard = self.lock_inner()?;
             guard.auto_released_pcie = false;
@@ -3524,7 +3888,9 @@ impl ServiceRuntime {
             RadioLifecycleState::Idle => self.status(),
             RadioLifecycleState::Restoring => {
                 // Allow DisableAirDrop to break out of a stalled/partial Restoring state cleanly.
-                let _ = self.finish_restore_wifi_from_restoring(RestoreTrigger::ManualRequest);
+                let _ = self
+                    .finish_restore_wifi_from_restoring_async(RestoreTrigger::ManualRequest)
+                    .await;
                 self.status()
             }
             RadioLifecycleState::Unsupported => {
@@ -3539,12 +3905,12 @@ impl ServiceRuntime {
             }
             RadioLifecycleState::RunningPcie => {
                 // PCIe MUST always exit via Restoring -> Idle.
-                let _ = self.restore_wifi_internal(RestoreTrigger::Shutdown)?;
+                let _ = self.restore_wifi_async(RestoreTrigger::Shutdown).await?;
                 self.status()
             }
             RadioLifecycleState::RunningUsb => {
                 // Transition RunningUsb -> Restoring under the runtime lock before releasing
-                // the child radio process so the 3s `poll_radio_health` watchdog cannot race
+                // the child radio process so the `poll_radio_health` watchdog cannot race
                 // into a half-stopped USB session.
                 {
                     let mut guard = self.lock_inner()?;
@@ -3555,7 +3921,9 @@ impl ServiceRuntime {
                         "stopping AirDrop USB backend",
                     )?;
                 }
-                let _ = self.finish_restore_wifi_from_restoring(RestoreTrigger::Shutdown)?;
+                let _ = self
+                    .finish_restore_wifi_from_restoring_async(RestoreTrigger::Shutdown)
+                    .await?;
                 self.status()
             }
             other => Err(ServiceError::InvalidStateTransition {
@@ -3579,8 +3947,8 @@ impl ServiceRuntime {
         let parsed: TransferIdParams = parse_params(params, "transfer")?;
         let mut guard = self.lock_inner()?;
         if matches!(decision, TransferDecision::Cancel) {
-            if let Some(cancel_flag) = guard.active_outbound_cancels.remove(&parsed.transfer_id) {
-                cancel_flag.store(true, Ordering::Release);
+            if let Some(cancel_handle) = guard.active_outbound_cancels.remove(&parsed.transfer_id) {
+                cancel_handle.trigger();
                 guard.last_activity_at = Instant::now();
                 drop(guard);
                 self.visibility_wake.notify_one();
@@ -3868,13 +4236,13 @@ impl ServiceRuntime {
         };
 
         let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_handle = OutboundCancelHandle::new();
         let outbound_ip_guard = self.track_active_outbound_ip(*target_addr.ip())?;
         {
             let mut guard = self.lock_inner()?;
             guard
                 .active_outbound_cancels
-                .insert(transfer_id, Arc::clone(&cancel_flag));
+                .insert(transfer_id, cancel_handle.clone());
         }
 
         let runtime = Arc::clone(self);
@@ -3896,14 +4264,9 @@ impl ServiceRuntime {
 
             let res_opt = {
                 let send_fut = engine.send_urls(target_addr, validated_urls, receiver_flags);
-                let cancel_poll = async {
-                    while !cancel_flag.load(Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                };
                 tokio::select! {
                     res = send_fut => Some(res),
-                    _ = cancel_poll => None,
+                    _ = cancel_handle.cancelled() => None,
                 }
             };
 
@@ -4009,13 +4372,13 @@ impl ServiceRuntime {
         };
 
         let transfer_id = NEXT_OUTBOUND_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_handle = OutboundCancelHandle::new();
         let outbound_ip_guard = self.track_active_outbound_ip(ip)?;
         {
             let mut guard = self.lock_inner()?;
             guard
                 .active_outbound_cancels
-                .insert(transfer_id, Arc::clone(&cancel_flag));
+                .insert(transfer_id, cancel_handle.clone());
         }
 
         let staging_root = staging_base.join(format!("tx-{}-{transfer_id}", self.instance_id));
@@ -4042,7 +4405,7 @@ impl ServiceRuntime {
                 runtime.visibility_wake.notify_one();
             };
 
-            let stage_cancel = Arc::clone(&cancel_flag);
+            let stage_cancel = Arc::clone(&cancel_handle.flag);
             let staged_res = tokio::task::spawn_blocking(move || {
                 crate::acl::ensure_private_staging_dir(&staging_base)?;
                 stage_opened_files_for_send(
@@ -4074,7 +4437,7 @@ impl ServiceRuntime {
             let staged_paths = staged.staged_paths;
             let total_staged_bytes = staged.total_bytes;
 
-            if cancel_flag.load(Ordering::Acquire) {
+            if cancel_handle.is_cancelled() {
                 finish(ServiceEvent::TransferFailed {
                     transfer_id,
                     reason: "transfer cancelled by user".to_string(),
@@ -4121,14 +4484,9 @@ impl ServiceRuntime {
             let res_opt = {
                 let send_fut =
                     engine.send_files(target_addr, staged_paths, receiver_flags, Some(tx));
-                let cancel_poll = async {
-                    while !cancel_flag.load(Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                };
                 tokio::select! {
                     res = send_fut => Some(res),
-                    _ = cancel_poll => None,
+                    _ = cancel_handle.cancelled() => None,
                 }
             };
             if res_opt.is_some() {
@@ -4190,50 +4548,73 @@ impl ServiceRuntime {
         })
     }
 
-    fn restore_wifi_internal(&self, trigger: RestoreTrigger) -> Result<RestoreReport> {
-        {
-            let mut guard = self.lock_inner()?;
-            guard.resume_after_wake = false;
-            guard.resume_usb_after_wake = false;
-            guard.auto_released_pcie = false;
-            self.stop_dataplane_locked(&mut guard);
-
-            match guard.state_machine.state() {
-                RadioLifecycleState::Unsupported => {
-                    self.transition_locked(
-                        &mut guard,
-                        RadioLifecycleState::Idle,
-                        "resetting Unsupported before RestoreWifi",
-                    )?;
-                }
-                RadioLifecycleState::Probing => {
-                    self.transition_locked(
-                        &mut guard,
-                        RadioLifecycleState::Idle,
-                        "cancelling Probing before RestoreWifi",
-                    )?;
-                }
-                _ => {}
-            }
-            if guard.state_machine.state() != RadioLifecycleState::Restoring {
+    fn prepare_restore_wifi_locked(&self, trigger: RestoreTrigger) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.resume_after_wake = false;
+        guard.resume_usb_after_wake = false;
+        guard.auto_released_pcie = false;
+        self.stop_dataplane_locked(&mut guard);
+        match guard.state_machine.state() {
+            RadioLifecycleState::Unsupported => {
                 self.transition_locked(
                     &mut guard,
-                    RadioLifecycleState::Restoring,
-                    format!("RestoreWifi triggered ({trigger:?})"),
+                    RadioLifecycleState::Idle,
+                    "resetting Unsupported before RestoreWifi",
                 )?;
             }
+            RadioLifecycleState::Probing => {
+                self.transition_locked(
+                    &mut guard,
+                    RadioLifecycleState::Idle,
+                    "cancelling Probing before RestoreWifi",
+                )?;
+            }
+            _ => {}
         }
-
-        self.finish_restore_wifi_from_restoring(trigger)
+        if guard.state_machine.state() != RadioLifecycleState::Restoring {
+            self.transition_locked(
+                &mut guard,
+                RadioLifecycleState::Restoring,
+                format!("RestoreWifi triggered ({trigger:?})"),
+            )?;
+        }
+        Ok(())
     }
 
-    /// Completes OEM Wi-Fi restoration once the runtime has already stopped the dataplane
-    /// and transitioned into [`RadioLifecycleState::Restoring`].
+    async fn restore_wifi_async(
+        self: &Arc<Self>,
+        trigger: RestoreTrigger,
+    ) -> Result<RestoreReport> {
+        self.prepare_restore_wifi_locked(trigger)?;
+        self.finish_restore_wifi_from_restoring_async(trigger).await
+    }
+
+    /// Completes OEM Wi-Fi restoration synchronously (for startup recovery & blocking watchdog).
     ///
     /// Always transitions the state machine out of `Restoring` back to `Idle` even when
     /// `restore_wifi()` returns `Err` so the service never deadlocks permanently in `Restoring` (`SC-04`).
     fn finish_restore_wifi_from_restoring(&self, trigger: RestoreTrigger) -> Result<RestoreReport> {
-        match self.restorer.restore_wifi(trigger) {
+        self.apply_restore_wifi_result(self.restorer.restore_wifi(trigger))
+    }
+
+    /// Non-blocking wrapper executing [`WifiRestorer::restore_wifi`] on a Tokio blocking thread
+    /// so concurrent `GetStatus` / `WaitEvents` / `CancelTransfer` RPCs never stall.
+    async fn finish_restore_wifi_from_restoring_async(
+        self: &Arc<Self>,
+        trigger: RestoreTrigger,
+    ) -> Result<RestoreReport> {
+        let restorer = Arc::clone(&self.restorer);
+        let res = tokio::task::spawn_blocking(move || restorer.restore_wifi(trigger))
+            .await
+            .map_err(|e| ServiceError::Watchdog {
+                reason: format!("Wi-Fi restore worker panicked: {e}"),
+            })
+            .and_then(|r| r);
+        self.apply_restore_wifi_result(res)
+    }
+
+    fn apply_restore_wifi_result(&self, res: Result<RestoreReport>) -> Result<RestoreReport> {
+        match res {
             Ok(report) => {
                 {
                     let mut guard = self.lock_inner()?;
@@ -4272,17 +4653,79 @@ impl ServiceRuntime {
         }
     }
 
-    fn fail_enable_airdrop<E: Into<ServiceError> + std::fmt::Display>(
-        &self,
+    async fn fail_enable_airdrop_async<E: Into<ServiceError> + std::fmt::Display>(
+        self: &Arc<Self>,
         restore_wifi: bool,
         context: &str,
         err: E,
     ) -> ServiceError {
+        if let Ok(mut guard) = self.lock_inner() {
+            guard.preflight_cache = None;
+        }
         if restore_wifi {
-            let _ = self.restorer.restore_wifi(RestoreTrigger::WatchdogFault);
+            let restorer = Arc::clone(&self.restorer);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = restorer.restore_wifi(RestoreTrigger::WatchdogFault);
+            })
+            .await;
         }
         self.rollback_probe_to_idle(&format!("{context}: {err}"));
         err.into()
+    }
+
+    fn persist_settings_async(&self, settings: PersistedServiceSettings) {
+        let path = self.config.settings_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = save_persisted_settings(&path, &settings) {
+                tracing::debug!(path = %path.display(), error = %err, "failed to persist service settings asynchronously");
+            }
+        });
+    }
+
+    /// Refreshes BLE `receive_only` status asynchronously on a blocking worker after a fast-path
+    /// `EnableAirDrop` so synchronous WinRT `BluetoothAdapter::GetDefaultAsync().join()` never
+    /// delays radio startup.
+    fn spawn_async_ble_refresh(self: &Arc<Self>) {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let probe = Arc::clone(&runtime.probe);
+            let ble_opt = tokio::task::spawn_blocking(move || probe.probe_ble_only())
+                .await
+                .ok()
+                .flatten();
+            let Some(ble) = ble_opt else {
+                return;
+            };
+            let new_receive_only = !ble.can_initiate_send();
+            let settings_to_persist = {
+                let Ok(mut guard) = runtime.lock_inner() else {
+                    return;
+                };
+                let mut persist = None;
+                if let Some(cache) = guard.preflight_cache.as_mut() {
+                    cache.ble_probed_at = Some(Instant::now());
+                    if cache.fingerprint.receive_only != new_receive_only {
+                        cache.fingerprint.receive_only = new_receive_only;
+                        guard.persisted_cached_adapter = Some(cache.fingerprint.clone());
+                        persist = Some(guard.persisted_settings());
+                    }
+                }
+                if let Some(active) = guard.state_machine.active_radio_mut()
+                    && active.receive_only != new_receive_only
+                {
+                    tracing::info!(
+                        old_receive_only = active.receive_only,
+                        new_receive_only,
+                        "async BLE probe updated active radio receive_only capability"
+                    );
+                    active.receive_only = new_receive_only;
+                }
+                persist
+            };
+            if let Some(settings) = settings_to_persist {
+                runtime.persist_settings_async(settings);
+            }
+        });
     }
 
     fn rollback_probe_to_idle(&self, reason: &str) {
@@ -4291,6 +4734,28 @@ impl ServiceRuntime {
         {
             let _ = self.transition_locked(&mut guard, RadioLifecycleState::Idle, reason);
         }
+    }
+
+    fn fail_incoming_transfer(&self, id: u64, reason: String, clear_pending: bool) {
+        let ev = ServiceEvent::TransferFailed {
+            transfer_id: id,
+            reason,
+        };
+        if let Ok(mut guard) = self.lock_inner() {
+            let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
+            if clear_pending {
+                guard.pending_offers.remove(&id);
+            }
+            guard.active_incoming_transfers.remove(&id);
+            guard.transfer_senders.remove(&id);
+            guard.last_activity_at = Instant::now();
+            if !was_cancelled {
+                self.record_event_locked(&mut guard, ev);
+            }
+        } else {
+            self.emit_event(ev);
+        }
+        self.visibility_wake.notify_one();
     }
 
     fn handle_engine_event(&self, event: EngineEvent) {
@@ -4335,7 +4800,10 @@ impl ServiceRuntime {
                             reason: format!("rejected by identity policy: {reason:?}"),
                         });
                     }
-                    AccessDecision::AutoAcceptOwnDevice { .. } => {
+                    AccessDecision::AutoAcceptOwnDevice { .. }
+                    | AccessDecision::RequireUserPrompt { .. } => {
+                        let auto_accept =
+                            matches!(decision, AccessDecision::AutoAcceptOwnDevice { .. });
                         let total_bytes: u64 = offer.files.iter().filter_map(|f| f.size).sum();
                         let thumbnail_base64 =
                             encode_offer_thumbnail_base64(offer.file_icon.as_deref());
@@ -4348,65 +4816,39 @@ impl ServiceRuntime {
                             urls: offer.urls.clone(),
                             thumbnail_base64,
                         };
-                        if let Ok(mut guard) = self.lock_inner() {
+                        let accept_after = if let Ok(mut guard) = self.lock_inner() {
                             let now = Instant::now();
                             guard.last_activity_at = now;
                             guard
-                                .active_incoming_transfers
-                                .insert(offer.id, ActiveIncomingTransfer::new(now));
-                            guard
                                 .transfer_senders
                                 .insert(offer.id, offer.sender_computer_name.clone());
-                            self.record_event_locked(&mut guard, ev);
+                            if auto_accept {
+                                guard
+                                    .active_incoming_transfers
+                                    .insert(offer.id, ActiveIncomingTransfer::new(now));
+                                self.record_event_locked(&mut guard, ev);
+                                Some(offer)
+                            } else {
+                                guard.pending_offers.insert(offer.id, *offer);
+                                self.record_event_locked(&mut guard, ev);
+                                None
+                            }
                         } else {
                             self.emit_event(ev);
-                        }
-                        offer.accept();
-                    }
-                    AccessDecision::RequireUserPrompt { .. } => {
-                        let total_bytes: u64 = offer.files.iter().filter_map(|f| f.size).sum();
-                        let thumbnail_base64 =
-                            encode_offer_thumbnail_base64(offer.file_icon.as_deref());
-                        let ev = ServiceEvent::TransferIncoming {
-                            transfer_id: offer.id,
-                            sender_name: offer.sender_computer_name.clone(),
-                            sender_model: offer.sender_model_name.clone(),
-                            files: offer.files.iter().map(|f| f.name.clone()).collect(),
-                            total_bytes,
-                            urls: offer.urls.clone(),
-                            thumbnail_base64,
+                            auto_accept.then_some(offer)
                         };
-                        if let Ok(mut guard) = self.lock_inner() {
-                            guard.last_activity_at = Instant::now();
-                            guard
-                                .transfer_senders
-                                .insert(offer.id, offer.sender_computer_name.clone());
-                            guard.pending_offers.insert(offer.id, *offer);
-                            self.record_event_locked(&mut guard, ev);
-                        } else {
-                            self.emit_event(ev);
+                        if let Some(offer) = accept_after {
+                            offer.accept();
                         }
                     }
                 }
             }
             EngineEvent::Withdrawn { id } => {
-                let ev = ServiceEvent::TransferFailed {
-                    transfer_id: id,
-                    reason: "sender withdrew or offer timed out".to_string(),
-                };
-                if let Ok(mut guard) = self.lock_inner() {
-                    let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
-                    guard.pending_offers.remove(&id);
-                    guard.active_incoming_transfers.remove(&id);
-                    guard.transfer_senders.remove(&id);
-                    guard.last_activity_at = Instant::now();
-                    if !was_cancelled {
-                        self.record_event_locked(&mut guard, ev);
-                    }
-                } else {
-                    self.emit_event(ev);
-                }
-                self.visibility_wake.notify_one();
+                self.fail_incoming_transfer(
+                    id,
+                    "sender withdrew or offer timed out".to_string(),
+                    true,
+                );
             }
             EngineEvent::TransferReceived(done) => {
                 let was_cancelled = self.lock_inner().ok().is_some_and(|mut guard| {
@@ -4453,40 +4895,10 @@ impl ServiceRuntime {
                 self.visibility_wake.notify_one();
             }
             EngineEvent::TransferRejected { id, reason } => {
-                let ev = ServiceEvent::TransferFailed {
-                    transfer_id: id,
-                    reason,
-                };
-                if let Ok(mut guard) = self.lock_inner() {
-                    let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
-                    guard.active_incoming_transfers.remove(&id);
-                    guard.transfer_senders.remove(&id);
-                    guard.last_activity_at = Instant::now();
-                    if !was_cancelled {
-                        self.record_event_locked(&mut guard, ev);
-                    }
-                } else {
-                    self.emit_event(ev);
-                }
-                self.visibility_wake.notify_one();
+                self.fail_incoming_transfer(id, reason, false);
             }
             EngineEvent::TransferFailed { id, error } => {
-                let ev = ServiceEvent::TransferFailed {
-                    transfer_id: id,
-                    reason: error.to_string(),
-                };
-                if let Ok(mut guard) = self.lock_inner() {
-                    let was_cancelled = guard.cancelled_incoming_transfers.remove(&id);
-                    guard.active_incoming_transfers.remove(&id);
-                    guard.transfer_senders.remove(&id);
-                    guard.last_activity_at = Instant::now();
-                    if !was_cancelled {
-                        self.record_event_locked(&mut guard, ev);
-                    }
-                } else {
-                    self.emit_event(ev);
-                }
-                self.visibility_wake.notify_one();
+                self.fail_incoming_transfer(id, error.to_string(), false);
             }
             EngineEvent::UrlsReceived { id, urls } => {
                 if let Ok(mut guard) = self.lock_inner() {
@@ -4552,9 +4964,16 @@ impl ServiceRuntime {
         }
     }
 
-    fn evaluate_diagnostics(&self, options: EvalOptions) -> Result<DiagnosticReport> {
-        let snapshot = self.probe.probe()?;
-        Ok(DiagnosticReport::evaluate_with_options(&snapshot, options))
+    async fn evaluate_diagnostics_async(&self, options: EvalOptions) -> Result<DiagnosticReport> {
+        let probe = Arc::clone(&self.probe);
+        tokio::task::spawn_blocking(move || {
+            let snapshot = probe.probe()?;
+            Ok(DiagnosticReport::evaluate_with_options(&snapshot, options))
+        })
+        .await
+        .map_err(|e| ServiceError::Watchdog {
+            reason: format!("diagnostics probe worker panicked: {e}"),
+        })?
     }
 
     fn authorize_contacts_only_discover(&self, info: &justdrop_core::DiscoverPeerInfo<'_>) -> bool {
@@ -5338,12 +5757,19 @@ pub fn infer_default_country_code(raw_phone: &str) -> Option<&'static str> {
     if trimmed.starts_with('+') || trimmed.starts_with("00") {
         return None;
     }
-    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 11 {
-        let b = digits.as_bytes();
-        if b[0] == b'1' && matches!(b[1], b'3'..=b'9') {
-            return Some("+86");
+    let mut digits = [0u8; 11];
+    let mut len = 0usize;
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            if len == 11 {
+                return None;
+            }
+            digits[len] = b;
+            len += 1;
         }
+    }
+    if len == 11 && digits[0] == b'1' && matches!(digits[1], b'3'..=b'9') {
+        return Some("+86");
     }
     None
 }
@@ -5643,9 +6069,6 @@ pub fn validate_airdrop_url(raw: &str) -> Result<String> {
 }
 
 fn load_persisted_settings(path: &Path) -> PersistedServiceSettings {
-    if !path.exists() {
-        return PersistedServiceSettings::default();
-    }
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<PersistedServiceSettings>(&bytes) {
             Ok(settings) => settings,
@@ -5654,6 +6077,9 @@ fn load_persisted_settings(path: &Path) -> PersistedServiceSettings {
                 PersistedServiceSettings::default()
             }
         },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            PersistedServiceSettings::default()
+        }
         Err(err) => {
             tracing::warn!(path = %path.display(), "failed to read service_settings.json: {err}");
             PersistedServiceSettings::default()
@@ -5662,91 +6088,10 @@ fn load_persisted_settings(path: &Path) -> PersistedServiceSettings {
 }
 
 fn save_persisted_settings(path: &Path, settings: &PersistedServiceSettings) -> Result<()> {
-    use std::io::Write;
-    static SETTINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ServiceError::io("create service settings parent dir", e))?;
-        verify_no_reparse_or_symlink(parent, path)?;
-    }
-
     let payload = serde_json::to_vec_pretty(settings).map_err(|e| ServiceError::Watchdog {
         reason: format!("failed to serialize service settings: {e}"),
     })?;
-
-    let seq = SETTINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("service_settings.json"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| ServiceError::io("create temporary service settings", e))?;
-    file.write_all(&payload)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            ServiceError::io("write temporary service settings", e)
-        })?;
-    drop(file);
-
-    #[cfg(windows)]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        use windows::core::PCWSTR;
-
-        let src_w: Vec<u16> = OsStr::new(&tmp_path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(src_w.as_ptr()),
-                PCWSTR(dst_w.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            ServiceError::Watchdog {
-                reason: format!("MoveFileExW commit service settings failed: {e}"),
-            }
-        })?;
-    }
-
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(&tmp_path, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            ServiceError::io("commit service settings atomically", e)
-        })?;
-    }
-    Ok(())
+    crate::watchdog::atomic_write_bytes(path, &payload, "service settings")
 }
 
 /// Builds a [`PeerIdentityClaim`] from an incoming AirDrop sender name and optional
@@ -6297,6 +6642,7 @@ impl NamedPipeRalClient {
             .chain(std::iter::once(0))
             .collect();
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0u32;
         loop {
             let handle = unsafe {
                 CreateFileW(
@@ -6346,7 +6692,9 @@ impl NamedPipeRalClient {
                             ),
                         });
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    let backoff_ms = if attempt < 10 { 10 } else { 20 };
+                    attempt = attempt.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
                 }
                 Err(e) => {
                     return Err(ServiceError::Ipc {
@@ -7330,9 +7678,10 @@ mod tests {
         let outbound_flag = Arc::new(AtomicBool::new(false));
         {
             let mut guard = rt.lock_inner().unwrap();
-            guard
-                .active_outbound_cancels
-                .insert(100, Arc::clone(&outbound_flag));
+            guard.active_outbound_cancels.insert(
+                100,
+                OutboundCancelHandle::from_flag(Arc::clone(&outbound_flag)),
+            );
         }
         let dis = rt
             .handle_rpc(ControlRpcRequest::new(
@@ -7435,5 +7784,282 @@ mod tests {
         assert!(emit_attempt.is_err(), "emit_event must fail fast on poison");
 
         assert_eq!(RUNTIME_POISONED_EXIT_CODE, 70);
+    }
+
+    #[tokio::test]
+    async fn fast_preflight_cache_persists_invalidates_and_refreshes_ble_async() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FastCheckProbe {
+            snapshot: Mutex<RawSystemSnapshot>,
+            probe_calls: AtomicUsize,
+            fast_present: AtomicBool,
+            ble_calls: AtomicUsize,
+            ble_override: Mutex<BleCapabilities>,
+        }
+
+        impl SystemProbe for FastCheckProbe {
+            fn probe(&self) -> std::result::Result<RawSystemSnapshot, justdrop_diag::DiagError> {
+                self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.snapshot.lock().unwrap().clone())
+            }
+
+            fn fast_check_adapter_present(
+                &self,
+                _hardware_id: &str,
+                _is_pcie: bool,
+            ) -> Option<bool> {
+                Some(self.fast_present.load(Ordering::SeqCst))
+            }
+
+            fn probe_ble_only(&self) -> Option<BleCapabilities> {
+                self.ble_calls.fetch_add(1, Ordering::SeqCst);
+                Some(self.ble_override.lock().unwrap().clone())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let make_snap = |ble_on: bool| RawSystemSnapshot {
+            collected_at_utc: "2026-12-12T10:00:00Z".into(),
+            os: OsInfo {
+                platform: "windows".into(),
+                product_name: "Windows 11 Pro".into(),
+                major: 10,
+                minor: 0,
+                build: 22631,
+                display_version: Some("23H2".into()),
+                arch: "x86_64".into(),
+            },
+            adapters: vec![RawAdapter {
+                friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
+                description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
+                manufacturer: Some("Realtek".into()),
+                hardware_ids: vec![r"PCI\VEN_10EC&DEV_C852&SUBSYS_00000000".into()],
+                driver_version: Some("6001.16.126.0".into()),
+                driver_provider: Some("Realtek".into()),
+                bus_hint: BusType::Pci,
+                is_present: true,
+                is_enabled: true,
+                is_wireless: true,
+                mac_address: None,
+                ipv4_addresses: vec![],
+                ipv6_addresses: vec![],
+                connected_ssid: None,
+            }],
+            ble: BleCapabilities {
+                adapter_present: true,
+                adapter_name: Some("Bluetooth".into()),
+                is_low_energy_supported: true,
+                is_peripheral_role_supported: true,
+                is_advertisement_offload_supported: true,
+                is_radio_on: ble_on,
+                bluetooth_service_running: Some(true),
+                ..BleCapabilities::default()
+            },
+            conflicting_virtual_adapters: Vec::new(),
+            security: SecurityEnvironment {
+                is_elevated: true,
+                se_lock_memory_privilege: false,
+            },
+            host: HostMetadata::default(),
+            telemetry: TelemetrySnapshot::default(),
+        };
+
+        let probe = Arc::new(FastCheckProbe {
+            snapshot: Mutex::new(make_snap(true)),
+            probe_calls: AtomicUsize::new(0),
+            fast_present: AtomicBool::new(true),
+            ble_calls: AtomicUsize::new(0),
+            ble_override: Mutex::new(make_snap(false).ble),
+        });
+
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = false;
+        cfg.preflight_policy.allow_pcie_takeover = true;
+        let rt = ServiceRuntime::with_pcie_backends(
+            cfg.clone(),
+            Arc::clone(&probe) as Arc<dyn SystemProbe + Send + Sync>,
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Some(Arc::new(MockOemWifiDriverRestorer::new())),
+            Some(Arc::new(MockPcieRegproxyBinder::new())),
+        )
+        .unwrap();
+
+        // 1st EnableAirDrop runs full probe once and populates cache + persisted fingerprint.
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                1,
+                RpcMethod::EnableAirDrop,
+                serde_json::json!({ "allow_pcie_takeover": true }),
+            ))
+            .await
+            .ok
+        );
+        assert_eq!(probe.probe_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                2,
+                RpcMethod::DisableAirDrop,
+                serde_json::Value::Null,
+            ))
+            .await
+            .ok
+        );
+
+        // 2nd EnableAirDrop hits fast-path cache without calling full probe().
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                3,
+                RpcMethod::EnableAirDrop,
+                serde_json::json!({ "allow_pcie_takeover": true }),
+            ))
+            .await
+            .ok
+        );
+        assert_eq!(
+            probe.probe_calls.load(Ordering::SeqCst),
+            1,
+            "repeat EnableAirDrop must skip full probe() on fast-path cache hit"
+        );
+
+        // Verify stop_dataplane clears cancelled_incoming_transfers (no memory leak).
+        {
+            let mut g = rt.lock_inner().unwrap();
+            g.cancelled_incoming_transfers.insert(777);
+        }
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                4,
+                RpcMethod::DisableAirDrop,
+                serde_json::Value::Null,
+            ))
+            .await
+            .ok
+        );
+        assert!(
+            rt.lock_inner()
+                .unwrap()
+                .cancelled_incoming_transfers
+                .is_empty()
+        );
+
+        // SetVisibility(ContactsOnly) when signed out must NOT re-acquire auto-released PCIe!
+        {
+            let mut g = rt.lock_inner().unwrap();
+            g.auto_released_pcie = true;
+        }
+        let vis_err = rt
+            .handle_rpc(ControlRpcRequest::new(
+                5,
+                RpcMethod::SetVisibility,
+                serde_json::json!({ "mode": "contacts_only" }),
+            ))
+            .await;
+        assert!(!vis_err.ok);
+        assert_eq!(
+            rt.status().unwrap().state,
+            RadioLifecycleState::Idle,
+            "rejected ContactsOnly must never re-acquire auto-released PCIe Wi-Fi"
+        );
+
+        // Hardware removal invalidates fast-path cache -> triggers full probe().
+        probe.fast_present.store(false, Ordering::SeqCst);
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                6,
+                RpcMethod::EnableAirDrop,
+                serde_json::json!({ "allow_pcie_takeover": true }),
+            ))
+            .await
+            .ok
+        );
+        assert_eq!(probe.probe_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                7,
+                RpcMethod::DisableAirDrop,
+                serde_json::Value::Null,
+            ))
+            .await
+            .ok
+        );
+
+        // Explicit RunDiagnostics invalidates preflight cache.
+        probe.fast_present.store(true, Ordering::SeqCst);
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                8,
+                RpcMethod::RunDiagnostics,
+                serde_json::Value::Null,
+            ))
+            .await
+            .ok
+        );
+        assert_eq!(probe.probe_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                9,
+                RpcMethod::EnableAirDrop,
+                serde_json::json!({ "allow_pcie_takeover": true }),
+            ))
+            .await
+            .ok
+        );
+        assert_eq!(probe.probe_calls.load(Ordering::SeqCst), 4);
+
+        // Wait briefly for async persisted settings flush, then simulate cold restart:
+        // new ServiceRuntime loads persisted fingerprint, skips full probe(), and refreshes BLE async!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            rt.handle_rpc(ControlRpcRequest::new(
+                10,
+                RpcMethod::DisableAirDrop,
+                serde_json::Value::Null,
+            ))
+            .await
+            .ok
+        );
+        let probe_before_restart = probe.probe_calls.load(Ordering::SeqCst);
+        let rt2 = ServiceRuntime::with_pcie_backends(
+            cfg,
+            Arc::clone(&probe) as Arc<dyn SystemProbe + Send + Sync>,
+            Arc::new(MockFirewallManager::new()),
+            Arc::new(MockRadioProcessController::new()),
+            Some(Arc::new(MockOemWifiDriverRestorer::new())),
+            Some(Arc::new(MockPcieRegproxyBinder::new())),
+        )
+        .unwrap();
+        assert!(
+            rt2.handle_rpc(ControlRpcRequest::new(
+                1,
+                RpcMethod::EnableAirDrop,
+                serde_json::json!({ "allow_pcie_takeover": true }),
+            ))
+            .await
+            .ok
+        );
+        assert_eq!(
+            probe.probe_calls.load(Ordering::SeqCst),
+            probe_before_restart,
+            "cold restart with persisted fingerprint must skip full probe()"
+        );
+        // Background async BLE refresh updates receive_only from false -> true.
+        for _ in 0..30 {
+            if rt2
+                .status()
+                .unwrap()
+                .active_radio
+                .is_some_and(|r| r.receive_only)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            rt2.status().unwrap().active_radio.unwrap().receive_only,
+            "background async BLE probe must update receive_only"
+        );
+        assert!(probe.ble_calls.load(Ordering::SeqCst) >= 1);
     }
 }

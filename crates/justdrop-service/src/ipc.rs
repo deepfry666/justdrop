@@ -888,27 +888,29 @@ impl CallerIdentity {
     }
 }
 
+fn encode_rpc_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, msg).map_err(|e| ServiceError::Ipc {
+        reason: format!("failed to serialize RPC frame: {e}"),
+    })?;
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_RPC_FRAME_BYTES {
+        return Err(ServiceError::Ipc {
+            reason: format!("RPC frame size {payload_len} exceeds limit {MAX_RPC_FRAME_BYTES}"),
+        });
+    }
+    frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    Ok(frame)
+}
+
 /// Encodes and writes a length-prefixed JSON frame onto any `AsyncWrite` stream.
 pub async fn write_rpc_frame<W, T>(writer: &mut W, msg: &T) -> Result<()>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(msg).map_err(|e| ServiceError::Ipc {
-        reason: format!("failed to serialize RPC frame: {e}"),
-    })?;
-    if payload.len() > MAX_RPC_FRAME_BYTES {
-        return Err(ServiceError::Ipc {
-            reason: format!(
-                "RPC frame size {} exceeds limit {}",
-                payload.len(),
-                MAX_RPC_FRAME_BYTES
-            ),
-        });
-    }
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&payload);
+    let frame = encode_rpc_frame(msg)?;
     writer
         .write_all(&frame)
         .await
@@ -1145,21 +1147,7 @@ pub mod windows_pipe {
 
         /// Writes a length-prefixed JSON frame synchronously to the pipe handle.
         pub fn write_frame_sync<T: serde::Serialize>(&self, msg: &T) -> Result<()> {
-            let payload = serde_json::to_vec(msg).map_err(|e| ServiceError::Ipc {
-                reason: format!("failed to serialize pipe JSON payload: {e}"),
-            })?;
-            if payload.len() > MAX_RPC_FRAME_BYTES {
-                return Err(ServiceError::Ipc {
-                    reason: format!(
-                        "pipe frame size {} exceeds max {}",
-                        payload.len(),
-                        MAX_RPC_FRAME_BYTES
-                    ),
-                });
-            }
-            let mut frame = Vec::with_capacity(4 + payload.len());
-            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            frame.extend_from_slice(&payload);
+            let frame = super::encode_rpc_frame(msg)?;
             write_all_handle(self.0, &frame)?;
             // SAFETY: `self.0` is an open pipe handle owned by this wrapper.
             unsafe {
@@ -1488,7 +1476,32 @@ pub mod windows_pipe {
         Ok(file)
     }
 
+    fn sid_to_string_win32(sid: PSID) -> Option<String> {
+        let mut pwstr = PWSTR::null();
+        if unsafe { ConvertSidToStringSidW(sid, &mut pwstr) }.is_ok() && !pwstr.is_null() {
+            let out = unsafe { pwstr.to_string().ok() };
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+            }
+            out
+        } else {
+            None
+        }
+    }
+
     impl OwnedImpersonationToken {
+        fn with_impersonation<T>(&self, context: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+            // SAFETY: Impersonates the caller's duplicated token for the duration of `f`, and
+            // `RevertGuard` guarantees `RevertToSelf` runs on every exit or panic path.
+            unsafe {
+                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
+                    reason: format!("failed to impersonate caller token for {context}: {e}"),
+                })?;
+            }
+            let _revert = RevertGuard;
+            f()
+        }
+
         /// Briefly impersonates the Named Pipe caller on the current thread to verify that the
         /// caller's own Windows token (not `LocalSystem`) is permitted to open `path` (or its
         /// nearest existing ancestor when creating a new directory) without following name-surrogate
@@ -1499,96 +1512,82 @@ pub mod windows_pipe {
             require_write: bool,
         ) -> Result<()> {
             use std::os::windows::ffi::OsStrExt;
-
-            // SAFETY: Impersonates the caller's duplicated token for path resolution + `CreateFileW`,
-            // and `RevertGuard` guarantees `RevertToSelf` executes on every return path.
-            unsafe {
-                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
-                    reason: format!("failed to impersonate caller token for access check: {e}"),
-                })?;
-            }
-            let _revert = RevertGuard;
-
-            let probe_path = if path.exists() {
-                path.to_path_buf()
-            } else if require_write {
-                let mut cur = path.parent();
-                let mut found = None;
-                while let Some(p) = cur {
-                    if p.exists() {
-                        found = Some(p.to_path_buf());
-                        break;
+            self.with_impersonation("access check", || {
+                let probe_path = if path.exists() {
+                    path.to_path_buf()
+                } else if require_write {
+                    let mut cur = path.parent();
+                    let mut found = None;
+                    while let Some(p) = cur {
+                        if p.exists() {
+                            found = Some(p.to_path_buf());
+                            break;
+                        }
+                        cur = p.parent();
                     }
-                    cur = p.parent();
+                    found.ok_or_else(|| ServiceError::InvalidParams {
+                        reason: format!(
+                            "receive directory '{}' has no existing parent directory",
+                            path.display()
+                        ),
+                    })?
+                } else {
+                    return Err(ServiceError::InvalidParams {
+                        reason: format!("file does not exist: {}", path.display()),
+                    });
+                };
+
+                let wide: Vec<u16> = probe_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+
+                let desired_access = if require_write {
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0
+                } else {
+                    FILE_GENERIC_READ.0
+                };
+                let handle = unsafe {
+                    CreateFileW(
+                        PCWSTR(wide.as_ptr()),
+                        desired_access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                        None,
+                    )
                 }
-                found.ok_or_else(|| ServiceError::InvalidParams {
+                .map_err(|e| ServiceError::SddlPolicyViolation {
                     reason: format!(
-                        "receive directory '{}' has no existing parent directory",
-                        path.display()
-                    ),
-                })?
-            } else {
-                return Err(ServiceError::InvalidParams {
-                    reason: format!("file does not exist: {}", path.display()),
-                });
-            };
-
-            let wide: Vec<u16> = probe_path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-
-            let desired_access = if require_write {
-                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0
-            } else {
-                FILE_GENERIC_READ.0
-            };
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR(wide.as_ptr()),
-                    desired_access,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                    None,
-                )
-            }
-            .map_err(|e| ServiceError::SddlPolicyViolation {
-                reason: format!(
-                    "caller does not have permission to access '{}': {e}",
-                    probe_path.display()
-                ),
-            })?;
-            let guard = OwnedWinHandle(handle);
-
-            let tag_info = inspect_handle_tag_info(guard.0)?;
-            if is_name_surrogate_tag(&tag_info) {
-                return Err(ServiceError::SddlPolicyViolation {
-                    reason: format!(
-                        "path '{}' is a symlink/junction reparse point and is rejected",
+                        "caller does not have permission to access '{}': {e}",
                         probe_path.display()
                     ),
-                });
-            }
-            let _ = resolve_final_path_for_handle(guard.0, &probe_path)?;
-            Ok(())
+                })?;
+                let guard = OwnedWinHandle(handle);
+
+                let tag_info = inspect_handle_tag_info(guard.0)?;
+                if is_name_surrogate_tag(&tag_info) {
+                    return Err(ServiceError::SddlPolicyViolation {
+                        reason: format!(
+                            "path '{}' is a symlink/junction reparse point and is rejected",
+                            probe_path.display()
+                        ),
+                    });
+                }
+                let _ = resolve_final_path_for_handle(guard.0, &probe_path)?;
+                Ok(())
+            })
         }
 
         /// Creates `path` under the caller's own impersonated Windows token so the created
         /// directory inherits the user's owner and ACL instead of `LocalSystem`.
         pub fn create_dir_all(&self, path: &std::path::Path) -> Result<()> {
-            unsafe {
-                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
-                    reason: format!(
-                        "failed to impersonate caller token for directory creation: {e}"
-                    ),
-                })?;
-            }
-            let _revert = RevertGuard;
-            std::fs::create_dir_all(path)
-                .map_err(|e| ServiceError::io("create receive directory as caller", e))
+            self.with_impersonation("directory creation", || {
+                std::fs::create_dir_all(path)
+                    .map_err(|e| ServiceError::io("create receive directory as caller", e))
+            })
         }
 
         /// Opens a regular file strictly while impersonating the Named Pipe caller with
@@ -1596,24 +1595,12 @@ pub mod windows_pipe {
         /// open handle to block junction/symlink swaps, and returns the live `std::fs::File`
         /// handle (eliminating the `SendFiles` TOCTOU window, Issue #1).
         pub fn open_file_for_read(&self, path: &std::path::Path) -> Result<std::fs::File> {
-            unsafe {
-                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
-                    reason: format!("failed to impersonate caller token for file open: {e}"),
-                })?;
-            }
-            let _revert = RevertGuard;
-            open_file_for_read_current_thread(path)
+            self.with_impersonation("file open", || open_file_for_read_current_thread(path))
         }
 
         /// Inspects a `SendFiles` target strictly under caller impersonation.
         pub(super) fn stat_send_target(&self, path: &std::path::Path) -> Result<CallerPathKind> {
-            unsafe {
-                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
-                    reason: format!("failed to impersonate caller token for path stat: {e}"),
-                })?;
-            }
-            let _revert = RevertGuard;
-            stat_send_target_current_thread(path)
+            self.with_impersonation("path stat", || stat_send_target_current_thread(path))
         }
 
         /// Enumerates direct child entries of `dir_path` strictly under caller impersonation.
@@ -1621,13 +1608,7 @@ pub mod windows_pipe {
             &self,
             dir_path: &std::path::Path,
         ) -> Result<Vec<CallerDirEntry>> {
-            unsafe {
-                ImpersonateLoggedOnUser(self.0).map_err(|e| ServiceError::SddlPolicyViolation {
-                    reason: format!("failed to impersonate caller token for dir read: {e}"),
-                })?;
-            }
-            let _revert = RevertGuard;
-            read_dir_entries_current_thread(dir_path)
+            self.with_impersonation("dir read", || read_dir_entries_current_thread(dir_path))
         }
     }
 
@@ -1645,25 +1626,29 @@ pub mod windows_pipe {
         let mut sid_opt = None;
         let mut imp_token_opt = None;
         if unsafe { ImpersonateNamedPipeClient(raw_handle) }.is_ok() {
-            let mut token = HANDLE::default();
+            // RAII guard ensures `RevertToSelf()` runs even on unwind so Tokio worker threads
+            // can never remain impersonating a client security context.
+            let _revert = RevertGuard;
+            let mut token_raw = HANDLE::default();
             let thread = unsafe { GetCurrentThread() };
             if unsafe {
                 OpenThreadToken(
                     thread,
                     TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
                     true,
-                    &mut token,
+                    &mut token_raw,
                 )
             }
             .is_ok()
             {
+                let token = OwnedWinHandle(token_raw);
                 let mut needed = 0u32;
-                let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+                let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
                 if needed > 0 && needed <= 64 * 1024 {
                     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
                     if unsafe {
                         GetTokenInformation(
-                            token,
+                            token.0,
                             TokenUser,
                             Some(buf.as_mut_ptr().cast()),
                             needed,
@@ -1673,30 +1658,16 @@ pub mod windows_pipe {
                     .is_ok()
                     {
                         let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-                        let mut pwstr = PWSTR::null();
-                        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut pwstr) }.is_ok()
-                            && !pwstr.is_null()
-                        {
-                            sid_opt = unsafe { pwstr.to_string().ok() };
-                            unsafe {
-                                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
-                            }
-                        }
+                        sid_opt = sid_to_string_win32(user.User.Sid);
                     }
                 }
                 let mut dup = HANDLE::default();
-                if unsafe { DuplicateToken(token, SecurityImpersonation, &mut dup) }.is_ok()
+                if unsafe { DuplicateToken(token.0, SecurityImpersonation, &mut dup) }.is_ok()
                     && !dup.is_invalid()
                     && !dup.0.is_null()
                 {
                     imp_token_opt = Some(Arc::new(OwnedImpersonationToken(dup)));
                 }
-                unsafe {
-                    let _ = CloseHandle(token);
-                }
-            }
-            unsafe {
-                let _ = RevertToSelf();
             }
         }
 
@@ -1950,26 +1921,12 @@ pub mod windows_pipe {
                 reason: format!("GetSecurityInfo('{pipe_path}') owner check failed: {err:?}"),
             });
         }
-        let owner_str = {
-            let mut pwstr = PWSTR::null();
-            let s = if unsafe { ConvertSidToStringSidW(owner_sid, &mut pwstr) }.is_ok()
-                && !pwstr.is_null()
-            {
-                let out = unsafe { pwstr.to_string().ok() };
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
-                }
-                out.unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if !sd.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(sd.0)));
-                }
+        let owner_str = sid_to_string_win32(owner_sid).unwrap_or_default();
+        if !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
-            s
-        };
+        }
         if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
             return Err(ServiceError::SddlPolicyViolation {
                 reason: format!(
@@ -1996,7 +1953,7 @@ pub mod windows_pipe {
 
             let mut last_err = None;
             let mut connected = None;
-            for attempt in 0..20u32 {
+            for attempt in 0..60u32 {
                 // SAFETY: `wide_name` is a NUL-terminated UTF-16 path.
                 let res = unsafe {
                     CreateFileW(
@@ -2014,9 +1971,9 @@ pub mod windows_pipe {
                         connected = Some(handle);
                         break;
                     }
-                    Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && attempt < 19 => {
+                    Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && attempt < 59 => {
                         last_err = Some(e);
-                        std::thread::sleep(Duration::from_millis(50));
+                        std::thread::sleep(Duration::from_millis(15));
                     }
                     Err(e) => {
                         return Err(ServiceError::Ipc {

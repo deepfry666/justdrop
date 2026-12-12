@@ -15,63 +15,91 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
+struct RollingFileState {
+    file: Option<fs::File>,
+    current_len: u64,
+}
+
 /// Simple rolling-size file writer for SCM service mode (Issue #18 — max 5 MiB + 1 backup).
+/// Keeps the log file handle open across writes instead of re-opening on every log line.
 struct RollingLogWriter {
     path: PathBuf,
     max_bytes: u64,
-    lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<RollingFileState>>,
 }
 
 impl RollingLogWriter {
     fn new(path: PathBuf) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         Self {
             path,
             max_bytes: 5 * 1024 * 1024,
-            lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(RollingFileState {
+                file: None,
+                current_len: 0,
+            })),
         }
     }
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RollingLogWriter {
-    type Writer = RollingFileSink;
+    type Writer = RollingFileSink<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
         RollingFileSink {
-            path: self.path.clone(),
+            path: &self.path,
             max_bytes: self.max_bytes,
-            lock: Arc::clone(&self.lock),
+            state: &self.state,
         }
     }
 }
 
-struct RollingFileSink {
-    path: PathBuf,
+struct RollingFileSink<'a> {
+    path: &'a Path,
     max_bytes: u64,
-    lock: Arc<Mutex<()>>,
+    state: &'a Mutex<RollingFileState>,
 }
 
-impl Write for RollingFileSink {
+impl Write for RollingFileSink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.file.is_none() {
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.path)?;
+            st.current_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            st.file = Some(f);
         }
-        if let Ok(meta) = fs::metadata(&self.path)
-            && meta.len().saturating_add(buf.len() as u64) > self.max_bytes
-        {
+        if st.current_len.saturating_add(buf.len() as u64) > self.max_bytes {
+            st.file = None;
             let backup = self.path.with_extension("log.1");
             let _ = fs::remove_file(&backup);
-            let _ = fs::rename(&self.path, &backup);
+            let _ = fs::rename(self.path, &backup);
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.path)?;
+            st.current_len = 0;
+            st.file = Some(f);
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        f.write_all(buf)?;
+        if let Some(f) = st.file.as_mut() {
+            f.write_all(buf)?;
+            st.current_len = st.current_len.saturating_add(buf.len() as u64);
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = st.file.as_mut() {
+            f.flush()?;
+        }
         Ok(())
     }
 }

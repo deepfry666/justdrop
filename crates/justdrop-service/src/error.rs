@@ -373,37 +373,28 @@ impl ServiceError {
                             .into(),
                     };
                 }
-                RpcError {
-                    code,
-                    message: message.clone(),
-                    what_happened_en: "A JustDrop service operation failed.".into(),
-                    why_en: message.clone(),
-                    how_to_fix_en:
-                        "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
-                            .into(),
-                    what_happened_zh: "JustDrop 服务操作执行失败。".into(),
-                    why_zh: message,
-                    how_to_fix_zh:
-                        "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
-                            .into(),
-                }
+                default_service_rpc_error(code, message)
             }
             Self::Identity(id_err) => build_identity_rpc_error(code, message, id_err),
-            _ => RpcError {
-                code,
-                message: message.clone(),
-                what_happened_en: "A JustDrop service operation failed.".into(),
-                why_en: message.clone(),
-                how_to_fix_en:
-                    "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
-                        .into(),
-                what_happened_zh: "JustDrop 服务操作执行失败。".into(),
-                why_zh: message,
-                how_to_fix_zh:
-                    "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
-                        .into(),
-            },
+            _ => default_service_rpc_error(code, message),
         }
+    }
+}
+
+fn default_service_rpc_error(code: ServiceErrorCode, message: String) -> RpcError {
+    RpcError {
+        code,
+        message: message.clone(),
+        what_happened_en: "A JustDrop service operation failed.".into(),
+        why_en: message.clone(),
+        how_to_fix_en:
+            "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
+                .into(),
+        what_happened_zh: "JustDrop 服务操作执行失败。".into(),
+        why_zh: message,
+        how_to_fix_zh:
+            "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
+                .into(),
     }
 }
 
@@ -771,10 +762,18 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
     if lower.contains("install-regproxy.ps1 failed")
         || lower.contains("install-regproxy.ps1 succeeded")
         || (lower.contains("regproxy")
-            && (lower.contains("did not appear") || lower.contains("failed for")))
+            && (lower.contains("did not appear")
+                || lower.contains("failed for")
+                || lower.contains("requires a windows reboot")))
     {
+        let reboot_required = lower.contains("requires a windows reboot");
         let settle_timeout = lower.contains("did not appear");
-        let (why_en, why_zh) = if settle_timeout {
+        let (why_en, why_zh) = if reboot_required {
+            (
+                "Windows requires a system reboot before the JustDrop regproxy driver can activate on this Wi-Fi adapter. Your original Windows Wi-Fi driver has been automatically rolled back.".into(),
+                "Windows 提示需要重启电脑才能激活 JustDrop 驱动（regproxy）；系统已自动回滚原厂 Windows Wi-Fi 驱动，您也可以重启后再开启隔空投送。".into(),
+            )
+        } else if settle_timeout {
             (
                 "JustDrop ran the driver binding script, but the JustDrop regproxy device interface ({8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}) did not come online before timeout. Your original Windows Wi-Fi driver has been automatically rolled back.".into(),
                 "已执行驱动绑定脚本，但 JustDrop 驱动接口（{8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}）未在超时时间内就绪；系统已自动回滚原厂 Windows Wi-Fi 驱动以保障不断网。".into(),
@@ -926,20 +925,7 @@ fn build_radio_or_ipc_rpc_error(code: ServiceErrorCode, message: String, reason:
         };
     }
 
-    RpcError {
-        code,
-        message: message.clone(),
-        what_happened_en: "A JustDrop service operation failed.".into(),
-        why_en: message.clone(),
-        how_to_fix_en:
-            "Check service logs, use About → Restore Wi-Fi if networking is affected, or export a diagnostic report in Device Compatibility."
-                .into(),
-        what_happened_zh: "JustDrop 服务操作执行失败。".into(),
-        why_zh: message,
-        how_to_fix_zh:
-            "请查看服务日志；如网络异常请前往「关于 → 恢复 Wi-Fi」，或在「设备兼容性」中导出诊断报告反馈。"
-                .into(),
-    }
+    default_service_rpc_error(code, message)
 }
 
 #[cfg(test)]

@@ -252,16 +252,21 @@ impl DiagnosticReport {
         let mut adapters: Vec<EvaluatedAdapter> = snapshot
             .adapters
             .iter()
-            .filter(|a| {
-                has_known_catalog_hwid(a)
+            .filter_map(|a| {
+                let parsed = HardwareId::parse_best(a.hardware_ids.iter().map(String::as_str));
+                let known = parsed
+                    .as_ref()
+                    .and_then(crate::database::lookup_exact)
+                    .is_some();
+                let keep = known
                     || (a.is_wireless
                         && !is_virtual_wireless_miniport(
                             &a.friendly_name,
                             a.description.as_deref(),
                             &a.hardware_ids,
-                        ))
+                        ));
+                keep.then(|| evaluate_adapter(a, parsed))
             })
-            .map(evaluate_adapter)
             .collect();
 
         // Sort adapters: actionable enabled adapters first (ready/modeswitch Tier 1,
@@ -662,14 +667,7 @@ const fn validation_rank(status: ValidationStatus) -> u8 {
     }
 }
 
-fn has_known_catalog_hwid(adapter: &RawAdapter) -> bool {
-    HardwareId::parse_best(adapter.hardware_ids.iter().map(String::as_str))
-        .and_then(|id| crate::database::lookup_exact(&id))
-        .is_some()
-}
-
-fn evaluate_adapter(raw: &RawAdapter) -> EvaluatedAdapter {
-    let parsed = HardwareId::parse_best(raw.hardware_ids.iter().map(String::as_str));
+fn evaluate_adapter(raw: &RawAdapter, parsed: Option<HardwareId>) -> EvaluatedAdapter {
     let name_for_lookup = if !raw.friendly_name.is_empty() {
         Some(raw.friendly_name.as_str())
     } else {
