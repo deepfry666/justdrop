@@ -752,17 +752,6 @@ impl Rtw88TxDesc {
     }
 }
 
-/// Stamps `dma_txagg_num` into word 7 (`bits [31:24]`) of an encoded 48-byte `rtw88` TX
-/// descriptor and updates its 16-bit XOR checksum in `buf[28..30]`.
-fn patch_rtw88_tx_agg_num(buf: &mut [u8], agg_num: u8) {
-    debug_assert!(buf.len() >= RTW88_TX_DESC_SIZE);
-    buf[28] = 0;
-    buf[29] = 0;
-    buf[31] = agg_num;
-    let csum = rtw_tx_desc_checksum(&buf[..32]);
-    buf[28..30].copy_from_slice(&csum.to_le_bytes());
-}
-
 // ---------------------------------------------------------------------------
 // 24-byte `rtw88` USB RX Descriptor + RTL8822B PHY Status Parser (`rtw88/rx.h`)
 // ---------------------------------------------------------------------------
@@ -1003,57 +992,48 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
         Ok(())
     }
 
-    /// Reads an 8-bit register via `RTW88_USB_CMD_REQ`.
-    pub fn read8(&self, addr: u16) -> Result<u8> {
-        let mut buf = [0u8; 1];
+    fn read_reg<const N: usize>(&self, addr: u16) -> Result<[u8; N]> {
+        let mut buf = [0u8; N];
         self.transport
             .vendor_read(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, &mut buf)?;
         self.usb_reg_sec_quirk(addr, buf[0])?;
-        Ok(buf[0])
+        Ok(buf)
+    }
+
+    fn write_reg(&self, addr: u16, bytes: &[u8]) -> Result<()> {
+        self.transport
+            .vendor_write(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, bytes)?;
+        self.usb_reg_sec_quirk(addr, bytes[0])
+    }
+
+    /// Reads an 8-bit register via `RTW88_USB_CMD_REQ`.
+    pub fn read8(&self, addr: u16) -> Result<u8> {
+        Ok(self.read_reg::<1>(addr)?[0])
     }
 
     /// Reads a 16-bit little-endian register via `RTW88_USB_CMD_REQ`.
     pub fn read16(&self, addr: u16) -> Result<u16> {
-        let mut buf = [0u8; 2];
-        self.transport
-            .vendor_read(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, &mut buf)?;
-        self.usb_reg_sec_quirk(addr, buf[0])?;
-        Ok(u16::from_le_bytes(buf))
+        Ok(u16::from_le_bytes(self.read_reg::<2>(addr)?))
     }
 
     /// Reads a 32-bit little-endian register via `RTW88_USB_CMD_REQ`.
     pub fn read32(&self, addr: u16) -> Result<u32> {
-        let mut buf = [0u8; 4];
-        self.transport
-            .vendor_read(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, &mut buf)?;
-        self.usb_reg_sec_quirk(addr, buf[0])?;
-        Ok(u32::from_le_bytes(buf))
+        Ok(u32::from_le_bytes(self.read_reg::<4>(addr)?))
     }
 
     /// Writes an 8-bit register via `RTW88_USB_CMD_REQ`.
     pub fn write8(&self, addr: u16, val: u8) -> Result<()> {
-        self.transport
-            .vendor_write(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, &[val])?;
-        self.usb_reg_sec_quirk(addr, val)?;
-        Ok(())
+        self.write_reg(addr, &[val])
     }
 
     /// Writes a 16-bit little-endian register via `RTW88_USB_CMD_REQ`.
     pub fn write16(&self, addr: u16, val: u16) -> Result<()> {
-        let bytes = val.to_le_bytes();
-        self.transport
-            .vendor_write(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, &bytes)?;
-        self.usb_reg_sec_quirk(addr, bytes[0])?;
-        Ok(())
+        self.write_reg(addr, &val.to_le_bytes())
     }
 
     /// Writes a 32-bit little-endian register via `RTW88_USB_CMD_REQ`.
     pub fn write32(&self, addr: u16, val: u32) -> Result<()> {
-        let bytes = val.to_le_bytes();
-        self.transport
-            .vendor_write(RTW88_USB_CMD_REQ, addr, RTW88_USB_CMD_IDX, &bytes)?;
-        self.usb_reg_sec_quirk(addr, bytes[0])?;
-        Ok(())
+        self.write_reg(addr, &val.to_le_bytes())
     }
 
     fn write8_mask(&self, addr: u16, mask: u8, val: u8) -> Result<()> {
@@ -1097,6 +1077,10 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
         };
         let addr = base + ((rf_reg as u16) << 2);
         let mask20 = mask & 0x000F_FFFF;
+        if mask20 == 0x000F_FFFF {
+            // Full 20-bit RF register overwrite: skip redundant USB EP0 read32 (upstream `rtw88/phy.c`).
+            return self.write32(addr, data & 0x000F_FFFF);
+        }
         self.write32_mask(addr, mask20, data)
     }
 
@@ -1322,10 +1306,8 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
 
         // RFE top mux & direction (`rtw8822b_phy_rfe_init`).
         self.write32_mask(regs::REG_RXPSEL, 1 << 29, 0)?; // hold RX_PSEL_RST
-        self.write32_mask(regs::REG_RFE_SRC, 0x3F, 0x30)?;
-        self.write32_mask(regs::REG_RFE_SRC, (1 << 11) | (1 << 10), 0x3)?;
-        self.write32_mask(regs::REG_RFE_CTRL_E, 0x3F, 0x3F)?;
-        self.write32_mask(regs::REG_RFE_CTRL_E, (1 << 11) | (1 << 10), 0x3)?;
+        self.write32_mask(regs::REG_RFE_SRC, 0x0C3F, 0x0C30)?;
+        self.write32_mask(regs::REG_RFE_CTRL_E, 0x0C3F, 0x0C3F)?;
 
         // Apply factory crystal load capacitance trim from eFuse (`xtal_k & 0x3F`).
         let xtal = (efuse.crystal_cap & 0x3F) as u32;
@@ -1350,7 +1332,6 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
         let ch = cfg.center_ch as u8;
         if cfg.is_2g {
             self.write32_mask(regs::REG_RXPSEL, 1 << 28, 1)?;
-            self.write32_mask(regs::REG_CCK_CHECK, 1 << 7, 0)?;
             self.write32_mask(regs::REG_ENTXCCK, 1 << 18, 0)?;
             self.write32_mask(regs::REG_RXCCAMSK, 0x0000_FC00, 15)?;
             self.write32_mask(regs::REG_ACGG2TBL, 0x1F, 0)?;
@@ -1360,7 +1341,6 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
             self.write32_mask(regs::REG_RFEINV, 0x300, 0x2)?;
         } else {
             self.write32_mask(regs::REG_ENTXCCK, 1 << 18, 1)?;
-            self.write32_mask(regs::REG_CCK_CHECK, 1 << 7, 1)?;
             self.write32_mask(regs::REG_RXPSEL, 1 << 28, 0)?;
             self.write32_mask(regs::REG_RXCCAMSK, 0x0000_FC00, 34)?;
 
@@ -1504,14 +1484,19 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
         self.write_rf(0, regs::RF_CFGCH, 0x000F_FFFF, rf18)?;
         self.write_rf(1, regs::RF_CFGCH, 0x000F_FFFF, rf18)?;
 
-        // Toggle RF XTALx2 (`0xB8[19]`) and IGI (`REG_RXIGI_A/B`) to lock synthesizer cleanly.
-        self.write_rf(0, regs::RF_XTALX2, 1 << 19, 0)?;
-        self.write_rf(0, regs::RF_XTALX2, 1 << 19, 1)?;
-        let igi = (self.read32(regs::REG_RXIGI_A)? & 0x7F).max(0x20);
-        self.write32_mask(regs::REG_RXIGI_A, 0x7F, igi.saturating_sub(2))?;
-        self.write32_mask(regs::REG_RXIGI_A, 0x7F, igi)?;
-        self.write32_mask(regs::REG_RXIGI_B, 0x7F, igi.saturating_sub(2))?;
-        self.write32_mask(regs::REG_RXIGI_B, 0x7F, igi)?;
+        // Toggle RF XTALx2 (`0xB8[19]`) and IGI (`REG_RXIGI_A/B`) to lock synthesizer cleanly
+        // (read each register once instead of per-toggle to avoid 4 extra USB EP0 round-trips).
+        let xtal = self.read_rf(0, regs::RF_XTALX2)?;
+        self.write_rf(0, regs::RF_XTALX2, 0x000F_FFFF, xtal & !(1 << 19))?;
+        self.write_rf(0, regs::RF_XTALX2, 0x000F_FFFF, xtal | (1 << 19))?;
+        let rxigi_a = self.read32(regs::REG_RXIGI_A)?;
+        let rxigi_b = self.read32(regs::REG_RXIGI_B)?;
+        let igi = (rxigi_a & 0x7F).max(0x20);
+        let igi_lo = igi.saturating_sub(2);
+        self.write32(regs::REG_RXIGI_A, (rxigi_a & !0x7F) | igi_lo)?;
+        self.write32(regs::REG_RXIGI_A, (rxigi_a & !0x7F) | igi)?;
+        self.write32(regs::REG_RXIGI_B, (rxigi_b & !0x7F) | igi_lo)?;
+        self.write32(regs::REG_RXIGI_B, (rxigi_b & !0x7F) | igi)?;
         Ok(())
     }
 
@@ -1560,47 +1545,34 @@ impl<T: UsbTransport> Rtl8812buDriver<T> {
     }
 
     /// Flushes a contiguous slice of non-mgmt Bulk OUT data frames into a single 8-byte-aligned
-    /// USB Bulk OUT transfer (up to [`RTW88_MAX_TX_AGG_NUM`] = 3 packets, matching hardware).
-    fn send_aggregated_data_chunk(&self, pipe: u8, chunk: &[(FrameMeta, &[u8])]) -> Result<()> {
-        if chunk.len() == 1 {
-            let (meta, payload) = chunk[0];
-            let encoded = self.encode_tx_frame(&meta, payload)?;
-            let written = self.transport.bulk_out(pipe, &encoded)?;
-            if written != encoded.len() {
-                return Err(UsbRadioError::Transport(format!(
-                    "short RTL8812BU Bulk OUT write: {written}/{} bytes",
-                    encoded.len()
-                )));
-            }
-            return Ok(());
-        }
-
-        let mut agg = Vec::with_capacity(
-            chunk
-                .iter()
-                .map(|(_, p)| (RTW88_TX_DESC_SIZE + p.len() + 7) & !7)
-                .sum(),
-        );
+    /// USB Bulk OUT transfer (up to [`RTW88_MAX_TX_AGG_NUM`] = 3 packets, matching hardware),
+    /// reusing `scratch` across chunks to avoid per-transfer heap allocations.
+    fn send_aggregated_data_chunk(
+        &self,
+        pipe: u8,
+        chunk: &[(FrameMeta, &[u8])],
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        scratch.clear();
         for (i, (meta, payload)) in chunk.iter().enumerate() {
             let mut desc = Rtw88TxDesc::from_frame_meta(meta, payload)?;
             desc.dma_txagg_num = if i == 0 { chunk.len() as u8 } else { 0 };
-            agg.extend_from_slice(&desc.encode());
-            agg.extend_from_slice(payload);
+            scratch.extend_from_slice(&desc.encode());
+            scratch.extend_from_slice(payload);
             // Every packet except the last must be padded to an 8-byte USB TX aggregation boundary.
             if i + 1 < chunk.len() {
-                let rem = agg.len() & 7;
+                let rem = scratch.len() & 7;
                 if rem != 0 {
-                    agg.resize(agg.len() + (8 - rem), 0);
+                    scratch.resize(scratch.len() + (8 - rem), 0);
                 }
             }
         }
-        patch_rtw88_tx_agg_num(&mut agg, chunk.len() as u8);
 
-        let written = self.transport.bulk_out(pipe, &agg)?;
-        if written != agg.len() {
+        let written = self.transport.bulk_out(pipe, scratch)?;
+        if written != scratch.len() {
             return Err(UsbRadioError::Transport(format!(
-                "short RTL8812BU aggregated Bulk OUT write: {written}/{} bytes",
-                agg.len()
+                "short RTL8812BU Bulk OUT write: {written}/{} bytes",
+                scratch.len()
             )));
         }
         Ok(())
@@ -1653,8 +1625,9 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8812buDriver<T> {
             .bulk_out_hi
             .unwrap_or(self.transport.endpoints().bulk_out_be);
 
+        let mut packet = Vec::with_capacity(RTW88_TX_DESC_SIZE + RTW88_FW_CHUNK_BYTES);
         for chunk in fw.data.chunks(RTW88_FW_CHUNK_BYTES) {
-            let mut packet = Vec::with_capacity(RTW88_TX_DESC_SIZE + chunk.len());
+            packet.clear();
             let fw_desc = Rtw88TxDesc {
                 pkt_size: chunk.len() as u16,
                 offset: RTW88_TX_DESC_SIZE as u8,
@@ -1848,6 +1821,8 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8812buDriver<T> {
             ));
         }
         let eps = self.transport.endpoints();
+        let mgmt_pipe = eps.bulk_out_hi.unwrap_or(eps.bulk_out_be);
+        let mut scratch = Vec::with_capacity(RTW88_TX_DESC_SIZE + 1600);
         let mut idx = 0usize;
         while idx < frames.len() {
             let (meta, payload) = frames[idx];
@@ -1866,7 +1841,9 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8812buDriver<T> {
             let is_mgmt =
                 (payload[0] & 0x0C) == 0x00 || meta.flags.contains(FrameFlags::AWDL_ACTION);
             if is_mgmt {
-                if let Err(err) = self.transmit_frame(&meta, payload) {
+                if let Err(err) =
+                    self.send_aggregated_data_chunk(mgmt_pipe, &frames[idx..idx + 1], &mut scratch)
+                {
                     return Err((idx, err));
                 }
                 idx += 1;
@@ -1898,7 +1875,8 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8812buDriver<T> {
                 acc_bytes = acc_bytes.saturating_add(aligned_len);
                 idx += 1;
             }
-            if let Err(err) = self.send_aggregated_data_chunk(eps.bulk_out_be, &frames[start..idx])
+            if let Err(err) =
+                self.send_aggregated_data_chunk(eps.bulk_out_be, &frames[start..idx], &mut scratch)
             {
                 return Err((start, err));
             }
@@ -1917,52 +1895,26 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8812buDriver<T> {
 /// - HT 1SS/2SS (`0x0C..=0x1B`): MCS0..MCS15
 /// - VHT 1SS/2SS (`0x2C..=0x3F`): 1SS MCS0..MCS9 (`0x2C..=0x35`), 2SS MCS0..MCS9 (`0x36..=0x3F`)
 pub fn rtw88_encode_rate(meta: &FrameMeta) -> u8 {
+    use crate::driver::rate_step;
+    let r = meta.rate_mbps;
     if meta.flags.contains(FrameFlags::VHT) {
-        if meta.rate_mbps > 433 {
-            // VHT 2SS MCS0..MCS9 -> 0x36..0x3F
-            let mcs = match meta.rate_mbps {
-                434..=520 => 5,
-                521..=650 => 7,
-                651..=780 => 8,
-                _ => 9,
-            };
-            0x36 + mcs
+        if r > 433 {
+            0x36 + rate_step(r, &[(520, 5), (650, 7), (780, 8)], 9)
         } else {
-            // VHT 1SS MCS0..MCS9 -> 0x2C..0x35
-            let mcs = match meta.rate_mbps {
-                0..=40 => 0,
-                41..=80 => 2,
-                81..=150 => 4,
-                151..=260 => 6,
-                261..=360 => 7,
-                361..=400 => 8,
-                _ => 9,
-            };
-            0x2C + mcs
+            0x2C + rate_step(
+                r,
+                &[(40, 0), (80, 2), (150, 4), (260, 6), (360, 7), (400, 8)],
+                9,
+            )
         }
     } else if meta.flags.contains(FrameFlags::HT) {
-        if meta.rate_mbps > 150 {
-            // HT 2SS MCS8..MCS15 -> 0x14..0x1B
-            let mcs = match meta.rate_mbps {
-                151..=200 => 4,
-                201..=260 => 6,
-                _ => 7,
-            };
-            0x14 + mcs
+        if r > 150 {
+            0x14 + rate_step(r, &[(200, 4), (260, 6)], 7)
         } else {
-            // HT 1SS MCS0..MCS7 -> 0x0C..0x13
-            let mcs = match meta.rate_mbps {
-                0..=15 => 0,
-                16..=30 => 2,
-                31..=50 => 4,
-                51..=65 => 6,
-                _ => 7,
-            };
-            0x0C + mcs
+            0x0C + rate_step(r, &[(15, 0), (30, 2), (50, 4), (65, 6)], 7)
         }
     } else {
-        // Legacy OFDM: 6M=0x04, 12M=0x06, 24M=0x08, 54M=0x0B
-        encode_legacy_ofdm_rate(meta.rate_mbps)
+        encode_legacy_ofdm_rate(r)
     }
 }
 

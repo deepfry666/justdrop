@@ -67,29 +67,18 @@ impl FirmwareSpec {
     /// Returns the default firmware specification for a Tier 1 chipset, pre-populated with
     /// known upstream `linux-firmware` SHA-256 allowlist entries and size bounds.
     pub fn default_for_chipset(chipset: UsbChipset) -> Option<Self> {
-        match chipset {
-            UsbChipset::Rtl8812bu => Some(Self {
-                relative_path: RTW88_8822B_FW_PATH.to_string(),
-                min_bytes: MIN_FIRMWARE_BYTES,
-                max_bytes: MAX_FIRMWARE_BYTES,
-                exact_bytes: None,
-                allowed_sha256: vec![
-                    // Official upstream linux-firmware rtw88/rtw8822b_fw.bin (161,240 B)
-                    RTW88_8822B_FW_SHA256.to_string(),
-                ],
-            }),
-            UsbChipset::Rtl8912au => Some(Self {
-                relative_path: RTW89_8922A_FW_PATH.to_string(),
-                min_bytes: MIN_FIRMWARE_BYTES,
-                max_bytes: MAX_FIRMWARE_BYTES,
-                exact_bytes: None,
-                allowed_sha256: vec![
-                    // Official upstream linux-firmware rtw89/rtw8922a_fw-4.bin (v0.35.80.3, 1,849,226 B)
-                    RTW89_8922A_FW_SHA256.to_string(),
-                ],
-            }),
-            UsbChipset::PreModeswitchCdrom => None,
-        }
+        let (path, sha) = match chipset {
+            UsbChipset::Rtl8812bu => (RTW88_8822B_FW_PATH, RTW88_8822B_FW_SHA256),
+            UsbChipset::Rtl8912au => (RTW89_8922A_FW_PATH, RTW89_8922A_FW_SHA256),
+            UsbChipset::PreModeswitchCdrom => return None,
+        };
+        Some(Self {
+            relative_path: path.to_string(),
+            min_bytes: MIN_FIRMWARE_BYTES,
+            max_bytes: MAX_FIRMWARE_BYTES,
+            exact_bytes: None,
+            allowed_sha256: vec![sha.to_string()],
+        })
     }
 
     /// Validates that a hex SHA-256 string is well-formed (64 ASCII hex chars) and normalizes it.
@@ -117,13 +106,10 @@ pub struct FirmwareManifest {
 impl FirmwareManifest {
     /// Builds a manifest initialized with the default Tier 1 chipset specs.
     pub fn default_tier1() -> Self {
-        let mut entries = HashMap::new();
-        if let Some(spec) = FirmwareSpec::default_for_chipset(UsbChipset::Rtl8812bu) {
-            entries.insert(UsbChipset::Rtl8812bu.name().to_string(), spec);
-        }
-        if let Some(spec) = FirmwareSpec::default_for_chipset(UsbChipset::Rtl8912au) {
-            entries.insert(UsbChipset::Rtl8912au.name().to_string(), spec);
-        }
+        let entries = [UsbChipset::Rtl8812bu, UsbChipset::Rtl8912au]
+            .into_iter()
+            .filter_map(|c| FirmwareSpec::default_for_chipset(c).map(|s| (c.name().to_string(), s)))
+            .collect();
         Self {
             version: 1,
             entries,
@@ -146,11 +132,11 @@ impl FirmwareManifest {
         }
         for spec in manifest.entries.values_mut() {
             validate_relative_firmware_path(&spec.relative_path)?;
-            let mut normalized = Vec::with_capacity(spec.allowed_sha256.len());
-            for digest in &spec.allowed_sha256 {
-                normalized.push(FirmwareSpec::normalize_sha256(digest)?);
-            }
-            spec.allowed_sha256 = normalized;
+            spec.allowed_sha256 = spec
+                .allowed_sha256
+                .iter()
+                .map(|d| FirmwareSpec::normalize_sha256(d))
+                .collect::<Result<Vec<_>>>()?;
         }
         Ok(manifest)
     }
@@ -312,9 +298,9 @@ impl FirmwareStore {
         let mut last_error: Option<UsbRadioError> = None;
 
         for root in &self.search_dirs {
-            // Reject symbolic links on any intermediate path component as well as the target file.
+            // Reject symbolic links on any path component and retain the final metadata.
             let mut walk = root.clone();
-            let mut missing = false;
+            let mut last_meta: Option<fs::Metadata> = None;
             for comp in Path::new(&spec.relative_path).components() {
                 if let Component::Normal(seg) = comp {
                     walk.push(seg);
@@ -328,39 +314,25 @@ impl FirmwareStore {
                                             .to_string(),
                                 });
                             }
+                            last_meta = Some(meta);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            missing = true;
+                            last_meta = None;
                             break;
                         }
                         Err(e) => {
                             last_error = Some(UsbRadioError::Io(e));
-                            missing = true;
+                            last_meta = None;
                             break;
                         }
                     }
                 }
             }
-            if missing {
+            let Some(meta) = last_meta else {
                 continue;
-            }
-
-            let candidate = walk;
-            let meta = match fs::symlink_metadata(&candidate) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    last_error = Some(UsbRadioError::Io(e));
-                    continue;
-                }
             };
 
-            if meta.file_type().is_symlink() {
-                return Err(UsbRadioError::FirmwareInvalid {
-                    path: candidate,
-                    reason: "firmware path must not be a symbolic link".to_string(),
-                });
-            }
+            let candidate = walk;
             if !meta.file_type().is_file() {
                 return Err(UsbRadioError::FirmwareInvalid {
                     path: candidate,
@@ -385,20 +357,15 @@ impl FirmwareStore {
                 });
             }
 
-            let license_file_present = root.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
-                || root
-                    .join("LICENSES")
-                    .join(REALTEK_FIRMWARE_LICENSE_FILE)
-                    .is_file()
-                || candidate
-                    .parent()
-                    .map(|p| {
-                        p.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
-                            || p.join("LICENSES")
-                                .join(REALTEK_FIRMWARE_LICENSE_FILE)
-                                .is_file()
-                    })
-                    .unwrap_or(false);
+            let has_license = |dir: &Path| {
+                dir.join(REALTEK_FIRMWARE_LICENSE_FILE).is_file()
+                    || dir
+                        .join("LICENSES")
+                        .join(REALTEK_FIRMWARE_LICENSE_FILE)
+                        .is_file()
+            };
+            let license_file_present =
+                has_license(root) || candidate.parent().is_some_and(has_license);
 
             return Ok(VerifiedFirmware {
                 chipset,
@@ -426,47 +393,45 @@ impl FirmwareStore {
             .or_else(|| chipset.firmware_rel_path().map(str::to_string))
             .unwrap_or_default();
 
-        match self.load_verified(chipset) {
-            Ok(fw) => FirmwareProbeStatus {
-                chipset: chipset.name().to_string(),
-                relative_path: fw.relative_path,
-                found_path: Some(fw.source_path),
-                verified: true,
-                license_file_present: fw.license_file_present,
-                detail: format!(
+        let (found_path, verified, license_file_present, detail) = match self.load_verified(chipset)
+        {
+            Ok(fw) => (
+                Some(fw.source_path),
+                true,
+                fw.license_file_present,
+                format!(
                     "verified ({} bytes, sha256={})",
                     fw.data.len(),
                     fw.sha256_hex
                 ),
-            },
-            Err(UsbRadioError::FirmwareHashMismatch { path, actual }) => FirmwareProbeStatus {
-                chipset: chipset.name().to_string(),
-                relative_path: rel,
-                found_path: Some(path),
-                verified: false,
-                license_file_present: false,
-                detail: format!("SHA-256 mismatch (got {actual})"),
-            },
-            Err(err) => FirmwareProbeStatus {
-                chipset: chipset.name().to_string(),
-                relative_path: rel,
-                found_path: None,
-                verified: false,
-                license_file_present: false,
-                detail: err.to_string(),
-            },
+            ),
+            Err(UsbRadioError::FirmwareHashMismatch { path, actual }) => (
+                Some(path),
+                false,
+                false,
+                format!("SHA-256 mismatch (got {actual})"),
+            ),
+            Err(err) => (None, false, false, err.to_string()),
+        };
+        FirmwareProbeStatus {
+            chipset: chipset.name().to_string(),
+            relative_path: rel,
+            found_path,
+            verified,
+            license_file_present,
+            detail,
         }
     }
 }
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
-        out.push_str(&format!("{b:02x}"));
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
 }
@@ -494,23 +459,19 @@ fn validate_firmware_size(path: &Path, len: usize, spec: &FirmwareSpec) -> Resul
 
 fn validate_relative_firmware_path(rel: &str) -> Result<()> {
     let path = Path::new(rel);
-    if rel.is_empty() || path.is_absolute() {
+    if rel.is_empty() || path.is_absolute() || rel.contains('\\') || rel.contains('\0') {
         return Err(UsbRadioError::FirmwareInvalid {
             path: path.to_path_buf(),
-            reason: "firmware relative path must be non-empty and relative".to_string(),
+            reason: "firmware relative path must be non-empty, relative, and POSIX-formatted"
+                .to_string(),
         });
     }
-    for comp in path.components() {
-        match comp {
-            Component::Normal(_) => {}
-            _ => {
-                return Err(UsbRadioError::FirmwareInvalid {
-                    path: path.to_path_buf(),
-                    reason: "firmware relative path must not contain traversal or root components"
-                        .to_string(),
-                });
-            }
-        }
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(UsbRadioError::FirmwareInvalid {
+            path: path.to_path_buf(),
+            reason: "firmware relative path must not contain traversal or root components"
+                .to_string(),
+        });
     }
     Ok(())
 }

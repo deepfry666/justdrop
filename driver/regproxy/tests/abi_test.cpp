@@ -855,6 +855,19 @@ void test_dma_kill_switch_and_lifecycle() {
     EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_CR],            0xABCD0000u);
     EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_HISR0],         0xFFFFFFFFu);
     EXPECT_EQ(regs8821[regproxy::rtl8821ae_regs::R_8821AE_HISR1],         0xFFFFFFFFu);
+
+    /* Surprise-removal 0xFFFFFFFF ISR sanitizer & partial-mask IRQ splitting */
+    EXPECT_EQ(regproxy::sanitize_hw_isr32(0xFFFFFFFFu), 0u);
+    EXPECT_EQ(regproxy::sanitize_hw_isr32(0x00000000u), 0u);
+    EXPECT_EQ(regproxy::sanitize_hw_isr32(0x00000003u), 0x00000003u);
+
+    uint32_t matched = 0u, unmatched = 0u;
+    regproxy::split_irq_mask(0x0000000Du, 0x00000005u, matched, unmatched);
+    EXPECT_EQ(matched,   0x00000005u);
+    EXPECT_EQ(unmatched, 0x00000008u);
+    regproxy::split_irq_mask(0x0000000Du, 0u, matched, unmatched);
+    EXPECT_EQ(matched,   0x0000000Du);
+    EXPECT_EQ(unmatched, 0u);
 }
 
 } /* namespace */

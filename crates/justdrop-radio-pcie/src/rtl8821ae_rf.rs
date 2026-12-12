@@ -229,16 +229,6 @@ fn setbits_u8<T: RegProxyTransport + ?Sized>(
     transport.write8(reg, (cur & !clear) | set)
 }
 
-fn setbits_u16<T: RegProxyTransport + ?Sized>(
-    transport: &T,
-    reg: u32,
-    clear: u16,
-    set: u16,
-) -> Result<()> {
-    let cur = transport.read16(reg)?;
-    transport.write16(reg, (cur & !clear) | set)
-}
-
 fn setbits_u32<T: RegProxyTransport + ?Sized>(
     transport: &T,
     reg: u32,
@@ -262,37 +252,30 @@ fn flush_batch<T: RegProxyTransport + ?Sized>(
 
 /// Powers on the RTL8821AE MAC/power state machine (`r21a_power_on`).
 pub fn power_on_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Result<()> {
-    // Clear suspend and power-down bits (byte 1 of REG_APS_FSMCO).
-    setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        ((APS_FSMCO_AFSM_HSUS | APS_FSMCO_APDM_HPDN) >> 8) as u8,
-        0,
-    )?;
-    // Disable GPIO9 as EXT WAKEUP.
-    setbits_u8(transport, REG_GPIO_INTM + 2, 0x01, 0)?;
-    // Clear WL/PCIe suspend bits.
-    setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        ((APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE) >> 8) as u8,
-        0,
-    )?;
-    // Enable LDOA12 macro block for all interfaces.
-    setbits_u8(transport, REG_LDOA15_CTRL, 0, LDOA15_CTRL_EN)?;
-    // Disable BT_GPS_SEL pins.
-    setbits_u8(transport, 0x0067, 0x10, 0)?;
-    hw_delay_us(transport, 1_000);
-
-    // Release analog IPS to digital MAC isolation.
-    setbits_u8(transport, REG_SYS_ISO_CTRL, SYS_ISO_CTRL_IP2MAC, 0)?;
-    // Disable SW LPS and WL suspend.
-    setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        ((APS_FSMCO_APFM_RSM | APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE) >> 8) as u8,
-        0,
-    )?;
+    // Clear suspend/power-down/EXT-WAKEUP, enable LDOA12, disable BT_GPS_SEL, release IPS isolation.
+    let mut pre_ops = [
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            ((APS_FSMCO_AFSM_HSUS | APS_FSMCO_APDM_HPDN) >> 8) as u8,
+            0,
+        ),
+        RegProxyBatchOp::mask_write8(REG_GPIO_INTM + 2, 0x01, 0),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            ((APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE) >> 8) as u8,
+            0,
+        ),
+        RegProxyBatchOp::mask_write8(REG_LDOA15_CTRL, LDOA15_CTRL_EN, LDOA15_CTRL_EN),
+        RegProxyBatchOp::mask_write8(0x0067, 0x10, 0),
+        RegProxyBatchOp::delay_us(1_000),
+        RegProxyBatchOp::mask_write8(REG_SYS_ISO_CTRL, SYS_ISO_CTRL_IP2MAC, 0),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            ((APS_FSMCO_APFM_RSM | APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE) >> 8) as u8,
+            0,
+        ),
+    ];
+    transport.batch_reg(&mut pre_ops)?;
 
     // Wait for power-ready bit (APS_FSMCO_SUS_HOST).
     let mut ready = false;
@@ -309,27 +292,25 @@ pub fn power_on_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Resul
         ));
     }
 
-    // Release WLON reset.
-    setbits_u8(
-        transport,
-        REG_APS_FSMCO + 2,
-        0,
-        (APS_FSMCO_RDY_MACON >> 16) as u8,
-    )?;
-    // Disable HWPDN and WL suspend.
-    setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        ((APS_FSMCO_APDM_HPDN | APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE) >> 8) as u8,
-        0,
-    )?;
-    // Trigger MAC auto power-on and poll for self-clear.
-    setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        0,
-        (APS_FSMCO_APFM_ONMAC >> 8) as u8,
-    )?;
+    // Release WLON reset, disable HWPDN/WL suspend, and trigger MAC auto power-on.
+    let mut on_ops = [
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 2,
+            (APS_FSMCO_RDY_MACON >> 16) as u8,
+            (APS_FSMCO_RDY_MACON >> 16) as u8,
+        ),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            ((APS_FSMCO_APDM_HPDN | APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE) >> 8) as u8,
+            0,
+        ),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            (APS_FSMCO_APFM_ONMAC >> 8) as u8,
+            (APS_FSMCO_APFM_ONMAC >> 8) as u8,
+        ),
+    ];
+    transport.batch_reg(&mut on_ops)?;
     let mut mac_on = false;
     for _ in 0..5_000 {
         if (transport.read16(REG_APS_FSMCO)? & (APS_FSMCO_APFM_ONMAC as u16)) == 0 {
@@ -344,71 +325,61 @@ pub fn power_on_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Resul
         ));
     }
 
-    // Switch DPDT_SEL_P, PAPE_G/PAPE_A, and LNAON muxes to WL BB.
-    setbits_u8(transport, REG_LEDCFG3, 0, 0x01)?;
-    setbits_u8(transport, 0x0067, 0, 0x30)?;
-    setbits_u8(transport, 0x0025, 0x40, 0)?;
+    // Switch DPDT/PAPE/LNAON muxes, GPIO9/HSISR, XTAL trim + AFE misc, pause PCIe DMA, enable MAC CR.
+    let mut post_ops = [
+        RegProxyBatchOp::mask_write8(REG_LEDCFG3, 0x01, 0x01),
+        RegProxyBatchOp::mask_write8(0x0067, 0x30, 0x30),
+        RegProxyBatchOp::mask_write8(0x0025, 0x40, 0),
+        RegProxyBatchOp::mask_write8(REG_GPIO_INTM + 1, 0x02, 0x02),
+        RegProxyBatchOp::mask_write8(0x0063, 0x02, 0x02),
+        RegProxyBatchOp::mask_write8(0x0062, 0x02, 0),
+        RegProxyBatchOp::mask_write8(REG_HSIMR, 0x01, 0x01),
+        RegProxyBatchOp::mask_write8(REG_HSIMR + 2, 0x02, 0x02),
+        RegProxyBatchOp::write8(REG_MAC_PHY_CTRL + 2, 0x82),
+        RegProxyBatchOp::mask_write8(REG_AFE_MISC, 0x40, 0x40),
+        // Pause all PCIe DMA queues before enabling HCI DMA so live HW cannot touch unprogrammed DESA.
+        RegProxyBatchOp::write8(REG_PCIE_CTRL_REG + 1, 0xFF),
+        RegProxyBatchOp::write16(REG_CR, 0x0000),
+        RegProxyBatchOp::write16(
+            REG_CR,
+            CR_HCI_TXDMA_EN
+                | CR_TXDMA_EN
+                | CR_HCI_RXDMA_EN
+                | CR_RXDMA_EN
+                | CR_PROTOCOL_EN
+                | CR_SCHEDULE_EN
+                | CR_CALTMR_EN,
+        ),
+        RegProxyBatchOp::read32(REG_SYS_CFG),
+    ];
+    transport.batch_reg(&mut post_ops)?;
 
-    // GPIO9 / HSISR setup matching FreeBSD r21a_power_on.
-    setbits_u8(transport, REG_GPIO_INTM + 1, 0, 0x02)?;
-    setbits_u8(transport, 0x0063, 0, 0x02)?;
-    setbits_u8(transport, 0x0062, 0x02, 0)?;
-    setbits_u8(transport, REG_HSIMR, 0, 0x01)?;
-    setbits_u8(transport, REG_HSIMR + 2, 0, 0x02)?;
-
-    // XTAL trim + AFE misc.
-    transport.write8(REG_MAC_PHY_CTRL + 2, 0x82)?;
-    setbits_u8(transport, REG_AFE_MISC, 0, 0x40)?;
-
-    // Keep all PCIe DMA queues paused across MAC power-on before enabling HCI DMA in `REG_CR`,
-    // preventing live hardware from DMA'ing against unprogrammed `REG_RX_DESA = 0` before `start()`.
-    transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF)?;
-
-    // Enable MAC DMA, protocol, scheduler, and calibration timer (software crypto / raw monitor).
-    transport.write16(REG_CR, 0x0000)?;
-    setbits_u16(
-        transport,
-        REG_CR,
-        0,
-        CR_HCI_TXDMA_EN
-            | CR_TXDMA_EN
-            | CR_HCI_RXDMA_EN
-            | CR_RXDMA_EN
-            | CR_PROTOCOL_EN
-            | CR_SCHEDULE_EN
-            | CR_CALTMR_EN,
-    )?;
-
-    if (transport.read32(REG_SYS_CFG)? & SYS_CFG_TRP_BT_EN) != 0 {
-        setbits_u8(transport, REG_LDO_SWR_CTRL, 0, 0x40)?;
-    }
-
-    // Clear PCIe interrupt mitigation and MCU test register.
-    transport.write32(REG_INT_MIG, 0)?;
-    transport.write32(REG_MCUTST_1, 0)?;
+    let mut tail_ops = [
+        RegProxyBatchOp::write32(REG_INT_MIG, 0),
+        RegProxyBatchOp::write32(REG_MCUTST_1, 0),
+        RegProxyBatchOp::mask_write8(REG_LDO_SWR_CTRL, 0x40, 0x40),
+    ];
+    let tail_len = if (post_ops[13].value & SYS_CFG_TRP_BT_EN) != 0 {
+        3
+    } else {
+        2
+    };
+    transport.batch_reg(&mut tail_ops[..tail_len])?;
     Ok(())
 }
 
 /// Resets the RTL8821A 8051 MCU IO wrapper (`r21a_fw_reset`).
 pub fn fw_reset_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Result<()> {
-    setbits_u8(transport, REG_RSV_CTRL, 0x02, 0)?;
-    setbits_u8(transport, REG_RSV_CTRL + 1, 0x01, 0)?;
-    setbits_u8(
-        transport,
-        REG_SYS_FUNC_EN + 1,
-        (SYS_FUNC_EN_CPUEN >> 8) as u8,
-        0,
-    )?;
-
-    setbits_u8(transport, REG_RSV_CTRL, 0x02, 0)?;
-    setbits_u8(transport, REG_RSV_CTRL + 1, 0, 0x01)?;
-    setbits_u8(
-        transport,
-        REG_SYS_FUNC_EN + 1,
-        0,
-        (SYS_FUNC_EN_CPUEN >> 8) as u8,
-    )?;
-    Ok(())
+    let cpu_en = (SYS_FUNC_EN_CPUEN >> 8) as u8;
+    let mut ops = [
+        RegProxyBatchOp::mask_write8(REG_RSV_CTRL, 0x02, 0),
+        RegProxyBatchOp::mask_write8(REG_RSV_CTRL + 1, 0x01, 0),
+        RegProxyBatchOp::mask_write8(REG_SYS_FUNC_EN + 1, cpu_en, 0),
+        RegProxyBatchOp::mask_write8(REG_RSV_CTRL, 0x02, 0),
+        RegProxyBatchOp::mask_write8(REG_RSV_CTRL + 1, 0x01, 0x01),
+        RegProxyBatchOp::mask_write8(REG_SYS_FUNC_EN + 1, cpu_en, cpu_en),
+    ];
+    transport.batch_reg(&mut ops)
 }
 
 /// Uploads verified RTL8821AE 8051 microcode over BAR MMIO `0x1000..0x1FFF` (`rtwn_load_firmware`).
@@ -437,24 +408,47 @@ pub fn load_firmware_rtl8821ae<T: RegProxyTransport + ?Sized>(
     )?;
 
     let mut checksum_ok = false;
+    let mut batch = Vec::with_capacity(REGPROXY_MAX_BATCH_OPS);
     for _attempt in 0..3 {
         // Clear previous checksum report latch (write-1-to-clear / reset).
         setbits_u8(transport, REG_MCUFWDL, 0, MCUFWDL_CHKSUM_RPT as u8)?;
 
         for (page_idx, page_bytes) in code.chunks(RTL8821AE_FW_PAGE_SIZE).enumerate() {
-            let cur = transport.read32(REG_MCUFWDL)?;
             let page_bits = ((page_idx as u32) << MCUFWDL_PAGE_SHIFT) & MCUFWDL_PAGE_MASK;
-            transport.write32(REG_MCUFWDL, (cur & !MCUFWDL_PAGE_MASK) | page_bits)?;
+            batch.push(RegProxyBatchOp::mask_write32(
+                REG_MCUFWDL,
+                MCUFWDL_PAGE_MASK,
+                page_bits,
+            ));
 
-            let mut batch = Vec::with_capacity(REGPROXY_MAX_BATCH_OPS);
-            for (byte_off, &b) in page_bytes.iter().enumerate() {
-                batch.push(RegProxyBatchOp::write8(
-                    REG_FW_START_ADDR + byte_off as u32,
-                    b,
-                ));
+            // Write 4 KiB 8051 RAM pages in 32-bit DWORDs (4x fewer MMIO ops than byte writes,
+            // matching `_rtl8821ae_page_write` / `rtwn_write_4`), with byte tail if unaligned.
+            let mut off = 0usize;
+            while off + 4 <= page_bytes.len() {
                 if batch.len() >= REGPROXY_MAX_BATCH_OPS {
                     flush_batch(transport, &mut batch)?;
                 }
+                let word = u32::from_le_bytes([
+                    page_bytes[off],
+                    page_bytes[off + 1],
+                    page_bytes[off + 2],
+                    page_bytes[off + 3],
+                ]);
+                batch.push(RegProxyBatchOp::write32(
+                    REG_FW_START_ADDR + off as u32,
+                    word,
+                ));
+                off += 4;
+            }
+            while off < page_bytes.len() {
+                if batch.len() >= REGPROXY_MAX_BATCH_OPS {
+                    flush_batch(transport, &mut batch)?;
+                }
+                batch.push(RegProxyBatchOp::write8(
+                    REG_FW_START_ADDR + off as u32,
+                    page_bytes[off],
+                ));
+                off += 1;
             }
             flush_batch(transport, &mut batch)?;
         }
@@ -526,87 +520,106 @@ pub fn init_mac_and_llt_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) 
     }
     flush_batch(transport, &mut batch)?;
 
-    // 2. Initialize 255-page Linked List Table (`r92c_llt_init`).
+    // 2. Initialize 255-page Linked List Table (`r92c_llt_init`) in a single batched IOCTL
+    //    (765 ops <= REGPROXY_MAX_BATCH_OPS = 1024; 2.55 ms total delay <= 50 ms cap).
+    //    If any entry is still busy after 10 us on real hardware, wait and re-issue from there.
+    let mut llt_entries = [(0u8, 0u8); R12A_TXPKTBUF_COUNT as usize];
     for idx in 0..R21A_TX_PAGE_COUNT {
-        llt_write_entry(transport, idx, idx + 1)?;
+        llt_entries[idx as usize] = (idx, idx + 1);
     }
-    llt_write_entry(transport, R21A_TX_PAGE_COUNT, 0xFF)?;
+    llt_entries[R21A_TX_PAGE_COUNT as usize] = (R21A_TX_PAGE_COUNT, 0xFF);
     for idx in (R21A_TX_PAGE_COUNT + 1)..(R12A_TXPKTBUF_COUNT - 1) {
-        llt_write_entry(transport, idx, idx + 1)?;
+        llt_entries[idx as usize] = (idx, idx + 1);
     }
-    llt_write_entry(transport, R12A_TXPKTBUF_COUNT - 1, R21A_TX_PAGE_COUNT + 1)?;
+    llt_entries[(R12A_TXPKTBUF_COUNT - 1) as usize] =
+        (R12A_TXPKTBUF_COUNT - 1, R21A_TX_PAGE_COUNT + 1);
 
-    // 3. Configure queue page reservation (`RQPN`) and TX/RX FIFO boundaries.
-    transport.write8(REG_RQPN_NPQ, 0)?;
-    transport.write32(REG_RQPN, ((R12A_PUBQ_NPAGES as u32) << 16) | RQPN_LD)?;
+    batch.reserve(llt_entries.len() * 3);
+    for &(addr, data) in &llt_entries {
+        let cmd = LLT_INIT_OP_WRITE | ((addr as u32) << 8) | (data as u32);
+        batch.push(RegProxyBatchOp::write32(REG_LLT_INIT, cmd));
+        batch.push(RegProxyBatchOp::delay_us(10));
+        batch.push(RegProxyBatchOp::read32(REG_LLT_INIT));
+    }
+    transport.batch_reg(&mut batch)?;
+    let first_busy =
+        (0..llt_entries.len()).find(|&i| (batch[i * 3 + 2].value & LLT_INIT_OP_MASK) != 0);
+    batch.clear();
+    if let Some(start) = first_busy {
+        for &(addr, data) in &llt_entries[start..] {
+            llt_write_entry(transport, addr, data)?;
+        }
+    }
 
+    // 3. Configure RQPN, FIFO boundaries, PCIe DMA, interrupts, EDCA, timers, DARFRC/RARFRC, and CR
+    //    in one batched IOCTL instead of 60+ individual register round-trips.
     let tx_boundary = R21A_TX_PAGE_COUNT + 1;
-    transport.write8(REG_TXPKTBUF_BCNQ_BDNY, tx_boundary)?;
-    transport.write8(REG_TXPKTBUF_MGQ_BDNY, tx_boundary)?;
-    transport.write8(REG_TXPKTBUF_WMAC_LBK_BF_HD, tx_boundary)?;
-    transport.write8(REG_TRXFF_BNDY, tx_boundary)?;
-    transport.write8(REG_TDECTRL + 1, tx_boundary)?;
-
-    // Secondary beacon queue boundary (`r21a_init_bcnq1_boundary`).
-    transport.write8(REG_TXPKTBUF_BCNQ1_BDNY, R21A_BCNQ0_BOUNDARY)?;
-    transport.write8(REG_DWBCN1_CTRL + 1, R21A_BCNQ0_BOUNDARY)?;
-    setbits_u8(transport, REG_DWBCN1_CTRL + 2, 0, 0x02)?;
-
-    // PCIe queue mapping, TCR, RX FIFO boundary, PBP, and 32-byte RX PHY status info size.
-    transport.write16(REG_TRXDMA_CTRL, R21AE_PCIE_QMAP)?;
-    transport.write32(REG_TCR, R21AE_PCIE_TCR)?;
-    transport.write16(REG_TRXFF_BNDY + 2, R12A_RX_DMA_BUFFER_SIZE - 1)?;
-    transport.write8(REG_PBP, 0x11)?;
-    transport.write8(REG_RX_DRVINFO_SZ, (R21AE_PHY_STATUS_BYTES / 8) as u8)?;
-
-    // Mask and acknowledge interrupts on 0x0B0..0x0BC before enabling MAC TX/RX.
-    transport.write32(REG_HIMR0, 0)?;
-    transport.write32(REG_HIMR1, 0)?;
-    transport.write32(REG_HISR0, 0xFFFF_FFFF)?;
-    transport.write32(REG_HISR1, 0xFFFF_FFFF)?;
-
-    // Network type = NOLINK (raw monitor/AWDL), retry limits, EDCA, and 80 MHz clock timers.
-    setbits_u8(transport, REG_MSR, 0x03, 0x00)?;
-    transport.write16(REG_RL, 0x3030)?;
-    transport.write16(REG_SPEC_SIFS, 0x1010)?;
-    transport.write16(REG_MAC_SPEC_SIFS, 0x1010)?;
-    transport.write16(REG_SIFS_CCK, 0x1010)?;
-    transport.write16(REG_SIFS_OFDM, 0x0E0E)?;
-    transport.write32(REG_EDCA_BE_PARAM, 0x005E_A42B)?;
-    transport.write32(REG_EDCA_BK_PARAM, 0x0000_A44F)?;
-    transport.write32(REG_EDCA_VI_PARAM, 0x005E_4322)?;
-    transport.write32(REG_EDCA_VO_PARAM, 0x002F_3222)?;
-    transport.write8(REG_USTIME_TSF, 0x50)?;
-    transport.write8(REG_USTIME_EDCA, 0x50)?;
-
-    transport.write16(REG_FWHW_TXQ_CTRL, 0x1F80)?;
-    transport.write32(REG_FAST_EDCA_CTRL, 0x0308_7777)?;
-    transport.write8(REG_ACKTO, 0x80)?;
-    transport.write8(REG_BCN_CTRL0, 0x10)?;
-    transport.write8(REG_BCN_CTRL1, 0x10)?;
-    transport.write16(REG_TBTT_PROHIBIT, 0x6404)?;
-    transport.write8(REG_BCNDMATIM, 0x02)?;
-    transport.write16(REG_BCNTCFG, 0x660F)?;
-    transport.write8(REG_BCN_MAX_ERR, 0xFF)?;
-    transport.write32(REG_AGGLEN_LMT, 0x9999_7631)?;
-    transport.write8(REG_AGGR_BREAK_TIME, 0x16)?;
-    transport.write16(REG_SECCFG, 0x0000)?;
-    transport.write8(REG_HWSEQ_CTRL, 0xFF)?;
-    transport.write32(REG_BAR_MODE_CTRL, 0x0201_FFFF)?;
-    transport.write8(REG_NAV_UPPER, 0)?;
-    setbits_u8(transport, REG_GPIO_MUXCFG, GPIO_MUXCFG_ENBT, 0)?;
-
+    batch.extend_from_slice(&[
+        RegProxyBatchOp::write8(REG_RQPN_NPQ, 0),
+        RegProxyBatchOp::write32(REG_RQPN, ((R12A_PUBQ_NPAGES as u32) << 16) | RQPN_LD),
+        RegProxyBatchOp::write8(REG_TXPKTBUF_BCNQ_BDNY, tx_boundary),
+        RegProxyBatchOp::write8(REG_TXPKTBUF_MGQ_BDNY, tx_boundary),
+        RegProxyBatchOp::write8(REG_TXPKTBUF_WMAC_LBK_BF_HD, tx_boundary),
+        RegProxyBatchOp::write8(REG_TRXFF_BNDY, tx_boundary),
+        RegProxyBatchOp::write8(REG_TDECTRL + 1, tx_boundary),
+        // Secondary beacon queue boundary (`r21a_init_bcnq1_boundary`).
+        RegProxyBatchOp::write8(REG_TXPKTBUF_BCNQ1_BDNY, R21A_BCNQ0_BOUNDARY),
+        RegProxyBatchOp::write8(REG_DWBCN1_CTRL + 1, R21A_BCNQ0_BOUNDARY),
+        RegProxyBatchOp::mask_write8(REG_DWBCN1_CTRL + 2, 0x02, 0x02),
+        // PCIe queue mapping, TCR, RX FIFO boundary, PBP, and 32-byte RX PHY status info size.
+        RegProxyBatchOp::write16(REG_TRXDMA_CTRL, R21AE_PCIE_QMAP),
+        RegProxyBatchOp::write32(REG_TCR, R21AE_PCIE_TCR),
+        RegProxyBatchOp::write16(REG_TRXFF_BNDY + 2, R12A_RX_DMA_BUFFER_SIZE - 1),
+        RegProxyBatchOp::write8(REG_PBP, 0x11),
+        RegProxyBatchOp::write8(REG_RX_DRVINFO_SZ, (R21AE_PHY_STATUS_BYTES / 8) as u8),
+        // Mask and acknowledge interrupts on 0x0B0..0x0BC before enabling MAC TX/RX.
+        RegProxyBatchOp::write32(REG_HIMR0, 0),
+        RegProxyBatchOp::write32(REG_HIMR1, 0),
+        RegProxyBatchOp::write32(REG_HISR0, 0xFFFF_FFFF),
+        RegProxyBatchOp::write32(REG_HISR1, 0xFFFF_FFFF),
+        // Network type = NOLINK (raw monitor/AWDL), retry limits, EDCA, and 80 MHz clock timers.
+        RegProxyBatchOp::mask_write8(REG_MSR, 0x03, 0x00),
+        RegProxyBatchOp::write16(REG_RL, 0x3030),
+        RegProxyBatchOp::write16(REG_SPEC_SIFS, 0x1010),
+        RegProxyBatchOp::write16(REG_MAC_SPEC_SIFS, 0x1010),
+        RegProxyBatchOp::write16(REG_SIFS_CCK, 0x1010),
+        RegProxyBatchOp::write16(REG_SIFS_OFDM, 0x0E0E),
+        RegProxyBatchOp::write32(REG_EDCA_BE_PARAM, 0x005E_A42B),
+        RegProxyBatchOp::write32(REG_EDCA_BK_PARAM, 0x0000_A44F),
+        RegProxyBatchOp::write32(REG_EDCA_VI_PARAM, 0x005E_4322),
+        RegProxyBatchOp::write32(REG_EDCA_VO_PARAM, 0x002F_3222),
+        RegProxyBatchOp::write8(REG_USTIME_TSF, 0x50),
+        RegProxyBatchOp::write8(REG_USTIME_EDCA, 0x50),
+        RegProxyBatchOp::write16(REG_FWHW_TXQ_CTRL, 0x1F80),
+        RegProxyBatchOp::write32(REG_FAST_EDCA_CTRL, 0x0308_7777),
+        RegProxyBatchOp::write8(REG_ACKTO, 0x80),
+        RegProxyBatchOp::write8(REG_BCN_CTRL0, 0x10),
+        RegProxyBatchOp::write8(REG_BCN_CTRL1, 0x10),
+        RegProxyBatchOp::write16(REG_TBTT_PROHIBIT, 0x6404),
+        RegProxyBatchOp::write8(REG_BCNDMATIM, 0x02),
+        RegProxyBatchOp::write16(REG_BCNTCFG, 0x660F),
+        RegProxyBatchOp::write8(REG_BCN_MAX_ERR, 0xFF),
+        RegProxyBatchOp::write32(REG_AGGLEN_LMT, 0x9999_7631),
+        RegProxyBatchOp::write8(REG_AGGR_BREAK_TIME, 0x16),
+        RegProxyBatchOp::write16(REG_SECCFG, 0x0000),
+        RegProxyBatchOp::write8(REG_HWSEQ_CTRL, 0xFF),
+        RegProxyBatchOp::write32(REG_BAR_MODE_CTRL, 0x0201_FFFF),
+        RegProxyBatchOp::write8(REG_NAV_UPPER, 0),
+        RegProxyBatchOp::mask_write8(REG_GPIO_MUXCFG, GPIO_MUXCFG_ENBT, 0),
+    ]);
     for i in 0..8u32 {
-        transport.write8(REG_DARFRC + i, (i + 1) as u8)?;
-        transport.write8(REG_RARFRC + i, (i + 1) as u8)?;
+        batch.push(RegProxyBatchOp::write8(REG_DARFRC + i, (i + 1) as u8));
+        batch.push(RegProxyBatchOp::write8(REG_RARFRC + i, (i + 1) as u8));
     }
-
-    // Keep PCIe DMA queues paused until `start()` programs valid 32-bit ring base addresses.
-    transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF)?;
-
-    // Enable MAC TX and RX engines after FIFO boundaries are programmed.
-    setbits_u16(transport, REG_CR, 0, CR_MACTXEN | CR_MACRXEN)?;
-    Ok(())
+    // Keep PCIe DMA queues paused until `start()` programs valid 32-bit ring base addresses,
+    // then enable MAC TX and RX engines after FIFO boundaries are programmed.
+    batch.push(RegProxyBatchOp::write8(REG_PCIE_CTRL_REG + 1, 0xFF));
+    batch.push(RegProxyBatchOp::mask_write16(
+        REG_CR,
+        CR_MACTXEN | CR_MACRXEN,
+        CR_MACTXEN | CR_MACRXEN,
+    ));
+    flush_batch(transport, &mut batch)
 }
 
 /// Reads a 20-bit RTL8821A Path A RF (6052) register (`r12a_c_cut_rf_read`).
@@ -632,44 +645,27 @@ pub fn rf_write_rtl8821ae<T: RegProxyTransport + ?Sized>(
     transport.write32(REG_BB_LSSI_PARAM_A, encoded)
 }
 
-fn rf_setbits<T: RegProxyTransport + ?Sized>(
-    transport: &T,
-    rf_addr: u8,
-    clear: u32,
-    set: u32,
-) -> Result<()> {
-    let cur = rf_read_rtl8821ae(transport, rf_addr)?;
-    rf_write_rtl8821ae(transport, rf_addr, (cur & !clear) | set)
-}
-
 /// Initializes RTL8821AE Baseband, AGC, crystal calibration, RF Path A (6052), and antenna mux
 /// (`r12a_init_bb` + `r12a_init_rf` + `r12a_init_antsel`).
 pub fn init_bb_and_rf_rtl8821ae<T: RegProxyTransport + ?Sized>(
     transport: &T,
     board: &Rtl8821aeBoardConfig,
 ) -> Result<()> {
-    // Release BB and RF blocks from reset.
-    setbits_u16(
-        transport,
-        REG_SYS_FUNC_EN,
-        0,
-        SYS_FUNC_EN_USBA | SYS_FUNC_EN_BBRSTB | SYS_FUNC_EN_BB_GLB_RST,
-    )?;
+    // Release BB and RF blocks from reset, then write BB and AGC tables in batched IOCTLs.
     let rf_on = RF_CTRL_EN | RF_CTRL_RSTB | RF_CTRL_SDMRSTB;
-    transport.write8(REG_RF_CTRL, rf_on)?;
-    transport.write8(REG_RF_B_CTRL, rf_on)?;
-
-    // Write 172-entry BB table via batched MMIO writes.
+    let bb_en = SYS_FUNC_EN_USBA | SYS_FUNC_EN_BBRSTB | SYS_FUNC_EN_BB_GLB_RST;
     let mut batch = Vec::with_capacity(REGPROXY_MAX_BATCH_OPS);
+    batch.extend_from_slice(&[
+        RegProxyBatchOp::mask_write16(REG_SYS_FUNC_EN, bb_en, bb_en),
+        RegProxyBatchOp::write8(REG_RF_CTRL, rf_on),
+        RegProxyBatchOp::write8(REG_RF_B_CTRL, rf_on),
+    ]);
     for &(reg, val) in RTL8821A_BB_INIT {
         batch.push(RegProxyBatchOp::write32(reg as u32, val));
         if batch.len() >= REGPROXY_MAX_BATCH_OPS {
             flush_batch(transport, &mut batch)?;
         }
     }
-    flush_batch(transport, &mut batch)?;
-
-    // Write board-matched 128-entry AGC table to `0x081C`.
     for seg in select_agc_tables(board) {
         for &val in seg {
             batch.push(RegProxyBatchOp::write32(REG_BB_AGC_TABLE_WRITE, val));
@@ -678,22 +674,24 @@ pub fn init_bb_and_rf_rtl8821ae<T: RegProxyTransport + ?Sized>(
             }
         }
     }
-    flush_batch(transport, &mut batch)?;
-
     // Initialize Path A initial gain and program crystal calibration (`r21a_crystalcap_write`).
-    transport.write32(REG_BB_INITIAL_GAIN_A, 0x22)?;
-    hw_delay_us(transport, 1);
-    transport.write32(REG_BB_INITIAL_GAIN_A, 0x20)?;
-    hw_delay_us(transport, 1);
-
     let xtal = (board.crystal_cap & 0x3F) as u32;
     let packed_xtal = xtal | (xtal << 6);
-    setbits_u32(
-        transport,
-        REG_MAC_PHY_CTRL,
-        R21A_MAC_PHY_CRYSTALCAP_MASK,
-        (packed_xtal << R21A_MAC_PHY_CRYSTALCAP_SHIFT) & R21A_MAC_PHY_CRYSTALCAP_MASK,
-    )?;
+    if batch.len() + 5 > REGPROXY_MAX_BATCH_OPS {
+        flush_batch(transport, &mut batch)?;
+    }
+    batch.extend_from_slice(&[
+        RegProxyBatchOp::write32(REG_BB_INITIAL_GAIN_A, 0x22),
+        RegProxyBatchOp::delay_us(1),
+        RegProxyBatchOp::write32(REG_BB_INITIAL_GAIN_A, 0x20),
+        RegProxyBatchOp::delay_us(1),
+        RegProxyBatchOp::mask_write32(
+            REG_MAC_PHY_CTRL,
+            R21A_MAC_PHY_CRYSTALCAP_MASK,
+            (packed_xtal << R21A_MAC_PHY_CRYSTALCAP_SHIFT) & R21A_MAC_PHY_CRYSTALCAP_MASK,
+        ),
+    ]);
+    flush_batch(transport, &mut batch)?;
 
     // Program RF Path A (6052) register segments, flushing before delay pseudo-registers (> 0xF8).
     for seg in select_rf_tables(board) {
@@ -710,12 +708,17 @@ pub fn init_bb_and_rf_rtl8821ae<T: RegProxyTransport + ?Sized>(
             }
         }
     }
-    flush_batch(transport, &mut batch)?;
-
     // Configure default antenna select (`r12a_init_antsel`).
-    transport.write8(REG_LEDCFG2, 0x82)?;
-    setbits_u32(transport, REG_BB_FPGA0_RFPARAM0, 0, 0x2000)?;
-    Ok(())
+    if batch.len() + 2 > REGPROXY_MAX_BATCH_OPS {
+        flush_batch(transport, &mut batch)?;
+    }
+    batch.push(RegProxyBatchOp::write8(REG_LEDCFG2, 0x82));
+    batch.push(RegProxyBatchOp::mask_write32(
+        REG_BB_FPGA0_RFPARAM0,
+        0x2000,
+        0x2000,
+    ));
+    flush_batch(transport, &mut batch)
 }
 
 /// Resolves the effective RFE type index (`0..=63`) from `board.rfe_option` and external PA/LNA
@@ -755,186 +758,202 @@ pub fn set_rfe_type_rtl8821ae<T: RegProxyTransport + ?Sized>(
     board: &Rtl8821aeBoardConfig,
 ) -> Result<u8> {
     let rfe_type = resolve_rfe_type_rtl8821ae(board);
-
-    // Ensure DPDT_SEL_P, PAPE_G/PAPE_A, and LNAON are routed from WL BB (`r21a_power_on`).
-    setbits_u8(transport, REG_LEDCFG3, 0, 0x01)?;
-    setbits_u8(transport, REG_BB_PAD_CTRL + 3, 0, 0x30)?;
-    // Configure antenna-select DPDT mux (`r12a_init_antsel`).
-    transport.write8(REG_LEDCFG2, 0x82)?;
-    setbits_u32(transport, REG_BB_FPGA0_RFPARAM0, 0, 0x2000)?;
-    // Enable BT GPIO mux on BT-combo modules; keep exclusive WL ownership on non-BT boards.
-    if board.bt_coex {
-        setbits_u8(transport, REG_GPIO_MUXCFG, 0, GPIO_MUXCFG_ENBT)?;
-    } else {
-        setbits_u8(transport, REG_GPIO_MUXCFG, GPIO_MUXCFG_ENBT, 0)?;
-    }
-
-    // Select BB Page C before writing Path A RFE control/pinmux/inversion registers.
-    setbits_u32(transport, REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0)?;
-    transport.write32(REG_BB_RFE_CTRL_A, 0x0050_8240)?;
-
+    let mut ops = Vec::with_capacity(11);
+    ops.extend_from_slice(&[
+        RegProxyBatchOp::mask_write8(REG_LEDCFG3, 0x01, 0x01),
+        RegProxyBatchOp::mask_write8(REG_BB_PAD_CTRL + 3, 0x30, 0x30),
+        RegProxyBatchOp::write8(REG_LEDCFG2, 0x82),
+        RegProxyBatchOp::mask_write32(REG_BB_FPGA0_RFPARAM0, 0x2000, 0x2000),
+        RegProxyBatchOp::mask_write8(
+            REG_GPIO_MUXCFG,
+            GPIO_MUXCFG_ENBT,
+            if board.bt_coex { GPIO_MUXCFG_ENBT } else { 0 },
+        ),
+        RegProxyBatchOp::mask_write32(REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0),
+        RegProxyBatchOp::write32(REG_BB_RFE_CTRL_A, 0x0050_8240),
+        RegProxyBatchOp::write32(
+            REG_BB_RFE_PINMUX_A,
+            if rfe_type == 3 {
+                0x5433_7770
+            } else {
+                0x7777_5747
+            },
+        ),
+    ]);
     match rfe_type {
-        0 => {
-            transport.write32(REG_BB_RFE_PINMUX_A, 0x7777_5747)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0150_0000, 0)?;
-        }
-        1 => {
-            transport.write32(REG_BB_RFE_PINMUX_A, 0x7777_5747)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x3FF0_0000, 0)?;
-        }
+        0 => ops.push(RegProxyBatchOp::mask_write32(
+            REG_BB_RFE_INV_A,
+            0x0150_0000,
+            0,
+        )),
+        1 => ops.push(RegProxyBatchOp::mask_write32(
+            REG_BB_RFE_INV_A,
+            0x3FF0_0000,
+            0,
+        )),
         3 => {
-            transport.write32(REG_BB_RFE_PINMUX_A, 0x5433_7770)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x3FF0_0000, 0x0100_0000)?;
-            setbits_u32(transport, REG_BB_ANTSEL_SW, 0x0303, 0x0001)?;
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_INV_A,
+                0x3FF0_0000,
+                0x0100_0000,
+            ));
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_ANTSEL_SW,
+                0x0303,
+                0x0001,
+            ));
         }
-        4 => {
-            transport.write32(REG_BB_RFE_PINMUX_A, 0x7777_5747)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x3FF0_0000, 0x1000_0000)?;
-        }
-        5 => {
-            transport.write32(REG_BB_RFE_PINMUX_A, 0x7777_5747)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0100_0000, 0)?;
-        }
-        _ => {
-            // Default RTL8821A (`r21a_priv.h` baseline, e.g., rfe_option = 2).
-            transport.write32(REG_BB_RFE_PINMUX_A, 0x7777_5747)?;
-            transport.write32(REG_BB_RFE_INV_A, 0x1000_0077)?;
-        }
+        4 => ops.push(RegProxyBatchOp::mask_write32(
+            REG_BB_RFE_INV_A,
+            0x3FF0_0000,
+            0x1000_0000,
+        )),
+        5 => ops.push(RegProxyBatchOp::mask_write32(
+            REG_BB_RFE_INV_A,
+            0x0100_0000,
+            0,
+        )),
+        _ => ops.push(RegProxyBatchOp::write32(REG_BB_RFE_INV_A, 0x1000_0077)),
     }
-
+    transport.batch_reg(&mut ops)?;
     Ok(rfe_type)
 }
 
-fn bypass_ext_lna_2ghz<T: RegProxyTransport + ?Sized>(transport: &T) -> Result<()> {
-    setbits_u32(transport, REG_BB_RFE_INV_A, 0x0050_0000, 0)?;
-    setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0, 0x0707)?;
-    Ok(())
+fn push_bypass_ext_lna_2ghz(ops: &mut Vec<RegProxyBatchOp>) {
+    ops.push(RegProxyBatchOp::mask_write32(
+        REG_BB_RFE_INV_A,
+        0x0050_0000,
+        0,
+    ));
+    ops.push(RegProxyBatchOp::mask_write32(
+        REG_BB_RFE_PINMUX_A,
+        0x0707,
+        0x0707,
+    ));
 }
 
-fn set_band_2ghz<T: RegProxyTransport + ?Sized>(
-    transport: &T,
-    board: &Rtl8821aeBoardConfig,
-) -> Result<()> {
-    setbits_u32(transport, REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0)?;
-    setbits_u32(
-        transport,
-        REG_BB_OFDMCCK_EN,
-        0,
-        BB_OFDMCCK_EN_CCK | BB_OFDMCCK_EN_OFDM,
-    )?;
-
-    // Apply RFE-type-specific upper switch routing (`r12a_chan.c`) while preserving RTL8821A
-    // Path A 2.4 GHz PA/LNA pinmux semantics (`r21a_chan.c:r21a_set_band_2ghz`).
-    match resolve_rfe_type_rtl8821ae(board) {
+fn push_rfe_band_switch(ops: &mut Vec<RegProxyBatchOp>, rfe_type: u8, is_5ghz: bool) {
+    match rfe_type {
         3 => {
-            setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0xFFFF_0000, 0x5433_0000)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0100_0000, 0x0100_0000)?;
-            setbits_u32(transport, REG_BB_ANTSEL_SW, 0x0303, 0x0001)?;
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_PINMUX_A,
+                0xFFFF_0000,
+                0x5433_0000,
+            ));
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_INV_A,
+                0x0100_0000,
+                0x0100_0000,
+            ));
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_ANTSEL_SW,
+                0x0303,
+                0x0001,
+            ));
         }
         5 => {
-            transport.write8(REG_BB_RFE_PINMUX_A + 2, 0x77)?;
-            setbits_u8(transport, REG_BB_RFE_INV_A + 3, 0x01, 0)?;
+            ops.push(RegProxyBatchOp::write8(
+                REG_BB_RFE_PINMUX_A + 2,
+                if is_5ghz { 0x33 } else { 0x77 },
+            ));
+            ops.push(RegProxyBatchOp::mask_write8(
+                REG_BB_RFE_INV_A + 3,
+                0x01,
+                u8::from(is_5ghz),
+            ));
         }
         0 | 1 | 2 | 4 => {
-            setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0xFFFF_0000, 0x7777_0000)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0100_0000, 0)?;
+            let inv = if is_5ghz && rfe_type != 1 {
+                0x0100_0000
+            } else {
+                0
+            };
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_PINMUX_A,
+                0xFFFF_0000,
+                0x7777_0000,
+            ));
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_INV_A,
+                0x0100_0000,
+                inv,
+            ));
         }
         _ => {}
     }
-
-    // Turn off 5 GHz PA and LNA pins (`r21a_set_band_2ghz`).
-    setbits_u32(
-        transport,
-        REG_BB_RFE_PINMUX_A,
-        RFE_PINMUX_LNA_MASK | RFE_PINMUX_PA_A_MASK,
-        0x0000_7070,
-    )?;
-
-    if board.ext_lna_2g {
-        setbits_u32(transport, REG_BB_RFE_INV_A, 0x0040_0000, 0x0010_0000)?;
-        setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0x0000_0505, 0x0000_0202)?;
-    } else {
-        bypass_ext_lna_2ghz(transport)?;
-    }
-
-    // Select 2.4 GHz AGC table (`0x0C1C[11:8] = 0`).
-    setbits_u32(transport, REG_BB_TX_SCALE_A, 0x0000_0F00, 0)?;
-    setbits_u32(transport, REG_BB_TX_PATH, 0x0000_00F0, 0x0000_0010)?;
-    setbits_u32(transport, REG_BB_CCK_RX_PATH, 0x0F00_0000, 0x0100_0000)?;
-    setbits_u32(
-        transport,
-        REG_RRSR,
-        RRSR_RATE_BITMAP_MASK,
-        RRSR_RATE_MASK_2GHZ,
-    )?;
-    transport.write8(REG_CCK_CHECK, 0)?;
-    Ok(())
 }
 
-fn set_band_5ghz<T: RegProxyTransport + ?Sized>(
+fn set_band_rtl8821ae<T: RegProxyTransport + ?Sized>(
     transport: &T,
     board: &Rtl8821aeBoardConfig,
+    is_5ghz: bool,
 ) -> Result<()> {
-    setbits_u32(transport, REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0)?;
-
-    // Apply RFE-type-specific upper switch routing (`r12a_chan.c`) before enabling 5 GHz PA/LNA.
-    match resolve_rfe_type_rtl8821ae(board) {
-        0 | 2 | 4 => {
-            setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0xFFFF_0000, 0x7777_0000)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0100_0000, 0x0100_0000)?;
-        }
-        1 => {
-            setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0xFFFF_0000, 0x7777_0000)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0100_0000, 0)?;
-        }
-        3 => {
-            setbits_u32(transport, REG_BB_RFE_PINMUX_A, 0xFFFF_0000, 0x5433_0000)?;
-            setbits_u32(transport, REG_BB_RFE_INV_A, 0x0100_0000, 0x0100_0000)?;
-            setbits_u32(transport, REG_BB_ANTSEL_SW, 0x0303, 0x0001)?;
-        }
-        5 => {
-            transport.write8(REG_BB_RFE_PINMUX_A + 2, 0x33)?;
-            setbits_u8(transport, REG_BB_RFE_INV_A + 3, 0, 0x01)?;
-        }
-        _ => {}
+    let mut ops = Vec::with_capacity(16);
+    ops.push(RegProxyBatchOp::mask_write32(
+        REG_BB_TXAGC_TABLE_SELECT,
+        BB_PAGE_C1_SELECT,
+        0,
+    ));
+    if !is_5ghz {
+        ops.push(RegProxyBatchOp::mask_write32(
+            REG_BB_OFDMCCK_EN,
+            BB_OFDMCCK_EN_CCK | BB_OFDMCCK_EN_OFDM,
+            BB_OFDMCCK_EN_CCK | BB_OFDMCCK_EN_OFDM,
+        ));
     }
-
-    // Enable 5 GHz PA and LNA pins (`r21a_set_band_5ghz`).
-    setbits_u32(
-        transport,
+    push_rfe_band_switch(&mut ops, resolve_rfe_type_rtl8821ae(board), is_5ghz);
+    ops.push(RegProxyBatchOp::mask_write32(
         REG_BB_RFE_PINMUX_A,
         RFE_PINMUX_LNA_MASK | RFE_PINMUX_PA_A_MASK,
-        0x0000_5040,
-    )?;
-    if board.ext_lna_2g {
-        bypass_ext_lna_2ghz(transport)?;
-    }
-
-    transport.write8(REG_CCK_CHECK, CCK_CHECK_5GHZ)?;
-    for _ in 0..100 {
-        if (transport.read16(REG_TXPKT_EMPTY)? & 0x0030) == 0x0030 {
-            break;
+        if is_5ghz { 0x0000_5040 } else { 0x0000_7070 },
+    ));
+    if is_5ghz {
+        if board.ext_lna_2g {
+            push_bypass_ext_lna_2ghz(&mut ops);
         }
-        hw_delay_us(transport, 25);
+        ops.push(RegProxyBatchOp::write8(REG_CCK_CHECK, CCK_CHECK_5GHZ));
+        flush_batch(transport, &mut ops)?;
+        for _ in 0..100 {
+            if (transport.read16(REG_TXPKT_EMPTY)? & 0x0030) == 0x0030 {
+                break;
+            }
+            hw_delay_us(transport, 25);
+        }
+        ops.extend_from_slice(&[
+            RegProxyBatchOp::mask_write32(
+                REG_BB_OFDMCCK_EN,
+                BB_OFDMCCK_EN_CCK | BB_OFDMCCK_EN_OFDM,
+                BB_OFDMCCK_EN_OFDM,
+            ),
+            RegProxyBatchOp::mask_write32(REG_BB_TX_SCALE_A, 0x0000_0F00, 0x0000_0100),
+            RegProxyBatchOp::mask_write32(REG_BB_TX_PATH, 0x0000_00F0, 0),
+            RegProxyBatchOp::mask_write32(REG_BB_CCK_RX_PATH, 0x0F00_0000, 0x0F00_0000),
+            RegProxyBatchOp::mask_write32(REG_RRSR, RRSR_RATE_BITMAP_MASK, RRSR_RATE_MASK_5GHZ),
+        ]);
+    } else {
+        if board.ext_lna_2g {
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_INV_A,
+                0x0050_0000,
+                0x0010_0000,
+            ));
+            ops.push(RegProxyBatchOp::mask_write32(
+                REG_BB_RFE_PINMUX_A,
+                0x0000_0707,
+                0x0000_0202,
+            ));
+        } else {
+            push_bypass_ext_lna_2ghz(&mut ops);
+        }
+        ops.extend_from_slice(&[
+            RegProxyBatchOp::mask_write32(REG_BB_TX_SCALE_A, 0x0000_0F00, 0),
+            RegProxyBatchOp::mask_write32(REG_BB_TX_PATH, 0x0000_00F0, 0x0000_0010),
+            RegProxyBatchOp::mask_write32(REG_BB_CCK_RX_PATH, 0x0F00_0000, 0x0100_0000),
+            RegProxyBatchOp::mask_write32(REG_RRSR, RRSR_RATE_BITMAP_MASK, RRSR_RATE_MASK_2GHZ),
+            RegProxyBatchOp::write8(REG_CCK_CHECK, 0),
+        ]);
     }
-
-    // Enable OFDM only on 5 GHz and select 5 GHz AGC table (`0x0C1C[11:8] = 1`).
-    setbits_u32(
-        transport,
-        REG_BB_OFDMCCK_EN,
-        BB_OFDMCCK_EN_CCK,
-        BB_OFDMCCK_EN_OFDM,
-    )?;
-    setbits_u32(transport, REG_BB_TX_SCALE_A, 0x0000_0F00, 0x0000_0100)?;
-    setbits_u32(transport, REG_BB_TX_PATH, 0x0000_00F0, 0)?;
-    setbits_u32(transport, REG_BB_CCK_RX_PATH, 0, 0x0F00_0000)?;
-    setbits_u32(
-        transport,
-        REG_RRSR,
-        RRSR_RATE_BITMAP_MASK,
-        RRSR_RATE_MASK_5GHZ,
-    )?;
-    Ok(())
+    flush_batch(transport, &mut ops)
 }
 
 #[inline]
@@ -953,24 +972,10 @@ pub fn set_txpower_rtl8821ae<T: RegProxyTransport + ?Sized>(
     bw: ChannelBandwidth,
 ) -> Result<Rtl8821aeChannelTxPower> {
     let pwr = cal.txpower_for_channel(channel, bw);
-    let mut ops = Vec::with_capacity(8);
-    if !pwr.is_5ghz {
-        let cck_q = pack_quad_u8(pwr.cck);
-        ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_CCK11_1_A, cck_q));
-    }
     let ofdm_q = pack_quad_u8(pwr.ofdm);
     let ht_q = pack_quad_u8(pwr.ht_mcs);
     let vht_q = pack_quad_u8(pwr.vht_1ss);
     let vht_8_9 = (pwr.vht_1ss as u32) | ((pwr.vht_1ss as u32) << 8);
-
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_OFDM18_6_A, ofdm_q));
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_OFDM54_24_A, ofdm_q));
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_MCS3_0_A, ht_q));
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_MCS7_4_A, ht_q));
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_NSS1_3_0_A, vht_q));
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_NSS1_7_4_A, vht_q));
-    ops.push(RegProxyBatchOp::write32(REG_BB_TXAGC_NSS2_1_1_8_A, vht_8_9));
-    transport.batch_reg(&mut ops)?;
 
     // Program Path A TX power training backoff thresholds (`r12a_tx_power_training`).
     let mut level = i32::from(pwr.ht_mcs);
@@ -979,22 +984,30 @@ pub fn set_txpower_rtl8821ae<T: RegProxyTransport + ?Sized>(
         level = (level - step).max(2);
         train |= ((level as u32) & 0xFF) << (idx * 8);
     }
-    setbits_u32(transport, REG_BB_TX_PWR_TRAINING_A, 0x00FF_FFFF, train)?;
 
-    // Apply eFuse baseband TX swing (`r12a_set_band` lines 470-490).
-    setbits_u32(
-        transport,
-        REG_BB_TX_SCALE_A,
-        0xFFE0_0000,
-        u32::from(pwr.bb_swing_a) << 21,
-    )?;
-    setbits_u32(
-        transport,
-        REG_BB_TX_SCALE_B,
-        0xFFE0_0000,
-        u32::from(pwr.bb_swing_b) << 21,
-    )?;
-
+    let mut ops = [
+        RegProxyBatchOp::write32(REG_BB_TXAGC_OFDM18_6_A, ofdm_q),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_OFDM54_24_A, ofdm_q),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_MCS3_0_A, ht_q),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_MCS7_4_A, ht_q),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_NSS1_3_0_A, vht_q),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_NSS1_7_4_A, vht_q),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_NSS2_1_1_8_A, vht_8_9),
+        RegProxyBatchOp::mask_write32(REG_BB_TX_PWR_TRAINING_A, 0x00FF_FFFF, train),
+        RegProxyBatchOp::mask_write32(
+            REG_BB_TX_SCALE_A,
+            0xFFE0_0000,
+            u32::from(pwr.bb_swing_a) << 21,
+        ),
+        RegProxyBatchOp::mask_write32(
+            REG_BB_TX_SCALE_B,
+            0xFFE0_0000,
+            u32::from(pwr.bb_swing_b) << 21,
+        ),
+        RegProxyBatchOp::write32(REG_BB_TXAGC_CCK11_1_A, pack_quad_u8(pwr.cck)),
+    ];
+    let len = if pwr.is_5ghz { 10 } else { 11 };
+    transport.batch_reg(&mut ops[..len])?;
     Ok(pwr)
 }
 
@@ -1010,11 +1023,7 @@ pub fn tune_channel_rtl8821ae<T: RegProxyTransport + ?Sized>(
 ) -> Result<()> {
     let cfg = compute_8852c_channel_config(channel, bw)?;
     let is_5ghz = cfg.center_ch > 14;
-    if is_5ghz {
-        set_band_5ghz(transport, board)?;
-    } else {
-        set_band_2ghz(transport, board)?;
-    }
+    set_band_rtl8821ae(transport, board, is_5ghz)?;
 
     let center = cfg.center_ch;
     let fc_area = match center {
@@ -1024,91 +1033,87 @@ pub fn tune_channel_rtl8821ae<T: RegProxyTransport + ?Sized>(
         118..=u16::MAX => 0x0824_0000,
         _ => 0x12D4_0000,
     };
-    setbits_u32(transport, REG_BB_FC_AREA, 0x1FFE_0000, fc_area)?;
-
-    // Program RF 0x18 band bits [18:16]/[9:8] and center channel [7:0].
     let rf_band = match center {
         36..=64 => 0x10100,
         100..=140 => 0x30100,
         141..=u16::MAX => 0x50100,
         _ => 0x00000,
     };
-    rf_setbits(transport, RF_REG_CHNLBW, 0x70300, rf_band)?;
-    rf_setbits(transport, RF_REG_CHNLBW, 0x000FF, (center & 0xFF) as u32)?;
 
+    // Single RF read for `RF_REG_CHNLBW` (`0x18`), combining band + center + BW writes cleanly.
+    let mut chnlbw = rf_read_rtl8821ae(transport, RF_REG_CHNLBW)?;
+    chnlbw = (chnlbw & !0x703FF) | rf_band | (center & 0xFF) as u32;
+    rf_write_rtl8821ae(transport, RF_REG_CHNLBW, chnlbw)?;
+
+    let mut bw_ops = Vec::with_capacity(8);
+    bw_ops.push(RegProxyBatchOp::mask_write32(
+        REG_BB_FC_AREA,
+        0x1FFE_0000,
+        fc_area,
+    ));
     let rf_bw_bits: u32 = match bw {
-        ChannelBandwidth::Mhz80 => {
+        ChannelBandwidth::Mhz80 | ChannelBandwidth::Mhz40 => {
+            let is_80 = bw == ChannelBandwidth::Mhz80;
             let ext20 = cfg.txsc20 & 0x0F;
-            let ext40 = cfg.txsc40 & 0x0F;
-            let txsc = ext20 | (ext40 << 4);
-            setbits_u16(transport, REG_WMAC_TRXPTCL_CTL, 0x0180, 0x0100)?;
-            transport.write8(REG_DATA_SEC, txsc)?;
-            setbits_u32(transport, REG_BB_RFMOD, 0x0030_03C3, 0x0030_0202)?;
-            setbits_u32(transport, REG_BB_ADC_BUF_CLK, 0, 0x4000_0000)?;
-            setbits_u32(
-                transport,
-                REG_BB_RFMOD,
-                BB_RFMOD_EXT_CHAN_MASK,
-                ((ext20 as u32) << BB_RFMOD_EXT_CHAN_SHIFT) & BB_RFMOD_EXT_CHAN_MASK,
-            )?;
-            setbits_u32(
-                transport,
-                REG_BB_CCA_ON_SEC,
-                BB_CCA_ON_SEC_EXT_MASK,
-                ((ext20 as u32) << BB_CCA_ON_SEC_EXT_SHIFT) & BB_CCA_ON_SEC_EXT_MASK,
-            )?;
-            let peak_th = if (transport.read8(0x0837)? & 0x04) != 0 {
-                0x0140_0000
+            let txsc = if is_80 {
+                ext20 | ((cfg.txsc40 & 0x0F) << 4)
             } else {
-                0x01C0_0000
+                ext20
             };
-            setbits_u32(transport, REG_BB_L1_PEAK_TH, 0x03C0_0000, peak_th)?;
-            0x000
-        }
-        ChannelBandwidth::Mhz40 => {
-            let ext20 = cfg.txsc20 & 0x0F;
-            setbits_u16(transport, REG_WMAC_TRXPTCL_CTL, 0x0100, 0x0080)?;
-            transport.write8(REG_DATA_SEC, ext20)?;
-            setbits_u32(transport, REG_BB_RFMOD, 0x0030_03C3, 0x0030_0201)?;
-            setbits_u32(transport, REG_BB_ADC_BUF_CLK, 0x4000_0000, 0)?;
-            setbits_u32(
-                transport,
-                REG_BB_RFMOD,
-                BB_RFMOD_EXT_CHAN_MASK,
-                ((ext20 as u32) << BB_RFMOD_EXT_CHAN_SHIFT) & BB_RFMOD_EXT_CHAN_MASK,
-            )?;
-            setbits_u32(
-                transport,
-                REG_BB_CCA_ON_SEC,
-                BB_CCA_ON_SEC_EXT_MASK,
-                ((ext20 as u32) << BB_CCA_ON_SEC_EXT_SHIFT) & BB_CCA_ON_SEC_EXT_MASK,
-            )?;
-            let peak_th = if (transport.read8(0x0837)? & 0x04) != 0 {
-                0x0180_0000
-            } else {
-                0x0200_0000
+            let peak_th = match (is_80, (transport.read8(0x0837)? & 0x04) != 0) {
+                (true, true) => 0x0140_0000,
+                (true, false) => 0x01C0_0000,
+                (false, true) => 0x0180_0000,
+                (false, false) => 0x0200_0000,
             };
-            setbits_u32(transport, REG_BB_L1_PEAK_TH, 0x03C0_0000, peak_th)?;
-            if !is_5ghz {
-                if ext20 == 2 {
-                    setbits_u32(transport, REG_BB_CCK0_SYSTEM, 0x10, 0)?;
-                } else {
-                    setbits_u32(transport, REG_BB_CCK0_SYSTEM, 0, 0x10)?;
-                }
+            let rfmod_val = (if is_80 { 0x0030_0202 } else { 0x0030_0201 })
+                | (((ext20 as u32) << BB_RFMOD_EXT_CHAN_SHIFT) & BB_RFMOD_EXT_CHAN_MASK);
+            bw_ops.extend_from_slice(&[
+                RegProxyBatchOp::mask_write16(
+                    REG_WMAC_TRXPTCL_CTL,
+                    0x0180,
+                    if is_80 { 0x0100 } else { 0x0080 },
+                ),
+                RegProxyBatchOp::write8(REG_DATA_SEC, txsc),
+                RegProxyBatchOp::mask_write32(
+                    REG_BB_RFMOD,
+                    0x0030_03C3 | BB_RFMOD_EXT_CHAN_MASK,
+                    rfmod_val,
+                ),
+                RegProxyBatchOp::mask_write32(
+                    REG_BB_ADC_BUF_CLK,
+                    0x4000_0000,
+                    if is_80 { 0x4000_0000 } else { 0 },
+                ),
+                RegProxyBatchOp::mask_write32(
+                    REG_BB_CCA_ON_SEC,
+                    BB_CCA_ON_SEC_EXT_MASK,
+                    ((ext20 as u32) << BB_CCA_ON_SEC_EXT_SHIFT) & BB_CCA_ON_SEC_EXT_MASK,
+                ),
+                RegProxyBatchOp::mask_write32(REG_BB_L1_PEAK_TH, 0x03C0_0000, peak_th),
+            ]);
+            if !is_80 && !is_5ghz {
+                bw_ops.push(RegProxyBatchOp::mask_write32(
+                    REG_BB_CCK0_SYSTEM,
+                    0x10,
+                    if ext20 == 2 { 0 } else { 0x10 },
+                ));
             }
-            0x400
+            if is_80 { 0x000 } else { 0x400 }
         }
         ChannelBandwidth::Mhz20 => {
-            setbits_u16(transport, REG_WMAC_TRXPTCL_CTL, 0x0180, 0)?;
-            transport.write8(REG_DATA_SEC, 0x00)?;
-            setbits_u32(transport, REG_BB_RFMOD, 0x0030_03C3, 0x0030_0200)?;
-            setbits_u32(transport, REG_BB_ADC_BUF_CLK, 0x4000_0000, 0)?;
-            setbits_u32(transport, REG_BB_L1_PEAK_TH, 0x03C0_0000, 0x0200_0000)?;
+            bw_ops.extend_from_slice(&[
+                RegProxyBatchOp::mask_write16(REG_WMAC_TRXPTCL_CTL, 0x0180, 0),
+                RegProxyBatchOp::write8(REG_DATA_SEC, 0x00),
+                RegProxyBatchOp::mask_write32(REG_BB_RFMOD, 0x0030_03C3, 0x0030_0200),
+                RegProxyBatchOp::mask_write32(REG_BB_ADC_BUF_CLK, 0x4000_0000, 0),
+                RegProxyBatchOp::mask_write32(REG_BB_L1_PEAK_TH, 0x03C0_0000, 0x0200_0000),
+            ]);
             0xC00
         }
     };
-
-    rf_setbits(transport, RF_REG_CHNLBW, 0x00C00, rf_bw_bits)?;
+    flush_batch(transport, &mut bw_ops)?;
+    rf_write_rtl8821ae(transport, RF_REG_CHNLBW, (chnlbw & !0x00C00) | rf_bw_bits)?;
     set_txpower_rtl8821ae(transport, tx_power, channel, bw)?;
     Ok(())
 }
@@ -1138,23 +1143,30 @@ fn run_iq_calib_body<T: RegProxyTransport + ?Sized>(
         return Ok(false);
     }
 
-    setbits_u8(transport, REG_BCN_CTRL0, BCN_CTRL_EN_BCN, 0)?;
-    setbits_u8(transport, REG_BCN_CTRL1, BCN_CTRL_EN_BCN, 0)?;
-    transport.write8(REG_BB_OFDMCCK_EN, 0x00)?;
-    setbits_u32(transport, REG_BB_CCA_ON_SEC, 0x0000_0003, 0x0000_000C)?;
-    transport.write8(REG_BB_CCK_RX_PATH + 3, 0x0F)?;
+    let mut pre_ops = [
+        RegProxyBatchOp::mask_write8(REG_BCN_CTRL0, BCN_CTRL_EN_BCN, 0),
+        RegProxyBatchOp::mask_write8(REG_BCN_CTRL1, BCN_CTRL_EN_BCN, 0),
+        RegProxyBatchOp::write8(REG_BB_OFDMCCK_EN, 0x00),
+        RegProxyBatchOp::mask_write32(REG_BB_CCA_ON_SEC, 0x0000_000F, 0x0000_000C),
+        RegProxyBatchOp::write8(REG_BB_CCK_RX_PATH + 3, 0x0F),
+    ];
+    transport.batch_reg(&mut pre_ops)?;
 
     // Restore RF and AFE baselines on Page C before entering Page C1 (`r21a_iq_calib_sw`).
     for (idx, &rf_reg) in IQK_RF_REGS.iter().enumerate() {
         rf_write_rtl8821ae(transport, rf_reg, saved_rf[idx])?;
     }
-    for (idx, &reg) in IQK_AFE_REGS.iter().enumerate() {
-        transport.write32(reg, saved_afe[idx])?;
-    }
-
-    // Select Page C1 and program Path A IQK matrix registers (`r21a_calib.c` lines 107-118).
-    setbits_u32(transport, REG_BB_TXAGC_TABLE_SELECT, 0, BB_PAGE_C1_SELECT)?;
     let mut c1_ops = [
+        RegProxyBatchOp::write32(IQK_AFE_REGS[0], saved_afe[0]),
+        RegProxyBatchOp::write32(IQK_AFE_REGS[1], saved_afe[1]),
+        RegProxyBatchOp::write32(IQK_AFE_REGS[2], saved_afe[2]),
+        RegProxyBatchOp::write32(IQK_AFE_REGS[3], saved_afe[3]),
+        // Select Page C1 and program Path A IQK matrix registers (`r21a_calib.c` lines 107-118).
+        RegProxyBatchOp::mask_write32(
+            REG_BB_TXAGC_TABLE_SELECT,
+            BB_PAGE_C1_SELECT,
+            BB_PAGE_C1_SELECT,
+        ),
         RegProxyBatchOp::write32(REG_BB_SLEEP_NAV_A, 0x0000_0000),
         RegProxyBatchOp::write32(REG_BB_PMPD_A, 0x0000_0000),
         RegProxyBatchOp::write32(REG_BB_IQK_MATRIX_0_A, 0x0000_0000),
@@ -1164,13 +1176,12 @@ fn run_iq_calib_body<T: RegProxyTransport + ?Sized>(
         RegProxyBatchOp::write32(REG_BB_IQK_CFG_0_A, 0x2004_0000),
         RegProxyBatchOp::write32(REG_BB_IQK_CFG_1_A, 0x2000_0000),
         RegProxyBatchOp::write32(REG_BB_RFE_CTRL_A, 0x0000_0000),
+        // Switch back to Page C and ensure clean unity TX/RX IQK gain (`r21a_priv.h`).
+        RegProxyBatchOp::mask_write32(REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0),
+        RegProxyBatchOp::write32(REG_BB_IQK_TX_GAIN_A, 0x0000_0100),
+        RegProxyBatchOp::write32(REG_BB_IQK_RX_GAIN_A, 0x0100_0000),
     ];
     transport.batch_reg(&mut c1_ops)?;
-
-    // Switch back to Page C and ensure clean unity TX/RX IQK gain (`r21a_priv.h`).
-    setbits_u32(transport, REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0)?;
-    transport.write32(REG_BB_IQK_TX_GAIN_A, 0x0000_0100)?;
-    transport.write32(REG_BB_IQK_RX_GAIN_A, 0x0100_0000)?;
     Ok(true)
 }
 
@@ -1185,14 +1196,15 @@ fn restore_iq_calib_regs<T: RegProxyTransport + ?Sized>(
     for (idx, &rf_reg) in IQK_RF_REGS.iter().enumerate() {
         rf_write_rtl8821ae(transport, rf_reg, saved_rf[idx])?;
     }
+    let mut ops = Vec::with_capacity(IQK_AFE_REGS.len() + 1 + IQK_BB_REGS.len());
     for (idx, &reg) in IQK_AFE_REGS.iter().enumerate() {
-        transport.write32(reg, saved_afe[idx])?;
+        ops.push(RegProxyBatchOp::write32(reg, saved_afe[idx]));
     }
-    transport.write32(REG_BB_RFE_CTRL_A, saved_rfe)?;
+    ops.push(RegProxyBatchOp::write32(REG_BB_RFE_CTRL_A, saved_rfe));
     for (idx, &reg) in IQK_BB_REGS.iter().enumerate() {
-        transport.write32(reg, saved_bb[idx])?;
+        ops.push(RegProxyBatchOp::write32(reg, saved_bb[idx]));
     }
-    Ok(())
+    transport.batch_reg(&mut ops)
 }
 
 /// Runs a bounded Path A IQ calibration sequence derived strictly from FreeBSD BSD-2-Clause
@@ -1209,18 +1221,27 @@ pub fn run_iq_calib_rtl8821ae<T: RegProxyTransport + ?Sized>(
     transport: &T,
     is_5ghz: bool,
 ) -> Result<bool> {
-    // 1. Select Page C and snapshot MAC/BB, RFE, AFE, and Path A RF registers.
-    setbits_u32(transport, REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0)?;
+    // 1. Select Page C and snapshot MAC/BB, RFE, and AFE registers in one batched IOCTL.
+    let mut snap = [RegProxyBatchOp::default(); 1 + IQK_BB_REGS.len() + 1 + IQK_AFE_REGS.len()];
+    snap[0] = RegProxyBatchOp::mask_write32(REG_BB_TXAGC_TABLE_SELECT, BB_PAGE_C1_SELECT, 0);
+    for (i, &reg) in IQK_BB_REGS.iter().enumerate() {
+        snap[1 + i] = RegProxyBatchOp::read32(reg);
+    }
+    let rfe_idx = 1 + IQK_BB_REGS.len();
+    snap[rfe_idx] = RegProxyBatchOp::read32(REG_BB_RFE_CTRL_A);
+    for (i, &reg) in IQK_AFE_REGS.iter().enumerate() {
+        snap[rfe_idx + 1 + i] = RegProxyBatchOp::read32(reg);
+    }
+    transport.batch_reg(&mut snap)?;
 
     let mut saved_bb = [0u32; IQK_BB_REGS.len()];
-    for (idx, &reg) in IQK_BB_REGS.iter().enumerate() {
-        saved_bb[idx] = transport.read32(reg)?;
+    for i in 0..IQK_BB_REGS.len() {
+        saved_bb[i] = snap[1 + i].value;
     }
-    let saved_rfe = transport.read32(REG_BB_RFE_CTRL_A)?;
-
+    let saved_rfe = snap[rfe_idx].value;
     let mut saved_afe = [0u32; IQK_AFE_REGS.len()];
-    for (idx, &reg) in IQK_AFE_REGS.iter().enumerate() {
-        saved_afe[idx] = transport.read32(reg)?;
+    for i in 0..IQK_AFE_REGS.len() {
+        saved_afe[i] = snap[rfe_idx + 1 + i].value;
     }
 
     let mut saved_rf = [0u32; IQK_RF_REGS.len()];
@@ -1367,14 +1388,15 @@ pub fn run_lc_calib_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> R
 
 /// Powers down RTL8821AE cleanly (`r21a_power_off`) after halting PCIe DMA queues.
 pub fn power_off_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Result<()> {
-    // Mask interrupts and halt PCIe DMA queues first.
-    let _ = transport.write32(REG_HIMR0, 0);
-    let _ = transport.write32(REG_HIMR1, 0);
-    let _ = transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF);
-    let _ = transport.write8(REG_CR, 0);
-
-    // Block all MAC TX queues and wait briefly for scheduler drain.
-    let _ = transport.write8(REG_TXPAUSE, 0xFF);
+    // Mask interrupts, halt PCIe DMA queues, and pause MAC TX queues first.
+    let mut stop_ops = [
+        RegProxyBatchOp::write32(REG_HIMR0, 0),
+        RegProxyBatchOp::write32(REG_HIMR1, 0),
+        RegProxyBatchOp::write8(REG_PCIE_CTRL_REG + 1, 0xFF),
+        RegProxyBatchOp::write8(REG_CR, 0),
+        RegProxyBatchOp::write8(REG_TXPAUSE, 0xFF),
+    ];
+    let _ = transport.batch_reg(&mut stop_ops);
     for _ in 0..10 {
         if transport.read32(REG_SCH_TXCMD).unwrap_or(0) == 0 {
             break;
@@ -1382,44 +1404,40 @@ pub fn power_off_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Resu
         hw_delay_us(transport, 5_000);
     }
 
-    // Gate BB clocks and reset BB.
-    let _ = setbits_u8(transport, REG_SYS_FUNC_EN, SYS_FUNC_EN_BBRSTB as u8, 0);
-    hw_delay_us(transport, 1);
-    let _ = setbits_u8(transport, REG_SYS_FUNC_EN, SYS_FUNC_EN_BB_GLB_RST as u8, 0);
-
-    // Reset MAC TRX and respond TXOK to scheduler.
-    let _ = transport.write8(REG_CR, (CR_HCI_TXDMA_EN | CR_HCI_RXDMA_EN) as u8);
-    let _ = setbits_u8(transport, REG_CR + 1, (CR_ENSEC >> 8) as u8, 0);
-    let _ = setbits_u8(transport, REG_DUAL_TSF_RST, 0, DUAL_TSF_RST_TXOK);
-
-    // Reset 8051 MCU if firmware was running in RAM.
-    if (transport.read8(REG_MCUFWDL).unwrap_or(0) & (MCUFWDL_RAM_DL_SEL as u8)) != 0 {
+    // Gate BB clocks, reset BB/MAC TRX, and check if 8051 firmware is active in RAM.
+    let mut bb_ops = [
+        RegProxyBatchOp::mask_write8(REG_SYS_FUNC_EN, SYS_FUNC_EN_BBRSTB as u8, 0),
+        RegProxyBatchOp::delay_us(1),
+        RegProxyBatchOp::mask_write8(REG_SYS_FUNC_EN, SYS_FUNC_EN_BB_GLB_RST as u8, 0),
+        RegProxyBatchOp::write8(REG_CR, (CR_HCI_TXDMA_EN | CR_HCI_RXDMA_EN) as u8),
+        RegProxyBatchOp::mask_write8(REG_CR + 1, (CR_ENSEC >> 8) as u8, 0),
+        RegProxyBatchOp::mask_write8(REG_DUAL_TSF_RST, DUAL_TSF_RST_TXOK, DUAL_TSF_RST_TXOK),
+        RegProxyBatchOp::read8(REG_MCUFWDL),
+    ];
+    let _ = transport.batch_reg(&mut bb_ops);
+    if ((bb_ops[6].value as u8) & (MCUFWDL_RAM_DL_SEL as u8)) != 0 {
         let _ = fw_reset_rtl8821ae(transport);
     }
-    let _ = setbits_u8(
-        transport,
-        REG_SYS_FUNC_EN + 1,
-        (SYS_FUNC_EN_CPUEN >> 8) as u8,
-        0,
-    );
-    let _ = transport.write8(REG_MCUFWDL, 0);
 
-    // Turn off RF, restore GPIO/LED, and request HW state-machine MAC power-off.
-    let _ = transport.write8(REG_RF_CTRL, 0);
-    let _ = setbits_u8(transport, REG_LEDCFG3, 0x01, 0);
-    let _ = setbits_u8(transport, REG_GPIO_INTM + 1, 0x02, 0);
-    let _ = setbits_u8(
-        transport,
-        REG_APS_FSMCO + 2,
-        0,
-        (APS_FSMCO_RDY_MACON >> 16) as u8,
-    );
-    let _ = setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        0,
-        (APS_FSMCO_APFM_OFF >> 8) as u8,
-    );
+    // Turn off MCU/RF, restore GPIO/LED, and request HW state-machine MAC power-off.
+    let mut off_ops = [
+        RegProxyBatchOp::mask_write8(REG_SYS_FUNC_EN + 1, (SYS_FUNC_EN_CPUEN >> 8) as u8, 0),
+        RegProxyBatchOp::write8(REG_MCUFWDL, 0),
+        RegProxyBatchOp::write8(REG_RF_CTRL, 0),
+        RegProxyBatchOp::mask_write8(REG_LEDCFG3, 0x01, 0),
+        RegProxyBatchOp::mask_write8(REG_GPIO_INTM + 1, 0x02, 0),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 2,
+            (APS_FSMCO_RDY_MACON >> 16) as u8,
+            (APS_FSMCO_RDY_MACON >> 16) as u8,
+        ),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            (APS_FSMCO_APFM_OFF >> 8) as u8,
+            (APS_FSMCO_APFM_OFF >> 8) as u8,
+        ),
+    ];
+    let _ = transport.batch_reg(&mut off_ops);
     for _ in 0..10 {
         if (transport.read16(REG_APS_FSMCO).unwrap_or(0) & (APS_FSMCO_APFM_OFF as u16)) == 0 {
             break;
@@ -1427,15 +1445,17 @@ pub fn power_off_rtl8821ae<T: RegProxyTransport + ?Sized>(transport: &T) -> Resu
         hw_delay_us(transport, 5_000);
     }
 
-    let _ = setbits_u8(transport, REG_SYS_ISO_CTRL, 0, SYS_ISO_CTRL_IP2MAC);
-    let _ = setbits_u8(transport, REG_LDOA15_CTRL, LDOA15_CTRL_EN, 0);
-    let _ = setbits_u8(
-        transport,
-        REG_APS_FSMCO + 1,
-        (APS_FSMCO_AFSM_PCIE >> 8) as u8,
-        (APS_FSMCO_AFSM_HSUS >> 8) as u8,
-    );
-    let _ = setbits_u8(transport, REG_GPIO_INTM + 2, 0, 0x01);
+    let mut iso_ops = [
+        RegProxyBatchOp::mask_write8(REG_SYS_ISO_CTRL, SYS_ISO_CTRL_IP2MAC, SYS_ISO_CTRL_IP2MAC),
+        RegProxyBatchOp::mask_write8(REG_LDOA15_CTRL, LDOA15_CTRL_EN, 0),
+        RegProxyBatchOp::mask_write8(
+            REG_APS_FSMCO + 1,
+            ((APS_FSMCO_AFSM_PCIE | APS_FSMCO_AFSM_HSUS) >> 8) as u8,
+            (APS_FSMCO_AFSM_HSUS >> 8) as u8,
+        ),
+        RegProxyBatchOp::mask_write8(REG_GPIO_INTM + 2, 0x01, 0x01),
+    ];
+    let _ = transport.batch_reg(&mut iso_ops);
     Ok(())
 }
 

@@ -1026,23 +1026,18 @@ pub fn encode_tx_wd_page_for_fmt(
             wd.addr_info_nr = 1;
             let ai = encode_txaddr_info_v0(data_addr, payload_len);
             ai_buf[..RTW89_PCI_TXADDR_INFO_V0_SIZE].copy_from_slice(&ai);
-            let enc = encode_txwd_v0(wd);
-            out[..RTW89_TXWD_V0_FULL_SIZE].copy_from_slice(&enc);
             (RTW89_TXWD_V0_FULL_SIZE, RTW89_PCI_TXADDR_INFO_V0_SIZE)
         }
         TxWdFormat::V1 => {
             let (ai_len, nr) = encode_txaddr_info_v1_into(data_addr, payload_len, &mut ai_buf)
                 .map_err(PcieRadioError::Descriptor)?;
             wd.addr_info_nr = nr;
-            out[..RTW89_TXWD_V1_FULL_SIZE].copy_from_slice(&wd.encode());
             (RTW89_TXWD_V1_FULL_SIZE, ai_len)
         }
         TxWdFormat::V2 => {
             let (ai_len, nr) = encode_txaddr_info_v1_into(data_addr, payload_len, &mut ai_buf)
                 .map_err(PcieRadioError::Descriptor)?;
             wd.addr_info_nr = nr;
-            let enc = encode_txwd_v2(wd);
-            out[..RTW89_TXWD_V2_FULL_SIZE].copy_from_slice(&enc);
             (RTW89_TXWD_V2_FULL_SIZE, ai_len)
         }
     };
@@ -1053,6 +1048,11 @@ pub fn encode_tx_wd_page_for_fmt(
             "TXWD page overflow ({total} > {})",
             out.len()
         )));
+    }
+    match fmt {
+        TxWdFormat::V0 => out[..RTW89_TXWD_V0_FULL_SIZE].copy_from_slice(&encode_txwd_v0(wd)),
+        TxWdFormat::V1 => out[..RTW89_TXWD_V1_FULL_SIZE].copy_from_slice(&wd.encode()),
+        TxWdFormat::V2 => out[..RTW89_TXWD_V2_FULL_SIZE].copy_from_slice(&encode_txwd_v2(wd)),
     }
     let _ = RTW89_PCI_TXADDR_INFO_V1_SIZE;
     out[wd_size..wp_end].copy_from_slice(&Rtw89PciTxWpInfo::single_valid(wp_seq).encode());

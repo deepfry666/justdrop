@@ -252,6 +252,8 @@ RegProxyEvtDevicePrepareHardware(
     UINT64 largestBarLen      = 0u;
     UINT8 primaryBar          = 0u;
     BOOLEAN foundMemoryBar    = FALSE;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRawDesc        = nullptr;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqTranslatedDesc = nullptr;
 
     for (ULONG i = 0; i < resourceCount; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
@@ -308,35 +310,9 @@ RegProxyEvtDevicePrepareHardware(
                 primaryBar     = barSlot;
             }
             ++barSlot;
-        } else if (desc->Type == CmResourceTypeInterrupt && ctx->Interrupt == WDF_NO_HANDLE) {
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDesc =
-                WdfCmResourceListGetDescriptor(ResourcesRaw, i);
-            if (rawDesc != nullptr) {
-                WDF_INTERRUPT_CONFIG irqConfig;
-                WDF_INTERRUPT_CONFIG_INIT(
-                    &irqConfig,
-                    RegProxyEvtInterruptIsr,
-                    nullptr
-                );
-                irqConfig.EvtInterruptWorkItem = RegProxyEvtInterruptWorkItem;
-                irqConfig.InterruptRaw         = rawDesc;
-                irqConfig.InterruptTranslated  = desc;
-                irqConfig.PassiveHandling      = TRUE;
-
-                NTSTATUS irqStatus = WdfInterruptCreate(
-                    Device,
-                    &irqConfig,
-                    WDF_NO_OBJECT_ATTRIBUTES,
-                    &ctx->Interrupt
-                );
-                if (NT_SUCCESS(irqStatus)) {
-                    ctx->IrqSupported = TRUE;
-                } else {
-                    /* Interrupt is optional; user-mode driver can fall back to polling. */
-                    ctx->Interrupt    = WDF_NO_HANDLE;
-                    ctx->IrqSupported = FALSE;
-                }
-            }
+        } else if (desc->Type == CmResourceTypeInterrupt && irqTranslatedDesc == nullptr) {
+            irqRawDesc        = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            irqTranslatedDesc = desc;
         }
     }
 
@@ -344,6 +320,29 @@ RegProxyEvtDevicePrepareHardware(
         OutputDebugStringW(L"[justdrop-regproxy] No MMIO BAR resource found\n");
         WdfWaitLockRelease(ctx->StateLock);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /* Create WDF interrupt only after all BARs mapped cleanly so failure never leaks ctx->Interrupt. */
+    if (irqRawDesc != nullptr && irqTranslatedDesc != nullptr && ctx->Interrupt == WDF_NO_HANDLE) {
+        WDF_INTERRUPT_CONFIG irqConfig;
+        WDF_INTERRUPT_CONFIG_INIT(&irqConfig, RegProxyEvtInterruptIsr, nullptr);
+        irqConfig.EvtInterruptWorkItem = RegProxyEvtInterruptWorkItem;
+        irqConfig.InterruptRaw         = irqRawDesc;
+        irqConfig.InterruptTranslated  = irqTranslatedDesc;
+        irqConfig.PassiveHandling      = TRUE;
+
+        NTSTATUS irqStatus = WdfInterruptCreate(
+            Device,
+            &irqConfig,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &ctx->Interrupt
+        );
+        if (NT_SUCCESS(irqStatus)) {
+            ctx->IrqSupported = TRUE;
+        } else {
+            ctx->Interrupt    = WDF_NO_HANDLE;
+            ctx->IrqSupported = FALSE;
+        }
     }
 
     ctx->PrimaryBarIndex  = primaryBar;
@@ -374,11 +373,18 @@ RegProxyEvtDeviceReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PREGPROXY_DEVICE_CONTEXT ctx = RegProxyGetDeviceContext(Device);
 
+    REGPROXY_CANCELLED_IRQ_LIST cancelled{};
     WdfWaitLockAcquire(ctx->StateLock, nullptr);
 
-    RegProxyCancelPendingIrqRequests(ctx, REGPROXY_IRQ_STATUS_CANCELLED);
+    RegProxyDequeuePendingIrqRequestsLocked(ctx, &cancelled);
     RegProxyExecuteDmaKillSwitchLocked(ctx);
     RegProxyDmaShutdown(ctx);
+
+    if (ctx->Interrupt != WDF_NO_HANDLE) {
+        WdfObjectDelete(ctx->Interrupt);
+        ctx->Interrupt    = WDF_NO_HANDLE;
+        ctx->IrqSupported = FALSE;
+    }
 
     for (UINT8 i = 0; i < REGPROXY_MAX_BAR_COUNT; ++i) {
         if (ctx->Bars[i].IsMapped && ctx->Bars[i].MappedAddress != nullptr) {
@@ -396,6 +402,7 @@ RegProxyEvtDeviceReleaseHardware(
     ctx->ActiveFile       = WDF_NO_HANDLE;
 
     WdfWaitLockRelease(ctx->StateLock);
+    RegProxyCompleteCancelledIrqRequests(ctx, &cancelled, REGPROXY_IRQ_STATUS_CANCELLED);
     return STATUS_SUCCESS;
 }
 
@@ -422,11 +429,13 @@ RegProxyEvtDeviceD0Exit(
     UNREFERENCED_PARAMETER(TargetState);
     PREGPROXY_DEVICE_CONTEXT ctx = RegProxyGetDeviceContext(Device);
 
+    REGPROXY_CANCELLED_IRQ_LIST cancelled{};
     WdfWaitLockAcquire(ctx->StateLock, nullptr);
     /* Never allow a D3 transition with live bus-mastering DMA. */
-    RegProxyCancelPendingIrqRequests(ctx, REGPROXY_IRQ_STATUS_CANCELLED);
+    RegProxyDequeuePendingIrqRequestsLocked(ctx, &cancelled);
     RegProxyExecuteDmaKillSwitchLocked(ctx);
     WdfWaitLockRelease(ctx->StateLock);
+    RegProxyCompleteCancelledIrqRequests(ctx, &cancelled, REGPROXY_IRQ_STATUS_CANCELLED);
 
     return STATUS_SUCCESS;
 }
@@ -468,22 +477,17 @@ RegProxyTeardownClientSession(
     _In_ WDFFILEOBJECT            FileObject
 )
 {
+    REGPROXY_CANCELLED_IRQ_LIST cancelled{};
     WdfWaitLockAcquire(ctx->StateLock, nullptr);
 
     if (ctx->ClientOpen && ctx->ActiveFile == FileObject) {
         /*
          * MANDATORY HARDWARE DMA KILL-SWITCH:
-         * Triggered deterministically on normal handle close AND on abnormal
-         * user-mode process crash / termination.
-         *
-         * Order of operations is strict:
-         *   1. Cancel any blocked WAIT_IRQ requests.
-         *   2. Stop hardware DMA engines & mask interrupts on mapped BAR.
-         *   3. Flush PCIe posted writes & drain in-flight DMA.
-         *   4. Zero & free all WDF common buffers.
-         *   5. Release exclusive client ownership.
+         *   1. Dequeue blocked WAIT_IRQ requests (completed after releasing StateLock).
+         *   2. Stop hardware DMA engines, flush posted writes, and zero/free DMA pool.
+         *   3. Release exclusive client ownership.
          */
-        RegProxyCancelPendingIrqRequests(ctx, REGPROXY_IRQ_STATUS_CANCELLED);
+        RegProxyDequeuePendingIrqRequestsLocked(ctx, &cancelled);
         RegProxyExecuteDmaKillSwitchLocked(ctx);
         InterlockedExchange(&ctx->PendingIrqMask, 0);
         ctx->ClientOpen = FALSE;
@@ -491,6 +495,7 @@ RegProxyTeardownClientSession(
     }
 
     WdfWaitLockRelease(ctx->StateLock);
+    RegProxyCompleteCancelledIrqRequests(ctx, &cancelled, REGPROXY_IRQ_STATUS_CANCELLED);
 }
 
 VOID
@@ -520,97 +525,46 @@ RegProxyEvtFileClose(
 static UINT32
 RegProxyReadAndAckHardwareIsr(_In_ PREGPROXY_DEVICE_CONTEXT ctx)
 {
+    if (ctx->PrimaryBarIndex >= REGPROXY_MAX_BAR_COUNT) {
+        return 0u;
+    }
     const REGPROXY_BAR_MAPPING& bar = ctx->Bars[ctx->PrimaryBarIndex];
     if (!bar.IsMapped || bar.MappedAddress == nullptr) {
         return 0u;
     }
 
-    auto read32 = [&](UINT32 offset) -> UINT32 {
-        if (offset <= bar.Length && 4u <= (bar.Length - offset)) {
-            volatile ULONG* ptr = reinterpret_cast<volatile ULONG*>(
-                static_cast<UINT8*>(bar.MappedAddress) + offset
-            );
-            return WDF_READ_REGISTER_ULONG(ctx->Device, const_cast<PULONG>(ptr));
+    auto readAck32 = [&](UINT32 offset) -> UINT32 {
+        if (offset > bar.Length || 4u > (bar.Length - offset)) {
+            return 0u;
         }
-        return 0u;
-    };
-
-    auto write32 = [&](UINT32 offset, UINT32 val) {
-        if (offset <= bar.Length && 4u <= (bar.Length - offset)) {
-            volatile ULONG* ptr = reinterpret_cast<volatile ULONG*>(
-                static_cast<UINT8*>(bar.MappedAddress) + offset
-            );
-            WDF_WRITE_REGISTER_ULONG(ctx->Device, const_cast<PULONG>(ptr), val);
+        PULONG ptr = reinterpret_cast<PULONG>(static_cast<UINT8*>(bar.MappedAddress) + offset);
+        const UINT32 val = regproxy::sanitize_hw_isr32(WDF_READ_REGISTER_ULONG(ctx->Device, ptr));
+        if (val != 0u) {
+            WDF_WRITE_REGISTER_ULONG(ctx->Device, ptr, val);
         }
+        return val;
     };
 
     switch (ctx->ChipFamily) {
-    case regproxy::PciChipFamily::RealtekRtw8852ce: {
-        const UINT32 pcieIsr = read32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1);
-        if (pcieIsr != 0u) {
-            write32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1, pcieIsr);
-        }
-        const UINT32 haxiIsr = read32(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00);
-        if (haxiIsr != 0u) {
-            write32(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00, haxiIsr);
-        }
-        return pcieIsr | haxiIsr;
-    }
-    case regproxy::PciChipFamily::RealtekRtw8852be: {
-        const UINT32 isr0 = read32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR00);
-        if (isr0 != 0u) {
-            write32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR00, isr0);
-        }
-        const UINT32 isr1 = read32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR10);
-        if (isr1 != 0u) {
-            write32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR10, isr1);
-        }
-        return isr0 | isr1;
-    }
-    case regproxy::PciChipFamily::RealtekRtw8922ae: {
-        const UINT32 pcieIsr = read32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0);
-        if (pcieIsr != 0u) {
-            write32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0, pcieIsr);
-        }
-        const UINT32 dmaIsr = read32(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1);
-        if (dmaIsr != 0u) {
-            write32(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1, dmaIsr);
-        }
-        const UINT32 haxiIsr = read32(regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00);
-        if (haxiIsr != 0u) {
-            write32(regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00, haxiIsr);
-        }
-        return pcieIsr | dmaIsr | haxiIsr;
-    }
-    case regproxy::PciChipFamily::IntelIwl: {
-        const UINT32 isr = read32(regproxy::intel_iwl_regs::CSR_INT);
-        if (isr != 0u) {
-            write32(regproxy::intel_iwl_regs::CSR_INT, isr);
-        }
-        return isr;
-    }
-    case regproxy::PciChipFamily::MediaTekMt79: {
-        const UINT32 isr = read32(regproxy::mtk_mt79_regs::MT_WFDMA0_HOST_INT_STA);
-        if (isr != 0u) {
-            write32(regproxy::mtk_mt79_regs::MT_WFDMA0_HOST_INT_STA, isr);
-        }
-        return isr;
-    }
-    case regproxy::PciChipFamily::RealtekRtl8821ae: {
-        const UINT32 isr0 = read32(regproxy::rtl8821ae_regs::R_8821AE_HISR0);
-        const UINT32 valid0 = (isr0 == 0xFFFFFFFFu) ? 0u : isr0;
-        if (valid0 != 0u) {
-            write32(regproxy::rtl8821ae_regs::R_8821AE_HISR0, valid0);
-        }
-        const UINT32 isr1 = read32(regproxy::rtl8821ae_regs::R_8821AE_HISR1);
-        const UINT32 valid1 = (isr1 == 0xFFFFFFFFu) ? 0u : isr1;
-        if (valid1 != 0u) {
-            write32(regproxy::rtl8821ae_regs::R_8821AE_HISR1, valid1);
-        }
-        return valid0 | valid1;
-    }
+    case regproxy::PciChipFamily::RealtekRtw8852ce:
+        return readAck32(regproxy::rtw8852ce_regs::R_AX_PCIE_HISR00_V1)
+             | readAck32(regproxy::rtw8852ce_regs::R_AX_HAXI_HISR00);
+    case regproxy::PciChipFamily::RealtekRtw8852be:
+        return readAck32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR00)
+             | readAck32(regproxy::rtw8852be_regs::R_AX_PCIE_HISR10);
+    case regproxy::PciChipFamily::RealtekRtw8922ae:
+        return readAck32(regproxy::rtw8922ae_regs::R_BE_PCIE_HISR0)
+             | readAck32(regproxy::rtw8922ae_regs::R_BE_PCIE_DMA_ISR_0_V1)
+             | readAck32(regproxy::rtw8922ae_regs::R_BE_HAXI_HISR00);
+    case regproxy::PciChipFamily::IntelIwl:
+        return readAck32(regproxy::intel_iwl_regs::CSR_INT);
+    case regproxy::PciChipFamily::MediaTekMt79:
+        return readAck32(regproxy::mtk_mt79_regs::MT_WFDMA0_HOST_INT_STA);
+    case regproxy::PciChipFamily::RealtekRtl8821ae:
+        return readAck32(regproxy::rtl8821ae_regs::R_8821AE_HISR0)
+             | readAck32(regproxy::rtl8821ae_regs::R_8821AE_HISR1);
     default:
-        return 1u;
+        return 0u;
     }
 }
 

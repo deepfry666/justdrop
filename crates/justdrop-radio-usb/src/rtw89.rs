@@ -658,26 +658,12 @@ impl Rtw89RxDesc {
     /// Serializes this descriptor into its exact 16-byte little-endian upstream AX/BE short RXD wire layout
     /// (`long_rxd` cleared, matching hardware `PPDU_STAT` / `C2H` descriptors).
     pub fn encode_short(&self) -> [u8; RTW89_RX_DESC_SHORT_SIZE] {
-        let full = Rtw89RxDescV1 {
-            pkt_size: self.rxd_len,
-            shift: self.shift,
-            drv_info_size: self.drv_info_size,
-            pkt_type: self.rpkttype,
+        let full = Self {
             long_rxd: false,
-            crc32_err: self.crc32_err,
-            icv_err: self.icv_err,
-            bw: self.bw,
-            gi_ltf: self.gi_ltf,
-            data_rate: self.data_rate,
-            freerun_cnt: self.freerun_cnt,
-            ampdu: self.ampdu,
-            a1_match: self.a1_match,
-            ..Rtw89RxDescV1::default()
+            ..*self
         }
-        .encode_long();
-        let mut out = [0u8; RTW89_RX_DESC_SHORT_SIZE];
-        out.copy_from_slice(&full[..RTW89_RX_DESC_SHORT_SIZE]);
-        out
+        .encode();
+        full[..RTW89_RX_DESC_SHORT_SIZE].try_into().unwrap()
     }
 
     /// Decodes a 16-byte short (`long_rxd == false`) or 32-byte long (`long_rxd == true`)
@@ -803,57 +789,47 @@ impl<T: UsbTransport> Rtl8912auDriver<T> {
         self.powered_on.load(Ordering::Acquire)
     }
 
-    /// Reads an 8-bit register via `RTW89_USB_CMD_REQ`.
-    pub fn read8(&self, addr: u16) -> Result<u8> {
-        let mut buf = [0u8; 1];
+    fn read_reg<const N: usize>(&self, addr: u16) -> Result<[u8; N]> {
+        let mut buf = [0u8; N];
         self.transport
             .vendor_read(RTW89_USB_CMD_REQ, addr, RTW89_USB_CMD_IDX, &mut buf)?;
-        Ok(buf[0])
+        Ok(buf)
+    }
+
+    fn write_reg(&self, addr: u16, bytes: &[u8]) -> Result<()> {
+        self.transport
+            .vendor_write(RTW89_USB_CMD_REQ, addr, RTW89_USB_CMD_IDX, bytes)?;
+        Ok(())
+    }
+
+    /// Reads an 8-bit register via `RTW89_USB_CMD_REQ`.
+    pub fn read8(&self, addr: u16) -> Result<u8> {
+        Ok(self.read_reg::<1>(addr)?[0])
     }
 
     /// Reads a 16-bit little-endian register via `RTW89_USB_CMD_REQ`.
     pub fn read16(&self, addr: u16) -> Result<u16> {
-        let mut buf = [0u8; 2];
-        self.transport
-            .vendor_read(RTW89_USB_CMD_REQ, addr, RTW89_USB_CMD_IDX, &mut buf)?;
-        Ok(u16::from_le_bytes(buf))
+        Ok(u16::from_le_bytes(self.read_reg::<2>(addr)?))
     }
 
     /// Reads a 32-bit little-endian register via `RTW89_USB_CMD_REQ`.
     pub fn read32(&self, addr: u16) -> Result<u32> {
-        let mut buf = [0u8; 4];
-        self.transport
-            .vendor_read(RTW89_USB_CMD_REQ, addr, RTW89_USB_CMD_IDX, &mut buf)?;
-        Ok(u32::from_le_bytes(buf))
+        Ok(u32::from_le_bytes(self.read_reg::<4>(addr)?))
     }
 
     /// Writes an 8-bit register via `RTW89_USB_CMD_REQ`.
     pub fn write8(&self, addr: u16, val: u8) -> Result<()> {
-        self.transport
-            .vendor_write(RTW89_USB_CMD_REQ, addr, RTW89_USB_CMD_IDX, &[val])?;
-        Ok(())
+        self.write_reg(addr, &[val])
     }
 
     /// Writes a 16-bit little-endian register via `RTW89_USB_CMD_REQ`.
     pub fn write16(&self, addr: u16, val: u16) -> Result<()> {
-        self.transport.vendor_write(
-            RTW89_USB_CMD_REQ,
-            addr,
-            RTW89_USB_CMD_IDX,
-            &val.to_le_bytes(),
-        )?;
-        Ok(())
+        self.write_reg(addr, &val.to_le_bytes())
     }
 
     /// Writes a 32-bit little-endian register via `RTW89_USB_CMD_REQ`.
     pub fn write32(&self, addr: u16, val: u32) -> Result<()> {
-        self.transport.vendor_write(
-            RTW89_USB_CMD_REQ,
-            addr,
-            RTW89_USB_CMD_IDX,
-            &val.to_le_bytes(),
-        )?;
-        Ok(())
+        self.write_reg(addr, &val.to_le_bytes())
     }
 
     /// Runs the verified BSD-3-Clause `rtw89` USB power-on sequence.
@@ -1182,8 +1158,9 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
             .bulk_out_hi
             .unwrap_or(self.transport.endpoints().bulk_out_be);
 
+        let mut packet = Vec::with_capacity(RTW89_TX_DESC_SIZE + RTW89_FW_CHUNK_BYTES);
         for chunk in fw.data.chunks(RTW89_FW_CHUNK_BYTES) {
-            let mut packet = Vec::with_capacity(RTW89_TX_DESC_SIZE + chunk.len());
+            packet.clear();
             let fw_desc = Rtw89TxDesc {
                 txpktsize: chunk.len() as u16,
                 wp_offset: RTW89_TX_DESC_SIZE as u8,
@@ -1480,68 +1457,29 @@ impl<T: UsbTransport> UsbRadioDriver for Rtl8912auDriver<T> {
 const HE_BASE_MBPS: [u16; 12] = [9, 17, 26, 34, 52, 69, 77, 86, 103, 115, 129, 143];
 
 /// Maps RAL [`FrameMeta`] onto a 9-bit Realtek `rtw89` hardware rate code.
-///
-/// Encoding layout (matching `rtw89` `RTW89_HW_RATE_*` conventions):
-/// - `0x000..=0x00B`: Legacy CCK/OFDM (`0x004` = 6 Mbps OFDM, `0x00B` = 54 Mbps)
-/// - `0x080..=0x09F`: HT MCS 0..31 (1SS `0x080..=0x087`, 2SS `0x088..=0x08F`)
-/// - `0x100..=0x11F`: VHT NSS/MCS (1SS `0x100..=0x109`, 2SS `0x110..=0x119`)
-/// - `0x180..=0x1BF`: HE (802.11ax) NSS/MCS (1SS `0x180..=0x18B`, 2SS `0x190..=0x19B`)
 pub fn rtw89_encode_rate(meta: &FrameMeta) -> u16 {
+    use crate::driver::rate_step;
+    let r = meta.rate_mbps;
     if meta.flags.contains(FrameFlags::HE) {
-        if meta.rate_mbps > 600 {
-            let mcs = match meta.rate_mbps {
-                601..=800 => 7,
-                801..=1000 => 9,
-                _ => 11,
-            };
-            0x190 | mcs
+        if r > 600 {
+            0x190 | rate_step(r, &[(800, 7), (1000, 9)], 11)
         } else {
-            let mcs = match meta.rate_mbps {
-                0..=60 => 0,
-                61..=150 => 3,
-                151..=300 => 5,
-                301..=500 => 7,
-                501..=580 => 9,
-                _ => 11,
-            };
-            0x180 | mcs
+            0x180 | rate_step(r, &[(60, 0), (150, 3), (300, 5), (500, 7), (580, 9)], 11)
         }
     } else if meta.flags.contains(FrameFlags::VHT) {
-        if meta.rate_mbps > 433 {
-            let mcs = match meta.rate_mbps {
-                434..=520 => 5,
-                521..=650 => 7,
-                651..=780 => 8,
-                _ => 9,
-            };
-            0x110 | mcs
+        if r > 433 {
+            0x110 | rate_step(r, &[(520, 5), (650, 7), (780, 8)], 9)
         } else {
-            let mcs = match meta.rate_mbps {
-                0..=50 => 0,
-                51..=150 => 4,
-                151..=320 => 7,
-                _ => 9,
-            };
-            0x100 | mcs
+            0x100 | rate_step(r, &[(50, 0), (150, 4), (320, 7)], 9)
         }
     } else if meta.flags.contains(FrameFlags::HT) {
-        if meta.rate_mbps > 150 {
-            let mcs = match meta.rate_mbps {
-                151..=200 => 4,
-                201..=260 => 6,
-                _ => 7,
-            };
-            0x088 | mcs
+        if r > 150 {
+            0x088 | rate_step(r, &[(200, 4), (260, 6)], 7)
         } else {
-            let mcs = match meta.rate_mbps {
-                0..=20 => 0,
-                21..=50 => 4,
-                _ => 7,
-            };
-            0x080 | mcs
+            0x080 | rate_step(r, &[(20, 0), (50, 4)], 7)
         }
     } else {
-        encode_legacy_ofdm_rate(meta.rate_mbps) as u16
+        encode_legacy_ofdm_rate(r) as u16
     }
 }
 

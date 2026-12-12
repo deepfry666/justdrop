@@ -347,200 +347,108 @@ enum AnyPcieDriver<T: RegProxyTransport> {
     Rtl8821ae(Box<Rtl8821aePcieDriver<T>>),
 }
 
+macro_rules! delegate_driver {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Self::Rtw89(d) => d.$method($($arg),*),
+            Self::Rtl8821ae(d) => d.$method($($arg),*),
+        }
+    };
+}
+
 impl<T: RegProxyTransport> AnyPcieDriver<T> {
     #[cfg(windows)]
     fn chipset(&self) -> PcieChipset {
-        match self {
-            Self::Rtw89(d) => d.chipset(),
-            Self::Rtl8821ae(d) => d.chipset(),
-        }
+        delegate_driver!(self, chipset)
     }
-
     fn set_sniffer_mode(&mut self, enabled: bool) {
-        match self {
-            Self::Rtw89(d) => d.set_sniffer_mode(enabled),
-            Self::Rtl8821ae(d) => d.set_sniffer_mode(enabled),
-        }
+        delegate_driver!(self, set_sniffer_mode, enabled)
     }
-
     fn station_mac(&self) -> [u8; 6] {
-        match self {
-            Self::Rtw89(d) => d.station_mac(),
-            Self::Rtl8821ae(d) => d.station_mac(),
-        }
+        delegate_driver!(self, station_mac)
     }
-
     fn efuse_mac(&self) -> Option<[u8; 6]> {
-        match self {
-            Self::Rtw89(d) => d.efuse_mac(),
-            Self::Rtl8821ae(d) => d.efuse_mac(),
-        }
+        delegate_driver!(self, efuse_mac)
     }
-
     fn rfe_type(&self) -> u8 {
-        match self {
-            Self::Rtw89(d) => d.rfe_type(),
-            Self::Rtl8821ae(d) => d.rfe_type(),
-        }
+        delegate_driver!(self, rfe_type)
     }
-
     fn bar_index(&self) -> u8 {
-        match self {
-            Self::Rtw89(d) => d.bar_index(),
-            Self::Rtl8821ae(d) => d.bar_index(),
-        }
+        delegate_driver!(self, bar_index)
     }
-
     fn bar_length(&self) -> u64 {
-        match self {
-            Self::Rtw89(d) => d.bar_length(),
-            Self::Rtl8821ae(d) => d.bar_length(),
-        }
+        delegate_driver!(self, bar_length)
     }
-
     fn supports_batch_ioctl(&self) -> bool {
-        match self {
-            Self::Rtw89(d) => d.supports_batch_ioctl(),
-            Self::Rtl8821ae(d) => d.supports_batch_ioctl(),
-        }
-    }
-
-    fn drain_rpq(&self) -> justdrop_radio_pcie::Result<u64> {
-        match self {
-            Self::Rtw89(d) => d.drain_rpq(),
-            Self::Rtl8821ae(_) => Ok(0),
-        }
+        delegate_driver!(self, supports_batch_ioctl)
     }
 }
 
 impl<T: RegProxyTransport> PcieRadioDriver for AnyPcieDriver<T> {
     fn chip_info(&self) -> PcieChipInfo {
-        match self {
-            Self::Rtw89(d) => d.chip_info(),
-            Self::Rtl8821ae(d) => d.chip_info(),
-        }
+        delegate_driver!(self, chip_info)
     }
-
     fn capabilities(&self) -> RadioCapabilities {
-        match self {
-            Self::Rtw89(d) => d.capabilities(),
-            Self::Rtl8821ae(d) => d.capabilities(),
-        }
+        delegate_driver!(self, capabilities)
     }
-
     fn init_and_load_firmware(
         &mut self,
         fw: &VerifiedPcieFirmware,
     ) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.init_and_load_firmware(fw),
-            Self::Rtl8821ae(d) => d.init_and_load_firmware(fw),
-        }
+        delegate_driver!(self, init_and_load_firmware, fw)
     }
-
     fn set_channel(
         &mut self,
         channel: u16,
         bw: ChannelBandwidth,
     ) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.set_channel(channel, bw),
-            Self::Rtl8821ae(d) => d.set_channel(channel, bw),
-        }
+        delegate_driver!(self, set_channel, channel, bw)
     }
-
     fn set_mac_address(&mut self, mac: [u8; 6]) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.set_mac_address(mac),
-            Self::Rtl8821ae(d) => d.set_mac_address(mac),
-        }
+        delegate_driver!(self, set_mac_address, mac)
     }
-
     fn configure_block_ack(&mut self, config: BlockAckConfig) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.configure_block_ack(config),
-            Self::Rtl8821ae(d) => d.configure_block_ack(config),
-        }
+        delegate_driver!(self, configure_block_ack, config)
     }
-
     fn start(&mut self) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.start(),
-            Self::Rtl8821ae(d) => d.start(),
-        }
+        delegate_driver!(self, start)
     }
-
     fn stop(&mut self) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.stop(),
-            Self::Rtl8821ae(d) => d.stop(),
-        }
+        delegate_driver!(self, stop)
     }
-
     fn encode_tx_frame(
         &self,
         meta: &FrameMeta,
         payload: &[u8],
     ) -> justdrop_radio_pcie::Result<Vec<u8>> {
-        match self {
-            Self::Rtw89(d) => d.encode_tx_frame(meta, payload),
-            Self::Rtl8821ae(d) => d.encode_tx_frame(meta, payload),
-        }
+        delegate_driver!(self, encode_tx_frame, meta, payload)
     }
-
     fn decode_rx_frame(
         &self,
         raw_dma_packet: &[u8],
     ) -> justdrop_radio_pcie::Result<Vec<RadioFrame>> {
-        match self {
-            Self::Rtw89(d) => d.decode_rx_frame(raw_dma_packet),
-            Self::Rtl8821ae(d) => d.decode_rx_frame(raw_dma_packet),
-        }
+        delegate_driver!(self, decode_rx_frame, raw_dma_packet)
     }
-
     fn transmit_frame(&self, meta: &FrameMeta, payload: &[u8]) -> justdrop_radio_pcie::Result<()> {
-        match self {
-            Self::Rtw89(d) => d.transmit_frame(meta, payload),
-            Self::Rtl8821ae(d) => d.transmit_frame(meta, payload),
-        }
+        delegate_driver!(self, transmit_frame, meta, payload)
     }
-
     fn transmit_frames_batch(
         &self,
         frames: &[(FrameMeta, &[u8])],
     ) -> std::result::Result<usize, (usize, PcieRadioError)> {
-        match self {
-            Self::Rtw89(d) => d.transmit_frames_batch(frames),
-            Self::Rtl8821ae(d) => d.transmit_frames_batch(frames),
-        }
+        delegate_driver!(self, transmit_frames_batch, frames)
     }
-
     fn receive_frames(&self) -> justdrop_radio_pcie::Result<Vec<RadioFrame>> {
-        match self {
-            Self::Rtw89(d) => d.receive_frames(),
-            Self::Rtl8821ae(d) => d.receive_frames(),
-        }
+        delegate_driver!(self, receive_frames)
     }
-
     fn supports_irq(&self) -> bool {
-        match self {
-            Self::Rtw89(d) => d.supports_irq(),
-            Self::Rtl8821ae(d) => d.supports_irq(),
-        }
+        delegate_driver!(self, supports_irq)
     }
-
     fn wait_for_rx_irq(&self, timeout_ms: u32) -> justdrop_radio_pcie::Result<bool> {
-        match self {
-            Self::Rtw89(d) => d.wait_for_rx_irq(timeout_ms),
-            Self::Rtl8821ae(d) => d.wait_for_rx_irq(timeout_ms),
-        }
+        delegate_driver!(self, wait_for_rx_irq, timeout_ms)
     }
-
     fn counters(&self) -> PcieRadioCounters {
-        match self {
-            Self::Rtw89(d) => d.counters(),
-            Self::Rtl8821ae(d) => d.counters(),
-        }
+        delegate_driver!(self, counters)
     }
 }
 
@@ -729,64 +637,53 @@ fn run_live_daemon(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
     use justdrop_radio_proto::{DEFAULT_RING_CAPACITY, DuplexRingEndpoint, ShmRegion};
 
     let _high_res_timer = HighResTimerGuard::acquire();
+    let res = (|| -> Result<(), String> {
+        let (mut driver, fw) = open_live_driver(cli, fw_store)?;
+        let chipset = driver.chipset();
 
-    let (mut driver, fw) = match open_live_driver(cli, fw_store) {
-        Ok(pair) => pair,
+        // Create SHM rings and bind the RAL Named Pipe *before* firmware/RFK bring-up so the
+        // service client's connect_with_retry overlaps with hardware initialization instead of
+        // timing out during cold boot.
+        let tx_name = shm_tx_name(&cli.radio_id).expect("radio_id already validated");
+        let rx_name = shm_rx_name(&cli.radio_id).expect("radio_id already validated");
+        let tx_shm = ShmRegion::create_named(&tx_name, DEFAULT_RING_CAPACITY)
+            .map_err(|e| format!("failed to create TX SHM ring '{tx_name}': {e}"))?;
+        let rx_shm = ShmRegion::create_named(&rx_name, DEFAULT_RING_CAPACITY)
+            .map_err(|e| format!("failed to create RX SHM ring '{rx_name}': {e}"))?;
+        let pipe_listener = NamedPipeControlServer::bind(&cli.radio_id)
+            .map_err(|e| format!("failed to bind RAL control Named Pipe: {e}"))?;
+
+        driver
+            .init_and_load_firmware(&fw)
+            .map_err(|e| format!("{chipset} PCIe firmware upload failed: {e}"))?;
+
+        let (_host_tx, radio_rx_from_host) = tx_shm.split();
+        let (radio_tx_to_host, _host_rx) = rx_shm.split();
+        let radio_rings = DuplexRingEndpoint {
+            tx: radio_tx_to_host,
+            rx: radio_rx_from_host,
+        };
+        let control_server = pipe_listener
+            .accept()
+            .map_err(|e| format!("failed to accept RAL control Named Pipe client: {e}"))?;
+
+        let mut daemon = PcieRadioDaemon::new(control_server, radio_rings, driver);
+        let summary = daemon.run(Duration::from_millis(5), 64);
+        if summary.device_disconnected {
+            return Err(format!(
+                "{chipset} PCIe radio hardware disconnected ({summary:?})"
+            ));
+        }
+        tracing::info!(?summary, %chipset, "PCIe RAL daemon stopped cleanly");
+        Ok(())
+    })();
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             tracing::error!("{msg}");
-            return ExitCode::FAILURE;
+            ExitCode::FAILURE
         }
-    };
-    let chipset = driver.chipset();
-    if let Err(err) = driver.init_and_load_firmware(&fw) {
-        tracing::error!("{chipset} PCIe firmware upload failed: {err}");
-        return ExitCode::FAILURE;
     }
-
-    let tx_name = shm_tx_name(&cli.radio_id).expect("radio_id already validated");
-    let rx_name = shm_rx_name(&cli.radio_id).expect("radio_id already validated");
-    let tx_shm = match ShmRegion::create_named(&tx_name, DEFAULT_RING_CAPACITY) {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::error!("failed to create TX SHM ring '{tx_name}': {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let rx_shm = match ShmRegion::create_named(&rx_name, DEFAULT_RING_CAPACITY) {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::error!("failed to create RX SHM ring '{rx_name}': {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let (_host_tx, radio_rx_from_host) = tx_shm.split();
-    let (radio_tx_to_host, _host_rx) = rx_shm.split();
-    let radio_rings = DuplexRingEndpoint {
-        tx: radio_tx_to_host,
-        rx: radio_rx_from_host,
-    };
-
-    let control_server = match NamedPipeControlServer::bind_and_accept(&cli.radio_id) {
-        Ok(srv) => srv,
-        Err(err) => {
-            tracing::error!("failed to bind RAL control Named Pipe: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut daemon = PcieRadioDaemon::new(control_server, radio_rings, driver);
-    let summary = daemon.run(Duration::from_millis(5), 64);
-    if summary.device_disconnected {
-        tracing::error!(
-            ?summary,
-            %chipset,
-            "PCIe radio hardware disconnected; exiting with failure status"
-        );
-        return ExitCode::FAILURE;
-    }
-    tracing::info!(?summary, %chipset, "PCIe RAL daemon stopped cleanly");
-    ExitCode::SUCCESS
 }
 
 #[cfg(not(windows))]
@@ -946,9 +843,6 @@ fn execute_sniff<T: RegProxyTransport>(
             Err(err) => {
                 tracing::warn!("sniff receive_frames error: {err}");
             }
-        }
-        if let Err(err) = driver.drain_rpq() {
-            tracing::warn!("sniff drain_rpq error: {err}");
         }
         let now = Instant::now();
         if now >= deadline {

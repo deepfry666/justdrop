@@ -244,6 +244,15 @@ impl<D: UsbRadioDriver> RadioBackend for UsbRadioAdapter<D> {
             return Ok(None);
         }
 
+        // Fast path: return a single RX frame directly without locking or bouncing via `rx_queue`.
+        if frames.len() == 1 {
+            let frame = frames.into_iter().next().unwrap();
+            self.rx_frames.fetch_add(1, Ordering::Relaxed);
+            self.rx_bytes
+                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+            return Ok(Some(frame));
+        }
+
         let mut queue = self.rx_queue.lock().map_err(|_| RadioError::Disconnected)?;
         for frame in frames {
             if queue.len() >= MAX_LOCAL_RX_QUEUE {
