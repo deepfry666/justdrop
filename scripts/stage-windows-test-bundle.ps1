@@ -274,7 +274,7 @@ Inside JustDrop.App:
 To immediately unbind regproxy, remove awdl0 firewall rules, clean up the
 ephemeral local certificate, and restore your original Windows OEM Wi-Fi driver:
 
-  .\driver\regproxy\scripts\restore-oem-wifi.ps1 -HardwareId 'PCI\VEN_10EC&DEV_8821'
+  .\driver\regproxy\scripts\restore-oem-wifi.ps1 -HardwareId 'PCI\VEN_10EC&DEV_8821' -FullCleanup
 
 Alternatively, double-click or run .\justdrop-restore-wifi.exe.
 '@

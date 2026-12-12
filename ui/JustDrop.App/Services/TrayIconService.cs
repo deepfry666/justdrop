@@ -58,6 +58,7 @@ public sealed class TrayIconService : IDisposable
     private readonly AppStateStore _store;
     private readonly WndProcDelegate _wndProcDelegate;
     private IntPtr _hwnd;
+    private string? _windowClassName;
     private uint _taskbarCreatedMsg;
     private IntPtr _iconStopped;
     private IntPtr _iconReady;
@@ -67,6 +68,8 @@ public sealed class TrayIconService : IDisposable
     private bool _ownsActiveIcon;
     private bool _iconAdded;
     private bool _isVersion4;
+    private TrayVisualState? _lastVisualState;
+    private string? _lastTooltip;
     private bool _disposed;
 
     public event EventHandler<(int X, int Y)>? LeftClicked;
@@ -78,8 +81,10 @@ public sealed class TrayIconService : IDisposable
     {
         _store = store;
         _wndProcDelegate = WndProc;
-        _store.TrayStateChanged += (_, _) => UpdateTrayVisual();
+        _store.TrayStateChanged += OnTrayStateChanged;
     }
+
+    private void OnTrayStateChanged(object? sender, EventArgs e) => UpdateTrayVisual();
 
     public void Initialize()
     {
@@ -99,6 +104,7 @@ public sealed class TrayIconService : IDisposable
         };
 
         RegisterClassExW(ref wc);
+        _windowClassName = className;
 
         // Top-level invisible window (not HWND_MESSAGE) so Explorer's broadcast TaskbarCreated arrives
         _hwnd = CreateWindowExW(
@@ -126,9 +132,12 @@ public sealed class TrayIconService : IDisposable
     {
         if (_disposed || _hwnd == IntPtr.Zero) return;
 
-        AddOrUpdateNotifyIcon(NimAdd);
-        _iconAdded = true;
+        _lastVisualState = null;
+        _lastTooltip = null;
+        if (!AddOrUpdateNotifyIcon(NimAdd, forceAll: true))
+            return;
 
+        _iconAdded = true;
         var versionData = CreateBaseIconData();
         versionData.uTimeoutOrVersion = NotifyIconVersion4;
         _isVersion4 = Shell_NotifyIconW(NimSetVersion, ref versionData);
@@ -137,7 +146,7 @@ public sealed class TrayIconService : IDisposable
     public void UpdateTrayVisual()
     {
         if (!_iconAdded || _disposed) return;
-        AddOrUpdateNotifyIcon(NimModify);
+        AddOrUpdateNotifyIcon(NimModify, forceAll: false);
     }
 
     /// <summary>
@@ -157,25 +166,44 @@ public sealed class TrayIconService : IDisposable
         Shell_NotifyIconW(NimModify, ref data);
     }
 
-    /// <summary>
-    /// Alias for <see cref="ShowBalloonNotification"/>.
-    /// </summary>
-    public void ShowNotification(string title, string message, bool isError = false) =>
-        ShowBalloonNotification(title, message, isError);
-    private void AddOrUpdateNotifyIcon(uint message)
+    private bool AddOrUpdateNotifyIcon(uint message, bool forceAll)
     {
-        var data = CreateBaseIconData();
-        data.uFlags = NifMessage | NifIcon | NifTip;
-        data.uCallbackMessage = WmAppTrayCallback;
-        data.hIcon = _store.CurrentTrayVisualState switch
-        {
-            TrayVisualState.ActiveTransfer => _iconActive,
-            TrayVisualState.Ready => _iconReady,
-            _ => _iconStopped,
-        };
-        data.szTip = TruncateString(_store.BuildTrayTooltip(), 127);
+        var state = _store.CurrentTrayVisualState;
+        var tip = TruncateString(_store.BuildTrayTooltip(), 127);
+        var stateChanged = forceAll || _lastVisualState != state;
+        var tipChanged = forceAll || !string.Equals(_lastTooltip, tip, StringComparison.Ordinal);
 
-        Shell_NotifyIconW(message, ref data);
+        if (!stateChanged && !tipChanged)
+            return true;
+
+        var data = CreateBaseIconData();
+        if (forceAll)
+        {
+            data.uFlags |= NifMessage;
+            data.uCallbackMessage = WmAppTrayCallback;
+        }
+        if (stateChanged)
+        {
+            data.uFlags |= NifIcon;
+            data.hIcon = state switch
+            {
+                TrayVisualState.ActiveTransfer => _iconActive,
+                TrayVisualState.Ready => _iconReady,
+                _ => _iconStopped,
+            };
+        }
+        if (tipChanged)
+        {
+            data.uFlags |= NifTip;
+            data.szTip = tip;
+        }
+
+        if (!Shell_NotifyIconW(message, ref data))
+            return false;
+
+        _lastVisualState = state;
+        _lastTooltip = tip;
+        return true;
     }
 
     private NotifyIconDataW CreateBaseIconData() => new()
@@ -289,6 +317,7 @@ public sealed class TrayIconService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _store.TrayStateChanged -= OnTrayStateChanged;
         RemoveTrayIcon();
         ReleaseCustomIcon(ref _iconStopped, ref _ownsStoppedIcon);
         ReleaseCustomIcon(ref _iconReady, ref _ownsReadyIcon);
@@ -297,6 +326,11 @@ public sealed class TrayIconService : IDisposable
         {
             DestroyWindow(_hwnd);
             _hwnd = IntPtr.Zero;
+        }
+        if (_windowClassName is not null)
+        {
+            UnregisterClassW(_windowClassName, GetModuleHandleW(null));
+            _windowClassName = null;
         }
     }
 
@@ -401,6 +435,9 @@ public sealed class TrayIconService : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern ushort RegisterClassExW(ref WndClassExW lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool UnregisterClassW(string lpClassName, IntPtr hInstance);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr CreateWindowExW(

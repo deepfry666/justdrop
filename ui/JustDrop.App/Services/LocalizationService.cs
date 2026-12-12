@@ -1,7 +1,6 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -20,11 +19,11 @@ namespace JustDrop.App.Services;
 public sealed class LocalizationService
 {
     private static readonly Regex RawWin32HexRegex = new(@"0x[0-9A-Fa-f]{6,8}", RegexOptions.Compiled);
+    private static readonly string[] ByteUnits = { "B", "KB", "MB", "GB", "TB" };
     // Capture the original Windows display language once before ApplyPreference mutates CurrentUICulture.
     private static readonly CultureInfo InitialSystemUiCulture = CultureInfo.CurrentUICulture;
 
     private readonly Dictionary<string, IReadOnlyDictionary<string, string>> _tables = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _fallbackCache = new();
     private string _activeLocale = "zh-CN";
 
     public static LocalizationService? Current { get; private set; }
@@ -78,7 +77,7 @@ public sealed class LocalizationService
         {
             return enValue;
         }
-        return _fallbackCache.GetOrAdd(key, static k => k);
+        return key;
     }
 
     public string Format(string key, params object[] args)
@@ -154,17 +153,16 @@ public sealed class LocalizationService
 
     public static string FormatBytes(ulong bytes)
     {
-        string[] units = { "B", "KB", "MB", "GB", "TB" };
         double size = bytes;
         var idx = 0;
-        while (size >= 1024.0 && idx < units.Length - 1)
+        while (size >= 1024.0 && idx < ByteUnits.Length - 1)
         {
             size /= 1024.0;
             idx++;
         }
         return idx == 0
-            ? $"{size:0} {units[idx]}"
-            : $"{size:0.0} {units[idx]}";
+            ? $"{size:0} {ByteUnits[idx]}"
+            : $"{size:0.0} {ByteUnits[idx]}";
     }
 
     public static string FormatTransferRate(double bytesPerSecond)

@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -27,8 +28,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly AppStateStore _store;
     private bool _isDeviceNameDirty;
     private bool _isUpdatingDeviceNameFromStore;
-    private string? _pendingSaveDirectory;
     private bool _isUpdatingAutoAccept;
+    private bool _isApplyingAutoRelease;
+    private (bool Enabled, ulong IdleSecs)? _queuedAutoReleasePolicy;
     private bool _disposed;
 
     [ObservableProperty]
@@ -93,94 +95,58 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
+    private bool SetAndSave<T>(
+        T current,
+        T next,
+        Action<T> assign,
+        bool notifyProperty = true,
+        [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(current, next))
+            return false;
+        assign(next);
+        _store.SaveSettings();
+        if (notifyProperty)
+            OnPropertyChanged(propertyName);
+        return true;
+    }
+
     public int CloseBehaviorIndex
     {
         get => _store.Settings.MinimizeToTrayOnClose ? 0 : 1;
-        set
-        {
-            if (value < 0 || value > 1) return;
-            var minimize = value != 1;
-            if (_store.Settings.MinimizeToTrayOnClose == minimize)
-                return;
-            _store.Settings.MinimizeToTrayOnClose = minimize;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set { if (value is 0 or 1) SetAndSave(_store.Settings.MinimizeToTrayOnClose, value != 1, v => _store.Settings.MinimizeToTrayOnClose = v); }
     }
 
-    public string SaveDirectory
-    {
-        get => _store.Settings.SaveDirectory;
-        set
-        {
-            if (string.Equals(_store.Settings.SaveDirectory, value, StringComparison.OrdinalIgnoreCase))
-                return;
-            ClearFeedback();
-            _pendingSaveDirectory = value;
-            _store.Settings.SaveDirectory = value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
-    }
+    public string SaveDirectory => _store.Settings.SaveDirectory;
 
     public bool AutoOpenFolderOnComplete
     {
         get => _store.Settings.AutoOpenFolderOnComplete;
-        set
-        {
-            if (_store.Settings.AutoOpenFolderOnComplete == value) return;
-            _store.Settings.AutoOpenFolderOnComplete = value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set => SetAndSave(_store.Settings.AutoOpenFolderOnComplete, value, v => _store.Settings.AutoOpenFolderOnComplete = v);
     }
 
     public bool AutoCopyImageToClipboard
     {
         get => _store.Settings.AutoCopyImageToClipboard;
-        set
-        {
-            if (_store.Settings.AutoCopyImageToClipboard == value) return;
-            _store.Settings.AutoCopyImageToClipboard = value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set => SetAndSave(_store.Settings.AutoCopyImageToClipboard, value, v => _store.Settings.AutoCopyImageToClipboard = v);
     }
 
     public bool CompactProgressCapsule
     {
         get => _store.Settings.CompactProgressCapsule;
-        set
-        {
-            if (_store.Settings.CompactProgressCapsule == value) return;
-            _store.Settings.CompactProgressCapsule = value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set => SetAndSave(_store.Settings.CompactProgressCapsule, value, v => _store.Settings.CompactProgressCapsule = v);
     }
 
     public int ThemeIndex
     {
         get => (int)_store.Settings.Theme;
-        set
-        {
-            if (value < 0 || value > 2 || (int)_store.Settings.Theme == value) return;
-            _store.Settings.Theme = (ThemePreference)value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set { if (value is >= 0 and <= 2) SetAndSave(_store.Settings.Theme, (ThemePreference)value, v => _store.Settings.Theme = v); }
     }
 
     public int AccentIndex
     {
         get => (int)_store.Settings.AccentColor;
-        set
-        {
-            if (value < 0 || value > 1 || (int)_store.Settings.AccentColor == value) return;
-            _store.Settings.AccentColor = (AccentColorPreference)value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set { if (value is >= 0 and <= 1) SetAndSave(_store.Settings.AccentColor, (AccentColorPreference)value, v => _store.Settings.AccentColor = v); }
     }
 
     public int LanguageIndex
@@ -188,23 +154,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.Language;
         set
         {
-            if (value < 0 || value > 2 || (int)_store.Settings.Language == value) return;
-            _store.Settings.Language = (LanguagePreference)value;
-            _store.SaveSettings();
-            OnPropertyChanged(string.Empty);
+            if (value is >= 0 and <= 2
+                && SetAndSave(_store.Settings.Language, (LanguagePreference)value, v => _store.Settings.Language = v, notifyProperty: false))
+            {
+                OnPropertyChanged(string.Empty);
+            }
         }
     }
 
     public int CardCornerIndex
     {
         get => (int)_store.Settings.TransferCardCorner;
-        set
-        {
-            if (value < 0 || value > 3 || (int)_store.Settings.TransferCardCorner == value) return;
-            _store.Settings.TransferCardCorner = (TransferCardCorner)value;
-            _store.SaveSettings();
-            OnPropertyChanged();
-        }
+        set { if (value is >= 0 and <= 3) SetAndSave(_store.Settings.TransferCardCorner, (TransferCardCorner)value, v => _store.Settings.TransferCardCorner = v); }
     }
 
     public int DefaultVisibilityIndex
@@ -212,13 +173,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => (int)_store.Settings.DefaultVisibility;
         set
         {
-            if (value < 0 || value > 2) return;
-            var mode = (ServiceVisibilityMode)value;
-            if (_store.Settings.DefaultVisibility == mode) return;
-            _store.Settings.DefaultVisibility = mode;
-            _store.SaveSettings();
-            OnPropertyChanged();
-            _ = ApplyDefaultVisibilityAsync(mode);
+            if (value is >= 0 and <= 2
+                && SetAndSave(_store.Settings.DefaultVisibility, (ServiceVisibilityMode)value, v => _store.Settings.DefaultVisibility = v))
+            {
+                _ = ApplyDefaultVisibilityAsync((ServiceVisibilityMode)value);
+            }
         }
     }
 
@@ -265,9 +224,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         get => _store.Settings.AutoReleaseEnabled;
         set
         {
-            if (_store.Settings.AutoReleaseEnabled == value)
+            var currentIdle = _queuedAutoReleasePolicy?.IdleSecs ?? _store.Settings.AutoReleaseIdleSecs;
+            if (_queuedAutoReleasePolicy is null && _store.Settings.AutoReleaseEnabled == value)
                 return;
-            _ = ApplyAutoReleasePolicyAsync(value, _store.Settings.AutoReleaseIdleSecs);
+            QueueAutoReleasePolicy(value, currentIdle);
         }
     }
 
@@ -279,9 +239,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             if (value < 0 || value >= AutoReleaseIdlePresets.Length)
                 return;
             var secs = AutoReleaseIdlePresets[value];
-            if (_store.Settings.AutoReleaseIdleSecs == secs)
+            var currentEnabled = _queuedAutoReleasePolicy?.Enabled ?? _store.Settings.AutoReleaseEnabled;
+            if (_queuedAutoReleasePolicy is null && _store.Settings.AutoReleaseIdleSecs == secs)
                 return;
-            _ = ApplyAutoReleasePolicyAsync(_store.Settings.AutoReleaseEnabled, secs);
+            QueueAutoReleasePolicy(currentEnabled, secs);
         }
     }
 
@@ -412,23 +373,47 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task ApplyAutoReleasePolicyAsync(bool enabled, ulong idleSecs)
+    private void QueueAutoReleasePolicy(bool enabled, ulong idleSecs)
     {
-        ClearFeedback();
-        var result = await _store.SetAutoReleasePolicyAsync(enabled, idleSecs);
-        if (result.Success && result.Value is not null)
+        _queuedAutoReleasePolicy = (enabled, idleSecs);
+        if (!_isApplyingAutoRelease)
         {
-            var mins = Math.Max(1UL, result.Value.IdleSecs / 60UL);
-            ShowSuccess(result.Value.Enabled
-                ? Loc.Format("SettingsAutoReleaseSavedOnFmt", mins)
-                : Loc.Get("SettingsAutoReleaseSavedOff"));
+            _ = DrainAutoReleasePolicyQueueAsync();
         }
-        else if (result.Error is not null && result.Error.Code != ServiceErrorCode.ServiceOffline)
+    }
+
+    private async Task DrainAutoReleasePolicyQueueAsync()
+    {
+        _isApplyingAutoRelease = true;
+        try
         {
-            ShowRpcError(result.Error);
+            while (_queuedAutoReleasePolicy is { } next && !_disposed)
+            {
+                _queuedAutoReleasePolicy = null;
+                ClearFeedback();
+                var result = await _store.SetAutoReleasePolicyAsync(next.Enabled, next.IdleSecs);
+                if (_disposed) return;
+
+                if (result.Success && result.Value is not null)
+                {
+                    ShowAutoReleaseSaved(result.Value.Enabled, result.Value.IdleSecs);
+                }
+                else if (result.Error?.Code == ServiceErrorCode.ServiceOffline)
+                {
+                    ShowAutoReleaseSaved(_store.Settings.AutoReleaseEnabled, _store.Settings.AutoReleaseIdleSecs);
+                }
+                else if (result.Error is not null)
+                {
+                    ShowRpcError(result.Error);
+                }
+                OnPropertyChanged(nameof(AutoReleaseEnabled));
+                OnPropertyChanged(nameof(AutoReleaseIdleIndex));
+            }
         }
-        OnPropertyChanged(nameof(AutoReleaseEnabled));
-        OnPropertyChanged(nameof(AutoReleaseIdleIndex));
+        finally
+        {
+            _isApplyingAutoRelease = false;
+        }
     }
 
     private async Task ApplyDefaultVisibilityAsync(ServiceVisibilityMode mode)
@@ -521,14 +506,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return (false, FormatDialogError(result.Error, Loc));
     }
 
-    public async Task<bool> SignInIdentityAsync(SignInIdentityParams parameters)
-    {
-        var (ok, _) = await SignInIdentityForDialogAsync(parameters);
-        if (!ok && _store.LastError is not null)
-            ShowRpcError(_store.LastError);
-        return ok;
-    }
-
     [RelayCommand]
     private async Task SignOutAppleIdAsync()
     {
@@ -566,34 +543,29 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return (false, FormatDialogError(result.Error, Loc));
     }
 
-    public async Task<bool> AddContactAsync(
-        string label,
-        string identifier,
-        string kind,
-        string? defaultCountryCode = null)
-    {
-        var (ok, _) = await AddContactForDialogAsync(label, identifier, kind, defaultCountryCode);
-        if (!ok && _store.LastError is not null)
-            ShowRpcError(_store.LastError);
-        return ok;
-    }
+    private void ShowAutoReleaseSaved(bool enabled, ulong idleSecs) =>
+        ShowSuccess(enabled
+            ? Loc.Format("SettingsAutoReleaseSavedOnFmt", Math.Max(1UL, idleSecs / 60UL))
+            : Loc.Get("SettingsAutoReleaseSavedOff"));
 
-    public async Task RemoveContactAsync(string hashHex)
+    private async Task RemoveEntityAsync<T>(
+        string id,
+        Func<string, Task<RpcCallResult<T>>> removeCall,
+        string successLocKey)
     {
-        if (string.IsNullOrWhiteSpace(hashHex))
+        if (string.IsNullOrWhiteSpace(id))
             return;
 
         ClearFeedback();
-        var result = await _store.RemoveContactAsync(hashHex);
+        var result = await removeCall(id);
         if (result.Success)
-        {
-            ShowSuccess(Loc.Get("SettingsContactRemoved"));
-        }
+            ShowSuccess(Loc.Get(successLocKey));
         else if (result.Error is not null)
-        {
             ShowRpcError(result.Error);
-        }
     }
+
+    public Task RemoveContactAsync(string hashHex) =>
+        RemoveEntityAsync(hashHex, id => _store.RemoveContactAsync(id), "SettingsContactRemoved");
 
     public async Task<(bool Success, string? ErrorMessage)> RegisterOwnDeviceForDialogAsync(
         string deviceName,
@@ -610,30 +582,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return (false, FormatDialogError(result.Error, Loc));
     }
 
-    public async Task<bool> RegisterOwnDeviceAsync(string deviceName, string certPem)
-    {
-        var (ok, _) = await RegisterOwnDeviceForDialogAsync(deviceName, certPem);
-        if (!ok && _store.LastError is not null)
-            ShowRpcError(_store.LastError);
-        return ok;
-    }
-
-    public async Task RemoveOwnDeviceAsync(string certFingerprintSha256)
-    {
-        if (string.IsNullOrWhiteSpace(certFingerprintSha256))
-            return;
-
-        ClearFeedback();
-        var result = await _store.RemoveOwnDeviceAsync(certFingerprintSha256);
-        if (result.Success)
-        {
-            ShowSuccess(Loc.Get("SettingsOwnDeviceRemoved"));
-        }
-        else if (result.Error is not null)
-        {
-            ShowRpcError(result.Error);
-        }
-    }
+    public Task RemoveOwnDeviceAsync(string certFingerprintSha256) =>
+        RemoveEntityAsync(certFingerprintSha256, id => _store.RemoveOwnDeviceAsync(id), "SettingsOwnDeviceRemoved");
 
     public void ClearSuccessFeedback() => SuccessFeedbackMessage = null;
 
@@ -645,7 +595,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ClearFeedback()
     {
-        _pendingSaveDirectory = null;
         SuccessFeedbackMessage = null;
         ErrorFeedbackTitle = null;
         ErrorFeedbackDetail = string.Empty;
@@ -709,28 +658,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(AppStateStore.LastError) or nameof(AppStateStore.Settings) or "")
-        {
-            if (_pendingSaveDirectory is not null)
-            {
-                var rolledBack = !string.Equals(
-                    _store.Settings.SaveDirectory,
-                    _pendingSaveDirectory,
-                    StringComparison.OrdinalIgnoreCase);
-
-                if (_store.LastError is not null
-                    && (rolledBack || e.PropertyName == nameof(AppStateStore.LastError)))
-                {
-                    ShowRpcError(_store.LastError);
-                    _pendingSaveDirectory = null;
-                }
-                else if (e.PropertyName == nameof(AppStateStore.LastError) && _store.LastError is null)
-                {
-                    _pendingSaveDirectory = null;
-                }
-            }
-        }
-
         if (e.PropertyName is nameof(AppStateStore.Settings) or "")
         {
             // Never overwrite user's in-progress device name edit during periodic status refreshes

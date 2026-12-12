@@ -81,6 +81,10 @@ struct Cli {
     /// Skip the optional OEM Wi-Fi PnP driver rollback step.
     #[arg(long)]
     skip_oem_rollback: bool,
+
+    /// Purge staged JustDrop regproxy Driver Store package, local public cert, and rollback state (-FullCleanup).
+    #[arg(long)]
+    purge: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,6 +136,7 @@ fn run(cli: &Cli) -> Result<(String, bool), Box<dyn std::error::Error>> {
     let real_crash_marker_present = real_marker_path.exists();
 
     let can_use_service_pipe = !cli.dry_run
+        && !cli.purge
         && cli.crash_marker.is_none()
         && cli.oem_script.is_none()
         && !cli.skip_oem_rollback;

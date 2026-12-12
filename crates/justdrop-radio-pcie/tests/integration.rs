@@ -3381,3 +3381,55 @@ fn id08_rtl8852be_and_rtl8922ae_fail_fast_without_experimental_flag() {
     drv_ce.start().unwrap();
     drv_ce.stop().unwrap();
 }
+
+#[test]
+fn audit_batching_bounds_short_txwd_safety_and_irq_mask_zero_parity() {
+    use justdrop_radio_pcie::{
+        REGPROXY_IRQ_SIGNALED, TxWdFormat, encode_tx_wd_page_for_fmt, init_mac_and_llt_rtl8821ae,
+        probe_rtl8821ae_hardware,
+    };
+
+    // 1. Short output buffer never panics for V0/V1/V2 TXWD encoding.
+    let mut wd = Rtw89TxWdV1::default();
+    let mut tiny = [0u8; 8];
+    for fmt in [TxWdFormat::V0, TxWdFormat::V1, TxWdFormat::V2] {
+        assert!(matches!(
+            encode_tx_wd_page_for_fmt(fmt, &mut wd, 0, 0x1000, 64, &mut tiny),
+            Err(PcieRadioError::Descriptor(_))
+        ));
+    }
+
+    // 2. Mock wait_irq(mask=0) matches any pending bit (ABI parity with UMDF queue.cpp).
+    let mock21 = MockRegProxyTransport::new_for_chipset(PcieChipset::Rtl8821ae);
+    mock21.signal_irq(0x04, 123);
+    let irq = mock21.wait_irq(0, 0).unwrap();
+    assert_eq!(
+        (irq.status, irq.isr_value, irq.timestamp_us),
+        (REGPROXY_IRQ_SIGNALED, 0x04, 123)
+    );
+
+    // 3. Batched register IOCTL budgets (10x-100x fewer syscalls than unbatched MMIO).
+    mock21.reset_reg_ioctl_calls();
+    probe_rtl8821ae_hardware(&mock21).unwrap();
+    assert!(
+        mock21.reg_ioctl_calls() < 20,
+        "probe IOCTLs={}",
+        mock21.reg_ioctl_calls()
+    );
+
+    mock21.reset_reg_ioctl_calls();
+    init_mac_and_llt_rtl8821ae(&mock21).unwrap();
+    assert!(
+        mock21.reg_ioctl_calls() < 10,
+        "LLT+MAC IOCTLs={}",
+        mock21.reg_ioctl_calls()
+    );
+
+    let (mock52, mut drv52) = open_init_driver(0x10000, &[(0x0010_0000, 2, &[0x99u8; 8192])]);
+    assert!(
+        mock52.reg_ioctl_calls() < 160,
+        "RTL8852CE full bring-up + 8KB FWDL IOCTLs={}",
+        mock52.reg_ioctl_calls()
+    );
+    drv52.stop().unwrap();
+}

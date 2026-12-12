@@ -251,6 +251,15 @@ public static class NativeWindowChrome
         return GetMonitorMetricsForPoint(pt.X, pt.Y);
     }
 
+    public static IntPtr GetCursorMonitorHandle()
+    {
+        GetCursorPos(out var pt);
+        return MonitorFromPoint(pt, MonitorDefaultToNearest);
+    }
+
+    public static MonitorWorkMetrics GetMonitorMetricsForHandle(IntPtr hMonitor) =>
+        ReadMonitorMetrics(hMonitor, IntPtr.Zero);
+
     private static MonitorWorkMetrics ReadMonitorMetrics(IntPtr hMonitor, IntPtr fallbackHwnd)
     {
         var info = new MonitorInfoStruct { cbSize = (uint)Marshal.SizeOf<MonitorInfoStruct>() };

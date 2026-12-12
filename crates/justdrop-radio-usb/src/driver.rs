@@ -450,6 +450,13 @@ pub(crate) const fn bw_multiplier(bw: ChannelBandwidth) -> u16 {
     }
 }
 
+pub(crate) fn rate_step<T: Copy>(rate: u16, steps: &[(u16, T)], max: T) -> T {
+    steps
+        .iter()
+        .find(|&&(m, _)| rate <= m)
+        .map_or(max, |&(_, c)| c)
+}
+
 pub(crate) const fn encode_legacy_ofdm_rate(rate_mbps: u16) -> u8 {
     match rate_mbps {
         0..=6 => 0x04,

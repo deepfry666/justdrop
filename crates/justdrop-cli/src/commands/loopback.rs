@@ -205,57 +205,25 @@ async fn run_awdl_mock_air_check() -> Result<AwdlLoopbackResult> {
         ));
     }
 
-    // Bidirectional IPv6 delivery A -> B
-    let payload_ab = b"justdrop-cli-loopback-a-to-b";
-    host_a.send_packet(Ipv6Packet::echo_request(
+    // Bidirectional IPv6 delivery A <-> B
+    let ipv6_a_to_b_ok = verify_ipv6_echo(
+        &host_a,
+        &mut host_b,
         MacAddr(mac_a),
         MacAddr(mac_b),
-        0x4A44,
         1,
-        payload_ab,
-    ))?;
-
-    let ipv6_a_to_b_ok = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let Some(pkt) = host_b.recv_packet().await else {
-                return false;
-            };
-            if pkt.data.ends_with(payload_ab)
-                && pkt.src == MacAddr(mac_a)
-                && pkt.dst == MacAddr(mac_b)
-            {
-                return true;
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-
-    // Bidirectional IPv6 delivery B -> A
-    let payload_ba = b"justdrop-cli-loopback-b-to-a";
-    host_b.send_packet(Ipv6Packet::echo_request(
+        b"justdrop-cli-loopback-a-to-b",
+    )
+    .await?;
+    let ipv6_b_to_a_ok = verify_ipv6_echo(
+        &host_b,
+        &mut host_a,
         MacAddr(mac_b),
         MacAddr(mac_a),
-        0x4A44,
         2,
-        payload_ba,
-    ))?;
-
-    let ipv6_b_to_a_ok = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let Some(pkt) = host_a.recv_packet().await else {
-                return false;
-            };
-            if pkt.data.ends_with(payload_ba)
-                && pkt.src == MacAddr(mac_b)
-                && pkt.dst == MacAddr(mac_a)
-            {
-                return true;
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
+        b"justdrop-cli-loopback-b-to-a",
+    )
+    .await?;
 
     let air_frames_exchanged = medium.total_air_frames();
     let no_driver_errors = node_a.failed().borrow().is_none() && node_b.failed().borrow().is_none();
@@ -274,6 +242,27 @@ async fn run_awdl_mock_air_check() -> Result<AwdlLoopbackResult> {
         ipv6_a_to_b_ok,
         ipv6_b_to_a_ok,
     })
+}
+
+async fn verify_ipv6_echo(
+    tx: &justdrop_core::ChannelNetifHandle,
+    rx: &mut justdrop_core::ChannelNetifHandle,
+    src: MacAddr,
+    dst: MacAddr,
+    seq: u16,
+    payload: &[u8],
+) -> Result<bool> {
+    tx.send_packet(Ipv6Packet::echo_request(src, dst, 0x4A44, seq, payload))?;
+    Ok(tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(pkt) = rx.recv_packet().await {
+            if pkt.data.ends_with(payload) && pkt.src == src && pkt.dst == dst {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false))
 }
 
 async fn run_airdrop_ipv6_loopback_check(
@@ -300,55 +289,49 @@ async fn run_airdrop_ipv6_loopback_check(
 
     // Build deterministic multi-file payload + Live Photo pair (.HEIC + .MOV) + configurable binary file.
     let bin_name = format!("payload_{size_kb}kb.bin");
-    let bin_len = (size_kb as usize) * 1024;
-    let heic_bytes = deterministic_bytes(64 * 1024, 31, 7);
-    let mov_bytes = deterministic_bytes(96 * 1024, 17, 13);
-    let readme_bytes = b"JustDrop M1 loopback self-test multi-file archive\r\nOK\r\n".to_vec();
-    let nested_bytes = deterministic_bytes(32 * 1024, 53, 19);
-    let bin_bytes = deterministic_bytes(bin_len, 73, 29);
-
     let heic_src = src_dir.path().join("IMG_0049.HEIC");
     let mov_src = src_dir.path().join("IMG_0049.MOV");
     let album_src = src_dir.path().join("JustDropAlbum");
     fs::create_dir_all(album_src.join("nested"))
         .map_err(|e| CliError::io("create loopback nested album dir", e))?;
-    let readme_src = album_src.join("readme.txt");
-    let nested_src = album_src.join("nested").join("sample.jpg");
     let bin_src = src_dir.path().join(&bin_name);
 
-    fs::write(&heic_src, &heic_bytes).map_err(|e| CliError::io("write IMG_0049.HEIC", e))?;
-    fs::write(&mov_src, &mov_bytes).map_err(|e| CliError::io("write IMG_0049.MOV", e))?;
-    fs::write(&readme_src, &readme_bytes).map_err(|e| CliError::io("write readme.txt", e))?;
-    fs::write(&nested_src, &nested_bytes).map_err(|e| CliError::io("write sample.jpg", e))?;
-    fs::write(&bin_src, &bin_bytes).map_err(|e| CliError::io("write binary payload", e))?;
-
-    let expected_specs = vec![
+    let generated = [
         (
-            "IMG_0049.HEIC".to_string(),
-            heic_bytes.len() as u64,
-            sha256_file_hex(&heic_src)?,
+            "IMG_0049.HEIC",
+            heic_src.clone(),
+            deterministic_bytes(64 * 1024, 31, 7),
         ),
         (
-            "IMG_0049.MOV".to_string(),
-            mov_bytes.len() as u64,
-            sha256_file_hex(&mov_src)?,
+            "IMG_0049.MOV",
+            mov_src.clone(),
+            deterministic_bytes(96 * 1024, 17, 13),
         ),
         (
-            "JustDropAlbum/readme.txt".to_string(),
-            readme_bytes.len() as u64,
-            sha256_file_hex(&readme_src)?,
+            "JustDropAlbum/readme.txt",
+            album_src.join("readme.txt"),
+            b"JustDrop M1 loopback self-test multi-file archive\r\nOK\r\n".to_vec(),
         ),
         (
-            "JustDropAlbum/nested/sample.jpg".to_string(),
-            nested_bytes.len() as u64,
-            sha256_file_hex(&nested_src)?,
+            "JustDropAlbum/nested/sample.jpg",
+            album_src.join("nested").join("sample.jpg"),
+            deterministic_bytes(32 * 1024, 53, 19),
         ),
         (
-            bin_name.clone(),
-            bin_bytes.len() as u64,
-            sha256_file_hex(&bin_src)?,
+            bin_name.as_str(),
+            bin_src.clone(),
+            deterministic_bytes((size_kb as usize) * 1024, 73, 29),
         ),
     ];
+    let mut expected_specs = Vec::with_capacity(generated.len());
+    for (rel, path, bytes) in &generated {
+        fs::write(path, bytes).map_err(|e| CliError::io(format!("write {rel}"), e))?;
+        expected_specs.push((
+            (*rel).to_string(),
+            bytes.len() as u64,
+            justdrop_service::sha256_hex_bytes(bytes),
+        ));
+    }
 
     let motw = Arc::new(VerifyingMotwWriter::new());
     let mut rx_cfg = AirDropConfig::new(
@@ -422,17 +405,33 @@ async fn run_airdrop_ipv6_loopback_check(
         };
         offer.accept();
 
-        match tokio::time::timeout(Duration::from_secs(20), rx_events.recv()).await {
-            Ok(Some(EngineEvent::TransferReceived(transfer))) => Ok(transfer),
-            Ok(Some(other)) => Err(CliError::LoopbackFailed(format!(
-                "expected TransferReceived, got {other:?}"
-            ))),
-            Ok(None) => Err(CliError::LoopbackFailed(
-                "receiver event channel closed before TransferReceived".to_string(),
-            )),
-            Err(_) => Err(CliError::LoopbackFailed(
-                "timed out waiting for TransferReceived".to_string(),
-            )),
+        let transfer_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rem = transfer_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(CliError::LoopbackFailed(
+                    "timed out waiting for TransferReceived".to_string(),
+                ));
+            }
+            match tokio::time::timeout(rem, rx_events.recv()).await {
+                Ok(Some(EngineEvent::TransferReceived(transfer))) => return Ok(transfer),
+                Ok(Some(EngineEvent::Discovered { .. })) => continue,
+                Ok(Some(other)) => {
+                    return Err(CliError::LoopbackFailed(format!(
+                        "expected TransferReceived, got {other:?}"
+                    )));
+                }
+                Ok(None) => {
+                    return Err(CliError::LoopbackFailed(
+                        "receiver event channel closed before TransferReceived".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    return Err(CliError::LoopbackFailed(
+                        "timed out waiting for TransferReceived".to_string(),
+                    ));
+                }
+            }
         }
     };
 
@@ -521,11 +520,12 @@ fn find_committed_file<'a>(
     let expected_path = Path::new(expected_rel);
     let expected_stem = expected_path.file_stem().and_then(|s| s.to_str())?;
     let expected_ext = expected_path.extension().and_then(|s| s.to_str());
+    let collision_prefix = format!("{expected_stem} (");
     committed.iter().find(|p| {
         let stem_matches = p
             .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s == expected_stem || s.starts_with(&format!("{expected_stem} (")));
+            .is_some_and(|s| s == expected_stem || s.starts_with(&collision_prefix));
         let ext_matches = p.extension().and_then(|s| s.to_str()) == expected_ext;
         stem_matches && ext_matches
     })

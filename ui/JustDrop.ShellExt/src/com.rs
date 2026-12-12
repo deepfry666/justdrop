@@ -19,9 +19,9 @@ use crate::i18n::{
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
     ERROR_CANCELLED, HMODULE, S_FALSE, S_OK,
@@ -51,6 +51,16 @@ static DLL_REF_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Saved module handle from `DllMain(DLL_PROCESS_ATTACH)` used to resolve sibling `JustDrop.App.exe`.
 static DLL_MODULE_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+/// Cached directory containing this DLL (immutable for the lifetime of the loaded module).
+static MODULE_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Cached `%LOCALAPPDATA%` path from `SHGetKnownFolderPath` (immutable per user Explorer session).
+static LOCAL_APP_DATA_CACHE: OnceLock<String> = OnceLock::new();
+
+/// Stat-validated cache for `%LOCALAPPDATA%\JustDrop\settings.json` language preference.
+static SETTINGS_LANG_CACHE: Mutex<Option<(u64, Option<SystemTime>, AppLanguagePreference)>> =
+    Mutex::new(None);
 
 /// Canonical Windows `GUID` for `JustDropExplorerCommand`, constructed directly from the shared
 /// cross-platform [`JUSTDROP_SHELL_EXT_GUID_PARTS`] constant.
@@ -112,15 +122,19 @@ fn decrement_dll_ref_count() {
     }
 }
 
-fn encode_wide_nul(text: &str) -> Vec<u16> {
+pub(crate) fn encode_wide_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Allocates a NUL-terminated UTF-16 string via `CoTaskMemAlloc` for Shell COM out-parameters.
+/// Allocates a NUL-terminated UTF-16 string via `CoTaskMemAlloc` for Shell COM out-parameters,
+/// writing directly into the COM buffer with zero intermediate heap `Vec<u16>` allocation.
 fn alloc_co_task_mem_utf16(text: &str) -> Result<PWSTR> {
-    let utf16 = encode_wide_nul(text);
-    let byte_len = utf16
-        .len()
+    let unit_len = text
+        .encode_utf16()
+        .count()
+        .checked_add(1)
+        .ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+    let byte_len = unit_len
         .checked_mul(std::mem::size_of::<u16>())
         .ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
 
@@ -130,9 +144,14 @@ fn alloc_co_task_mem_utf16(text: &str) -> Result<PWSTR> {
         return Err(Error::from(E_OUTOFMEMORY));
     }
 
-    // SAFETY: `raw` points to `utf16.len()` writable `u16` elements and does not overlap `utf16`.
+    // SAFETY: `raw` points to `unit_len` writable `u16` elements (`encode_utf16().count() + 1`).
     unsafe {
-        ptr::copy_nonoverlapping(utf16.as_ptr(), raw, utf16.len());
+        let mut cursor = raw;
+        for unit in text.encode_utf16() {
+            cursor.write(unit);
+            cursor = cursor.add(1);
+        }
+        cursor.write(0);
     }
 
     Ok(PWSTR(raw))
@@ -141,7 +160,11 @@ fn alloc_co_task_mem_utf16(text: &str) -> Result<PWSTR> {
 /// Resolves the current user's `%LOCALAPPDATA%` folder, preferring the trusted Win32 Shell API
 /// `SHGetKnownFolderPath(FOLDERID_LocalAppData)` over process environment variables to guard
 /// against `LOCALAPPDATA` spoofing or UNC path injection.
-fn current_local_app_data() -> Option<String> {
+pub(crate) fn current_local_app_data() -> Option<String> {
+    if let Some(cached) = LOCAL_APP_DATA_CACHE.get() {
+        return Some(cached.clone());
+    }
+
     // SAFETY: `FOLDERID_LocalAppData` is a static Win32 known-folder GUID; the returned `PWSTR`
     // is allocated with `CoTaskMemAlloc` and freed unconditionally by `CoTaskMemGuard`.
     if let Ok(raw_pwstr) =
@@ -153,7 +176,9 @@ fn current_local_app_data() -> Option<String> {
         {
             let trimmed = known.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                let value = trimmed.to_string();
+                let _ = LOCAL_APP_DATA_CACHE.set(value.clone());
+                return Some(value);
             }
         }
     }
@@ -192,12 +217,39 @@ fn current_windows_ui_locale() -> String {
     String::from_utf16_lossy(&buf[..slice_len])
 }
 
+fn read_cached_language_preference(path: &Path) -> AppLanguagePreference {
+    let Ok(meta) = std::fs::metadata(path) else {
+        if let Ok(mut guard) = SETTINGS_LANG_CACHE.lock() {
+            *guard = None;
+        }
+        return AppLanguagePreference::System;
+    };
+    if !meta.is_file() {
+        return AppLanguagePreference::System;
+    }
+
+    let sig = (meta.len(), meta.modified().ok());
+    if let Ok(guard) = SETTINGS_LANG_CACHE.lock()
+        && let Some((len, mtime, pref)) = *guard
+        && len == sig.0
+        && mtime == sig.1
+    {
+        return pref;
+    }
+
+    let pref = read_language_preference_from_file(path);
+    if let Ok(mut guard) = SETTINGS_LANG_CACHE.lock() {
+        *guard = Some((sig.0, sig.1, pref));
+    }
+    pref
+}
+
 /// Resolves the effective display locale for the File Explorer context menu by reading
 /// `%LOCALAPPDATA%\JustDrop\settings.json` (`language`) first and falling back to Windows UI
 /// display language when set to `"System"` or unavailable.
 fn current_effective_locale() -> String {
     let pref = settings_json_path(current_local_app_data().as_deref())
-        .map(|path| read_language_preference_from_file(&path))
+        .map(|path| read_cached_language_preference(&path))
         .unwrap_or(AppLanguagePreference::System);
 
     match pref {
@@ -212,6 +264,10 @@ fn current_effective_locale() -> String {
 }
 
 fn current_module_dir() -> Option<PathBuf> {
+    if let Some(cached) = MODULE_DIR_CACHE.get() {
+        return Some(cached.clone());
+    }
+
     let raw_hmodule = DLL_MODULE_HANDLE.load(Ordering::Acquire);
     if raw_hmodule.is_null() {
         return None;
@@ -228,7 +284,9 @@ fn current_module_dir() -> Option<PathBuf> {
         }
         if written < capacity {
             let full_path = String::from_utf16_lossy(&buf[..written]);
-            return PathBuf::from(full_path).parent().map(PathBuf::from);
+            let dir = PathBuf::from(full_path).parent().map(PathBuf::from)?;
+            let _ = MODULE_DIR_CACHE.set(dir.clone());
+            return Some(dir);
         }
         if capacity >= MAX_EXTENDED_PATH_UTF16 {
             return None;

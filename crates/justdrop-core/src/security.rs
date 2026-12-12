@@ -271,13 +271,7 @@ pub fn sanitize_relative_path(raw: &str, limits: &ReceiveLimits) -> Result<SafeR
     Ok(SafeRelPath { components })
 }
 
-/// Deterministically sanitizes a single path component for Windows compatibility.
-///
-/// Rejects traversal segments (`""`, `"."`, `".."`), path separators, NUL bytes, Windows
-/// reserved DOS device names, and components exceeding `limits.max_component_len` UTF-16
-/// code units. Replaces Windows-forbidden characters (`:`, `<`, `>`, `"`, `|`, `?`, `*`),
-/// non-NUL control characters, Unicode bidi marks, and trailing dots/spaces with `'_'`.
-pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<String> {
+fn reject_empty_or_dot(component: &str) -> Result<()> {
     if component.is_empty() {
         return Err(CoreError::PathTraversal {
             reason: "empty path component".to_string(),
@@ -288,6 +282,34 @@ pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<Str
             reason: "dot-segment traversal component".to_string(),
         });
     }
+    Ok(())
+}
+
+fn check_component_len_and_reserved(component: &str, limits: &ReceiveLimits) -> Result<()> {
+    if is_windows_reserved_device_name(component) {
+        return Err(CoreError::ReservedDeviceName {
+            component: component.escape_default().to_string(),
+        });
+    }
+    let utf16_len = component.encode_utf16().count();
+    if utf16_len > limits.max_component_len {
+        return Err(CoreError::LimitExceeded {
+            limit: "max_component_len",
+            actual: utf16_len as u64,
+            max: limits.max_component_len as u64,
+        });
+    }
+    Ok(())
+}
+
+/// Deterministically sanitizes a single path component for Windows compatibility.
+///
+/// Rejects traversal segments (`""`, `"."`, `".."`), path separators, NUL bytes, Windows
+/// reserved DOS device names, and components exceeding `limits.max_component_len` UTF-16
+/// code units. Replaces Windows-forbidden characters (`:`, `<`, `>`, `"`, `|`, `?`, `*`),
+/// non-NUL control characters, Unicode bidi marks, and trailing dots/spaces with `'_'`.
+pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<String> {
+    reject_empty_or_dot(component)?;
 
     let mut sanitized = String::with_capacity(component.len());
     for ch in component.chars() {
@@ -322,21 +344,7 @@ pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<Str
         }
     }
 
-    if is_windows_reserved_device_name(&sanitized) {
-        return Err(CoreError::ReservedDeviceName {
-            component: sanitized.escape_default().to_string(),
-        });
-    }
-
-    let utf16_len = sanitized.encode_utf16().count();
-    if utf16_len > limits.max_component_len {
-        return Err(CoreError::LimitExceeded {
-            limit: "max_component_len",
-            actual: utf16_len as u64,
-            max: limits.max_component_len as u64,
-        });
-    }
-
+    check_component_len_and_reserved(&sanitized, limits)?;
     Ok(sanitized)
 }
 
@@ -344,17 +352,9 @@ pub fn sanitize_component(component: &str, limits: &ReceiveLimits) -> Result<Str
 /// replacing Windows-forbidden punctuation (`: < > " | ? *`) with `_`, and trimming trailing
 /// dots and ASCII spaces.
 pub fn sanitize_component_for_windows(component: &str, limits: &ReceiveLimits) -> Result<String> {
-    if component.is_empty() {
-        return Err(CoreError::PathTraversal {
-            reason: "empty path component".to_string(),
-        });
-    }
-    if component == "." || component == ".." {
-        return Err(CoreError::PathTraversal {
-            reason: "dot-segment traversal component".to_string(),
-        });
-    }
+    reject_empty_or_dot(component)?;
 
+    let mut out = String::with_capacity(component.len());
     for ch in component.chars() {
         if ch == '\0' || ch.is_control() {
             return Err(CoreError::InvalidFilename {
@@ -371,6 +371,10 @@ pub fn sanitize_component_for_windows(component: &str, limits: &ReceiveLimits) -
                 reason: "path separator in component".to_string(),
             });
         }
+        out.push(match ch {
+            ':' | '<' | '>' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        });
     }
 
     if is_windows_reserved_device_name(component) {
@@ -379,52 +383,21 @@ pub fn sanitize_component_for_windows(component: &str, limits: &ReceiveLimits) -
         });
     }
 
-    let replaced: String = component
-        .chars()
-        .map(|ch| match ch {
-            ':' | '<' | '>' | '"' | '|' | '?' | '*' => '_',
-            other => other,
-        })
-        .collect();
-    let trimmed = replaced.trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    if out.is_empty() || out == "." || out == ".." {
         return Err(CoreError::InvalidFilename {
             reason: "component becomes empty or dot-segment after stripping trailing dots/spaces"
                 .to_string(),
         });
     }
-    if is_windows_reserved_device_name(trimmed) {
-        return Err(CoreError::ReservedDeviceName {
-            component: trimmed.escape_default().to_string(),
-        });
-    }
-
-    validate_component(trimmed, limits)?;
-    Ok(trimmed.to_string())
+    check_component_len_and_reserved(&out, limits)?;
+    Ok(out)
 }
 
 /// Strictly validates a single path component against cross-platform Windows-safe filename rules
 /// without modifying the input (used for service-confined paths and strict invariant checks).
 pub fn validate_component(component: &str, limits: &ReceiveLimits) -> Result<()> {
-    if component.is_empty() {
-        return Err(CoreError::PathTraversal {
-            reason: "empty path component".to_string(),
-        });
-    }
-    if component == "." || component == ".." {
-        return Err(CoreError::PathTraversal {
-            reason: "dot-segment traversal component".to_string(),
-        });
-    }
-    let utf16_len = component.encode_utf16().count();
-    if utf16_len > limits.max_component_len {
-        return Err(CoreError::LimitExceeded {
-            limit: "max_component_len",
-            actual: utf16_len as u64,
-            max: limits.max_component_len as u64,
-        });
-    }
-
+    reject_empty_or_dot(component)?;
     for ch in component.chars() {
         if ch == '\0' || ch.is_control() {
             return Err(CoreError::InvalidFilename {
@@ -445,20 +418,12 @@ pub fn validate_component(component: &str, limits: &ReceiveLimits) -> Result<()>
             });
         }
     }
-
     if component.ends_with('.') || component.ends_with(' ') {
         return Err(CoreError::InvalidFilename {
             reason: "trailing dot or space in component".to_string(),
         });
     }
-
-    if is_windows_reserved_device_name(component) {
-        return Err(CoreError::ReservedDeviceName {
-            component: component.escape_default().to_string(),
-        });
-    }
-
-    Ok(())
+    check_component_len_and_reserved(component, limits)
 }
 
 /// Returns `true` for Unicode bidirectional embedding, override, and isolate control characters
@@ -482,25 +447,26 @@ pub fn is_windows_reserved_device_name(component: &str) -> bool {
         .next()
         .unwrap_or(component)
         .trim_end_matches(' ');
-    let upper = stem.to_ascii_uppercase();
 
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
         return true;
     }
 
-    if let Some(suffix) = upper
-        .strip_prefix("COM")
-        .or_else(|| upper.strip_prefix("LPT"))
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
     {
-        if suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit() {
-            return true;
-        }
-        // Windows also treats superscript digits ¹ (U+00B9), ² (U+00B2), ³ (U+00B3)
-        // as COM1/2/3 and LPT1/2/3 in legacy DOS device resolution.
-        if matches!(suffix, "\u{00B9}" | "\u{00B2}" | "\u{00B3}") {
+        // Safe: `bytes[..3]` are pure ASCII, so byte offset 3 is a UTF-8 char boundary.
+        let suffix = &stem[3..];
+        if (suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit())
+            || matches!(suffix, "\u{00B9}" | "\u{00B2}" | "\u{00B3}")
+        {
             return true;
         }
     }
@@ -554,38 +520,32 @@ pub fn detect_live_photo_pairs(paths: &[PathBuf]) -> Vec<LivePhotoPair> {
     let mut buckets: BTreeMap<(PathBuf, String), Bucket> = BTreeMap::new();
 
     for path in paths {
-        let Some(stem_os) = path.file_stem() else {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        let Some(ext_os) = path.extension() else {
+        let is_image = ext.eq_ignore_ascii_case("heic")
+            || ext.eq_ignore_ascii_case("heif")
+            || ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg");
+        let is_video = !is_image && ext.eq_ignore_ascii_case("mov");
+        if !is_image && !is_video {
             continue;
-        };
-        let Some(stem) = stem_os.to_str() else {
-            continue;
-        };
-        let Some(ext) = ext_os.to_str() else {
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        let ext_lower = ext.to_ascii_lowercase();
         let key = (parent, stem.to_ascii_lowercase());
-
-        if matches!(ext_lower.as_str(), "heic" | "heif" | "jpg" | "jpeg") {
-            let entry = buckets.entry(key).or_insert_with(|| Bucket {
-                stem: stem.to_string(),
-                ..Default::default()
-            });
+        let entry = buckets.entry(key).or_insert_with(|| Bucket {
+            stem: stem.to_string(),
+            ..Default::default()
+        });
+        if is_image {
             if entry.image.is_none() {
                 entry.image = Some(path.clone());
             }
-        } else if ext_lower == "mov" {
-            let entry = buckets.entry(key).or_insert_with(|| Bucket {
-                stem: stem.to_string(),
-                ..Default::default()
-            });
-            if entry.video.is_none() {
-                entry.video = Some(path.clone());
-            }
+        } else if entry.video.is_none() {
+            entry.video = Some(path.clone());
         }
     }
 

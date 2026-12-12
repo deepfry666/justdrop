@@ -40,7 +40,7 @@ pub const REGPROXY_DEVICE_INTERFACE_GUID_STR: &str = "{8B6E4A10-3C7D-4E5F-9A2B-1
 pub const DEFAULT_PNP_SETTLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Default polling interval while waiting for the UMDF 2 `regproxy` device interface to settle.
-pub const DEFAULT_PNP_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+pub const DEFAULT_PNP_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Expected relative firmware path for Realtek RTL8852CE (`PCI\VEN_10EC&DEV_C852`).
 pub const RTW89_8852C_FIRMWARE_REL_PATH: &str = "rtw89/rtw8852c_fw-1.bin";
@@ -122,6 +122,95 @@ pub struct CrashMarkerStore {
     path: PathBuf,
 }
 
+/// Atomically writes `payload` to `path` without following symlinks or reparse points.
+///
+/// Creates parent directories if absent, writes to a unique `create_new` sibling temp file
+/// (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows), flushes to disk, and commits via
+/// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on Windows or `fs::rename` elsewhere.
+pub(crate) fn atomic_write_bytes(path: &Path, payload: &[u8], context: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| ServiceError::io(format!("create {context} parent directory"), e))?;
+        justdrop_core::verify_no_reparse_or_symlink(parent, path)?;
+    }
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("justdrop-atomic"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| ServiceError::io(format!("create temporary {context}"), e))?;
+    file.write_all(payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ServiceError::io(format!("write temporary {context}"), e)
+        })?;
+    drop(file);
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+
+        let src_w: Vec<u16> = OsStr::new(&tmp_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both paths are NUL-terminated UTF-16; replaces atomically with write-through.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            watchdog_err(format!("MoveFileExW commit {context} failed: {e}"))
+        })?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ServiceError::io(format!("commit {context} atomically"), e)
+        })?;
+    }
+    Ok(())
+}
+
 impl CrashMarkerStore {
     /// Creates a store backed by `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -143,99 +232,18 @@ impl CrashMarkerStore {
     /// Uses a unique `create_new` temporary file (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows),
     /// flushes to disk, and commits atomically via `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
     pub fn write(&self, marker: &CrashMarker) -> Result<()> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| ServiceError::io("create crash marker parent directory", e))?;
-            justdrop_core::verify_no_reparse_or_symlink(parent, &self.path)?;
-        }
-
         let payload = serde_json::to_vec_pretty(marker)
             .map_err(|e| watchdog_err(format!("failed to serialize crash marker: {e}")))?;
-
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.{}.{}.tmp",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("justdrop-crash-marker"),
-            std::process::id(),
-            seq
-        );
-        let tmp_path = self.path.with_file_name(tmp_name);
-
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| ServiceError::io("create temporary crash marker", e))?;
-        file.write_all(&payload)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                ServiceError::io("write temporary crash marker", e)
-            })?;
-        drop(file);
-
-        #[cfg(windows)]
-        {
-            use std::ffi::OsStr;
-            use std::os::windows::ffi::OsStrExt;
-            use windows::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            };
-            use windows::core::PCWSTR;
-
-            let src_w: Vec<u16> = OsStr::new(&tmp_path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let dst_w: Vec<u16> = OsStr::new(&self.path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: Both paths are NUL-terminated UTF-16; replaces atomically with write-through.
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(src_w.as_ptr()),
-                    PCWSTR(dst_w.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                watchdog_err(format!("MoveFileExW commit crash marker failed: {e}"))
-            })?;
-        }
-
-        #[cfg(not(windows))]
-        {
-            fs::rename(&tmp_path, &self.path).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                ServiceError::io("commit crash marker atomically", e)
-            })?;
-        }
-        Ok(())
+        atomic_write_bytes(&self.path, &payload, "crash marker")
     }
 
     /// Reads and parses the current [`CrashMarker`], returning `Ok(None)` if absent.
     pub fn read(&self) -> Result<Option<CrashMarker>> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&self.path).map_err(|e| ServiceError::io("read crash marker", e))?;
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(ServiceError::io("read crash marker", e)),
+        };
         let marker: CrashMarker = serde_json::from_slice(&bytes).map_err(|e| {
             watchdog_err(format!(
                 "corrupt crash marker at {}: {e}",
@@ -247,11 +255,11 @@ impl CrashMarkerStore {
 
     /// Removes the crash marker file if present, returning `true` when a file was deleted.
     pub fn clear(&self) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(ServiceError::io("clear crash marker", e)),
         }
-        fs::remove_file(&self.path).map_err(|e| ServiceError::io("clear crash marker", e))?;
-        Ok(true)
     }
 }
 
@@ -968,6 +976,269 @@ impl OsPcieRegproxyBinder {
     }
 }
 
+/// Persisted OEM & staged `regproxy` metadata written to `%ProgramData%\JustDrop\regproxy-rollback.json`.
+///
+/// Used by both PowerShell scripts (`install-regproxy.ps1` / `restore-oem-wifi.ps1`) and native
+/// Win32 Rust fast-switching (`UpdateDriverForPlugAndPlayDevicesW`) to avoid spawning PowerShell,
+/// `csc.exe`, or re-signing on repeat enables/disables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RegproxyRollbackState {
+    /// Rollback record schema version (currently `1`).
+    pub schema_version: u32,
+    /// PnP device instance ID (e.g. `PCI\VEN_10EC&DEV_C852&...`).
+    pub instance_id: String,
+    /// Original friendly name of the PCIe Wi-Fi adapter.
+    pub device_friendly_name: String,
+    /// Base matched hardware ID (`PCI\VEN_XXXX&DEV_YYYY`).
+    pub matched_hardware_id: String,
+    /// Most specific PnP hardware ID reported by the adapter.
+    pub full_hardware_id: String,
+    /// OEM INF matching device ID (`DEVPKEY_Device_MatchingDeviceId`).
+    pub original_matching_device_id: String,
+    /// Original OEM INF file name (e.g. `oem42.inf`).
+    pub original_inf_name: String,
+    /// Original OEM INF full path (e.g. `C:\Windows\INF\oem42.inf`).
+    pub original_inf_full_path: String,
+    /// Original OEM driver provider name.
+    pub original_driver_provider: String,
+    /// Original OEM driver version string.
+    pub original_driver_version: String,
+    /// Driver Store published INF name for `regproxy.inf` (e.g. `oem88.inf`).
+    pub regproxy_published_inf: String,
+    /// Thumbprint of the public-only ephemeral signing certificate.
+    pub regproxy_cert_thumbprint: String,
+    /// Full path to the staged signed `regproxy.inf` (`%ProgramData%\JustDrop\regproxy-stage\regproxy.inf`).
+    pub regproxy_stage_inf_path: String,
+    /// Lowercase SHA-256 hex digest of `justdrop_regproxy.dll || regproxy.inf` at staging time.
+    pub regproxy_package_digest: String,
+    /// Whether `regproxy` is currently bound to the PCIe adapter.
+    pub currently_bound: bool,
+    /// ISO-8601 UTC timestamp recorded when `regproxy` was installed.
+    pub installed_at_utc: String,
+    /// Forward-compatible preservation of any additional JSON keys.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_published_oem_inf(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(middle) = lower
+        .strip_prefix("oem")
+        .and_then(|s| s.strip_suffix(".inf"))
+    else {
+        return false;
+    };
+    !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Computes the canonical lowercase SHA-256 hex digest over `justdrop_regproxy.dll || regproxy.inf`
+/// inside `driver_dir` (matching `Get-PackageDigestHex` in `install-regproxy.ps1`).
+///
+/// Rejects symlinks so staged-package reuse cannot be spoofed across driver upgrades.
+pub fn compute_regproxy_package_digest(driver_dir: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for file in ["justdrop_regproxy.dll", "regproxy.inf"] {
+        let p = driver_dir.join(file);
+        if !is_regular_non_symlink(&p) {
+            return Err(watchdog_err(format!(
+                "regproxy package artifact '{}' is missing or a symlink",
+                p.display()
+            )));
+        }
+        let bytes =
+            fs::read(&p).map_err(|e| ServiceError::io(format!("read {}", p.display()), e))?;
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Returns `true` when `rollback` describes a verified, intact, already-staged `regproxy` driver
+/// package whose digest matches `driver_dir` and whose Driver Store + OEM rollback INF files exist.
+#[cfg(any(windows, test))]
+pub(crate) fn can_use_native_fast_bind(
+    rollback: &RegproxyRollbackState,
+    driver_dir: &Path,
+    bind_hwid: &str,
+    windows_inf_dir: &Path,
+) -> bool {
+    if normalize_pci_bind_hardware_id(&rollback.matched_hardware_id)
+        .ok()
+        .as_deref()
+        != Some(bind_hwid)
+    {
+        return false;
+    }
+    if !is_valid_published_oem_inf(&rollback.regproxy_published_inf)
+        || !is_regular_non_symlink(&windows_inf_dir.join(&rollback.regproxy_published_inf))
+    {
+        return false;
+    }
+    if rollback.original_inf_full_path.is_empty()
+        || !is_regular_non_symlink(Path::new(&rollback.original_inf_full_path))
+    {
+        return false;
+    }
+    if rollback.regproxy_stage_inf_path.is_empty() || rollback.regproxy_package_digest.len() != 64 {
+        return false;
+    }
+    let stage_inf = Path::new(&rollback.regproxy_stage_inf_path);
+    let Some(stage_dir) = stage_inf.parent() else {
+        return false;
+    };
+    if !fs::symlink_metadata(stage_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return false;
+    }
+    if !is_regular_non_symlink(stage_inf)
+        || !is_regular_non_symlink(&stage_dir.join("justdrop_regproxy.dll"))
+        || !is_regular_non_symlink(&stage_dir.join("regproxy.cat"))
+    {
+        return false;
+    }
+    compute_regproxy_package_digest(driver_dir)
+        .ok()
+        .is_some_and(|digest| digest.eq_ignore_ascii_case(&rollback.regproxy_package_digest))
+}
+
+#[cfg(windows)]
+fn default_regproxy_rollback_path() -> PathBuf {
+    default_service_data_dir().join("regproxy-rollback.json")
+}
+
+#[cfg(windows)]
+fn load_regproxy_rollback_state(path: &Path) -> Option<RegproxyRollbackState> {
+    let bytes = fs::read(path).ok()?;
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    serde_json::from_slice(trimmed).ok()
+}
+
+#[cfg(windows)]
+fn save_regproxy_rollback_state(path: &Path, state: &RegproxyRollbackState) -> Result<()> {
+    let payload = serde_json::to_vec_pretty(state)
+        .map_err(|e| watchdog_err(format!("serialize regproxy-rollback.json failed: {e}")))?;
+    atomic_write_bytes(path, &payload, "regproxy rollback state")
+}
+
+#[cfg(windows)]
+fn windows_inf_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("INF")
+}
+
+/// Calls Win32 `newdev.dll!UpdateDriverForPlugAndPlayDevicesW` directly (ZERO PowerShell/csc.exe).
+/// Returns `Ok(reboot_required)` on success.
+#[cfg(windows)]
+fn call_update_driver_for_pnp_devices(hardware_id: &str, full_inf_path: &Path) -> Result<bool> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{GetLastError, HWND};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{BOOL, PCWSTR, s, w};
+
+    type UpdateDriverFn = unsafe extern "system" fn(
+        hwnd_parent: HWND,
+        hardware_id: PCWSTR,
+        full_inf_path: PCWSTR,
+        install_flags: u32,
+        reboot_required: *mut BOOL,
+    ) -> BOOL;
+
+    const INSTALLFLAG_FORCE: u32 = 0x0000_0001;
+    static FN_PTR: OnceLock<std::result::Result<UpdateDriverFn, String>> = OnceLock::new();
+
+    let func = FN_PTR
+        .get_or_init(|| unsafe {
+            let hmod = LoadLibraryW(w!("newdev.dll"))
+                .map_err(|e| format!("LoadLibraryW(newdev.dll) failed: {e}"))?;
+            let proc = GetProcAddress(hmod, s!("UpdateDriverForPlugAndPlayDevicesW")).ok_or_else(
+                || "GetProcAddress(UpdateDriverForPlugAndPlayDevicesW) returned null".to_string(),
+            )?;
+            Ok(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                UpdateDriverFn,
+            >(proc))
+        })
+        .as_ref()
+        .map_err(|e| watchdog_err(e.clone()))?;
+
+    let hwid_w: Vec<u16> = OsStr::new(hardware_id)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let inf_w: Vec<u16> = OsStr::new(full_inf_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut reboot_required = BOOL(0);
+
+    // SAFETY: `func` was resolved from `newdev.dll`; both strings are NUL-terminated UTF-16.
+    let ok = unsafe {
+        (*func)(
+            HWND::default(),
+            PCWSTR(hwid_w.as_ptr()),
+            PCWSTR(inf_w.as_ptr()),
+            INSTALLFLAG_FORCE,
+            &mut reboot_required,
+        )
+    };
+    if ok.as_bool() {
+        Ok(reboot_required.as_bool())
+    } else {
+        let code = unsafe { GetLastError() }.0;
+        Err(watchdog_err(format!(
+            "UpdateDriverForPlugAndPlayDevicesW('{hardware_id}', '{}') failed with Win32 0x{code:08X}",
+            full_inf_path.display()
+        )))
+    }
+}
+
+/// Re-enables and synchronously reenumerates a PnP device node via `cfgmgr32.dll` (best-effort).
+#[cfg(windows)]
+fn ensure_devnode_enabled_and_reenumerated(instance_id: &str) {
+    if instance_id.trim().is_empty() {
+        return;
+    }
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Enable_DevNode, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
+        CM_REENUMERATE_SYNCHRONOUS, CM_Reenumerate_DevNode, CR_SUCCESS,
+    };
+    use windows::core::PCWSTR;
+
+    let id_w: Vec<u16> = instance_id
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut devinst = 0u32;
+    // SAFETY: `id_w` is NUL-terminated UTF-16; `devinst` is a valid out pointer.
+    unsafe {
+        if CM_Locate_DevNodeW(
+            &mut devinst,
+            PCWSTR(id_w.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        ) == CR_SUCCESS
+        {
+            let _ = CM_Enable_DevNode(devinst, 0);
+            let _ = CM_Reenumerate_DevNode(devinst, CM_REENUMERATE_SYNCHRONOUS);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> {
     use std::mem::{offset_of, size_of};
@@ -1145,6 +1416,84 @@ impl PcieRegproxyBinder for OsPcieRegproxyBinder {
             }
 
             let (script_path, driver_dir) = self.verify_driver_package()?;
+
+            // Fast-path: if regproxy was previously staged & signed (matching current package
+            // digest and still present in Windows Driver Store), invoke native Win32
+            // UpdateDriverForPlugAndPlayDevicesW directly (~0.4-1.2s, zero PowerShell/csc.exe).
+            let rollback_path = default_regproxy_rollback_path();
+            if let Some(mut rollback) = load_regproxy_rollback_state(&rollback_path)
+                && can_use_native_fast_bind(&rollback, &driver_dir, &bind_hwid, &windows_inf_dir())
+            {
+                let stage_inf = PathBuf::from(&rollback.regproxy_stage_inf_path);
+                let mut candidates = vec![bind_hwid.clone()];
+                if let Ok(full) = validate_pci_hardware_id(&rollback.full_hardware_id)
+                    && !full.eq_ignore_ascii_case(&bind_hwid)
+                {
+                    candidates.push(full.to_string());
+                }
+
+                rollback.currently_bound = true;
+                if let Err(err) = save_regproxy_rollback_state(&rollback_path, &rollback) {
+                    tracing::warn!(
+                        error = %err,
+                        "native fast-bind could not update regproxy-rollback.json; falling back to install-regproxy.ps1"
+                    );
+                } else {
+                    let mut fast_bound = None;
+                    for hwid_arg in &candidates {
+                        match call_update_driver_for_pnp_devices(hwid_arg, &stage_inf) {
+                            Ok(reboot_required) => {
+                                fast_bound = Some(reboot_required);
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    hwid = %hwid_arg,
+                                    error = %err,
+                                    "native Win32 fast-bind attempt failed"
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(reboot_required) = fast_bound {
+                        if reboot_required && !self.is_regproxy_bound(&bind_hwid)? {
+                            return Err(watchdog_err(format!(
+                                "native Win32 regproxy bind for {bind_hwid} requires a Windows reboot (3010) before the adapter can activate; reboot or run restore-oem-wifi.ps1"
+                            )));
+                        }
+                        let deadline = Instant::now() + self.pnp_settle_timeout;
+                        loop {
+                            if self.is_regproxy_bound(&bind_hwid)? {
+                                return Ok(PcieRegproxyBindResult {
+                                    hardware_id: bind_hwid,
+                                    already_bound: false,
+                                    script_executed: false,
+                                    method: "native_win32_fast_bind".to_string(),
+                                    detail: format!(
+                                        "bound staged package {} directly via native UpdateDriverForPlugAndPlayDevicesW and verified UMDF device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR}",
+                                        stage_inf.display()
+                                    ),
+                                });
+                            }
+                            if Instant::now() >= deadline {
+                                tracing::warn!(
+                                    hwid = %bind_hwid,
+                                    "native Win32 fast-bind settled without UMDF interface; falling back to install-regproxy.ps1"
+                                );
+                                break;
+                            }
+                            std::thread::sleep(self.pnp_poll_interval);
+                        }
+                    } else {
+                        tracing::warn!(
+                            hwid = %bind_hwid,
+                            "native Win32 fast-bind failed for all candidate HWIDs; falling back to install-regproxy.ps1"
+                        );
+                    }
+                }
+            }
+
             let args = Self::build_powershell_args(&script_path, &driver_dir, &bind_hwid)?;
             let output = Command::new("powershell.exe")
                 .args(&args)
@@ -1579,6 +1928,12 @@ impl RadioProcessController for OsRadioProcessController {
 
         #[cfg(windows)]
         {
+            // Fast-path (<0.1ms): Wintun destroys `awdl0` automatically when its handle drops.
+            // Check via `ConvertInterfaceAliasToLuid` before ever spawning PowerShell.
+            if !crate::firewall::windows_interface_alias_exists(trimmed) {
+                return Ok(was_local_open);
+            }
+
             use std::os::windows::process::CommandExt;
             use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -1686,6 +2041,17 @@ pub struct OemDriverRestoreResult {
 pub trait OemWifiDriverRestorer: Send + Sync {
     /// Attempts to restore the original Windows OEM Wi-Fi PnP driver for `hardware_id` (if known).
     fn restore_oem_driver(&self, hardware_id: Option<&str>) -> Result<OemDriverRestoreResult>;
+
+    /// Trigger-aware variant allowing routine shutdown/auto-release recovery to use fast native
+    /// Win32 OEM switching (keeping the staged Driver Store package for instant re-enable), while
+    /// manual requests perform full Driver Store & certificate cleanup (`-FullCleanup`).
+    fn restore_oem_driver_for_trigger(
+        &self,
+        hardware_id: Option<&str>,
+        _trigger: RestoreTrigger,
+    ) -> Result<OemDriverRestoreResult> {
+        self.restore_oem_driver(hardware_id)
+    }
 }
 
 /// Deterministic in-memory [`OemWifiDriverRestorer`] for hardware-free CI tests and `--dry-run`.
@@ -1886,6 +2252,17 @@ impl OsOemWifiDriverRestorer {
         script_path: &Path,
         hardware_id: Option<&str>,
     ) -> Vec<String> {
+        Self::build_powershell_args_with_options(script_path, hardware_id, false)
+    }
+
+    /// Builds the direct argv invocation for `restore-oem-wifi.ps1`, optionally passing a
+    /// strictly validated `-HardwareId` filter and `-FullCleanup` (which purges Driver Store
+    /// `regproxy.inf`, ephemeral public certs, `regproxy-stage`, and `regproxy-rollback.json`).
+    pub fn build_powershell_args_with_options(
+        script_path: &Path,
+        hardware_id: Option<&str>,
+        full_cleanup: bool,
+    ) -> Vec<String> {
         let mut args = vec![
             "-NoProfile".to_string(),
             "-NonInteractive".to_string(),
@@ -1900,83 +2277,235 @@ impl OsOemWifiDriverRestorer {
             args.push("-HardwareId".to_string());
             args.push(normalized);
         }
+        if full_cleanup {
+            args.push("-FullCleanup".to_string());
+        }
         args
+    }
+
+    #[cfg(windows)]
+    fn try_native_fast_restore(&self, hardware_id: Option<&str>) -> Option<OemDriverRestoreResult> {
+        use std::time::Instant;
+
+        let rollback_path = default_regproxy_rollback_path();
+        let mut rollback = load_regproxy_rollback_state(&rollback_path)?;
+
+        let filter_base = hardware_id.and_then(|h| normalize_pci_bind_hardware_id(h).ok());
+        if let Some(ref base) = filter_base {
+            let matches_rollback = rollback
+                .matched_hardware_id
+                .to_ascii_uppercase()
+                .starts_with(base)
+                || rollback.instance_id.to_ascii_uppercase().starts_with(base);
+            if !matches_rollback {
+                return None;
+            }
+        }
+
+        // If regproxy is not bound in live PnP and wasn't marked bound, OEM Wi-Fi is already active.
+        if !rollback.currently_bound
+            && probe_windows_live_regproxy_bound(filter_base.as_deref()) == Some(false)
+        {
+            return Some(OemDriverRestoreResult {
+                attempted: true,
+                restored: true,
+                reboot_required: false,
+                method: "native_win32_already_oem".to_string(),
+                detail: "PCIe adapter already bound to OEM Wi-Fi driver; preserved staged regproxy package".to_string(),
+            });
+        }
+
+        let oem_inf = PathBuf::from(&rollback.original_inf_full_path);
+        if rollback.original_inf_full_path.is_empty() || !is_regular_non_symlink(&oem_inf) {
+            return None;
+        }
+
+        let mut candidates = Vec::with_capacity(3);
+        for raw in [
+            rollback.original_matching_device_id.as_str(),
+            rollback.full_hardware_id.as_str(),
+            rollback.matched_hardware_id.as_str(),
+        ] {
+            if let Ok(valid) = validate_pci_hardware_id(raw)
+                && !candidates
+                    .iter()
+                    .any(|c: &String| c.eq_ignore_ascii_case(valid))
+            {
+                candidates.push(valid.to_string());
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let mut reboot_required = false;
+        let mut bound_oem = false;
+        for hwid_arg in &candidates {
+            match call_update_driver_for_pnp_devices(hwid_arg, &oem_inf) {
+                Ok(reboot) => {
+                    reboot_required = reboot;
+                    bound_oem = true;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        hwid = %hwid_arg,
+                        oem_inf = %oem_inf.display(),
+                        error = %err,
+                        "native Win32 OEM restore attempt failed"
+                    );
+                }
+            }
+        }
+        if !bound_oem {
+            return None;
+        }
+
+        ensure_devnode_enabled_and_reenumerated(&rollback.instance_id);
+
+        // Verify via native SetupAPI that regproxy is no longer bound (zero PowerShell).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut verified_unbound = false;
+        loop {
+            if probe_windows_live_regproxy_bound(filter_base.as_deref()) == Some(false) {
+                verified_unbound = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if !verified_unbound {
+            tracing::warn!(
+                oem_inf = %oem_inf.display(),
+                "native Win32 OEM restore could not confirm regproxy unbind within 3s; falling back to restore-oem-wifi.ps1"
+            );
+            return None;
+        }
+
+        rollback.currently_bound = false;
+        if let Err(err) = save_regproxy_rollback_state(&rollback_path, &rollback) {
+            tracing::warn!(error = %err, "failed to clear currentlyBound in regproxy-rollback.json after native OEM restore");
+        }
+
+        Some(OemDriverRestoreResult {
+            attempted: true,
+            restored: true,
+            reboot_required,
+            method: "native_win32_fast_restore".to_string(),
+            detail: if reboot_required {
+                format!(
+                    "restored OEM INF {} via native UpdateDriverForPlugAndPlayDevicesW (reboot required; staged regproxy preserved)",
+                    oem_inf.display()
+                )
+            } else {
+                format!(
+                    "restored OEM INF {} via native UpdateDriverForPlugAndPlayDevicesW (staged regproxy preserved)",
+                    oem_inf.display()
+                )
+            },
+        })
+    }
+
+    #[cfg(windows)]
+    fn run_restore_script(
+        &self,
+        hardware_id: Option<&str>,
+        full_cleanup: bool,
+    ) -> Result<OemDriverRestoreResult> {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let missing_msg = match &self.script_path {
+            None => Some(
+                "OEM Wi-Fi rollback script 'restore-oem-wifi.ps1' was not found; cannot unbind regproxy or confirm OEM Wi-Fi restoration"
+                    .to_string(),
+            ),
+            Some(script) if !script.is_file() => Some(format!(
+                "OEM Wi-Fi rollback script '{}' does not exist; cannot unbind regproxy or confirm OEM Wi-Fi restoration",
+                script.display()
+            )),
+            Some(_) => None,
+        };
+        if let Some(err_detail) = missing_msg {
+            let rollback_json_exists = default_regproxy_rollback_path().is_file();
+            let live_regproxy_bound = probe_windows_live_regproxy_bound(None);
+            return evaluate_missing_oem_script_policy(
+                hardware_id,
+                rollback_json_exists,
+                live_regproxy_bound,
+                &err_detail,
+            );
+        }
+        let script = self.script_path.as_ref().expect("checked present above");
+
+        let args = Self::build_powershell_args_with_options(script, hardware_id, full_cleanup);
+        let output = Command::new("powershell.exe")
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output()
+            .map_err(|e| {
+                ServiceError::io(
+                    format!("execute OEM restore script {}", script.display()),
+                    e,
+                )
+            })?;
+        let ok = output.status.success();
+        let stdout_raw = String::from_utf8_lossy(&output.stdout);
+        let reboot_required = parse_reboot_required_marker(&stdout_raw);
+        let stdout = stdout_raw.trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Ok(OemDriverRestoreResult {
+            attempted: true,
+            restored: ok,
+            reboot_required,
+            method: if full_cleanup {
+                "restore-oem-wifi.ps1 (-FullCleanup)".to_string()
+            } else {
+                "restore-oem-wifi.ps1".to_string()
+            },
+            detail: if ok {
+                if reboot_required {
+                    format!("executed {} (reboot required)", script.display())
+                } else {
+                    format!("executed {}", script.display())
+                }
+            } else {
+                format!(
+                    "script exited with {}: {} {}",
+                    output.status, stdout, stderr
+                )
+                .trim()
+                .to_string()
+            },
+        })
     }
 }
 
 impl OemWifiDriverRestorer for OsOemWifiDriverRestorer {
     fn restore_oem_driver(&self, hardware_id: Option<&str>) -> Result<OemDriverRestoreResult> {
+        self.restore_oem_driver_for_trigger(hardware_id, RestoreTrigger::ManualRequest)
+    }
+
+    fn restore_oem_driver_for_trigger(
+        &self,
+        hardware_id: Option<&str>,
+        trigger: RestoreTrigger,
+    ) -> Result<OemDriverRestoreResult> {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-
-            let missing_msg = match &self.script_path {
-                None => Some(
-                    "OEM Wi-Fi rollback script 'restore-oem-wifi.ps1' was not found; cannot unbind regproxy or confirm OEM Wi-Fi restoration"
-                        .to_string(),
-                ),
-                Some(script) if !script.is_file() => Some(format!(
-                    "OEM Wi-Fi rollback script '{}' does not exist; cannot unbind regproxy or confirm OEM Wi-Fi restoration",
-                    script.display()
-                )),
-                Some(_) => None,
-            };
-            if let Some(err_detail) = missing_msg {
-                let rollback_json_exists = default_service_data_dir()
-                    .join("regproxy-rollback.json")
-                    .is_file();
-                let live_regproxy_bound = probe_windows_live_regproxy_bound();
-                return evaluate_missing_oem_script_policy(
-                    hardware_id,
-                    rollback_json_exists,
-                    live_regproxy_bound,
-                    &err_detail,
-                );
+            let full_cleanup = trigger == RestoreTrigger::ManualRequest;
+            if !full_cleanup && let Some(res) = self.try_native_fast_restore(hardware_id) {
+                return Ok(res);
             }
-            let script = self.script_path.as_ref().expect("checked present above");
-
-            let args = Self::build_powershell_args_with_hwid(script, hardware_id);
-            let output = Command::new("powershell.exe")
-                .args(&args)
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .output()
-                .map_err(|e| {
-                    ServiceError::io(
-                        format!("execute OEM restore script {}", script.display()),
-                        e,
-                    )
-                })?;
-            let ok = output.status.success();
-            let stdout_raw = String::from_utf8_lossy(&output.stdout);
-            let reboot_required = parse_reboot_required_marker(&stdout_raw);
-            let stdout = stdout_raw.trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Ok(OemDriverRestoreResult {
-                attempted: true,
-                restored: ok,
-                reboot_required,
-                method: "restore-oem-wifi.ps1".to_string(),
-                detail: if ok {
-                    if reboot_required {
-                        format!("executed {} (reboot required)", script.display())
-                    } else {
-                        format!("executed {}", script.display())
-                    }
-                } else {
-                    format!(
-                        "script exited with {}: {} {}",
-                        output.status, stdout, stderr
-                    )
-                    .trim()
-                    .to_string()
-                },
-            })
+            self.run_restore_script(hardware_id, full_cleanup)
         }
 
         #[cfg(not(windows))]
         {
-            let _ = (&self.script_path, hardware_id);
+            let _ = (&self.script_path, hardware_id, trigger);
             Ok(OemDriverRestoreResult {
                 attempted: false,
                 restored: false,
@@ -2020,48 +2549,172 @@ pub fn evaluate_missing_oem_script_policy(
     })
 }
 
-/// Queries Windows PnP for any currently present PCI device bound to `JustDrop Project` /
-/// `JustDrop PCIe RegProxy`. Returns `Some(true)` if bound, `Some(false)` if confirmed absent,
-/// or `None` if the PnP probe failed (fail-closed).
+/// Queries Windows SetupAPI (strictly PCI enumerator, <1ms, zero PowerShell) for any currently
+/// present PCI device bound to `JustDrop Project` / `JustDrop PCIe RegProxy`.
+/// Returns `Some(true)` if bound, `Some(false)` if confirmed absent, or `None` if SetupAPI fails
+/// (fail-closed).
 #[cfg(windows)]
-fn probe_windows_live_regproxy_bound() -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+fn probe_windows_live_regproxy_bound(filter_base: Option<&str>) -> Option<bool> {
+    use std::mem::size_of;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+        SetupDiGetDevicePropertyW,
+    };
+    use windows::Win32::Devices::Properties::{
+        DEVPKEY_Device_DriverDesc, DEVPKEY_Device_DriverProvider, DEVPKEY_Device_FriendlyName,
+        DEVPKEY_Device_HardwareIds, DEVPROPTYPE,
+    };
+    use windows::Win32::Foundation::{DEVPROPKEY, ERROR_NO_MORE_ITEMS};
+    use windows::core::w;
 
-    let script = "\
-        $ErrorActionPreference = 'Stop'; \
-        $found = $false; \
-        $devs = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like 'PCI\\*' }); \
-        foreach ($d in $devs) { \
-          $prop = Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue; \
-          $prov = if ($null -ne $prop -and $null -ne $prop.PSObject.Properties['Data']) { [string]$prop.Data } else { '' }; \
-          if ($prov -eq 'JustDrop Project' -or ([string]$d.FriendlyName -like 'JustDrop PCIe RegProxy*')) { $found = $true; break } \
-        }; \
-        if ($found) { Write-Output 'BOUND' } else { Write-Output 'NONE' }";
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid HDEVINFO returned by `SetupDiGetClassDevsW`.
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
 
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    fn read_devprop_utf16(
+        dev_info: HDEVINFO,
+        dev_data: &SP_DEVINFO_DATA,
+        key: &DEVPROPKEY,
+    ) -> Option<Vec<u16>> {
+        let mut stack_buf = [0u8; 512];
+        let mut prop_type = DEVPROPTYPE::default();
+        let mut required = 0u32;
+        let ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                dev_info,
+                dev_data,
+                key,
+                &mut prop_type,
+                Some(&mut stack_buf),
+                Some(&mut required),
+                0,
+            )
+        };
+        let bytes: &[u8] = if ok.is_ok() && required > 0 {
+            &stack_buf[..(required as usize).min(stack_buf.len())]
+        } else if required as usize > stack_buf.len() && required <= 16 * 1024 {
+            let mut heap_buf = vec![0u8; required as usize];
+            unsafe {
+                SetupDiGetDevicePropertyW(
+                    dev_info,
+                    dev_data,
+                    key,
+                    &mut prop_type,
+                    Some(&mut heap_buf),
+                    Some(&mut required),
+                    0,
+                )
+            }
+            .ok()?;
+            let len = (required as usize).min(heap_buf.len());
+            return Some(
+                heap_buf[..len]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect(),
+            );
+        } else {
+            return None;
+        };
+        Some(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect(),
+        )
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.lines().any(|l| l.trim() == "BOUND") {
-        Some(true)
-    } else if stdout.lines().any(|l| l.trim() == "NONE") {
-        Some(false)
-    } else {
-        None
+
+    fn utf16_to_string(w: &[u16]) -> String {
+        let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..end])
     }
+
+    // Enumerate ONLY present PCI devices (`Enumerator = "PCI"`), typically ~20-50 devices (<1ms).
+    let dev_info_raw =
+        unsafe { SetupDiGetClassDevsW(None, w!("PCI"), None, DIGCF_ALLCLASSES | DIGCF_PRESENT) }
+            .ok()?;
+    let dev_info = DevInfoGuard(dev_info_raw);
+
+    let filter_upper = filter_base.map(str::to_ascii_uppercase);
+    let mut index = 0u32;
+    loop {
+        let mut dev_data = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        match unsafe { SetupDiEnumDeviceInfo(dev_info.0, index, &mut dev_data) } {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_NO_MORE_ITEMS.to_hresult() => break,
+            Err(_) => return None,
+        }
+        index = index.saturating_add(1);
+
+        let provider = read_devprop_utf16(dev_info.0, &dev_data, &DEVPKEY_Device_DriverProvider)
+            .map(|w| utf16_to_string(&w))
+            .unwrap_or_default();
+        let friendly = read_devprop_utf16(dev_info.0, &dev_data, &DEVPKEY_Device_FriendlyName)
+            .map(|w| utf16_to_string(&w))
+            .unwrap_or_default();
+        let desc = read_devprop_utf16(dev_info.0, &dev_data, &DEVPKEY_Device_DriverDesc)
+            .map(|w| utf16_to_string(&w))
+            .unwrap_or_default();
+
+        let is_regproxy = provider.eq_ignore_ascii_case("JustDrop Project")
+            || friendly.starts_with("JustDrop PCIe RegProxy")
+            || desc.starts_with("JustDrop PCIe RegProxy");
+        if !is_regproxy {
+            continue;
+        }
+
+        let Some(ref target_prefix) = filter_upper else {
+            return Some(true);
+        };
+
+        // Check instance ID first, then multi-SZ hardware IDs.
+        let mut inst_buf = [0u16; 256];
+        let mut req_chars = 0u32;
+        if unsafe {
+            SetupDiGetDeviceInstanceIdW(
+                dev_info.0,
+                &dev_data,
+                Some(&mut inst_buf),
+                Some(&mut req_chars),
+            )
+        }
+        .is_ok()
+        {
+            let inst_id = utf16_to_string(&inst_buf).to_ascii_uppercase();
+            if inst_id.starts_with(target_prefix) {
+                return Some(true);
+            }
+        }
+        if let Some(hwids_w) =
+            read_devprop_utf16(dev_info.0, &dev_data, &DEVPKEY_Device_HardwareIds)
+        {
+            for segment in hwids_w.split(|&c| c == 0) {
+                if !segment.is_empty()
+                    && String::from_utf16_lossy(segment)
+                        .to_ascii_uppercase()
+                        .starts_with(target_prefix)
+                {
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    Some(false)
 }
 
 /// Structured bilingual report returned by [`WifiRestorer::restore_wifi`].
@@ -2201,7 +2854,7 @@ impl WifiRestorer {
         let should_run_oem = previous_mode == Some(RadioTakeoverKind::Pcie)
             || trigger == RestoreTrigger::ManualRequest;
         let oem_driver_rollback = if should_run_oem && let Some(oem) = &self.oem_restorer {
-            Some(oem.restore_oem_driver(previous_hwid.as_deref())?)
+            Some(oem.restore_oem_driver_for_trigger(previous_hwid.as_deref(), trigger)?)
         } else {
             None
         };
@@ -2488,5 +3141,83 @@ mod missing_oem_script_tests {
         assert!(evaluate_missing_oem_script_policy(None, true, Some(false), "missing").is_err());
         assert!(evaluate_missing_oem_script_policy(None, false, Some(true), "missing").is_err());
         assert!(evaluate_missing_oem_script_policy(None, false, None, "missing").is_err());
+    }
+
+    #[test]
+    fn native_fast_bind_validates_digest_staged_files_and_full_cleanup_args() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let driver_dir = tmp.path().join("driver");
+        let stage_dir = tmp.path().join("stage");
+        let inf_dir = tmp.path().join("inf");
+        fs::create_dir_all(&driver_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::create_dir_all(&inf_dir).unwrap();
+
+        fs::write(driver_dir.join("justdrop_regproxy.dll"), b"dll-v1").unwrap();
+        fs::write(driver_dir.join("regproxy.inf"), b"inf-v1").unwrap();
+        let stage_inf = stage_dir.join("regproxy.inf");
+        fs::write(&stage_inf, b"inf-v1").unwrap();
+        fs::write(stage_dir.join("justdrop_regproxy.dll"), b"dll-v1").unwrap();
+        fs::write(stage_dir.join("regproxy.cat"), b"cat-v1").unwrap();
+        let oem_inf = inf_dir.join("oem12.inf");
+        fs::write(&oem_inf, b"oem-wifi").unwrap();
+        fs::write(inf_dir.join("oem88.inf"), b"regproxy-published").unwrap();
+
+        let digest = compute_regproxy_package_digest(&driver_dir).unwrap();
+        assert_eq!(digest.len(), 64);
+
+        let mut rollback = RegproxyRollbackState {
+            schema_version: 1,
+            matched_hardware_id: r"PCI\VEN_10EC&DEV_C852".into(),
+            original_inf_full_path: oem_inf.to_string_lossy().into_owned(),
+            regproxy_published_inf: "oem88.inf".into(),
+            regproxy_stage_inf_path: stage_inf.to_string_lossy().into_owned(),
+            regproxy_package_digest: digest,
+            ..RegproxyRollbackState::default()
+        };
+        assert!(can_use_native_fast_bind(
+            &rollback,
+            &driver_dir,
+            r"PCI\VEN_10EC&DEV_C852",
+            &inf_dir
+        ));
+
+        // HWID mismatch, path-traversal INF name, or upgraded driver DLL invalidates fast-bind.
+        assert!(!can_use_native_fast_bind(
+            &rollback,
+            &driver_dir,
+            r"PCI\VEN_10EC&DEV_B852",
+            &inf_dir
+        ));
+        rollback.regproxy_published_inf = "../oem88.inf".into();
+        assert!(!can_use_native_fast_bind(
+            &rollback,
+            &driver_dir,
+            r"PCI\VEN_10EC&DEV_C852",
+            &inf_dir
+        ));
+        rollback.regproxy_published_inf = "oem88.inf".into();
+        fs::write(driver_dir.join("justdrop_regproxy.dll"), b"dll-v2-upgraded").unwrap();
+        assert!(!can_use_native_fast_bind(
+            &rollback,
+            &driver_dir,
+            r"PCI\VEN_10EC&DEV_C852",
+            &inf_dir
+        ));
+
+        // `-FullCleanup` flag is appended only when requested.
+        let script = Path::new(r"C:\Program Files\JustDrop\restore-oem-wifi.ps1");
+        let fast_args = OsOemWifiDriverRestorer::build_powershell_args_with_options(
+            script,
+            Some(r"PCI\VEN_10EC&DEV_C852&SUBSYS_0000"),
+            false,
+        );
+        assert!(!fast_args.iter().any(|a| a == "-FullCleanup"));
+        let purge_args = OsOemWifiDriverRestorer::build_powershell_args_with_options(
+            script,
+            Some(r"PCI\VEN_10EC&DEV_C852"),
+            true,
+        );
+        assert!(purge_args.iter().any(|a| a == "-FullCleanup"));
     }
 }

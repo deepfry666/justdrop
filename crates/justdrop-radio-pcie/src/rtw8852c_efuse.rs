@@ -8,6 +8,7 @@
 //! `rtw8852c_efuse_parsing_gain_offset`, `rtw8852c_phycap_parsing_tssi`) strictly
 //! under the **BSD-3-Clause** license option (`GPL-2.0 OR BSD-3-Clause`).
 
+use crate::abi::RegProxyBatchOp;
 use crate::device::PcieChipset;
 use crate::error::{PcieRadioError, Result};
 use crate::rtw89_chip::{ChipProfile, MacGen, chip_profile};
@@ -58,13 +59,7 @@ const OFF_PATH_A_TSSI_MCS_5G: usize = 0x222;
 const OFF_PATH_B_TSSI_CCK: usize = 0x23A;
 const OFF_PATH_B_TSSI_MCS_2G: usize = 0x240;
 const OFF_PATH_B_TSSI_MCS_5G: usize = 0x24C;
-const OFF_CHANNEL_PLAN: usize = 0x2B8;
-const OFF_XTAL_K: usize = 0x2B9;
 const OFF_BOARD_COEX_INFO: usize = 0x2C3;
-const OFF_RFE_TYPE: usize = 0x2CA;
-const OFF_COUNTRY_CODE: usize = 0x2CB;
-const OFF_PATH_A_THERM: usize = 0x2D0;
-const OFF_PATH_B_THERM: usize = 0x2D1;
 const OFF_RX_GAIN_2G_OFDM: usize = 0x2D4;
 const OFF_RX_GAIN_2G_CCK: usize = 0x2D6;
 const OFF_RX_GAIN_5G_LOW: usize = 0x2D8;
@@ -236,60 +231,89 @@ fn set_efuse_pwr_cut_ddv<M: Rtw89Mmio + ?Sized>(io: &M, enable: bool) -> Result<
         B_AX_PWC_EV2EF_B14 as u16,
         B_AX_PWC_EV2EF_B15 as u16,
     );
-    if enable {
-        let pmc = io.read8(R_AX_PMC_DBG_CTRL2)?;
-        io.write8(R_AX_PMC_DBG_CTRL2, pmc | wrmsk)?;
-        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-        io.write16(R_AX_SYS_ISO_CTRL, iso | b14)?;
-        io.delay_us(1000);
-        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-        io.write16(R_AX_SYS_ISO_CTRL, (iso | b15) & !eb2core)?;
+    let delay = if io.is_mock() { 0 } else { 1000 };
+    let mut ops = if enable {
+        [
+            RegProxyBatchOp::mask_write8(R_AX_PMC_DBG_CTRL2, wrmsk, wrmsk),
+            RegProxyBatchOp::mask_write16(R_AX_SYS_ISO_CTRL, b14, b14),
+            RegProxyBatchOp::delay_us(delay),
+            RegProxyBatchOp::mask_write16(R_AX_SYS_ISO_CTRL, b15 | eb2core, b15),
+        ]
     } else {
-        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-        io.write16(R_AX_SYS_ISO_CTRL, (iso | eb2core) & !b15)?;
-        io.delay_us(1000);
-        let iso = io.read16(R_AX_SYS_ISO_CTRL)?;
-        io.write16(R_AX_SYS_ISO_CTRL, iso & !b14)?;
-        let pmc = io.read8(R_AX_PMC_DBG_CTRL2)?;
-        io.write8(R_AX_PMC_DBG_CTRL2, pmc & !wrmsk)?;
+        [
+            RegProxyBatchOp::mask_write16(R_AX_SYS_ISO_CTRL, b15 | eb2core, eb2core),
+            RegProxyBatchOp::delay_us(delay),
+            RegProxyBatchOp::mask_write16(R_AX_SYS_ISO_CTRL, b14, 0),
+            RegProxyBatchOp::mask_write8(R_AX_PMC_DBG_CTRL2, wrmsk, 0),
+        ]
+    };
+    io.batch_ops(&mut ops)
+}
+
+fn poll_efuse_ctrl_ready<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    ctrl_reg: u32,
+    rdy_bit: u32,
+    addr: u32,
+    label: &str,
+) -> Result<u32> {
+    for attempt in 0..2000u32 {
+        let ctl = io.read32(ctrl_reg)?;
+        if (ctl & rdy_bit) != 0 {
+            return Ok(ctl);
+        }
+        if attempt >= 4 {
+            io.delay_us(5);
+        }
     }
-    Ok(())
+    Err(PcieRadioError::Transport(format!(
+        "{label} eFuse read timeout at physical address 0x{addr:04X}"
+    )))
 }
 
 /// Dumps `dump_size` bytes from DDV physical eFuse starting at `dump_addr`
-/// (`rtw89_dump_physical_efuse_map_ddv`).
+/// (`rtw89_dump_physical_efuse_map_ddv`), batching 64 bytes per `IOCTL_REGPROXY_BATCH_REG`.
 pub fn dump_physical_efuse_ddv<M: Rtw89Mmio + ?Sized>(
     io: &M,
     dump_addr: u32,
     dump_size: usize,
 ) -> Result<Vec<u8>> {
+    const CHUNK_BYTES: usize = 64;
     set_efuse_pwr_cut_ddv(io, true)?;
 
     let res = (|| -> Result<Vec<u8>> {
         let mut map = vec![0xFFu8; dump_size];
-        for (idx, slot) in map.iter_mut().enumerate() {
-            let addr = dump_addr.saturating_add(idx as u32);
-            let cmd = ((addr << B_AX_EF_ADDR_SHIFT) & B_AX_EF_ADDR_MASK) & !B_AX_EF_RDY;
-            io.write32(R_AX_EFUSE_CTRL, cmd)?;
+        let use_delay = !io.is_mock();
+        let stride = if use_delay { 3 } else { 2 };
+        let mut ops = Vec::with_capacity(CHUNK_BYTES * stride);
 
-            let mut ready_val = None;
-            for attempt in 0..2000u32 {
-                let ctl = io.read32(R_AX_EFUSE_CTRL)?;
-                if (ctl & B_AX_EF_RDY) != 0 {
-                    ready_val = Some((ctl & 0xFF) as u8);
-                    break;
+        for chunk_start in (0..dump_size).step_by(CHUNK_BYTES) {
+            let chunk_len = (dump_size - chunk_start).min(CHUNK_BYTES);
+            ops.clear();
+            for i in 0..chunk_len {
+                let addr = dump_addr.saturating_add((chunk_start + i) as u32);
+                let cmd = ((addr << B_AX_EF_ADDR_SHIFT) & B_AX_EF_ADDR_MASK) & !B_AX_EF_RDY;
+                ops.push(RegProxyBatchOp::write32(R_AX_EFUSE_CTRL, cmd));
+                if use_delay {
+                    ops.push(RegProxyBatchOp::delay_us(20));
                 }
-                if attempt >= 4 {
-                    io.delay_us(5);
-                }
+                ops.push(RegProxyBatchOp::read32(R_AX_EFUSE_CTRL));
             }
+            io.batch_ops(&mut ops)?;
 
-            let Some(byte) = ready_val else {
-                return Err(PcieRadioError::Transport(format!(
-                    "RTL8852CE eFuse read timeout at physical address 0x{addr:04X}"
-                )));
-            };
-            *slot = byte;
+            for i in 0..chunk_len {
+                let ctl = ops[i * stride + (stride - 1)].value;
+                let byte = if (ctl & B_AX_EF_RDY) != 0 {
+                    (ctl & 0xFF) as u8
+                } else {
+                    let addr = dump_addr.saturating_add((chunk_start + i) as u32);
+                    let cmd = ((addr << B_AX_EF_ADDR_SHIFT) & B_AX_EF_ADDR_MASK) & !B_AX_EF_RDY;
+                    io.write32(R_AX_EFUSE_CTRL, cmd)?;
+                    (poll_efuse_ctrl_ready(io, R_AX_EFUSE_CTRL, B_AX_EF_RDY, addr, "RTL8852CE")?
+                        & 0xFF) as u8
+                };
+                map[chunk_start + i] = byte;
+            }
         }
         Ok(map)
     })();
@@ -346,109 +370,10 @@ pub fn parse_logical_efuse_map_8852c(phy_map: &[u8]) -> Result<Vec<u8>> {
 /// (`rtw8852c_read_efuse` in upstream `rtw8852c.c`).
 #[must_use]
 pub fn parse_efuse_8852c(log_map: &[u8], autoload_ok: bool) -> Rtl8852cEfuse {
-    let mut efuse = Rtl8852cEfuse::default();
     if log_map.len() < OFF_PCIE_MAC_ADDR + 6 {
-        return efuse;
+        return Rtl8852cEfuse::default();
     }
-
-    let mut raw_mac = [0u8; 6];
-    raw_mac.copy_from_slice(&log_map[OFF_PCIE_MAC_ADDR..OFF_PCIE_MAC_ADDR + 6]);
-    let mac_valid = is_valid_unicast_mac(&raw_mac);
-    if mac_valid {
-        efuse.mac_addr = raw_mac;
-    }
-
-    let rfe = log_map[OFF_RFE_TYPE];
-    if rfe != 0xFF {
-        efuse.rfe_type = rfe;
-    }
-
-    let xtal = log_map[OFF_XTAL_K];
-    if xtal != 0xFF {
-        efuse.xtal_k = xtal & 0x7F;
-    }
-
-    let th_a = log_map[OFF_PATH_A_THERM];
-    if th_a != 0xFF {
-        efuse.thermal_a = th_a;
-    }
-    let th_b = log_map[OFF_PATH_B_THERM];
-    if th_b != 0xFF {
-        efuse.thermal_b = th_b;
-    }
-
-    let cc = [log_map[OFF_COUNTRY_CODE], log_map[OFF_COUNTRY_CODE + 1]];
-    if cc[0].is_ascii_alphanumeric() && cc[1].is_ascii_alphanumeric() {
-        efuse.country_code = cc;
-    }
-
-    let ch_plan = log_map[OFF_CHANNEL_PLAN];
-    if ch_plan != 0xFF {
-        efuse.channel_plan = ch_plan;
-    }
-
-    let board = log_map[OFF_BOARD_COEX_INFO];
-    if board != 0xFF {
-        efuse.board_type = board;
-    }
-
-    // Parse TSSI delta-E offsets (Path A and Path B).
-    let tssi_bases = [
-        (
-            OFF_PATH_A_TSSI_CCK,
-            OFF_PATH_A_TSSI_MCS_2G,
-            OFF_PATH_A_TSSI_MCS_5G,
-            OFF_TSSI_6G_A,
-        ),
-        (
-            OFF_PATH_B_TSSI_CCK,
-            OFF_PATH_B_TSSI_MCS_2G,
-            OFF_PATH_B_TSSI_MCS_5G,
-            OFF_TSSI_6G_B,
-        ),
-    ];
-    for (path, &(cck_off, m2g_off, m5g_off, m6g_off)) in tssi_bases.iter().enumerate() {
-        for j in 0..6 {
-            efuse.tssi_cck[path][j] = decode_tssi_byte(log_map[cck_off + j]);
-        }
-        for j in 0..5 {
-            efuse.tssi_mcs_2g[path][j] = decode_tssi_byte(log_map[m2g_off + j]);
-        }
-        for j in 0..14 {
-            efuse.tssi_mcs_5g[path][j] = decode_tssi_byte(log_map[m5g_off + j]);
-        }
-        for j in 0..32 {
-            efuse.tssi_mcs_6g[path][j] = decode_tssi_byte(log_map[m6g_off + j]);
-        }
-    }
-
-    // Parse RX gain offsets (`rtw8852c_efuse_parsing_gain_offset`).
-    let gain_fields = [
-        (gain_offset_idx::BAND_2G_CCK, OFF_RX_GAIN_2G_CCK),
-        (gain_offset_idx::BAND_2G_OFDM, OFF_RX_GAIN_2G_OFDM),
-        (gain_offset_idx::BAND_5G_LOW, OFF_RX_GAIN_5G_LOW),
-        (gain_offset_idx::BAND_5G_MID, OFF_RX_GAIN_5G_MID),
-        (gain_offset_idx::BAND_5G_HIGH, OFF_RX_GAIN_5G_HIGH),
-        (gain_offset_idx::BAND_6G_L0, OFF_RX_GAIN_6G_L0),
-        (gain_offset_idx::BAND_6G_L1, OFF_RX_GAIN_6G_L0 + 2),
-        (gain_offset_idx::BAND_6G_M0, OFF_RX_GAIN_6G_L0 + 4),
-        (gain_offset_idx::BAND_6G_M1, OFF_RX_GAIN_6G_L0 + 6),
-        (gain_offset_idx::BAND_6G_H0, OFF_RX_GAIN_6G_L0 + 8),
-        (gain_offset_idx::BAND_6G_H1, OFF_RX_GAIN_6G_L0 + 10),
-        (gain_offset_idx::BAND_6G_UH0, OFF_RX_GAIN_6G_L0 + 12),
-        (gain_offset_idx::BAND_6G_UH1, OFF_RX_GAIN_6G_L0 + 14),
-    ];
-    let mut gain_valid = false;
-    for (band_idx, off) in gain_fields {
-        let (ok, path_a, path_b) = decode_efuse_gain(log_map[off]);
-        gain_valid |= ok;
-        efuse.rx_gain_offset[0][band_idx] = path_a;
-        efuse.rx_gain_offset[1][band_idx] = path_b;
-    }
-    efuse.rx_gain_offset_valid = gain_valid;
-
-    efuse.valid = autoload_ok && (mac_valid || rfe != 0xFF || xtal != 0xFF);
-    efuse
+    parse_efuse_for_profile(chip_profile(PcieChipset::Rtl8852ce), log_map, autoload_ok)
 }
 
 /// Reads and parses the RTL8852CE eFuse via BAR2 MMIO (`R_AX_EFUSE_CTRL`).
@@ -540,9 +465,15 @@ pub fn read_efuse_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<Rtl8852cEfuse> 
 /// Reads the 6-byte PCIe MAC address directly from BE-MAC MMIO (`rtw8922a_read_efuse_mac_addr`,
 /// `0x3104..0x3109` on RTL8922AE).
 pub fn read_efuse_mac_mmio_be<M: Rtw89Mmio + ?Sized>(io: &M, base_addr: u32) -> Result<[u8; 6]> {
+    let mut ops = [
+        RegProxyBatchOp::read16(base_addr),
+        RegProxyBatchOp::read16(base_addr + 2),
+        RegProxyBatchOp::read16(base_addr + 4),
+    ];
+    io.batch_ops(&mut ops)?;
     let mut mac = [0u8; 6];
-    for i in 0..3usize {
-        let val = io.read16(base_addr + (i as u32) * 2)?;
+    for (i, op) in ops.iter().enumerate() {
+        let val = op.value as u16;
         mac[i * 2] = (val & 0xFF) as u8;
         mac[i * 2 + 1] = (val >> 8) as u8;
     }
@@ -550,7 +481,8 @@ pub fn read_efuse_mac_mmio_be<M: Rtw89Mmio + ?Sized>(io: &M, base_addr: u32) -> 
 }
 
 /// Dumps `dump_size` bytes from BE-MAC DDV physical eFuse (`rtw89_dump_physical_efuse_map_ddv_be`:
-/// 4-byte steps via `R_BE_EFUSE_CTRL = 0x0030` + `R_BE_EFUSE_CTRL_1_V1 = 0x0034`).
+/// 4-byte steps via `R_BE_EFUSE_CTRL = 0x0030` + `R_BE_EFUSE_CTRL_1_V1 = 0x0034`),
+/// batching 64 dwords (256 bytes) per `IOCTL_REGPROXY_BATCH_REG`.
 pub fn dump_physical_efuse_ddv_be<M: Rtw89Mmio + ?Sized>(
     io: &M,
     dump_addr: u32,
@@ -560,33 +492,45 @@ pub fn dump_physical_efuse_ddv_be<M: Rtw89Mmio + ?Sized>(
     const R_BE_EFUSE_CTRL_1_V1: u32 = 0x0034;
     const B_BE_EF_RDY: u32 = 1 << 29;
     const B_BE_EF_ADDR_MASK: u32 = 0x0000_FFFF;
+    const CHUNK_DWORDS: usize = 64;
 
     set_efuse_pwr_cut_ddv(io, true)?;
     let res = (|| -> Result<Vec<u8>> {
         let mut map = vec![0xFFu8; dump_size];
-        let mut offset = 0usize;
-        while offset + 4 <= dump_size {
-            let addr = dump_addr.saturating_add(offset as u32);
-            let cmd = (addr & B_BE_EF_ADDR_MASK) & !B_BE_EF_RDY;
-            io.write32(R_BE_EFUSE_CTRL, cmd)?;
-            let mut ready = false;
-            for attempt in 0..2000u32 {
-                if (io.read32(R_BE_EFUSE_CTRL)? & B_BE_EF_RDY) != 0 {
-                    ready = true;
-                    break;
+        let total_dwords = dump_size / 4;
+        let use_delay = !io.is_mock();
+        let stride = if use_delay { 4 } else { 3 };
+        let mut ops = Vec::with_capacity(CHUNK_DWORDS * stride);
+
+        for chunk_dw in (0..total_dwords).step_by(CHUNK_DWORDS) {
+            let count = (total_dwords - chunk_dw).min(CHUNK_DWORDS);
+            ops.clear();
+            for i in 0..count {
+                let addr = dump_addr.saturating_add(((chunk_dw + i) * 4) as u32);
+                let cmd = (addr & B_BE_EF_ADDR_MASK) & !B_BE_EF_RDY;
+                ops.push(RegProxyBatchOp::write32(R_BE_EFUSE_CTRL, cmd));
+                if use_delay {
+                    ops.push(RegProxyBatchOp::delay_us(20));
                 }
-                if attempt >= 4 {
-                    io.delay_us(5);
-                }
+                ops.push(RegProxyBatchOp::read32(R_BE_EFUSE_CTRL));
+                ops.push(RegProxyBatchOp::read32(R_BE_EFUSE_CTRL_1_V1));
             }
-            if !ready {
-                return Err(PcieRadioError::Transport(format!(
-                    "RTL8922AE BE eFuse read timeout at 0x{addr:04X}"
-                )));
+            io.batch_ops(&mut ops)?;
+
+            for i in 0..count {
+                let off = (chunk_dw + i) * 4;
+                let ctrl_idx = i * stride + (stride - 2);
+                let word = if (ops[ctrl_idx].value & B_BE_EF_RDY) != 0 {
+                    ops[ctrl_idx + 1].value
+                } else {
+                    let addr = dump_addr.saturating_add(off as u32);
+                    let cmd = (addr & B_BE_EF_ADDR_MASK) & !B_BE_EF_RDY;
+                    io.write32(R_BE_EFUSE_CTRL, cmd)?;
+                    poll_efuse_ctrl_ready(io, R_BE_EFUSE_CTRL, B_BE_EF_RDY, addr, "RTL8922AE BE")?;
+                    io.read32(R_BE_EFUSE_CTRL_1_V1)?
+                };
+                map[off..off + 4].copy_from_slice(&word.to_le_bytes());
             }
-            let word = io.read32(R_BE_EFUSE_CTRL_1_V1)?;
-            map[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
-            offset += 4;
         }
         Ok(map)
     })();
@@ -605,10 +549,6 @@ pub fn parse_efuse_for_profile(
     log_map: &[u8],
     autoload_ok: bool,
 ) -> Rtl8852cEfuse {
-    if profile.chipset == PcieChipset::Rtl8852ce {
-        return parse_efuse_8852c(log_map, autoload_ok);
-    }
-
     let ep = &profile.efuse;
     let mut efuse = Rtl8852cEfuse {
         mac_addr: ep.fallback_mac,
@@ -651,22 +591,28 @@ pub fn parse_efuse_for_profile(
         efuse.channel_plan = ch_plan;
     }
 
-    // RTL8852BE shares AX-MAC 2.4/5 GHz TSSI & RX gain offsets (no 6 GHz section).
-    if profile.chipset == PcieChipset::Rtl8852be && log_map.len() > OFF_RX_GAIN_5G_HIGH {
+    // AX-MAC chips (RTL8852CE + RTL8852BE) share 2.4/5 GHz TSSI & RX gain offsets; 8852CE adds 6 GHz.
+    let is_ax = matches!(
+        profile.chipset,
+        PcieChipset::Rtl8852ce | PcieChipset::Rtl8852be
+    );
+    if is_ax && log_map.len() > OFF_RX_GAIN_5G_HIGH {
         let board = get(OFF_BOARD_COEX_INFO);
         if board != 0xFF {
             efuse.board_type = board;
         }
-        for (path, &(cck_off, m2g_off, m5g_off)) in [
+        for (path, &(cck_off, m2g_off, m5g_off, m6g_off)) in [
             (
                 OFF_PATH_A_TSSI_CCK,
                 OFF_PATH_A_TSSI_MCS_2G,
                 OFF_PATH_A_TSSI_MCS_5G,
+                OFF_TSSI_6G_A,
             ),
             (
                 OFF_PATH_B_TSSI_CCK,
                 OFF_PATH_B_TSSI_MCS_2G,
                 OFF_PATH_B_TSSI_MCS_5G,
+                OFF_TSSI_6G_B,
             ),
         ]
         .iter()
@@ -681,16 +627,35 @@ pub fn parse_efuse_for_profile(
             for j in 0..14 {
                 efuse.tssi_mcs_5g[path][j] = decode_tssi_byte(log_map[m5g_off + j]);
             }
+            if ep.has_6ghz_cal && log_map.len() >= m6g_off + 32 {
+                for j in 0..32 {
+                    efuse.tssi_mcs_6g[path][j] = decode_tssi_byte(log_map[m6g_off + j]);
+                }
+            }
         }
-        let mut gain_valid = false;
-        for (band_idx, off) in [
+        let gain_fields = [
             (gain_offset_idx::BAND_2G_CCK, OFF_RX_GAIN_2G_CCK),
             (gain_offset_idx::BAND_2G_OFDM, OFF_RX_GAIN_2G_OFDM),
             (gain_offset_idx::BAND_5G_LOW, OFF_RX_GAIN_5G_LOW),
             (gain_offset_idx::BAND_5G_MID, OFF_RX_GAIN_5G_MID),
             (gain_offset_idx::BAND_5G_HIGH, OFF_RX_GAIN_5G_HIGH),
-        ] {
-            let (ok, pa, pb) = decode_efuse_gain(log_map[off]);
+            (gain_offset_idx::BAND_6G_L0, OFF_RX_GAIN_6G_L0),
+            (gain_offset_idx::BAND_6G_L1, OFF_RX_GAIN_6G_L0 + 2),
+            (gain_offset_idx::BAND_6G_M0, OFF_RX_GAIN_6G_L0 + 4),
+            (gain_offset_idx::BAND_6G_M1, OFF_RX_GAIN_6G_L0 + 6),
+            (gain_offset_idx::BAND_6G_H0, OFF_RX_GAIN_6G_L0 + 8),
+            (gain_offset_idx::BAND_6G_H1, OFF_RX_GAIN_6G_L0 + 10),
+            (gain_offset_idx::BAND_6G_UH0, OFF_RX_GAIN_6G_L0 + 12),
+            (gain_offset_idx::BAND_6G_UH1, OFF_RX_GAIN_6G_L0 + 14),
+        ];
+        let count = if ep.has_6ghz_cal {
+            gain_fields.len()
+        } else {
+            5
+        };
+        let mut gain_valid = false;
+        for &(band_idx, off) in &gain_fields[..count] {
+            let (ok, pa, pb) = decode_efuse_gain(get(off));
             gain_valid |= ok;
             efuse.rx_gain_offset[0][band_idx] = pa;
             efuse.rx_gain_offset[1][band_idx] = pb;

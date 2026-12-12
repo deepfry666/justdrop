@@ -567,7 +567,7 @@ func (s *setupApp) installReadyView(c *ui.Context, pal setupPalette) {
 		if s.existing.Found {
 			ctaLabel = "立即升级"
 		}
-		cta := primaryButton(c, "start-install", ctaLabel, pal.accent, pal.accentLight, pal.accentDeep, pal.accentHover, pal.accentShadow, true)
+		cta := accentButton(c, "start-install", ctaLabel, pal, true)
 		if cta.Clicked() {
 			s.startInstall(false)
 		}
@@ -798,15 +798,8 @@ func (s *setupApp) confirmCloseView(c *ui.Context, pal setupPalette) {
 	}
 	card := surfaceCard(c, "confirm-close-card", pal, 24, 16)
 	card.Children(func() {
-		ui.Row(c.Key("cc-head")).Gap(14).AlignItems(ui.Center).Children(func() {
-			ui.Box(c.Key("cc-badge")).Size(46, 46).Radius(13).Center().Background(pal.warningSoft).Shrink(0).Children(func() {
-				ui.Icon(c, iconAlert).Size(22, 22).TextColor(pal.warning)
-			})
-			ui.Column(c.Key("cc-titles")).Gap(3).Grow(1).MinWidth(0).Children(func() {
-				ui.Text(c, "检测到 JustDrop 正在运行").FontSize(17).FontWeight(700).TextColor(pal.strong)
-				ui.Text(c, fmt.Sprintf("需要先关闭正在运行的 JustDrop，再继续%s。", action)).FontSize(12.5).TextColor(pal.muted)
-			})
-		})
+		statusCardHeader(c, "cc", iconAlert, pal.warning, pal.warningSoft, "检测到 JustDrop 正在运行",
+			fmt.Sprintf("需要先关闭正在运行的 JustDrop，再继续%s。", action), pal)
 		ui.Row(c.Key("cc-actions")).Gap(10).Justify(ui.End).Children(func() {
 			if secondaryButton(c, "cc-back", "返回", pal).Height(38).Padding(0, 18).Clicked() {
 				if s.uninstallMode {
@@ -815,7 +808,7 @@ func (s *setupApp) confirmCloseView(c *ui.Context, pal setupPalette) {
 					s.screen = screenInstallReady
 				}
 			}
-			if primaryButton(c, "cc-continue", "关闭 JustDrop 并继续", pal.accent, pal.accentLight, pal.accentDeep, pal.accentHover, pal.accentShadow, false).Height(38).Padding(0, 20).Clicked() {
+			if accentButton(c, "cc-continue", "关闭 JustDrop 并继续", pal, false).Height(38).Padding(0, 20).Clicked() {
 				if s.uninstallMode {
 					s.startUninstall(true)
 				} else {
@@ -999,11 +992,11 @@ func (s *setupApp) progressView(c *ui.Context, pal setupPalette, heading string,
 }
 
 func (s *setupApp) installDoneView(c *ui.Context, pal setupPalette, enteredAt time.Time) {
+	s.mu.Lock()
 	dir := s.finalInstallDir
 	if dir == "" {
 		dir = s.installDir
 	}
-	s.mu.Lock()
 	cmRes := s.contextMenuResult
 	s.mu.Unlock()
 
@@ -1017,11 +1010,7 @@ func (s *setupApp) installDoneView(c *ui.Context, pal setupPalette, enteredAt ti
 			})
 		})
 
-		ui.Column(c.Key("done-path-box")).Padding(10, 12).Radius(11).Gap(3).
-			Background(pal.cardAlt).Border(1, pal.border).Children(func() {
-			ui.Text(c, "安装位置").FontSize(11).TextColor(pal.faint)
-			ui.Text(c, dir).FontSize(12).TextColor(pal.text).Selectable()
-		})
+		selectableInfoBox(c, "done-path-box", "安装位置", dir, pal)
 
 		if cmRes.Note != "" {
 			noteBg := pal.successSoft
@@ -1042,7 +1031,7 @@ func (s *setupApp) installDoneView(c *ui.Context, pal setupPalette, enteredAt ti
 		}
 
 		ui.Row(c.Key("done-actions")).Gap(10).Children(func() {
-			if primaryButton(c, "done-launch", "立即启动 JustDrop", pal.accent, pal.accentLight, pal.accentDeep, pal.accentHover, pal.accentShadow, true).Grow(1).Clicked() {
+			if accentButton(c, "done-launch", "立即启动 JustDrop", pal, true).Grow(1).Clicked() {
 				s.launchAndQuit()
 			}
 			if secondaryButton(c, "done-close", "完成", pal).Height(44).Padding(0, 22).Clicked() {
@@ -1152,11 +1141,7 @@ func (s *setupApp) uninstallReadyView(c *ui.Context, pal setupPalette) {
 
 	card := surfaceCard(c, "uninst-card", pal, 18, 13)
 	card.Children(func() {
-		ui.Column(c.Key("uninst-dir")).Padding(10, 12).Radius(11).Gap(3).
-			Background(pal.cardAlt).Border(1, pal.border).Children(func() {
-			ui.Text(c, "安装目录").FontSize(11).TextColor(pal.faint)
-			ui.Text(c, s.installDir).FontSize(12).TextColor(pal.text).Selectable()
-		})
+		selectableInfoBox(c, "uninst-dir", "安装目录", s.installDir, pal)
 
 		ui.Row(c.Key("uninst-safety-box")).Padding(9, 12).Radius(11).Gap(9).AlignItems(ui.Center).
 			Background(pal.accentSoft).Border(1, pal.accent.Alpha(0.22)).Children(func() {
@@ -1196,7 +1181,7 @@ func (s *setupApp) uninstallDoneView(c *ui.Context, pal setupPalette, enteredAt 
 				ui.Text(c, "系统 Wi-Fi 已确认恢复，后台服务、右键菜单及程序文件已全部清理完成。").FontSize(12.5).TextColor(pal.muted)
 			})
 		})
-		if primaryButton(c, "ud-close", "完成", pal.accent, pal.accentLight, pal.accentDeep, pal.accentHover, pal.accentShadow, false).Clicked() {
+		if accentButton(c, "ud-close", "完成", pal, false).Clicked() {
 			s.quit()
 		}
 	})
@@ -1209,15 +1194,7 @@ func (s *setupApp) errorView(c *ui.Context, pal setupPalette, errMsg string) {
 	}
 	card := surfaceCard(c, "err-card", pal, 24, 16)
 	card.Children(func() {
-		ui.Row(c.Key("err-head")).Gap(14).AlignItems(ui.Center).Children(func() {
-			ui.Box(c.Key("err-badge")).Size(46, 46).Radius(13).Center().Background(pal.dangerSoft).Shrink(0).Children(func() {
-				ui.Icon(c, iconAlert).Size(22, 22).TextColor(pal.danger)
-			})
-			ui.Column(c.Key("err-titles")).Gap(3).Grow(1).MinWidth(0).Children(func() {
-				ui.Text(c, title).FontSize(18).FontWeight(700).TextColor(pal.strong)
-				ui.Text(c, "请查看下方原因后点击重试。").FontSize(12.5).TextColor(pal.muted)
-			})
-		})
+		statusCardHeader(c, "err", iconAlert, pal.danger, pal.dangerSoft, title, "请查看下方原因后点击重试。", pal)
 		ui.Box(c.Key("err-detail")).Padding(10, 12).Radius(11).Background(pal.cardAlt).Border(1, pal.border).Children(func() {
 			ui.Text(c, errMsg).FontSize(12).TextColor(pal.danger).Selectable()
 		})
@@ -1225,7 +1202,7 @@ func (s *setupApp) errorView(c *ui.Context, pal setupPalette, errMsg string) {
 			if secondaryButton(c, "err-close", "关闭", pal).Height(38).Padding(0, 18).Clicked() {
 				s.quit()
 			}
-			if primaryButton(c, "err-retry", "重试", pal.accent, pal.accentLight, pal.accentDeep, pal.accentHover, pal.accentShadow, false).Height(38).Padding(0, 22).Clicked() {
+			if accentButton(c, "err-retry", "重试", pal, false).Height(38).Padding(0, 22).Clicked() {
 				if s.uninstallMode {
 					s.screen = screenUninstallReady
 				} else {
@@ -1234,6 +1211,30 @@ func (s *setupApp) errorView(c *ui.Context, pal setupPalette, errMsg string) {
 			}
 		})
 	})
+}
+
+func statusCardHeader(c *ui.Context, prefix string, ic *ui.SVG, fg, bg ui.Color, title, subtitle string, pal setupPalette) {
+	ui.Row(c.Key(prefix+"-head")).Gap(14).AlignItems(ui.Center).Children(func() {
+		ui.Box(c.Key(prefix+"-badge")).Size(46, 46).Radius(13).Center().Background(bg).Shrink(0).Children(func() {
+			ui.Icon(c, ic).Size(22, 22).TextColor(fg)
+		})
+		ui.Column(c.Key(prefix+"-titles")).Gap(3).Grow(1).MinWidth(0).Children(func() {
+			ui.Text(c, title).FontSize(17.5).FontWeight(700).TextColor(pal.strong)
+			ui.Text(c, subtitle).FontSize(12.5).TextColor(pal.muted)
+		})
+	})
+}
+
+func selectableInfoBox(c *ui.Context, key, label, value string, pal setupPalette) {
+	ui.Column(c.Key(key)).Padding(10, 12).Radius(11).Gap(3).
+		Background(pal.cardAlt).Border(1, pal.border).Children(func() {
+		ui.Text(c, label).FontSize(11).TextColor(pal.faint)
+		ui.Text(c, value).FontSize(12).TextColor(pal.text).Selectable()
+	})
+}
+
+func accentButton(c *ui.Context, key, label string, pal setupPalette, sheen bool) ui.Element {
+	return primaryButton(c, key, label, pal.accent, pal.accentLight, pal.accentDeep, pal.accentHover, pal.accentShadow, sheen)
 }
 
 func primaryButton(c *ui.Context, key, label string, base, light, deep, hover, shadow ui.Color, sheen bool) ui.Element {

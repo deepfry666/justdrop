@@ -79,7 +79,11 @@ pub struct CheckUpdateJsonOutput {
 
 /// Executes `justdrop check-update`.
 pub fn run(args: &CheckUpdateArgs) -> Result<String> {
-    let active_transfers = query_live_active_transfers(&args.pipe);
+    let active_transfers = if args.verify_artifact.is_some() {
+        query_live_active_transfers(&args.pipe)
+    } else {
+        0
+    };
     run_with_active_transfers(args, active_transfers)
 }
 
@@ -177,10 +181,10 @@ pub fn run_with_active_transfers(
 fn query_live_active_transfers(pipe_path: &str) -> usize {
     #[cfg(windows)]
     {
-        use justdrop_service::{RpcMethod, ServiceStatus, WindowsNamedPipeClient};
+        use crate::commands::rpc_client::call_sync_windows_pipe;
+        use justdrop_service::{RpcMethod, ServiceStatus};
 
-        if let Ok(mut client) = WindowsNamedPipeClient::connect(pipe_path)
-            && let Ok(resp) = client.call_sync(RpcMethod::GetStatus, serde_json::Value::Null)
+        if let Ok(resp) = call_sync_windows_pipe(pipe_path, RpcMethod::GetStatus)
             && resp.ok
             && let Some(val) = resp.result
             && let Ok(status) = serde_json::from_value::<ServiceStatus>(val)
@@ -199,70 +203,73 @@ fn query_live_active_transfers(pipe_path: &str) -> usize {
 }
 
 fn render_human(data: &CheckUpdateJsonOutput, locale: Locale) -> String {
+    let zh = matches!(locale, Locale::ZhCn);
     let mut out = String::new();
-    match locale {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== JustDrop 自动更新检查 ===");
-            let _ = writeln!(out, "  当前版本:   {}", data.check.current_version);
-            let _ = writeln!(out, "  更新通道:   {}", data.check.channel);
-            let _ = writeln!(
-                out,
-                "  发现新版本: {}",
+    let (title, cur, ch, avail, avail_val, latest, detail, url, sha, size, notes_lbl, verify_lbl) =
+        if zh {
+            (
+                "=== JustDrop 自动更新检查 ===",
+                "  当前版本:   ",
+                "  更新通道:   ",
+                "  发现新版本: ",
                 if data.check.update_available {
                     "是"
                 } else {
                     "否"
-                }
-            );
-            let _ = writeln!(out, "  最新版本:   {}", data.check.latest_version);
-            let _ = writeln!(out, "  详情:       {}", data.check.reason);
-            if let Some(m) = &data.check.manifest {
-                let _ = writeln!(out, "  下载地址:   {}", m.download_url);
-                let _ = writeln!(out, "  SHA-256:    {}", m.sha256);
-                let _ = writeln!(out, "  文件大小:   {} bytes", m.size_bytes);
-                if !m.release_notes_zh.is_empty() {
-                    let _ = writeln!(out, "  更新日志:   {}", m.release_notes_zh);
-                }
-            }
-            if let Some(v) = &data.verified_artifact {
-                let _ = writeln!(
-                    out,
-                    "  安装包校验: 通过 (SHA-256={}, size={})",
-                    v.verified_sha256, v.verified_size_bytes
-                );
-            }
-        }
-        Locale::EnUs => {
-            let _ = writeln!(out, "=== JustDrop Update Check ===");
-            let _ = writeln!(out, "  Current Version:  {}", data.check.current_version);
-            let _ = writeln!(out, "  Channel:          {}", data.check.channel);
-            let _ = writeln!(
-                out,
-                "  Update Available: {}",
+                },
+                "  最新版本:   ",
+                "  详情:       ",
+                "  下载地址:   ",
+                "  SHA-256:    ",
+                "  文件大小:   ",
+                "  更新日志:   ",
+                "  安装包校验: 通过",
+            )
+        } else {
+            (
+                "=== JustDrop Update Check ===",
+                "  Current Version:  ",
+                "  Channel:          ",
+                "  Update Available: ",
                 if data.check.update_available {
                     "Yes"
                 } else {
                     "No"
-                }
-            );
-            let _ = writeln!(out, "  Latest Version:   {}", data.check.latest_version);
-            let _ = writeln!(out, "  Detail:           {}", data.check.reason);
-            if let Some(m) = &data.check.manifest {
-                let _ = writeln!(out, "  Download URL:     {}", m.download_url);
-                let _ = writeln!(out, "  SHA-256:          {}", m.sha256);
-                let _ = writeln!(out, "  Size:             {} bytes", m.size_bytes);
-                if !m.release_notes_en.is_empty() {
-                    let _ = writeln!(out, "  Release Notes:    {}", m.release_notes_en);
-                }
-            }
-            if let Some(v) = &data.verified_artifact {
-                let _ = writeln!(
-                    out,
-                    "  Artifact Verify:  PASS (SHA-256={}, size={})",
-                    v.verified_sha256, v.verified_size_bytes
-                );
-            }
+                },
+                "  Latest Version:   ",
+                "  Detail:           ",
+                "  Download URL:     ",
+                "  SHA-256:          ",
+                "  Size:             ",
+                "  Release Notes:    ",
+                "  Artifact Verify:  PASS",
+            )
+        };
+    let _ = writeln!(out, "{title}");
+    let _ = writeln!(out, "{cur}{}", data.check.current_version);
+    let _ = writeln!(out, "{ch}{}", data.check.channel);
+    let _ = writeln!(out, "{avail}{avail_val}");
+    let _ = writeln!(out, "{latest}{}", data.check.latest_version);
+    let _ = writeln!(out, "{detail}{}", data.check.reason);
+    if let Some(m) = &data.check.manifest {
+        let _ = writeln!(out, "{url}{}", m.download_url);
+        let _ = writeln!(out, "{sha}{}", m.sha256);
+        let _ = writeln!(out, "{size}{} bytes", m.size_bytes);
+        let notes = if zh {
+            &m.release_notes_zh
+        } else {
+            &m.release_notes_en
+        };
+        if !notes.is_empty() {
+            let _ = writeln!(out, "{notes_lbl}{notes}");
         }
+    }
+    if let Some(v) = &data.verified_artifact {
+        let _ = writeln!(
+            out,
+            "{verify_lbl} (SHA-256={}, size={})",
+            v.verified_sha256, v.verified_size_bytes
+        );
     }
     out
 }

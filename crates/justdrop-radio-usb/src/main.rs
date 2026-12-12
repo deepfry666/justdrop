@@ -208,22 +208,22 @@ fn run_mock_daemon(cli: &Cli) -> ExitCode {
     };
 
     let result = match chipset {
-        UsbChipset::Rtl8812bu => {
-            let mut driver = Rtl8812buDriver::new(transport);
-            if let Err(err) = driver.init_and_load_firmware(&synthetic_fw) {
-                tracing::error!("mock RTL8812BU init failed: {err}");
-                return ExitCode::FAILURE;
-            }
-            run_mock_self_check(ctrl_client, ctrl_server, host_rings, radio_rings, driver)
-        }
-        UsbChipset::Rtl8912au => {
-            let mut driver = Rtl8912auDriver::new(transport).with_experimental(true);
-            if let Err(err) = driver.init_and_load_firmware(&synthetic_fw) {
-                tracing::error!("mock RTL8912AU init failed: {err}");
-                return ExitCode::FAILURE;
-            }
-            run_mock_self_check(ctrl_client, ctrl_server, host_rings, radio_rings, driver)
-        }
+        UsbChipset::Rtl8812bu => run_mock_self_check(
+            ctrl_client,
+            ctrl_server,
+            host_rings,
+            radio_rings,
+            Rtl8812buDriver::new(transport),
+            &synthetic_fw,
+        ),
+        UsbChipset::Rtl8912au => run_mock_self_check(
+            ctrl_client,
+            ctrl_server,
+            host_rings,
+            radio_rings,
+            Rtl8912auDriver::new(transport).with_experimental(true),
+            &synthetic_fw,
+        ),
         UsbChipset::PreModeswitchCdrom => unreachable!("mock_chipset only accepts ready chipsets"),
     };
 
@@ -248,18 +248,22 @@ fn run_mock_self_check<D: UsbRadioDriver + 'static>(
     ctrl_server: justdrop_radio_proto::InMemoryControlServer,
     host_rings: justdrop_radio_proto::DuplexRingEndpoint,
     radio_rings: justdrop_radio_proto::DuplexRingEndpoint,
-    driver: D,
-) -> justdrop_radio_proto::Result<String> {
+    mut driver: D,
+    fw: &justdrop_radio_usb::VerifiedFirmware,
+) -> std::result::Result<String, String> {
+    driver
+        .init_and_load_firmware(fw)
+        .map_err(|e| format!("mock init failed: {e}"))?;
     let mut daemon = UsbRadioDaemon::new(ctrl_server, radio_rings, driver);
     let shutdown = daemon.shutdown_handle();
 
     let server_thread = std::thread::spawn(move || daemon.run(Duration::from_millis(5), 32));
 
-    let client = IpcRadioClient::connect(ctrl_client, host_rings)?;
-    let caps = client.capabilities()?;
-    client.start()?;
-    let (_seq, _ts) = client.heartbeat(1, 0)?;
-    client.stop()?;
+    let client = IpcRadioClient::connect(ctrl_client, host_rings).map_err(|e| e.to_string())?;
+    let caps = client.capabilities().map_err(|e| e.to_string())?;
+    client.start().map_err(|e| e.to_string())?;
+    let (_seq, _ts) = client.heartbeat(1, 0).map_err(|e| e.to_string())?;
+    client.stop().map_err(|e| e.to_string())?;
     drop(client);
 
     shutdown.store(true, std::sync::atomic::Ordering::Release);
@@ -276,7 +280,7 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
     };
 
     let enumerator = WinUsbEnumerator::new();
-    let devices = match enumerator.enumerate() {
+    let mut devices = match enumerator.enumerate() {
         Ok(devs) => devs,
         Err(err) => {
             tracing::error!("WinUSB enumeration failed: {err}");
@@ -348,21 +352,15 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
         // Poll up to 6 seconds for the switched Wi-Fi interface to re-enumerate.
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(500));
-            if let Ok(refreshed) = enumerator.enumerate()
-                && refreshed.iter().any(|d| d.chipset.is_ready_radio())
-            {
-                break;
+            if let Ok(refreshed) = enumerator.enumerate() {
+                let ready = refreshed.iter().any(|d| d.chipset.is_ready_radio());
+                devices = refreshed;
+                if ready {
+                    break;
+                }
             }
         }
     }
-
-    let devices = match enumerator.enumerate() {
-        Ok(devs) => devs,
-        Err(err) => {
-            tracing::error!("WinUSB re-enumeration failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
 
     let Some(target) = devices.into_iter().find(|d| d.chipset.is_ready_radio()) else {
         tracing::error!("no supported Tier 1 USB Wi-Fi adapter (RTL8812BU / RTL8912AU) found");
@@ -413,8 +411,10 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
         rx: radio_rx_from_host,
     };
 
-    let control_server = match NamedPipeControlServer::bind_and_accept(&cli.radio_id) {
-        Ok(srv) => srv,
+    // Bind the Named Pipe before firmware download so the service's connect_with_retry
+    // overlaps with USB bring-up instead of timing out during cold boot.
+    let pipe_listener = match NamedPipeControlServer::bind(&cli.radio_id) {
+        Ok(listener) => listener,
         Err(err) => {
             tracing::error!("failed to bind RAL control Named Pipe: {err}");
             return ExitCode::FAILURE;
@@ -422,44 +422,54 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
     };
 
     match target.chipset {
-        UsbChipset::Rtl8812bu => {
-            let mut driver = Rtl8812buDriver::new(transport);
-            if let Err(err) = driver.init_and_load_firmware(&fw) {
-                tracing::error!("RTL8812BU firmware download failed: {err}");
-                return ExitCode::FAILURE;
-            }
-            let mut daemon = UsbRadioDaemon::new(control_server, radio_rings, driver);
-            let summary = daemon.run(Duration::from_millis(5), 64);
-            if summary.device_disconnected {
-                tracing::error!(
-                    ?summary,
-                    "RTL8812BU adapter disconnected; exiting with failure status"
-                );
-                return ExitCode::FAILURE;
-            }
-            tracing::info!(?summary, "RTL8812BU RAL daemon stopped cleanly");
-            ExitCode::SUCCESS
-        }
-        UsbChipset::Rtl8912au => {
-            let mut driver = Rtl8912auDriver::new(transport);
-            if let Err(err) = driver.init_and_load_firmware(&fw) {
-                tracing::error!("RTL8912AU firmware download failed: {err}");
-                return ExitCode::FAILURE;
-            }
-            let mut daemon = UsbRadioDaemon::new(control_server, radio_rings, driver);
-            let summary = daemon.run(Duration::from_millis(5), 64);
-            if summary.device_disconnected {
-                tracing::error!(
-                    ?summary,
-                    "RTL8912AU adapter disconnected; exiting with failure status"
-                );
-                return ExitCode::FAILURE;
-            }
-            tracing::info!(?summary, "RTL8912AU RAL daemon stopped cleanly");
-            ExitCode::SUCCESS
-        }
+        UsbChipset::Rtl8812bu => run_live_driver(
+            "RTL8812BU",
+            Rtl8812buDriver::new(transport),
+            &fw,
+            pipe_listener,
+            radio_rings,
+        ),
+        UsbChipset::Rtl8912au => run_live_driver(
+            "RTL8912AU",
+            Rtl8912auDriver::new(transport),
+            &fw,
+            pipe_listener,
+            radio_rings,
+        ),
         UsbChipset::PreModeswitchCdrom => ExitCode::FAILURE,
     }
+}
+
+#[cfg(windows)]
+fn run_live_driver<D: UsbRadioDriver + 'static>(
+    label: &str,
+    mut driver: D,
+    fw: &justdrop_radio_usb::VerifiedFirmware,
+    pipe_listener: justdrop_radio_usb::daemon::windows_pipe::NamedPipeListener,
+    radio_rings: justdrop_radio_proto::DuplexRingEndpoint,
+) -> ExitCode {
+    if let Err(err) = driver.init_and_load_firmware(fw) {
+        tracing::error!("{label} firmware download failed: {err}");
+        return ExitCode::FAILURE;
+    }
+    let control_server = match pipe_listener.accept() {
+        Ok(srv) => srv,
+        Err(err) => {
+            tracing::error!("failed to accept RAL control Named Pipe client: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut daemon = UsbRadioDaemon::new(control_server, radio_rings, driver);
+    let summary = daemon.run(Duration::from_millis(5), 64);
+    if summary.device_disconnected {
+        tracing::error!(
+            ?summary,
+            "{label} adapter disconnected; exiting with failure status"
+        );
+        return ExitCode::FAILURE;
+    }
+    tracing::info!(?summary, "{label} RAL daemon stopped cleanly");
+    ExitCode::SUCCESS
 }
 
 #[cfg(not(windows))]

@@ -223,47 +223,26 @@ pub fn build_h2c_packet(
     done_ack: bool,
     payload: &[u8],
 ) -> Vec<u8> {
-    let h2c_total_len = (RTW89_H2C_HEADER_LEN + payload.len()) as u16;
-    let txdesc = encode_fwcmd_txdesc_v1(h2c_total_len, false);
-    let hdr = Rtw89H2cHeader {
+    build_h2c_packet_for_fmt(
+        TxWdFormat::V1,
         cat,
         class,
         func,
-        del_type: FWCMD_TYPE_H2C,
         h2c_seq,
-        total_len: h2c_total_len,
         rec_ack,
         done_ack,
-    }
-    .encode();
-
-    let mut out = Vec::with_capacity(RTW89_FWCMD_TXDESC_V1_SIZE + h2c_total_len as usize);
-    out.extend_from_slice(&txdesc);
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(payload);
-    out
+        payload,
+    )
 }
 
 /// Wraps a raw firmware section chunk with the 16-byte CH12 FWCMD TXWD (`RTW89_RX_TYPE_FWDL`).
 pub fn build_fwdl_chunk_packet(chunk: &[u8]) -> Vec<u8> {
-    let txdesc = encode_fwcmd_txdesc_v1(chunk.len() as u16, true);
-    let mut out = Vec::with_capacity(RTW89_FWCMD_TXDESC_V1_SIZE + chunk.len());
-    out.extend_from_slice(&txdesc);
-    out.extend_from_slice(chunk);
-    out
+    build_fwdl_chunk_packet_for_fmt(TxWdFormat::V1, chunk)
 }
 
 /// Builds the CH12 H2C packet uploading the tweaked firmware header (`H2C_FUNC_MAC_FWHDR_DL`).
 pub fn build_h2c_fwdl_header_packet(fw_hdr_bytes: &[u8], h2c_seq: u8) -> Vec<u8> {
-    build_h2c_packet(
-        H2C_CAT_MAC,
-        H2C_CL_MAC_FWDL,
-        H2C_FUNC_MAC_FWHDR_DL,
-        h2c_seq,
-        false,
-        false,
-        fw_hdr_bytes,
-    )
+    build_h2c_fwdl_header_packet_for_fmt(TxWdFormat::V1, fw_hdr_bytes, h2c_seq)
 }
 
 /// Builds a 4-byte `rtw89_h2c_role_maintain` payload (`H2C_FUNC_MAC_FWROLE_MAINTAIN`)

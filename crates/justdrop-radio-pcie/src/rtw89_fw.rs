@@ -236,88 +236,67 @@ impl<'a> ParsedRtw89Firmware<'a> {
     }
 }
 
+#[inline]
+fn fw_err(reason: impl Into<String>) -> PcieRadioError {
+    PcieRadioError::FirmwareInvalid {
+        path: PathBuf::from("<firmware>"),
+        reason: reason.into(),
+    }
+}
+
+#[inline]
+fn read_u32_le(data: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
 /// Parses an `rtw89` multi-firmware (`MFW`) container header (`sig == 0xFF`).
 pub fn parse_mfw_header(data: &[u8]) -> Result<Rtw89MfwHeader> {
     if data.len() < RTW89_MFW_HDR_SIZE {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "truncated rtw89 MFW header: {} < {RTW89_MFW_HDR_SIZE}",
-                data.len()
-            ),
-        });
+        return Err(fw_err(format!(
+            "truncated rtw89 MFW header: {} < {RTW89_MFW_HDR_SIZE}",
+            data.len()
+        )));
     }
     if data[0] != RTW89_MFW_SIG {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "invalid rtw89 MFW signature: 0x{:02X} (expected 0x{:02X})",
-                data[0], RTW89_MFW_SIG
-            ),
-        });
+        return Err(fw_err(format!(
+            "invalid rtw89 MFW signature: 0x{:02X} (expected 0x{:02X})",
+            data[0], RTW89_MFW_SIG
+        )));
     }
 
     let fw_nr = data[1] as usize;
     if fw_nr == 0 {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: "rtw89 MFW container has zero sub-images".to_string(),
-        });
+        return Err(fw_err("rtw89 MFW container has zero sub-images"));
     }
     let table_end = RTW89_MFW_HDR_SIZE
         .checked_add(fw_nr * RTW89_MFW_INFO_SIZE)
-        .ok_or_else(|| PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: "rtw89 MFW directory size overflow".to_string(),
-        })?;
+        .ok_or_else(|| fw_err("rtw89 MFW directory size overflow"))?;
     if table_end > data.len() {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "truncated rtw89 MFW directory: need {table_end} bytes, got {}",
-                data.len()
-            ),
-        });
+        return Err(fw_err(format!(
+            "truncated rtw89 MFW directory: need {table_end} bytes, got {}",
+            data.len()
+        )));
     }
 
     let version = (data[4], data[5], data[6], data[7]);
     let mut entries = Vec::with_capacity(fw_nr);
     for i in 0..fw_nr {
         let base = RTW89_MFW_HDR_SIZE + i * RTW89_MFW_INFO_SIZE;
-        let cv = data[base];
-        let fw_type = data[base + 1];
-        let mp = data[base + 2];
-        let offset = u32::from_le_bytes([
-            data[base + 4],
-            data[base + 5],
-            data[base + 6],
-            data[base + 7],
-        ]);
-        let size = u32::from_le_bytes([
-            data[base + 8],
-            data[base + 9],
-            data[base + 10],
-            data[base + 11],
-        ]);
+        let offset = read_u32_le(data, base + 4);
+        let size = read_u32_le(data, base + 8);
         let end = (offset as usize)
             .checked_add(size as usize)
-            .ok_or_else(|| PcieRadioError::FirmwareInvalid {
-                path: PathBuf::from("<firmware>"),
-                reason: format!("rtw89 MFW sub-image {i} offset/size overflow"),
-            })?;
+            .ok_or_else(|| fw_err(format!("rtw89 MFW sub-image {i} offset/size overflow")))?;
         if end > data.len() {
-            return Err(PcieRadioError::FirmwareInvalid {
-                path: PathBuf::from("<firmware>"),
-                reason: format!(
-                    "rtw89 MFW sub-image {i} [{offset:#x}..{end:#x}) exceeds blob length {:#x}",
-                    data.len()
-                ),
-            });
+            return Err(fw_err(format!(
+                "rtw89 MFW sub-image {i} [{offset:#x}..{end:#x}) exceeds blob length {:#x}",
+                data.len()
+            )));
         }
         entries.push(Rtw89MfwEntry {
-            cv,
-            fw_type,
-            mp,
+            cv: data[base],
+            fw_type: data[base + 1],
+            mp: data[base + 2],
             offset,
             size,
         });
@@ -330,38 +309,24 @@ pub fn parse_mfw_header(data: &[u8]) -> Result<Rtw89MfwHeader> {
 /// and validates its section table against `sub_image.len()`.
 pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
     if sub_image.len() < RTW89_FW_HDR_V0_SIZE {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "truncated rtw89_fw_hdr: {} < {RTW89_FW_HDR_V0_SIZE}",
-                sub_image.len()
-            ),
-        });
+        return Err(fw_err(format!(
+            "truncated rtw89_fw_hdr: {} < {RTW89_FW_HDR_V0_SIZE}",
+            sub_image.len()
+        )));
     }
 
-    let read_u32 = |word_idx: usize| -> u32 {
-        let off = word_idx * 4;
-        u32::from_le_bytes([
-            sub_image[off],
-            sub_image[off + 1],
-            sub_image[off + 2],
-            sub_image[off + 3],
-        ])
-    };
-
-    let w1 = read_u32(1);
-    let w2 = read_u32(2);
-    let w3 = read_u32(3);
-    let w5 = read_u32(5);
-    let w6 = read_u32(6);
-    let w7 = read_u32(7);
+    let w1 = read_u32_le(sub_image, 4);
+    let w2 = read_u32_le(sub_image, 8);
+    let w3 = read_u32_le(sub_image, 12);
+    let w5 = read_u32_le(sub_image, 20);
+    let w6 = read_u32_le(sub_image, 24);
+    let w7 = read_u32_le(sub_image, 28);
 
     let hdr_ver = ((w3 >> 24) & 0xFF) as u8;
     if hdr_ver > 1 {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!("unsupported rtw89_fw_hdr version {hdr_ver}"),
-        });
+        return Err(fw_err(format!(
+            "unsupported rtw89_fw_hdr version {hdr_ver}"
+        )));
     }
 
     let fixed_hdr_size = if hdr_ver == 0 {
@@ -370,13 +335,10 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
         RTW89_FW_HDR_V1_SIZE
     };
     if sub_image.len() < fixed_hdr_size {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "truncated rtw89_fw_hdr v{hdr_ver}: {} < {fixed_hdr_size}",
-                sub_image.len()
-            ),
-        });
+        return Err(fw_err(format!(
+            "truncated rtw89_fw_hdr v{hdr_ver}: {} < {fixed_hdr_size}",
+            sub_image.len()
+        )));
     }
 
     let version = (
@@ -387,23 +349,17 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
     );
     let section_num = ((w6 >> 8) & 0xFF) as usize;
     if section_num == 0 || section_num > RTW89_FWDL_SECTION_MAX_NUM {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "invalid rtw89 firmware section count {section_num} (expected 1..={RTW89_FWDL_SECTION_MAX_NUM})"
-            ),
-        });
+        return Err(fw_err(format!(
+            "invalid rtw89 firmware section count {section_num} (expected 1..={RTW89_FWDL_SECTION_MAX_NUM})"
+        )));
     }
 
     let base_hdr_len = fixed_hdr_size + section_num * RTW89_FW_SECTION_HDR_SIZE;
     if base_hdr_len > sub_image.len() {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "truncated rtw89 firmware section table: need {base_hdr_len}, got {}",
-                sub_image.len()
-            ),
-        });
+        return Err(fw_err(format!(
+            "truncated rtw89 firmware section table: need {base_hdr_len}, got {}",
+            sub_image.len()
+        )));
     }
 
     let dynamic_hdr_en = ((w7 >> 16) & 1) != 0;
@@ -417,29 +373,18 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
             ((w5 >> 16) & 0xFFFF) as usize
         };
         if total_hdr < base_hdr_len || total_hdr > sub_image.len() {
-            return Err(PcieRadioError::FirmwareInvalid {
-                path: PathBuf::from("<firmware>"),
-                reason: format!(
-                    "invalid rtw89 dynamic header length {total_hdr} (base {base_hdr_len}, img {})",
-                    sub_image.len()
-                ),
-            });
+            return Err(fw_err(format!(
+                "invalid rtw89 dynamic header length {total_hdr} (base {base_hdr_len}, img {})",
+                sub_image.len()
+            )));
         }
         let dyn_len = total_hdr - base_hdr_len;
         if dyn_len >= 4 {
-            let declared_dyn_len = u32::from_le_bytes([
-                sub_image[base_hdr_len],
-                sub_image[base_hdr_len + 1],
-                sub_image[base_hdr_len + 2],
-                sub_image[base_hdr_len + 3],
-            ]) as usize;
+            let declared_dyn_len = read_u32_le(sub_image, base_hdr_len) as usize;
             if declared_dyn_len != dyn_len {
-                return Err(PcieRadioError::FirmwareInvalid {
-                    path: PathBuf::from("<firmware>"),
-                    reason: format!(
-                        "rtw89 dynamic header mismatch: declared {declared_dyn_len}, expected {dyn_len}"
-                    ),
-                });
+                return Err(fw_err(format!(
+                    "rtw89 dynamic header mismatch: declared {declared_dyn_len}, expected {dyn_len}"
+                )));
             }
         }
         (total_hdr, dyn_len)
@@ -453,24 +398,9 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
     let mut cursor = hdr_len;
     for i in 0..section_num {
         let sec_off = fixed_hdr_size + i * RTW89_FW_SECTION_HDR_SIZE;
-        let sw0 = u32::from_le_bytes([
-            sub_image[sec_off],
-            sub_image[sec_off + 1],
-            sub_image[sec_off + 2],
-            sub_image[sec_off + 3],
-        ]);
-        let sw1 = u32::from_le_bytes([
-            sub_image[sec_off + 4],
-            sub_image[sec_off + 5],
-            sub_image[sec_off + 6],
-            sub_image[sec_off + 7],
-        ]);
-        let sw2 = u32::from_le_bytes([
-            sub_image[sec_off + 8],
-            sub_image[sec_off + 9],
-            sub_image[sec_off + 10],
-            sub_image[sec_off + 11],
-        ]);
+        let sw0 = read_u32_le(sub_image, sec_off);
+        let sw1 = read_u32_le(sub_image, sec_off + 4);
+        let sw2 = read_u32_le(sub_image, sec_off + 8);
 
         let dl_addr = sw0 & 0x1FFF_FFFF;
         let section_type = ((sw1 >> 24) & 0x0F) as u8;
@@ -486,43 +416,37 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
             0
         };
 
-        let payload_end =
-            cursor
-                .checked_add(size)
-                .ok_or_else(|| PcieRadioError::FirmwareInvalid {
-                    path: PathBuf::from("<firmware>"),
-                    reason: format!("rtw89 section {i} size overflow"),
-                })?;
+        let payload_end = cursor
+            .checked_add(size)
+            .ok_or_else(|| fw_err(format!("rtw89 section {i} size overflow")))?;
         if payload_end > sub_image.len() {
-            return Err(PcieRadioError::FirmwareInvalid {
-                path: PathBuf::from("<firmware>"),
-                reason: format!(
-                    "rtw89 section {i} extends past sub-image ({payload_end} > {})",
-                    sub_image.len()
-                ),
-            });
+            return Err(fw_err(format!(
+                "rtw89 section {i} extends past sub-image ({payload_end} > {})",
+                sub_image.len()
+            )));
         }
 
         let mut ignore = false;
         let mssc_len = if section_type == RTW89_FWDL_SECURITY_SECTION_TYPE {
             let computed = if (mssc & 0xFF) == RTW89_FORMATTED_MSSC {
-                let pool = sub_image
-                    .get(payload_end..payload_end + RTW89_MSS_POOL_HDR_SIZE)
-                    .ok_or_else(|| PcieRadioError::FirmwareInvalid {
-                        path: PathBuf::from("<firmware>"),
-                        reason: format!("rtw89 section {i} truncated formatted MSSKPOOL header"),
-                    })?;
+                let pool_end = payload_end
+                    .checked_add(RTW89_MSS_POOL_HDR_SIZE)
+                    .ok_or_else(|| fw_err(format!("rtw89 section {i} MSSKPOOL offset overflow")))?;
+                let pool = sub_image.get(payload_end..pool_end).ok_or_else(|| {
+                    fw_err(format!(
+                        "rtw89 section {i} truncated formatted MSSKPOOL header"
+                    ))
+                })?;
                 if &pool[0..8] != RTW89_MSS_POOL_SIGNATURE {
-                    return Err(PcieRadioError::FirmwareInvalid {
-                        path: PathBuf::from("<firmware>"),
-                        reason: format!("rtw89 section {i} invalid MSSKPOOL signature"),
-                    });
+                    return Err(fw_err(format!(
+                        "rtw89 section {i} invalid MSSKPOOL signature"
+                    )));
                 }
-                let key_raw_offset =
-                    u32::from_le_bytes([pool[12], pool[13], pool[14], pool[15]]) as usize;
+                let key_raw_offset = read_u32_le(pool, 12) as usize;
                 let keypair_num = u16::from_le_bytes([pool[22], pool[23]]) as usize;
-                let mut key_sign_len = sub_image
-                    .get(cursor + 60..cursor + 62)
+                let mut key_sign_len = cursor
+                    .checked_add(60)
+                    .and_then(|s| s.checked_add(2).and_then(|e| sub_image.get(s..e)))
                     .map(|b| (u16::from_le_bytes([b[0], b[1]]) >> 2) as usize)
                     .unwrap_or(0);
                 if key_sign_len == 0 {
@@ -533,10 +457,7 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
                 }
                 key_raw_offset
                     .checked_add(keypair_num.saturating_mul(key_sign_len))
-                    .ok_or_else(|| PcieRadioError::FirmwareInvalid {
-                        path: PathBuf::from("<firmware>"),
-                        reason: format!("rtw89 section {i} MSSKPOOL size overflow"),
-                    })?
+                    .ok_or_else(|| fw_err(format!("rtw89 section {i} MSSKPOOL size overflow")))?
             } else {
                 let per_sig = RTW89_FWDL_SECURITY_SIGLEN
                     + if dsp_checksum {
@@ -556,21 +477,14 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
             0
         };
 
-        let next_cursor =
-            payload_end
-                .checked_add(mssc_len)
-                .ok_or_else(|| PcieRadioError::FirmwareInvalid {
-                    path: PathBuf::from("<firmware>"),
-                    reason: format!("rtw89 section {i} MSSC offset overflow"),
-                })?;
+        let next_cursor = payload_end
+            .checked_add(mssc_len)
+            .ok_or_else(|| fw_err(format!("rtw89 section {i} MSSC offset overflow")))?;
         if next_cursor > sub_image.len() {
-            return Err(PcieRadioError::FirmwareInvalid {
-                path: PathBuf::from("<firmware>"),
-                reason: format!(
-                    "rtw89 section {i} MSSC tail extends past sub-image ({next_cursor} > {})",
-                    sub_image.len()
-                ),
-            });
+            return Err(fw_err(format!(
+                "rtw89 section {i} MSSC tail extends past sub-image ({next_cursor} > {})",
+                sub_image.len()
+            )));
         }
 
         sections.push(Rtw89FwSection {
@@ -588,13 +502,10 @@ pub fn parse_fw_header(sub_image: &[u8]) -> Result<Rtw89FwHeader> {
     }
 
     if cursor != sub_image.len() {
-        return Err(PcieRadioError::FirmwareInvalid {
-            path: PathBuf::from("<firmware>"),
-            reason: format!(
-                "rtw89 firmware sub-image size mismatch: parsed {cursor} bytes, image is {} bytes",
-                sub_image.len()
-            ),
-        });
+        return Err(fw_err(format!(
+            "rtw89 firmware sub-image size mismatch: parsed {cursor} bytes, image is {} bytes",
+            sub_image.len()
+        )));
     }
 
     Ok(Rtw89FwHeader {

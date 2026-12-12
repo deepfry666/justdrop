@@ -40,7 +40,10 @@ param(
     [string]$CrashMarkerPath = (Join-Path $env:ProgramData 'JustDrop\radio_takeover.marker.json'),
 
     [Parameter(Mandatory = $false)]
-    [switch]$KeepCertificate
+    [switch]$KeepCertificate,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$FullCleanup
 )
 
 Set-StrictMode -Version Latest
@@ -130,8 +133,11 @@ function Get-LiveRegProxyBoundDevices {
     # HardwareIds) rather than WMI Win32_PnPSignedDriver, which can lag ~30 seconds after
     # PnP driver transitions and falsely report stale driver state.
     $matchesList = New-Object System.Collections.Generic.List[psobject]
-    $pciDevices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-        Where-Object { $_.InstanceId -like 'PCI\*' })
+    $idFilter = if (-not [string]::IsNullOrWhiteSpace($FilterBase)) { "$FilterBase*" } else { 'PCI\*' }
+    $pciDevices = @(Get-PnpDevice -PresentOnly -InstanceId $idFilter -ErrorAction SilentlyContinue)
+    if ($pciDevices.Count -eq 0 -and $idFilter -ne 'PCI\*') {
+        $pciDevices = @(Get-PnpDevice -PresentOnly -InstanceId 'PCI\*' -ErrorAction SilentlyContinue)
+    }
 
     foreach ($dev in $pciDevices) {
         $instId = [string]$dev.InstanceId
@@ -173,41 +179,30 @@ Write-Host "================================================================="
 # ---------------------------------------------------------------------------
 # 1. Stop any active JustDrop radio daemons (triggers UMDF EvtFileClose DMA kill-switch)
 # ---------------------------------------------------------------------------
-$radioProcessNames = @(
-    'justdrop-radio-pcie',
-    'justdrop-radio-usb'
-)
-foreach ($procName in $radioProcessNames) {
-    $procs = Get-Process -Name $procName -ErrorAction SilentlyContinue
-    foreach ($p in $procs) {
+$stoppedAnyRadio = $false
+foreach ($procName in @('justdrop-radio-pcie', 'justdrop-radio-usb')) {
+    foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
         Write-Host "[restore] Stopping radio process $($p.ProcessName) (PID $($p.Id))..."
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        $stoppedAnyRadio = $true
     }
 }
-Start-Sleep -Milliseconds 300
+if ($stoppedAnyRadio) {
+    Start-Sleep -Milliseconds 200
+}
 
 # ---------------------------------------------------------------------------
-# 2. Clean up all JustDrop awdl0 Windows Firewall rules
+# 2. Clean up all JustDrop awdl0 Windows Firewall rules (single CIM query)
 # ---------------------------------------------------------------------------
 Write-Host "[restore] Cleaning JustDrop awdl0 firewall rules..."
-$knownRuleNames = @(
-    'JustDrop AirDrop HTTPS (awdl0)',
-    'JustDrop AirDrop mDNS (awdl0)'
-)
-foreach ($ruleName in $knownRuleNames) {
-    $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-    if ($null -ne $existing) {
-        Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-        Write-Host "[restore]   Removed firewall rule: $ruleName"
-    }
-}
-Get-NetFirewallRule -DisplayName 'JustDrop*awdl0*' -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-NetFirewallRule -Name $_.Name -ErrorAction SilentlyContinue
-    Write-Host "[restore]   Removed residual firewall rule: $($_.DisplayName)"
+$fwRules = @(Get-NetFirewallRule -DisplayName 'JustDrop*awdl0*' -ErrorAction SilentlyContinue)
+foreach ($rule in $fwRules) {
+    Remove-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue
+    Write-Host "[restore]   Removed firewall rule: $($rule.DisplayName)"
 }
 
 # ---------------------------------------------------------------------------
-# 3. Load persisted OEM rollback metadata (or discover bound adapters dynamically)
+# 3. Load persisted OEM rollback metadata & discover live bound adapters
 # ---------------------------------------------------------------------------
 $rollback = $null
 if (Test-Path -LiteralPath $RollbackStatePath) {
@@ -220,42 +215,45 @@ if (Test-Path -LiteralPath $RollbackStatePath) {
     }
 }
 
-# Collect all JustDrop regproxy published INFs to uninstall from Driver Store.
-$regproxyInfs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-if ($null -ne $rollback -and
-    ($rollback.PSObject.Properties.Name -contains 'regproxyPublishedInf') -and
-    -not [string]::IsNullOrWhiteSpace($rollback.regproxyPublishedInf)) {
-    [void]$regproxyInfs.Add($rollback.regproxyPublishedInf)
-}
-
 $boundDrivers = @(Get-LiveRegProxyBoundDevices -FilterBase $normalizedFilterHwid)
-foreach ($drv in $boundDrivers) {
-    if (-not [string]::IsNullOrWhiteSpace($drv.InfName) -and $drv.InfName -like 'oem*.inf') {
-        [void]$regproxyInfs.Add($drv.InfName)
-    }
-}
 
-# Fallback: if rollback JSON was missing and no device currently points to an INF,
-# check Driver Store for any published `regproxy.inf` authored by `JustDrop Project`.
-if ($regproxyInfs.Count -eq 0) {
+function Remove-RegProxyDriverStorePackages {
+    param([psobject]$RollbackObj, [object[]]$BoundList)
+
+    $regproxyInfs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $RollbackObj -and
+        ($RollbackObj.PSObject.Properties.Name -contains 'regproxyPublishedInf') -and
+        -not [string]::IsNullOrWhiteSpace($RollbackObj.regproxyPublishedInf)) {
+        [void]$regproxyInfs.Add([string]$RollbackObj.regproxyPublishedInf)
+    }
+    foreach ($drv in $BoundList) {
+        if (-not [string]::IsNullOrWhiteSpace($drv.InfName) -and $drv.InfName -like 'oem*.inf') {
+            [void]$regproxyInfs.Add([string]$drv.InfName)
+        }
+    }
     $enumOut = (& pnputil.exe /enum-drivers 2>&1) -join "`n"
-    $blocks = $enumOut -split '(?:\r?\n){2,}'
-    foreach ($blk in $blocks) {
+    foreach ($blk in ($enumOut -split '(?:\r?\n){2,}')) {
         if (($blk -match 'regproxy\.inf') -and ($blk -match 'JustDrop Project')) {
             if ($blk -match '\b(oem\d+\.inf)\b') {
                 [void]$regproxyInfs.Add($Matches[1])
             }
         }
     }
+    foreach ($oemInf in $regproxyInfs) {
+        Write-Host "[restore] Removing JustDrop RegProxy package $oemInf from Driver Store..."
+        & pnputil.exe /delete-driver $oemInf /uninstall /force 2>&1 | Out-Host
+    }
 }
 
-foreach ($oemInf in $regproxyInfs) {
-    Write-Host "[restore] Removing JustDrop RegProxy package $oemInf from Driver Store..."
-    & pnputil.exe /delete-driver $oemInf /uninstall /force 2>&1 | Out-Host
+$doFullCleanup = $FullCleanup.IsPresent
+if ($doFullCleanup) {
+    Remove-RegProxyDriverStorePackages -RollbackObj $rollback -BoundList $boundDrivers
+} else {
+    Write-Host "[restore] Fast restore mode: preserving staged RegProxy Driver Store package and public-only trust cert for instant re-enable (pass -FullCleanup to purge)."
 }
 
 # ---------------------------------------------------------------------------
-# 4. Re-bind original OEM Wi-Fi driver INF (if recorded and still present)
+# 4. Re-bind original OEM Wi-Fi driver INF (only if regproxy is/was bound)
 # ---------------------------------------------------------------------------
 $restoredByInf = $false
 $anyRebootRequired = $false
@@ -269,7 +267,12 @@ $rollbackMatchedHwid = if ($null -ne $rollback -and ($rollback.PSObject.Properti
 } else {
     ''
 }
-if ($null -ne $rollback -and
+$wasMarkedBound = $null -ne $rollback -and
+    ($rollback.PSObject.Properties.Name -contains 'currentlyBound') -and
+    [bool]$rollback.currentlyBound
+$needOemRebind = ($boundDrivers.Count -gt 0) -or $wasMarkedBound
+if ($needOemRebind -and
+    $null -ne $rollback -and
     ($rollback.PSObject.Properties.Name -contains 'originalInfFullPath') -and
     -not [string]::IsNullOrWhiteSpace($rollback.originalInfFullPath) -and
     (Test-Path -LiteralPath $rollback.originalInfFullPath) -and
@@ -312,9 +315,11 @@ if ($null -ne $rollback -and
     }
 }
 
-Write-Host "[restore] Triggering Windows PnP device rescan..."
-& pnputil.exe /scan-devices 2>&1 | Out-Host
-Start-Sleep -Milliseconds 400
+if (($boundDrivers.Count -gt 0) -and (-not $restoredByInf)) {
+    Write-Host "[restore] Triggering Windows PnP device rescan..."
+    & pnputil.exe /scan-devices 2>&1 | Out-Host
+    Start-Sleep -Milliseconds 300
+}
 
 $wifiIncludeRegex = 'Wi-Fi|WiFi|WLAN|Wireless|无线|802\.11|8852|8922|8821|8822|AX10|AX20|AX21|BE200|BE202|MT79|RZ616|RZ608|RZ717|Killer'
 $wifiExcludeRegex = 'Ethernet|以太网|GbE|2\.5GbE|10GbE|Gigabit|TAP|Wintun|awdl0'
@@ -333,9 +338,9 @@ Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
     Enable-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue
 }
 
-# Wait briefly (up to 4s) for Windows WLAN NetAdapter to come back online after PnP re-bind.
+# Wait briefly (up to 3s) for Windows WLAN NetAdapter to come back online after PnP re-bind.
 $wifiAdapters = @()
-for ($attempt = 0; $attempt -lt 8; $attempt++) {
+for ($attempt = 0; $attempt -lt 15; $attempt++) {
     $wifiAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
         Where-Object {
             ($_.InterfaceDescription -match $wifiIncludeRegex -or $_.Name -match 'Wi-Fi|WiFi|WLAN|无线') -and
@@ -344,13 +349,41 @@ for ($attempt = 0; $attempt -lt 8; $attempt++) {
     if ($wifiAdapters.Count -gt 0 -and ($wifiAdapters | Where-Object { $_.Status -in @('Up', 'Disconnected') })) {
         break
     }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 200
 }
 
 # ---------------------------------------------------------------------------
-# 5. Remove ephemeral JustDrop public certificate from LocalMachine trust stores
+# 5. Verify RegProxy is no longer bound (zero-brick fallback removes Driver
+#    Store package if routine rebind did not displace regproxy)
 # ---------------------------------------------------------------------------
-if (-not $KeepCertificate) {
+$verifyDeadline = (Get-Date).AddSeconds(8)
+$stillBound = @()
+do {
+    $stillBound = @(Get-LiveRegProxyBoundDevices -FilterBase $normalizedFilterHwid)
+    if ($stillBound.Count -eq 0) { break }
+    if ((Get-Date) -ge $verifyDeadline) { break }
+    Start-Sleep -Milliseconds 150
+} while ($true)
+
+if ($stillBound.Count -gt 0 -and (-not $doFullCleanup)) {
+    Write-Warning "[restore] Adapter still bound to RegProxy after fast OEM switch; falling back to Driver Store removal + rescan..."
+    Remove-RegProxyDriverStorePackages -RollbackObj $rollback -BoundList $stillBound
+    & pnputil.exe /scan-devices 2>&1 | Out-Host
+    Start-Sleep -Milliseconds 500
+    $stillBound = @(Get-LiveRegProxyBoundDevices -FilterBase $normalizedFilterHwid)
+    $doFullCleanup = $true
+}
+
+if ($stillBound.Count -gt 0) {
+    $ids = ($stillBound | ForEach-Object { $_.InstanceId }) -join ', '
+    [Console]::Error.WriteLine("[restore] ERROR: Adapter(s) still bound to JustDrop RegProxy after rollback attempt: $ids. Preserving $RollbackStatePath for retry or reboot.")
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# 6. Remove ephemeral JustDrop public certificate ONLY during -FullCleanup
+# ---------------------------------------------------------------------------
+if ($doFullCleanup -and (-not $KeepCertificate)) {
     $thumbprint = if ($null -ne $rollback -and ($rollback.PSObject.Properties.Name -contains 'regproxyCertThumbprint')) {
         [string]$rollback.regproxyCertThumbprint
     } else {
@@ -370,39 +403,30 @@ if (-not $KeepCertificate) {
 }
 
 # ---------------------------------------------------------------------------
-# 6. Verify RegProxy is no longer bound using real-time Get-PnpDeviceProperty
-#    (bounded retry loop up to ~10s so PnP re-enumeration completes cleanly
-#    without tripping on Win32_PnPSignedDriver's ~30s WMI cache lag).
-# ---------------------------------------------------------------------------
-$verifyDeadline = (Get-Date).AddSeconds(10)
-$stillBound = @()
-do {
-    $stillBound = @(Get-LiveRegProxyBoundDevices -FilterBase $normalizedFilterHwid)
-    if ($stillBound.Count -eq 0) {
-        break
-    }
-    if ((Get-Date) -ge $verifyDeadline) {
-        break
-    }
-    Start-Sleep -Milliseconds 500
-} while ($true)
-
-if ($stillBound.Count -gt 0) {
-    $ids = ($stillBound | ForEach-Object { $_.InstanceId }) -join ', '
-    [Console]::Error.WriteLine("[restore] ERROR: Adapter(s) still bound to JustDrop RegProxy after rollback attempt: $ids. Preserving $RollbackStatePath for retry or reboot.")
-    exit 1
-}
-
-# ---------------------------------------------------------------------------
-# 7. Clear staging directory, rollback state & any stale JustDrop crash marker
+# 7. Clear crash marker; remove staging & rollback JSON ONLY on -FullCleanup
 # ---------------------------------------------------------------------------
 $rollbackDir = Split-Path -Parent $RollbackStatePath
 $stageDir = Join-Path $rollbackDir 'regproxy-stage'
-if (Test-Path -LiteralPath $stageDir) {
-    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-}
-if (Test-Path -LiteralPath $RollbackStatePath) {
-    Remove-Item -LiteralPath $RollbackStatePath -Force -ErrorAction SilentlyContinue
+if ($doFullCleanup) {
+    if (Test-Path -LiteralPath $stageDir) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $RollbackStatePath) {
+        Remove-Item -LiteralPath $RollbackStatePath -Force -ErrorAction SilentlyContinue
+    }
+} elseif ($null -ne $rollback -and (Test-Path -LiteralPath $RollbackStatePath)) {
+    try {
+        if ($rollback.PSObject.Properties.Name -contains 'currentlyBound') {
+            $rollback.currentlyBound = $false
+        } else {
+            $rollback | Add-Member -NotePropertyName 'currentlyBound' -NotePropertyValue $false
+        }
+        $tmpRollback = "$RollbackStatePath.tmp"
+        $rollback | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmpRollback -Encoding UTF8
+        Move-Item -LiteralPath $tmpRollback -Destination $RollbackStatePath -Force
+    } catch {
+        Write-Warning "[restore] Failed to update currentlyBound=false in ${RollbackStatePath}: $($_.Exception.Message)"
+    }
 }
 if (Test-Path -LiteralPath $CrashMarkerPath) {
     Remove-Item -LiteralPath $CrashMarkerPath -Force -ErrorAction SilentlyContinue

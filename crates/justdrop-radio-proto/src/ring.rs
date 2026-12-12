@@ -440,6 +440,10 @@ impl ShmInner {
     #[inline]
     fn set_backpressure(&self, active: bool) {
         let flags = &self.header().signal.flags;
+        let currently_set = (flags.load(Ordering::Relaxed) & RING_FLAG_BACKPRESSURE) != 0;
+        if currently_set == active {
+            return;
+        }
         if active {
             flags.fetch_or(RING_FLAG_BACKPRESSURE, Ordering::Release);
         } else {
@@ -762,33 +766,43 @@ impl ShmRegion {
 
     /// Splits this region into an exclusive `(RingProducer, RingConsumer)` SPSC pair.
     pub fn split(self) -> (RingProducer, RingConsumer) {
-        let prod = RingProducer {
-            inner: Arc::clone(&self.inner),
-        };
-        let cons = RingConsumer { inner: self.inner };
+        let prod = RingProducer::new(Arc::clone(&self.inner));
+        let cons = RingConsumer::new(self.inner);
         (prod, cons)
     }
 
     /// Converts this handle into the sole producer endpoint (for cross-process IPC).
     pub fn into_producer(self) -> RingProducer {
-        RingProducer { inner: self.inner }
+        RingProducer::new(self.inner)
     }
 
     /// Converts this handle into the sole consumer endpoint (for cross-process IPC).
     pub fn into_consumer(self) -> RingConsumer {
-        RingConsumer { inner: self.inner }
+        RingConsumer::new(self.inner)
     }
 }
 
 /// Exclusive single-producer write handle for an SPSC ring buffer.
 pub struct RingProducer {
     inner: Arc<ShmInner>,
+    /// Locally cached copy of `header.consumer.read_pos` to avoid cross-core cache-line bouncing
+    /// while free space remains available.
+    cached_read_pos: u64,
 }
 
 // Note: `RingProducer` is `Send` (can be moved to a TX thread) and intentionally `!Clone`.
 // Calling push requires `&mut self`, enforcing single-producer discipline at compile time.
 
 impl RingProducer {
+    fn new(inner: Arc<ShmInner>) -> Self {
+        let write_pos = inner.header().producer.write_pos.load(Ordering::Relaxed);
+        // Start with 0 cached free space so the first push always validates `consumer.read_pos`.
+        let cached_read_pos = write_pos.wrapping_sub(inner.capacity as u64);
+        Self {
+            inner,
+            cached_read_pos,
+        }
+    }
     /// Returns the ring's data capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.inner.capacity
@@ -840,17 +854,20 @@ impl RingProducer {
         let header = self.inner.header();
         let p = &header.producer;
         let write_pos = p.write_pos.load(Ordering::Relaxed);
-        let read_pos = header.consumer.read_pos.load(Ordering::Acquire);
-        let used_u64 = write_pos.wrapping_sub(read_pos);
-        if used_u64 > capacity as u64 {
-            return Err(RadioError::InvalidRingLayout(format!(
-                "corrupted peer read_pos: used bytes ({used_u64}) exceeds capacity ({capacity})"
-            )));
-        }
-        if capacity - (used_u64 as usize) < record_len {
-            p.drop_count.fetch_add(1, Ordering::Relaxed);
-            p.overrun_count.fetch_add(1, Ordering::Relaxed);
-            return Err(RadioError::RingFull);
+        let mut used_u64 = write_pos.wrapping_sub(self.cached_read_pos);
+        if used_u64 > capacity as u64 || capacity - (used_u64 as usize) < record_len {
+            self.cached_read_pos = header.consumer.read_pos.load(Ordering::Acquire);
+            used_u64 = write_pos.wrapping_sub(self.cached_read_pos);
+            if used_u64 > capacity as u64 {
+                return Err(RadioError::InvalidRingLayout(format!(
+                    "corrupted peer read_pos: used bytes ({used_u64}) exceeds capacity ({capacity})"
+                )));
+            }
+            if capacity - (used_u64 as usize) < record_len {
+                p.drop_count.fetch_add(1, Ordering::Relaxed);
+                p.overrun_count.fetch_add(1, Ordering::Relaxed);
+                return Err(RadioError::RingFull);
+            }
         }
 
         let mask = self.inner.mask;
@@ -904,9 +921,19 @@ impl RingProducer {
 /// Exclusive single-consumer read handle for an SPSC ring buffer.
 pub struct RingConsumer {
     inner: Arc<ShmInner>,
+    /// Locally cached copy of `header.producer.write_pos` to avoid cross-core cache-line bouncing
+    /// while draining bursts of frames.
+    cached_write_pos: u64,
 }
 
 impl RingConsumer {
+    fn new(inner: Arc<ShmInner>) -> Self {
+        let read_pos = inner.header().consumer.read_pos.load(Ordering::Relaxed);
+        Self {
+            inner,
+            cached_write_pos: read_pos,
+        }
+    }
     /// Returns the ring's data capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.inner.capacity
@@ -991,26 +1018,33 @@ impl RingConsumer {
         let header = self.inner.header();
         let capacity = self.inner.capacity;
         let read_pos = header.consumer.read_pos.load(Ordering::Relaxed);
-        let write_pos = header.producer.write_pos.load(Ordering::Acquire);
-        let available_u64 = write_pos.wrapping_sub(read_pos);
+        let mut available_u64 = self.cached_write_pos.wrapping_sub(read_pos);
+        if available_u64 == 0 || available_u64 > capacity as u64 {
+            self.cached_write_pos = header.producer.write_pos.load(Ordering::Acquire);
+            available_u64 = self.cached_write_pos.wrapping_sub(read_pos);
+        }
+        let write_pos = self.cached_write_pos;
 
         if available_u64 == 0 {
             return Ok(None);
         }
 
-        let mark_corrupt = |next_read: u64, err: RadioError| -> Result<Option<R>> {
-            header
-                .consumer
-                .corrupt_count
-                .fetch_add(1, Ordering::Relaxed);
-            header.consumer.read_pos.store(next_read, Ordering::Release);
-            Err(err)
-        };
+        let mark_corrupt =
+            |cached_wp: &mut u64, next_read: u64, err: RadioError| -> Result<Option<R>> {
+                *cached_wp = next_read;
+                header
+                    .consumer
+                    .corrupt_count
+                    .fetch_add(1, Ordering::Relaxed);
+                header.consumer.read_pos.store(next_read, Ordering::Release);
+                Err(err)
+            };
 
         // Guard against a corrupted or malicious cross-process producer advancing `write_pos`
         // past `read_pos + capacity`, which would otherwise permit out-of-bounds slice reads.
         if available_u64 > capacity as u64 {
             return mark_corrupt(
+                &mut self.cached_write_pos,
                 write_pos,
                 RadioError::InvalidHeader(format!(
                     "corrupted ring indices: available bytes ({available_u64}) exceeds capacity ({capacity})"
@@ -1021,6 +1055,7 @@ impl RingConsumer {
         let available = available_u64 as usize;
         if available < FRAME_HEADER_SIZE {
             return mark_corrupt(
+                &mut self.cached_write_pos,
                 write_pos,
                 RadioError::InvalidHeader(format!(
                     "truncated ring record: {available} bytes available"
@@ -1040,7 +1075,7 @@ impl RingConsumer {
 
         let meta = match FrameMeta::decode_wire_header(&raw_header) {
             Ok(m) => m,
-            Err(e) => return mark_corrupt(write_pos, e),
+            Err(e) => return mark_corrupt(&mut self.cached_write_pos, write_pos, e),
         };
 
         let payload_len = meta.payload_len as usize;
@@ -1051,6 +1086,7 @@ impl RingConsumer {
             || payload_len > capacity.saturating_sub(FRAME_HEADER_SIZE)
         {
             return mark_corrupt(
+                &mut self.cached_write_pos,
                 write_pos,
                 RadioError::InvalidHeader(format!(
                     "corrupted ring record length {record_len} (payload {payload_len}) exceeds available {available} / capacity {capacity}"
@@ -1082,7 +1118,7 @@ impl RingConsumer {
 
         let next_pos = read_pos.wrapping_add(record_len as u64);
         if let Err(err) = meta.verify_crc_slices(&raw_header, part1, part2) {
-            return mark_corrupt(next_pos, err);
+            return mark_corrupt(&mut self.cached_write_pos, next_pos, err);
         }
 
         let result = visitor(meta, part1, part2);

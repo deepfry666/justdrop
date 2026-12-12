@@ -381,20 +381,15 @@ enum JsonFieldKind {
     HardwareLabel,
 }
 
-fn secret_leaked_in_value(value_lower: &str, needle: &SecretNeedle, kind: JsonFieldKind) -> bool {
-    let sanitized = strip_redaction_placeholders(value_lower);
+fn secret_leaked_in_sanitized(sanitized: &str, needle: &SecretNeedle, kind: JsonFieldKind) -> bool {
     if needle.exact_substring {
         return sanitized.contains(&needle.lower);
     }
     match kind {
-        JsonFieldKind::StructuredPii => contains_token_bounded(&sanitized, &needle.lower),
-        JsonFieldKind::FreeTextLog => leaked_in_text_file(&sanitized, needle),
+        JsonFieldKind::StructuredPii => contains_token_bounded(sanitized, &needle.lower),
+        JsonFieldKind::FreeTextLog => leaked_in_sanitized_text(sanitized, needle),
         JsonFieldKind::HardwareLabel => {
-            if needle.common_template_word {
-                false
-            } else {
-                contains_token_bounded(&sanitized, &needle.lower)
-            }
+            !needle.common_template_word && contains_token_bounded(sanitized, &needle.lower)
         }
     }
 }
@@ -446,33 +441,53 @@ fn collect_pii_json_strings<'a>(
     }
 }
 
-fn leaked_in_text_file(lower_content: &str, needle: &SecretNeedle) -> bool {
-    let sanitized = strip_redaction_placeholders(lower_content);
+fn contains_prefixed_token_bounded(haystack: &str, prefix: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let idx = start + rel;
+        let after_prefix = idx + prefix.len();
+        if haystack[after_prefix..].starts_with(word) {
+            let end = after_prefix + word.len();
+            let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+            let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        start = idx + 1;
+        while start < bytes.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn leaked_in_sanitized_text(sanitized: &str, needle: &SecretNeedle) -> bool {
     if needle.exact_substring {
         return sanitized.contains(&needle.lower);
     }
     if !needle.common_template_word {
-        return contains_token_bounded(&sanitized, &needle.lower);
+        return contains_token_bounded(sanitized, &needle.lower);
     }
     // For short template-colliding usernames/hostnames (`user`, `pc`, `win`, `id`), check
     // concrete PII path/key-value contexts so real leaks are caught without false positives on
     // static headings like "Hardware ID" or "Windows".
-    let w = &needle.lower;
-    let pii_patterns = [
-        format!("\\users\\{w}"),
-        format!("/users/{w}"),
-        format!("user={w}"),
-        format!("username={w}"),
-        format!("host={w}"),
-        format!("hostname={w}"),
-        format!("profile={w}"),
-        format!("user: {w}"),
-        format!("hostname: {w}"),
-        format!("username: {w}"),
+    const PII_PREFIXES: [&str; 10] = [
+        "\\users\\",
+        "/users/",
+        "user=",
+        "username=",
+        "host=",
+        "hostname=",
+        "profile=",
+        "user: ",
+        "hostname: ",
+        "username: ",
     ];
-    pii_patterns
+    PII_PREFIXES
         .iter()
-        .any(|pat| contains_token_bounded(&sanitized, pat))
+        .any(|prefix| contains_prefixed_token_bounded(sanitized, prefix, &needle.lower))
 }
 
 fn verify_zero_pii_leaked(report: &DiagnosticReport, files: &[&Path]) -> Result<()> {
@@ -526,22 +541,22 @@ fn verify_zero_pii_leaked(report: &DiagnosticReport, files: &[&Path]) -> Result<
                 let mut values = Vec::new();
                 collect_pii_json_strings(&parsed, "", &mut values);
                 values.into_iter().any(|(val, kind)| {
-                    let val_lower = val.to_ascii_lowercase();
+                    let sanitized = strip_redaction_placeholders(&val.to_ascii_lowercase());
                     raw_secrets
                         .iter()
-                        .any(|needle| secret_leaked_in_value(&val_lower, needle, kind))
+                        .any(|needle| secret_leaked_in_sanitized(&sanitized, needle, kind))
                 })
             } else {
-                let lower = content.to_ascii_lowercase();
+                let sanitized = strip_redaction_placeholders(&content.to_ascii_lowercase());
                 raw_secrets
                     .iter()
-                    .any(|needle| leaked_in_text_file(&lower, needle))
+                    .any(|needle| leaked_in_sanitized_text(&sanitized, needle))
             }
         } else {
-            let lower = content.to_ascii_lowercase();
+            let sanitized = strip_redaction_placeholders(&content.to_ascii_lowercase());
             raw_secrets
                 .iter()
-                .any(|needle| leaked_in_text_file(&lower, needle))
+                .any(|needle| leaked_in_sanitized_text(&sanitized, needle))
         };
 
         if leaked {
@@ -583,29 +598,33 @@ pub fn render_human_report(
     };
 
     if report.adapters.is_empty() {
-        let msg = if zh {
-            "  (未检测到无线网卡)"
-        } else {
-            "  (No wireless adapters detected)"
-        };
-        let _ = writeln!(out, "{msg}");
+        let _ = writeln!(
+            out,
+            "{}",
+            if zh {
+                "  (未检测到无线网卡)"
+            } else {
+                "  (No wireless adapters detected)"
+            }
+        );
     } else {
-        let (tw, div) = if zh {
-            let _ = writeln!(
-                out,
-                "  {:<32} {:<26} {:<24} 需切模",
-                "网卡 / 芯片", "硬件 ID", "支持等级"
-            );
-            (24, 92)
+        let (h1, h2, h3, h4, tw, div) = if zh {
+            ("网卡 / 芯片", "硬件 ID", "支持等级", "需切模", 24, 92)
         } else {
-            let _ = writeln!(
-                out,
-                "  {:<32} {:<26} {:<28} ModeSwitch",
-                "Adapter / Chipset", "Hardware ID", "Tier"
-            );
-            (28, 98)
+            (
+                "Adapter / Chipset",
+                "Hardware ID",
+                "Tier",
+                "ModeSwitch",
+                28,
+                98,
+            )
         };
-        let _ = writeln!(out, "  {}", "-".repeat(div));
+        let _ = writeln!(
+            out,
+            "  {h1:<32} {h2:<26} {h3:<tw$} {h4}\n  {}",
+            "-".repeat(div)
+        );
         for a in &report.adapters {
             let _ = writeln!(
                 out,
@@ -629,53 +648,59 @@ pub fn render_human_report(
     ]
     .map(|v| yn(v, locale));
     let root_cause_lbl = i18n::ble_root_cause_label(report.ble_root_cause, locale);
-    if zh {
-        let _ = writeln!(
-            out,
-            "\n[蓝牙 LE 能力]\n  诊断结论: {root_cause_lbl}\n  适配器存在: {ap} | BLE: {le} | 外设广播(Peripheral): {pr} | 硬件卸载: {ao} | 蓝牙已开启: {ro} | 可主动发起发送: {cs}"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "\n[Bluetooth LE Capabilities]\n  Root Cause: {root_cause_lbl}\n  Adapter: {ap} | BLE: {le} | Peripheral Role: {pr} | Offload: {ao} | Radio On: {ro} | Can Initiate Send: {cs}"
-        );
-    }
+    let _ = writeln!(
+        out,
+        "{}",
+        if zh {
+            format!(
+                "\n[蓝牙 LE 能力]\n  诊断结论: {root_cause_lbl}\n  适配器存在: {ap} | BLE: {le} | 外设广播(Peripheral): {pr} | 硬件卸载: {ao} | 蓝牙已开启: {ro} | 可主动发起发送: {cs}"
+            )
+        } else {
+            format!(
+                "\n[Bluetooth LE Capabilities]\n  Root Cause: {root_cause_lbl}\n  Adapter: {ap} | BLE: {le} | Peripheral Role: {pr} | Offload: {ao} | Radio On: {ro} | Can Initiate Send: {cs}"
+            )
+        }
+    );
     if let Some(start_type) = b.bluetooth_service_start_type {
         let state = b.bluetooth_service_state.as_deref().unwrap_or("unknown");
-        if zh {
-            let _ = writeln!(out, "  蓝牙服务配置: {start_type:?} (状态: {state})");
+        let (lbl, st_lbl) = if zh {
+            ("蓝牙服务配置", "状态")
         } else {
-            let _ = writeln!(out, "  Bluetooth Service: {start_type:?} (state: {state})");
-        }
+            ("Bluetooth Service", "state")
+        };
+        let _ = writeln!(out, "  {lbl}: {start_type:?} ({st_lbl}: {state})");
     }
     if let Some(pnp) = &b.pnp_device {
         let pnp_present = yn(pnp.device_present, locale);
         let code = pnp
             .problem_code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        if zh {
-            let _ = writeln!(out, "  PnP 蓝牙硬件: {pnp_present} (problem_code: {code})");
+            .map_or_else(|| "-".to_string(), |c| c.to_string());
+        let lbl = if zh {
+            "PnP 蓝牙硬件"
         } else {
-            let _ = writeln!(
-                out,
-                "  Bluetooth PnP Device: {pnp_present} (problem_code: {code})"
-            );
-        }
+            "Bluetooth PnP Device"
+        };
+        let _ = writeln!(out, "  {lbl}: {pnp_present} (problem_code: {code})");
     }
     if let Some(err) = &b.probe_error {
-        let lbl = if zh { "探测说明" } else { "Probe Note" };
-        let _ = writeln!(out, "  {lbl}: {err}");
+        let _ = writeln!(
+            out,
+            "  {}: {err}",
+            if zh { "探测说明" } else { "Probe Note" }
+        );
     }
 
     let guidance = report.guidance(locale);
     if !guidance.is_empty() {
-        let hdr = if zh {
-            "[诊断说明（发生了什么 / 为什么 / 怎么解决）]"
-        } else {
-            "[Guidance (What Happened / Why / How to Fix)]"
-        };
-        let _ = writeln!(out, "\n{hdr}");
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if zh {
+                "[诊断说明（发生了什么 / 为什么 / 怎么解决）]"
+            } else {
+                "[Guidance (What Happened / Why / How to Fix)]"
+            }
+        );
         for item in &guidance {
             let _ = writeln!(
                 out,
@@ -689,12 +714,15 @@ pub fn render_human_report(
 
     let actions = report.localized_actions(locale);
     if !actions.is_empty() {
-        let hdr = if zh {
-            "[建议下一步]"
-        } else {
-            "[Recommended Next Steps]"
-        };
-        let _ = writeln!(out, "\n{hdr}");
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if zh {
+                "[建议下一步]"
+            } else {
+                "[Recommended Next Steps]"
+            }
+        );
         for (idx, act) in actions.iter().enumerate() {
             let _ = writeln!(out, "  {}. {}", idx + 1, act.label);
         }
@@ -706,23 +734,34 @@ pub fn render_human_report(
             "MAC={} IP={} HOST={} USER={} SSID={}",
             rs.mac_count, rs.ip_count, rs.host_count, rs.user_count, rs.ssid_count
         );
-        if zh {
-            let _ = writeln!(
-                out,
-                "\n[脱敏诊断包已导出]\n  JSON 报告:  {}\n  Markdown:   {}\n  脱敏日志:   {}\n  隐私校验:   PASS（已确认零原始 MAC/IP/主机名/用户名泄露；脱敏统计 {stats}）",
-                bundle.json_path.display(),
-                bundle.markdown_path.display(),
-                bundle.error_log_path.display()
-            );
+        let (hdr, l1, l2, l3, l4) = if zh {
+            (
+                "[脱敏诊断包已导出]",
+                "  JSON 报告:  ",
+                "  Markdown:   ",
+                "  脱敏日志:   ",
+                format!(
+                    "  隐私校验:   PASS（已确认零原始 MAC/IP/主机名/用户名泄露；脱敏统计 {stats}）"
+                ),
+            )
         } else {
-            let _ = writeln!(
-                out,
-                "\n[Privacy-Redacted Diagnostic Bundle Exported]\n  JSON Report:  {}\n  Markdown:     {}\n  Redacted Log: {}\n  Leak Check:   PASS (zero raw MAC/IP/host/user PII leaked; redacted {stats})",
-                bundle.json_path.display(),
-                bundle.markdown_path.display(),
-                bundle.error_log_path.display()
-            );
-        }
+            (
+                "[Privacy-Redacted Diagnostic Bundle Exported]",
+                "  JSON Report:  ",
+                "  Markdown:     ",
+                "  Redacted Log: ",
+                format!(
+                    "  Leak Check:   PASS (zero raw MAC/IP/host/user PII leaked; redacted {stats})"
+                ),
+            )
+        };
+        let _ = writeln!(
+            out,
+            "\n{hdr}\n{l1}{}\n{l2}{}\n{l3}{}\n{l4}",
+            bundle.json_path.display(),
+            bundle.markdown_path.display(),
+            bundle.error_log_path.display()
+        );
     }
 
     out

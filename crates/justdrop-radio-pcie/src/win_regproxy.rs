@@ -1390,7 +1390,8 @@ mod platform {
         handle: HANDLE,
         device_path: String,
         info: RegProxyDeviceInfo,
-        io_lock: Mutex<()>,
+        /// Serializes IOCTLs and holds a reusable batch output scratch buffer.
+        io_lock: Mutex<Vec<RegProxyBatchOp>>,
         /// Cached manual-reset Win32 Event reused by all `io_lock`-serialized IOCTLs (-67% syscalls).
         io_event: HandleGuard,
         awe_slab: Mutex<Option<AweSlabPool<WinAweBackend>>>,
@@ -1444,7 +1445,7 @@ mod platform {
                 handle: raw_handle,
                 device_path: device_path.to_string(),
                 info: RegProxyDeviceInfo::default(),
-                io_lock: Mutex::new(()),
+                io_lock: Mutex::new(Vec::new()),
                 io_event,
                 awe_slab: Mutex::new(None),
             };
@@ -1475,7 +1476,7 @@ mod platform {
             (self.info.flags & REGPROXY_FLAG_DMA_CAPABLE) == 0
         }
 
-        fn lock_io(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        fn lock_io(&self) -> Result<std::sync::MutexGuard<'_, Vec<RegProxyBatchOp>>> {
             self.io_lock
                 .lock()
                 .map_err(|_| PcieRadioError::Transport("regproxy IO lock poisoned".to_string()))
@@ -1569,58 +1570,108 @@ mod platform {
             }
         }
 
+        fn with_awe_slab<R>(
+            &self,
+            op: &str,
+            handle: u32,
+            f: impl FnOnce(&mut AweSlabPool<WinAweBackend>) -> Result<R>,
+        ) -> Result<R> {
+            let mut guard = self.lock_awe()?;
+            let slab = guard.as_mut().ok_or_else(|| {
+                PcieRadioError::Dma(format!(
+                    "cannot {op} AWE DMA handle {handle}: slab not initialized"
+                ))
+            })?;
+            f(slab)
+        }
+
+        /// Executes an overlapped `DeviceIoControl` with typed input and output `#[repr(C)]` structs.
+        unsafe fn ioctl_in_out<In, Out: Default>(
+            &self,
+            event: HANDLE,
+            op_name: &str,
+            code: u32,
+            req: Option<&In>,
+            dma_err: bool,
+        ) -> Result<Out> {
+            let mut resp = Out::default();
+            let (in_ptr, in_len) = match req {
+                Some(r) => (
+                    Some((r as *const In).cast::<c_void>()),
+                    size_of::<In>() as u32,
+                ),
+                None => (None, 0),
+            };
+            let bytes = unsafe {
+                self.ioctl_with_event(
+                    event,
+                    op_name,
+                    code,
+                    in_ptr,
+                    in_len,
+                    Some((&mut resp as *mut Out).cast::<c_void>()),
+                    size_of::<Out>() as u32,
+                )?
+            };
+            if (bytes as usize) < size_of::<Out>() {
+                let msg = format!("short {op_name} response: {bytes} bytes");
+                return Err(if dma_err {
+                    PcieRadioError::Dma(msg)
+                } else {
+                    PcieRadioError::Transport(msg)
+                });
+            }
+            Ok(resp)
+        }
+
+        /// Executes an `io_lock`-serialized overlapped `DeviceIoControl` with an optional typed input.
+        unsafe fn ioctl_in<In>(&self, op_name: &str, code: u32, req: Option<&In>) -> Result<()> {
+            let (in_ptr, in_len) = match req {
+                Some(r) => (
+                    Some((r as *const In).cast::<c_void>()),
+                    size_of::<In>() as u32,
+                ),
+                None => (None, 0),
+            };
+            unsafe {
+                self.ioctl_overlapped(op_name, code, in_ptr, in_len, None, 0)?;
+            }
+            Ok(())
+        }
+
         fn query_device_info_locked(&self) -> Result<RegProxyDeviceInfo> {
-            let mut out = RegProxyDeviceInfo::default();
-            // SAFETY: `self.handle` is an open overlapped regproxy handle; `out` is `#[repr(C)]`.
-            let bytes_returned = unsafe {
-                self.ioctl_overlapped(
+            // SAFETY: `self.handle` is an open overlapped regproxy handle; output is `#[repr(C)]`.
+            unsafe {
+                self.ioctl_in_out::<(), RegProxyDeviceInfo>(
+                    self.io_event.0,
                     "IOCTL_REGPROXY_GET_DEVICE_INFO",
                     IOCTL_REGPROXY_GET_DEVICE_INFO,
                     None,
-                    0,
-                    Some((&mut out as *mut RegProxyDeviceInfo).cast::<c_void>()),
-                    size_of::<RegProxyDeviceInfo>() as u32,
-                )?
-            };
-
-            if (bytes_returned as usize) < size_of::<RegProxyDeviceInfo>() {
-                return Err(PcieRadioError::Transport(format!(
-                    "short IOCTL_REGPROXY_GET_DEVICE_INFO response: {bytes_returned} bytes"
-                )));
+                    false,
+                )
             }
-            Ok(out)
         }
 
         fn read_reg(&self, offset: u32, width: u32) -> Result<u32> {
             let bar_index = self.info.bar_index as u32;
             validate_bar_access(bar_index, self.info.bar_length, offset, width)?;
             let _guard = self.lock_io()?;
-
             let req = RegProxyRegAccess {
                 bar_index,
                 offset,
                 width,
                 value: 0,
             };
-            let mut resp = RegProxyRegAccess::default();
-
             // SAFETY: `req` and `resp` are stack-allocated `#[repr(C)]` structs of exact ABI size.
-            let bytes_returned = unsafe {
-                self.ioctl_overlapped(
+            let resp: RegProxyRegAccess = unsafe {
+                self.ioctl_in_out(
+                    self.io_event.0,
                     "IOCTL_REGPROXY_READ_REG",
                     IOCTL_REGPROXY_READ_REG,
-                    Some((&req as *const RegProxyRegAccess).cast::<c_void>()),
-                    size_of::<RegProxyRegAccess>() as u32,
-                    Some((&mut resp as *mut RegProxyRegAccess).cast::<c_void>()),
-                    size_of::<RegProxyRegAccess>() as u32,
+                    Some(&req),
+                    false,
                 )?
             };
-
-            if (bytes_returned as usize) < size_of::<RegProxyRegAccess>() {
-                return Err(PcieRadioError::Transport(format!(
-                    "short IOCTL_REGPROXY_READ_REG response: {bytes_returned} bytes"
-                )));
-            }
             Ok(resp.value)
         }
 
@@ -1628,26 +1679,20 @@ mod platform {
             let bar_index = self.info.bar_index as u32;
             validate_bar_access(bar_index, self.info.bar_length, offset, width)?;
             let _guard = self.lock_io()?;
-
             let req = RegProxyRegAccess {
                 bar_index,
                 offset,
                 width,
                 value,
             };
-
             // SAFETY: `req` is a stack-allocated `#[repr(C)]` struct of exact ABI size.
             unsafe {
-                self.ioctl_overlapped(
+                self.ioctl_in(
                     "IOCTL_REGPROXY_WRITE_REG",
                     IOCTL_REGPROXY_WRITE_REG,
-                    Some((&req as *const RegProxyRegAccess).cast::<c_void>()),
-                    size_of::<RegProxyRegAccess>() as u32,
-                    None,
-                    0,
-                )?;
+                    Some(&req),
+                )
             }
-            Ok(())
         }
 
         fn reset_dma_raw(&self) -> Result<()> {
@@ -1656,16 +1701,8 @@ mod platform {
             }
             // SAFETY: Issuing `IOCTL_REGPROXY_RESET_DMA` with empty in/out buffers on valid handle.
             unsafe {
-                self.ioctl_overlapped(
-                    "IOCTL_REGPROXY_RESET_DMA",
-                    IOCTL_REGPROXY_RESET_DMA,
-                    None,
-                    0,
-                    None,
-                    0,
-                )?;
+                self.ioctl_in::<()>("IOCTL_REGPROXY_RESET_DMA", IOCTL_REGPROXY_RESET_DMA, None)
             }
-            Ok(())
         }
     }
 
@@ -1759,16 +1796,9 @@ mod platform {
                 validate_batch_ops(bar_index, bar_length, chunk)?;
 
                 let byte_len = std::mem::size_of_val(chunk);
-                let mut stack_buf = [RegProxyBatchOp::default(); 16];
-                let mut heap_buf = Vec::new();
-                let out_slice: &mut [RegProxyBatchOp] = if chunk.len() <= stack_buf.len() {
-                    &mut stack_buf[..chunk.len()]
-                } else {
-                    heap_buf.resize(chunk.len(), RegProxyBatchOp::default());
-                    &mut heap_buf
-                };
-
-                let _guard = self.lock_io()?;
+                let mut out_buf = self.lock_io()?;
+                out_buf.resize(chunk.len(), RegProxyBatchOp::default());
+                let out_slice = &mut out_buf[..chunk.len()];
 
                 // SAFETY: `chunk` and `out_slice` are contiguous `#[repr(C)]` slices of 16B
                 // `RegProxyBatchOp` structs matching `IOCTL_REGPROXY_BATCH_REG` (`0x8000E024`).
@@ -1826,33 +1856,26 @@ mod platform {
                     .alloc_dma(size, alignment, flags);
             }
 
-            let _guard = self.lock_io()?;
-
-            let req = RegProxyDmaAllocReq {
-                size,
-                alignment,
-                flags,
-                reserved: 0,
+            // Release `io_lock` immediately after the IOCTL so `self.free_dma` below cannot self-deadlock.
+            let resp: RegProxyDmaAllocResp = {
+                let _guard = self.lock_io()?;
+                let req = RegProxyDmaAllocReq {
+                    size,
+                    alignment,
+                    flags,
+                    reserved: 0,
+                };
+                // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
+                unsafe {
+                    self.ioctl_in_out(
+                        self.io_event.0,
+                        "IOCTL_REGPROXY_ALLOC_DMA",
+                        IOCTL_REGPROXY_ALLOC_DMA,
+                        Some(&req),
+                        true,
+                    )?
+                }
             };
-            let mut resp = RegProxyDmaAllocResp::default();
-
-            // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
-            let bytes_returned = unsafe {
-                self.ioctl_overlapped(
-                    "IOCTL_REGPROXY_ALLOC_DMA",
-                    IOCTL_REGPROXY_ALLOC_DMA,
-                    Some((&req as *const RegProxyDmaAllocReq).cast::<c_void>()),
-                    size_of::<RegProxyDmaAllocReq>() as u32,
-                    Some((&mut resp as *mut RegProxyDmaAllocResp).cast::<c_void>()),
-                    size_of::<RegProxyDmaAllocResp>() as u32,
-                )?
-            };
-
-            if (bytes_returned as usize) < size_of::<RegProxyDmaAllocResp>() {
-                return Err(PcieRadioError::Dma(format!(
-                    "short IOCTL_REGPROXY_ALLOC_DMA response: {bytes_returned} bytes"
-                )));
-            }
             if resp.handle == 0 {
                 return Err(PcieRadioError::Dma(
                     "IOCTL_REGPROXY_ALLOC_DMA returned null handle (0)".to_string(),
@@ -1883,34 +1906,21 @@ mod platform {
 
         fn free_dma(&self, handle: u32) -> Result<()> {
             if self.use_awe_dma() {
-                let mut guard = self.lock_awe()?;
-                let slab = guard.as_mut().ok_or_else(|| {
-                    PcieRadioError::Dma(format!(
-                        "cannot free AWE DMA handle {handle}: slab not initialized"
-                    ))
-                })?;
-                return slab.free_dma(handle);
+                return self.with_awe_slab("free", handle, |slab| slab.free_dma(handle));
             }
-
             let _guard = self.lock_io()?;
-
             let req = RegProxyDmaFreeReq {
                 handle,
                 reserved: 0,
             };
-
             // SAFETY: `req` matches the exact `RegProxyDmaFreeReq` ABI layout.
             unsafe {
-                self.ioctl_overlapped(
+                self.ioctl_in(
                     "IOCTL_REGPROXY_FREE_DMA",
                     IOCTL_REGPROXY_FREE_DMA,
-                    Some((&req as *const RegProxyDmaFreeReq).cast::<c_void>()),
-                    size_of::<RegProxyDmaFreeReq>() as u32,
-                    None,
-                    0,
-                )?;
+                    Some(&req),
+                )
             }
-            Ok(())
         }
 
         fn read_dma(&self, handle: u32, offset: u32, buf: &mut [u8]) -> Result<usize> {
@@ -1923,26 +1933,17 @@ mod platform {
                     buf.len()
                 )));
             }
-
             if self.use_awe_dma() {
-                let guard = self.lock_awe()?;
-                let slab = guard.as_ref().ok_or_else(|| {
-                    PcieRadioError::Dma(format!(
-                        "cannot read AWE DMA handle {handle}: slab not initialized"
-                    ))
-                })?;
-                return slab.read_dma(handle, offset, buf);
+                return self
+                    .with_awe_slab("read", handle, |slab| slab.read_dma(handle, offset, buf));
             }
-
             let _guard = self.lock_io()?;
-
             let hdr = RegProxyDmaIoHeader {
                 handle,
                 offset,
                 length: buf.len() as u32,
                 reserved: 0,
             };
-
             // SAFETY: `hdr` is a valid input header and `buf` is an exclusively borrowed output slice.
             let bytes_returned = unsafe {
                 self.ioctl_overlapped(
@@ -1967,28 +1968,30 @@ mod platform {
                     data.len()
                 )));
             }
-
             if self.use_awe_dma() {
-                let mut guard = self.lock_awe()?;
-                let slab = guard.as_mut().ok_or_else(|| {
-                    PcieRadioError::Dma(format!(
-                        "cannot write AWE DMA handle {handle}: slab not initialized"
-                    ))
-                })?;
-                return slab.write_dma(handle, offset, data);
+                return self
+                    .with_awe_slab("write", handle, |slab| slab.write_dma(handle, offset, data));
             }
-
             let _guard = self.lock_io()?;
-
             let hdr = RegProxyDmaIoHeader {
                 handle,
                 offset,
                 length: data.len() as u32,
                 reserved: 0,
             };
-            let mut packet = Vec::with_capacity(size_of::<RegProxyDmaIoHeader>() + data.len());
-            packet.extend_from_slice(&hdr.to_le_bytes());
-            packet.extend_from_slice(data);
+            const HDR_LEN: usize = size_of::<RegProxyDmaIoHeader>();
+            let mut stack_pkt = [0u8; HDR_LEN + 256];
+            let mut heap_pkt = Vec::new();
+            let packet: &[u8] = if data.len() <= 256 {
+                stack_pkt[..HDR_LEN].copy_from_slice(&hdr.to_le_bytes());
+                stack_pkt[HDR_LEN..HDR_LEN + data.len()].copy_from_slice(data);
+                &stack_pkt[..HDR_LEN + data.len()]
+            } else {
+                heap_pkt.reserve(HDR_LEN + data.len());
+                heap_pkt.extend_from_slice(&hdr.to_le_bytes());
+                heap_pkt.extend_from_slice(data);
+                &heap_pkt
+            };
 
             // SAFETY: `packet` holds the 16-byte `RegProxyDmaIoHeader` immediately followed by payload bytes.
             unsafe {
@@ -2029,27 +2032,16 @@ mod platform {
                 timeout_ms: timeout_ms.min(REGPROXY_MAX_WAIT_IRQ_MS),
                 mask,
             };
-            let mut resp = RegProxyWaitIrqResp::default();
-
             // SAFETY: `req` and `resp` match the exact `regproxy_ioctl.h` ABI layout.
-            let bytes_returned = unsafe {
-                self.ioctl_with_event(
+            let resp: RegProxyWaitIrqResp = unsafe {
+                self.ioctl_in_out(
                     irq_event.0,
                     "IOCTL_REGPROXY_WAIT_IRQ",
                     IOCTL_REGPROXY_WAIT_IRQ,
-                    Some((&req as *const RegProxyWaitIrqReq).cast::<c_void>()),
-                    size_of::<RegProxyWaitIrqReq>() as u32,
-                    Some((&mut resp as *mut RegProxyWaitIrqResp).cast::<c_void>()),
-                    size_of::<RegProxyWaitIrqResp>() as u32,
+                    Some(&req),
+                    false,
                 )?
             };
-
-            if (bytes_returned as usize) < size_of::<RegProxyWaitIrqResp>() {
-                return Err(PcieRadioError::Transport(format!(
-                    "short IOCTL_REGPROXY_WAIT_IRQ response: {bytes_returned} bytes"
-                )));
-            }
-
             Ok(IrqStatus {
                 status: resp.status,
                 isr_value: resp.isr_value,

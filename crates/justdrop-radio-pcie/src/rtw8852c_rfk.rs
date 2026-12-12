@@ -8,6 +8,11 @@
 //! `phy.c`, `mac.c`, `coex.c`, `reg.h`) strictly under the **BSD-3-Clause** license option
 //! (`GPL-2.0 OR BSD-3-Clause`).
 
+use crate::abi::{
+    REGPROXY_BATCH_OP_DELAY_US, REGPROXY_BATCH_OP_MASK_WRITE, REGPROXY_BATCH_OP_READ,
+    REGPROXY_BATCH_OP_WRITE, REGPROXY_MAX_BATCH_DELAY_US, REGPROXY_MAX_BATCH_OPS,
+    REGPROXY_MAX_BATCH_TOTAL_DELAY_US, RegProxyBatchOp,
+};
 use crate::error::Result;
 use crate::rtw89_chip::{MacGen, R_BE_TXRATE_CHK, R_BE_WMAC_RFMOD};
 use crate::rtw8852c_efuse::{Rtl8852cEfuse, gain_offset_idx};
@@ -58,6 +63,51 @@ pub trait Rtw89Mmio {
     /// Writes a batch of `(bar_offset, value)` 32-bit MMIO registers (using
     /// `IOCTL_REGPROXY_BATCH_REG` when available, or falling back to single writes).
     fn batch_write32(&self, ops: &[(u32, u32)]) -> Result<()>;
+    /// Executes mixed batched MMIO reads, writes, masked writes, and microsecond delays
+    /// via `IOCTL_REGPROXY_BATCH_REG` when supported, falling back to individual trait calls.
+    fn batch_ops(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+        for op in ops {
+            match op.op {
+                REGPROXY_BATCH_OP_READ => {
+                    op.value = match op.width {
+                        1 => u32::from(self.read8(op.offset)?),
+                        2 => u32::from(self.read16(op.offset)?),
+                        _ => self.read32(op.offset)?,
+                    };
+                }
+                REGPROXY_BATCH_OP_WRITE => match op.width {
+                    1 => self.write8(op.offset, op.value as u8)?,
+                    2 => self.write16(op.offset, op.value as u16)?,
+                    _ => self.write32(op.offset, op.value)?,
+                },
+                REGPROXY_BATCH_OP_MASK_WRITE => match op.width {
+                    1 => {
+                        let cur = self.read8(op.offset)?;
+                        let m = op.mask as u8;
+                        self.write8(op.offset, (cur & !m) | ((op.value as u8) & m))?;
+                    }
+                    2 => {
+                        let cur = self.read16(op.offset)?;
+                        let m = op.mask as u16;
+                        self.write16(op.offset, (cur & !m) | ((op.value as u16) & m))?;
+                    }
+                    _ => {
+                        if op.mask == u32::MAX {
+                            self.write32(op.offset, op.value)?;
+                        } else {
+                            let cur = self.read32(op.offset)?;
+                            self.write32(op.offset, (cur & !op.mask) | (op.value & op.mask))?;
+                        }
+                    }
+                },
+                REGPROXY_BATCH_OP_DELAY_US if !self.is_mock() && op.value > 0 => {
+                    self.delay_us(op.value);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
     /// Delays execution by `us` microseconds.
     fn delay_us(&self, us: u32);
 
@@ -97,7 +147,6 @@ pub struct Rtl8852cRfkSummary {
 const RF_BASE_ADDR: [u32; 2] = [0xE000, 0xF000];
 const RF_ADDR_ADSEL_MASK: u32 = 1 << 16;
 const BYPASS_CR_DATA: u32 = 0xDEAD_BEEF;
-const MAX_BATCH_CHUNK: usize = 1024;
 
 // PHY conditional table header / branch opcodes (`phy.h`).
 const PHY_HEADLINE_VALID: u32 = 0xF;
@@ -324,7 +373,6 @@ const B_P0_TSSI_TRK_EN: u32 = 1 << 30;
 const R_P0_RFCTM: u32 = 0x5864;
 const B_RFCTM_VAL: u32 = 0x03F0_0000;
 const B_RFCTM_RDY: u32 = 1 << 26;
-const B_P0_TRSW_B: u32 = 1 << 0;
 const B_P0_TRSW_A: u32 = 1 << 1;
 const B_P0_TRSW_X: u32 = 1 << 2;
 const B_P0_TRSW_SO_A2: u32 = 0x0000_00E0;
@@ -494,14 +542,6 @@ fn has_bb_space<M: Rtw89Mmio + ?Sized>(io: &M, bb_off: u32) -> bool {
 }
 
 #[inline]
-fn phy_w<M: Rtw89Mmio + ?Sized>(io: &M, bb_off: u32, val: u32) -> Result<()> {
-    if !has_bb_space(io, bb_off) {
-        return Ok(());
-    }
-    io.write32(BB_CR_BASE + bb_off, val)
-}
-
-#[inline]
 fn phy_r<M: Rtw89Mmio + ?Sized>(io: &M, bb_off: u32) -> Result<u32> {
     if !has_bb_space(io, bb_off) {
         return Ok(0);
@@ -546,61 +586,6 @@ fn phy_rm<M: Rtw89Mmio + ?Sized>(io: &M, bb_off: u32, mask: u32) -> Result<u32> 
     }
     let v = io.read32(BB_CR_BASE + bb_off)?;
     Ok((v & mask) >> mask.trailing_zeros())
-}
-
-#[inline]
-fn phy_write32_set<M: Rtw89Mmio + ?Sized>(io: &M, bb_off: u32, bits: u32) -> Result<()> {
-    if !has_bb_space(io, bb_off) {
-        return Ok(());
-    }
-    let cur = io.read32(BB_CR_BASE + bb_off)?;
-    io.write32(BB_CR_BASE + bb_off, cur | bits)
-}
-
-#[inline]
-fn phy_write32_clr<M: Rtw89Mmio + ?Sized>(io: &M, bb_off: u32, bits: u32) -> Result<()> {
-    if !has_bb_space(io, bb_off) {
-        return Ok(());
-    }
-    let cur = io.read32(BB_CR_BASE + bb_off)?;
-    io.write32(BB_CR_BASE + bb_off, cur & !bits)
-}
-
-#[inline]
-fn mac_write32_set<M: Rtw89Mmio + ?Sized>(io: &M, off: u32, bits: u32) -> Result<()> {
-    let cur = io.read32(off)?;
-    io.write32(off, cur | bits)
-}
-
-#[inline]
-fn mac_write16_set<M: Rtw89Mmio + ?Sized>(io: &M, off: u32, bits: u16) -> Result<()> {
-    let cur = io.read16(off)?;
-    io.write16(off, cur | bits)
-}
-
-#[inline]
-fn mac_write16_clr<M: Rtw89Mmio + ?Sized>(io: &M, off: u32, bits: u16) -> Result<()> {
-    let cur = io.read16(off)?;
-    io.write16(off, cur & !bits)
-}
-
-#[inline]
-fn mac_write8_mask<M: Rtw89Mmio + ?Sized>(io: &M, off: u32, mask: u8, val: u8) -> Result<()> {
-    let cur = io.read8(off)?;
-    let shift = mask.trailing_zeros();
-    let next = (cur & !mask) | ((val << shift) & mask);
-    io.write8(off, next)
-}
-
-fn flush_batch_ops<M: Rtw89Mmio + ?Sized>(io: &M, ops: &mut Vec<(u32, u32)>) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-    for chunk in ops.chunks(MAX_BATCH_CHUNK) {
-        io.batch_write32(chunk)?;
-    }
-    ops.clear();
-    Ok(())
 }
 
 /// Writes an XTAL-SI register (`rtw89_mac_write_xtal_si`).
@@ -649,57 +634,6 @@ fn wait_swsi_idle<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<bool> {
     Ok(false)
 }
 
-/// Writes an RTL8852C RF register (`rtw89_phy_write_rf_v1`):
-/// - `addr & BIT(16) != 0` -> D-die direct BB MMIO (`RF_BASE_ADDR[path] + ((addr & 0xFF) << 2)`)
-/// - `addr & BIT(16) == 0` -> A-die indirect SWSI V1 (`R_SWSI_DATA_V1` / `R_SWSI_BIT_MASK_V1`)
-fn rf_w<M: Rtw89Mmio + ?Sized>(io: &M, rf_path: u8, addr: u32, mask: u32, data: u32) -> Result<()> {
-    let path_idx = usize::from(rf_path);
-    if path_idx >= RF_BASE_ADDR.len() {
-        return Ok(());
-    }
-
-    let eff_mask = mask & RFREG_MASK;
-    if eff_mask == 0 {
-        return Ok(());
-    }
-
-    if (addr & RF_ADDR_ADSEL_MASK) != 0 {
-        let direct_addr = RF_BASE_ADDR[path_idx] + ((addr & 0xFF) << 2);
-        phy_m(io, direct_addr, eff_mask, data)?;
-        if !io.is_mock() {
-            io.delay_us(1);
-        }
-        return Ok(());
-    }
-
-    if !has_bb_space(io, R_SWSI_V1) {
-        return Ok(());
-    }
-    if !wait_swsi_idle(io)? {
-        tracing::warn!(
-            rf_path,
-            addr = format_args!("0x{addr:X}"),
-            "rtw8852c_rfk: SWSI busy on RF write"
-        );
-        return Ok(());
-    }
-
-    let mut eff_data = data & RFREG_MASK;
-    let mut mask_en = false;
-    if eff_mask != RFREG_MASK {
-        mask_en = true;
-        phy_m(io, R_SWSI_BIT_MASK_V1, RFREG_MASK, eff_mask)?;
-        let shift = eff_mask.trailing_zeros();
-        eff_data = (eff_data << shift) & RFREG_MASK;
-    }
-
-    let cmd = (u32::from(mask_en) << 31)
-        | ((u32::from(rf_path) & 0x07) << 28)
-        | ((addr & 0xFF) << 20)
-        | eff_data;
-    phy_w(io, R_SWSI_DATA_V1, cmd)
-}
-
 /// Reads an RTL8852C RF register (`rtw89_phy_read_rf_v1`).
 fn rf_r<M: Rtw89Mmio + ?Sized>(io: &M, rf_path: u8, addr: u32, mask: u32) -> Result<u32> {
     let path_idx = usize::from(rf_path);
@@ -738,25 +672,167 @@ fn rf_r<M: Rtw89Mmio + ?Sized>(io: &M, rf_path: u8, addr: u32, mask: u32) -> Res
     Ok(0)
 }
 
-/// Executes an upstream `rtw8852c_rfk_table.c` operation list (`rtw89_rfk_parser`).
-fn run_rfk_ops<M: Rtw89Mmio + ?Sized>(io: &M, ops: &[RfkOp]) -> Result<()> {
-    for &op in ops {
-        match op {
-            RfkOp::WriteMask { addr, mask, data } => phy_m(io, addr, mask, data)?,
-            RfkOp::WriteRf {
-                path,
-                addr,
-                mask,
-                data,
-            } => rf_w(io, path, addr, mask, data)?,
-            RfkOp::DelayUs(us) => {
-                if !io.is_mock() {
-                    io.delay_us(us);
-                }
-            }
+/// Accumulates BAR2 MMIO writes, masked writes, RF writes, and microsecond delays into
+/// `IOCTL_REGPROXY_BATCH_REG` chunks (up to 512 ops and 50 ms cumulative delay per IOCTL).
+struct MmioBatch<'a, M: Rtw89Mmio + ?Sized> {
+    io: &'a M,
+    ops: Vec<RegProxyBatchOp>,
+    delay_us: u32,
+    mock: bool,
+    bar_len: u64,
+}
+
+impl<'a, M: Rtw89Mmio + ?Sized> MmioBatch<'a, M> {
+    fn new(io: &'a M, cap: usize) -> Self {
+        Self {
+            io,
+            ops: Vec::with_capacity(cap.min(REGPROXY_MAX_BATCH_OPS)),
+            delay_us: 0,
+            mock: io.is_mock(),
+            bar_len: io.bar_length(),
         }
     }
-    Ok(())
+
+    #[inline]
+    fn has_bb(&self, reg: u32) -> bool {
+        u64::from(BB_CR_BASE + reg) + 4 <= self.bar_len
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.ops.is_empty() {
+            self.io.batch_ops(&mut self.ops)?;
+            self.ops.clear();
+            self.delay_us = 0;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, op: RegProxyBatchOp) -> Result<()> {
+        let extra_delay = if op.op == REGPROXY_BATCH_OP_DELAY_US {
+            op.value
+        } else {
+            0
+        };
+        if self.ops.len() >= REGPROXY_MAX_BATCH_OPS
+            || self.delay_us.saturating_add(extra_delay) > REGPROXY_MAX_BATCH_TOTAL_DELAY_US
+        {
+            self.flush()?;
+        }
+        self.ops.push(op);
+        self.delay_us = self.delay_us.saturating_add(extra_delay);
+        Ok(())
+    }
+
+    fn write32(&mut self, off: u32, val: u32) -> Result<()> {
+        self.push(RegProxyBatchOp::write32(off, val))
+    }
+
+    fn rmw32(&mut self, off: u32, mask: u32, val: u32) -> Result<()> {
+        self.push(RegProxyBatchOp::mask_write32(off, mask, val))
+    }
+
+    fn mask32(&mut self, off: u32, mask: u32, val: u32) -> Result<()> {
+        if mask == u32::MAX {
+            self.write32(off, val)
+        } else {
+            self.rmw32(off, mask, val.wrapping_shl(mask.trailing_zeros()) & mask)
+        }
+    }
+
+    fn mask8(&mut self, off: u32, mask: u8, val: u8) -> Result<()> {
+        let shifted = val.wrapping_shl(mask.trailing_zeros()) & mask;
+        self.push(RegProxyBatchOp::mask_write8(off, mask, shifted))
+    }
+
+    fn phy_w(&mut self, reg: u32, val: u32) -> Result<()> {
+        if self.has_bb(reg) {
+            self.write32(BB_CR_BASE + reg, val)?;
+        }
+        Ok(())
+    }
+
+    fn phy_m(&mut self, reg: u32, mask: u32, val: u32) -> Result<()> {
+        if self.has_bb(reg) {
+            self.mask32(BB_CR_BASE + reg, mask, val)?;
+        }
+        Ok(())
+    }
+
+    fn phy_set(&mut self, reg: u32, bits: u32) -> Result<()> {
+        if self.has_bb(reg) {
+            self.rmw32(BB_CR_BASE + reg, bits, bits)?;
+        }
+        Ok(())
+    }
+
+    fn phy_clr(&mut self, reg: u32, bits: u32) -> Result<()> {
+        if self.has_bb(reg) {
+            self.rmw32(BB_CR_BASE + reg, bits, 0)?;
+        }
+        Ok(())
+    }
+
+    fn delay_us(&mut self, us: u32) -> Result<()> {
+        if self.mock || us == 0 {
+            return Ok(());
+        }
+        if us > REGPROXY_MAX_BATCH_DELAY_US {
+            self.flush()?;
+            self.io.delay_us(us);
+            return Ok(());
+        }
+        self.push(RegProxyBatchOp::delay_us(us))
+    }
+
+    /// Queues an A-die SWSI V1 or D-die direct RF register write into the batch.
+    fn rf_w(&mut self, rf_path: u8, addr: u32, mask: u32, data: u32) -> Result<()> {
+        let path_idx = usize::from(rf_path);
+        let eff_mask = mask & RFREG_MASK;
+        if path_idx >= RF_BASE_ADDR.len() || eff_mask == 0 {
+            return Ok(());
+        }
+        if (addr & RF_ADDR_ADSEL_MASK) != 0 {
+            self.phy_m(
+                RF_BASE_ADDR[path_idx] + ((addr & 0xFF) << 2),
+                eff_mask,
+                data,
+            )?;
+            return self.delay_us(1);
+        }
+        if !self.has_bb(R_SWSI_V1) {
+            return Ok(());
+        }
+        let mut eff_data = data & RFREG_MASK;
+        let mask_en = eff_mask != RFREG_MASK;
+        if mask_en {
+            self.phy_m(R_SWSI_BIT_MASK_V1, RFREG_MASK, eff_mask)?;
+            eff_data = eff_data.wrapping_shl(eff_mask.trailing_zeros()) & RFREG_MASK;
+        }
+        let cmd = (u32::from(mask_en) << 31)
+            | ((u32::from(rf_path) & 0x07) << 28)
+            | ((addr & 0xFF) << 20)
+            | eff_data;
+        self.phy_w(R_SWSI_DATA_V1, cmd)?;
+        // 20 MHz SWSI V1 serial write completes in ~1.6 us; 3 us guarantees idle before next write.
+        self.delay_us(3)
+    }
+
+    /// Queues an upstream `rtw8852c_rfk_table.c` operation list (`rtw89_rfk_parser`) into the batch.
+    fn rfk_ops(&mut self, ops: &[RfkOp]) -> Result<()> {
+        for &op in ops {
+            match op {
+                RfkOp::WriteMask { addr, mask, data } => self.phy_m(addr, mask, data)?,
+                RfkOp::WriteRf {
+                    path,
+                    addr,
+                    mask,
+                    data,
+                } => self.rf_w(path, addr, mask, data)?,
+                RfkOp::DelayUs(us) => self.delay_us(us)?,
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -924,15 +1000,15 @@ fn read_chip_cv<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<u8> {
     Ok(((cfg1 & B_AX_CHIP_VER_MASK) >> 12) as u8)
 }
 
-/// Applies a BB register table (`BB_INIT_TABLE_8852C` or `NCTL_INIT_TABLE_8852C`) using
-/// `batch_write32` with delay sentinels (`0xF9..=0xFE`) and `BYPASS_CR_DATA` handled faithfully.
+/// Applies a BB register table (`BB_INIT_TABLE_8852C` or `NCTL_INIT_TABLE_8852C`) via
+/// [`MmioBatch`] (keeping short delays `<= 5 ms` inline inside `IOCTL_REGPROXY_BATCH_REG`).
 fn load_bb_table<M: Rtw89Mmio + ?Sized>(
     io: &M,
     table: &[(u32, u32)],
     rfe: u8,
     cv: u8,
 ) -> Result<usize> {
-    let mut batch = Vec::with_capacity(MAX_BATCH_CHUNK);
+    let mut b = MmioBatch::new(io, REGPROXY_MAX_BATCH_OPS);
     let mut written = 0usize;
 
     eval_phy_table(table, rfe, cv, |addr, data| {
@@ -946,24 +1022,17 @@ fn load_bb_table<M: Rtw89Mmio + ?Sized>(
             _ => None,
         };
         if let Some(us) = delay_us {
-            flush_batch_ops(io, &mut batch)?;
-            if !io.is_mock() {
-                io.delay_us(us);
-            }
+            return b.delay_us(us);
+        }
+        if data == BYPASS_CR_DATA || !b.has_bb(addr) {
             return Ok(());
         }
-        if data == BYPASS_CR_DATA || !has_bb_space(io, addr) {
-            return Ok(());
-        }
-        batch.push((BB_CR_BASE + addr, data));
+        b.write32(BB_CR_BASE + addr, data)?;
         written += 1;
-        if batch.len() >= MAX_BATCH_CHUNK {
-            flush_batch_ops(io, &mut batch)?;
-        }
         Ok(())
     })?;
 
-    flush_batch_ops(io, &mut batch)?;
+    b.flush()?;
     Ok(written)
 }
 
@@ -975,6 +1044,7 @@ const BB_GAIN_BAND_NR: usize = 8;
 const LNA_GAIN_NUM: usize = 7;
 const TIA_GAIN_NUM: usize = 2;
 
+#[derive(Clone)]
 struct BbGainTable {
     lna_gain: [[[u8; LNA_GAIN_NUM]; 2]; BB_GAIN_BAND_NR],
     lna_gain_bypass: [[[u8; LNA_GAIN_NUM]; 2]; BB_GAIN_BAND_NR],
@@ -1023,182 +1093,140 @@ impl BbGainTable {
 
         tbl
     }
+
+    /// Returns a cached [`BbGainTable`] for `(rfe, cv)` so AWDL channel hops avoid re-scanning
+    /// the 666-entry `BB_GAIN_TABLE_8852C` on every switch.
+    fn cached(rfe: u8, cv: u8) -> Self {
+        use std::sync::Mutex;
+        static CACHE: Mutex<Option<(u8, u8, BbGainTable)>> = Mutex::new(None);
+        if let Ok(guard) = CACHE.lock()
+            && let Some((crfe, ccv, ref tbl)) = *guard
+            && crfe == rfe
+            && ccv == cv
+        {
+            return tbl.clone();
+        }
+        let decoded = Self::decode(rfe, cv);
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some((rfe, cv, decoded.clone()));
+        }
+        decoded
+    }
 }
 
-/// Applies upstream `rtw8852c_set_gain_error` for a given subband (`0`=2G, `1`=5G_L, `2`=5G_M, `3`=5G_H)
-/// and RF path (`0` = Path A, `1` = Path B).
-fn set_gain_error_8852c<M: Rtw89Mmio + ?Sized>(
-    io: &M,
+/// Queues upstream `rtw8852c_set_gain_error` for a subband (`0`=2G, `1`=5G_L, `2`=5G_M, `3`=5G_H)
+/// and RF path (`0` = Path A, `1` = Path B), coalescing 4-byte aligned registers into single writes.
+fn queue_gain_error_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
     gain: &BbGainTable,
     gain_band: usize,
     is_2g: bool,
     path: usize,
 ) -> Result<()> {
-    const LNA_REGS_G: [([u32; 2], u32); 7] = [
-        ([0x4678, 0x475C], 0x00FF_0000),
-        ([0x4678, 0x475C], 0xFF00_0000),
-        ([0x467C, 0x4760], 0x0000_00FF),
-        ([0x467C, 0x4760], 0x0000_FF00),
-        ([0x467C, 0x4760], 0x00FF_0000),
-        ([0x467C, 0x4760], 0xFF00_0000),
-        ([0x4680, 0x4764], 0x0000_00FF),
-    ];
-    const LNA_REGS_A: [([u32; 2], u32); 7] = [
-        ([0x45DC, 0x4740], 0x00FF_0000),
-        ([0x45DC, 0x4740], 0xFF00_0000),
-        ([0x4660, 0x4744], 0x0000_00FF),
-        ([0x4660, 0x4744], 0x0000_FF00),
-        ([0x4660, 0x4744], 0x00FF_0000),
-        ([0x4660, 0x4744], 0xFF00_0000),
-        ([0x4664, 0x4748], 0x0000_00FF),
-    ];
-    const BYPASS_G: [([u32; 2], u32); 7] = [
-        ([0x4BB8, 0x4C7C], 0xFF00_0000),
-        ([0x4BBC, 0x4C80], 0x0000_00FF),
-        ([0x4BBC, 0x4C80], 0x0000_FF00),
-        ([0x4BBC, 0x4C80], 0x00FF_0000),
-        ([0x4BBC, 0x4C80], 0xFF00_0000),
-        ([0x4BC0, 0x4C84], 0x0000_00FF),
-        ([0x4BC0, 0x4C84], 0x0000_FF00),
-    ];
-    const BYPASS_A: [([u32; 2], u32); 7] = [
-        ([0x4BB4, 0x4C78], 0x0000_00FF),
-        ([0x4BB4, 0x4C78], 0x0000_FF00),
-        ([0x4BB4, 0x4C78], 0x00FF_0000),
-        ([0x4BB4, 0x4C78], 0xFF00_0000),
-        ([0x4BB8, 0x4C7C], 0x0000_00FF),
-        ([0x4BB8, 0x4C7C], 0x0000_FF00),
-        ([0x4BB8, 0x4C7C], 0x00FF_0000),
-    ];
-    const OP1DB_LNA: [([u32; 2], [u32; 2], u32); 7] = [
-        ([0x4668, 0x474C], [0x4670, 0x4754], 0x0000_00FF),
-        ([0x4668, 0x474C], [0x4670, 0x4754], 0x0000_FF00),
-        ([0x4668, 0x474C], [0x4670, 0x4754], 0x00FF_0000),
-        ([0x4668, 0x474C], [0x4670, 0x4754], 0xFF00_0000),
-        ([0x466C, 0x4750], [0x4674, 0x4758], 0x0000_00FF),
-        ([0x466C, 0x4750], [0x4674, 0x4758], 0x0000_FF00),
-        ([0x466C, 0x4750], [0x4674, 0x4758], 0x00FF_0000),
-    ];
-    const TIA_REGS_G: [([u32; 2], u32); 2] = [
-        ([0x4680, 0x4764], 0x00FF_0000),
-        ([0x4680, 0x4764], 0xFF00_0000),
-    ];
-    const TIA_REGS_A: [([u32; 2], u32); 2] = [
-        ([0x4664, 0x4748], 0x00FF_0000),
-        ([0x4664, 0x4748], 0xFF00_0000),
-    ];
-
-    let (lna, byp, tia) = if is_2g {
-        (&LNA_REGS_G, &BYPASS_G, &TIA_REGS_G)
-    } else {
-        (&LNA_REGS_A, &BYPASS_A, &TIA_REGS_A)
-    };
     let lg = &gain.lna_gain[gain_band][path];
     let lb = &gain.lna_gain_bypass[gain_band][path];
     let lo = &gain.lna_op1db[gain_band][path];
     let to = &gain.tia_lna_op1db[gain_band][path];
-    for i in 0..LNA_GAIN_NUM {
-        phy_m(io, lna[i].0[path], lna[i].1, u32::from(lg[i]))?;
-        phy_m(io, byp[i].0[path], byp[i].1, u32::from(lb[i]))?;
-        if !is_2g {
-            let (lna_r, tia_r, omask) = OP1DB_LNA[i];
-            phy_m(io, lna_r[path], omask, u32::from(lo[i]))?;
-            phy_m(io, tia_r[path], omask, u32::from(to[i]))?;
-        }
-    }
-    if !is_2g {
-        phy_m(io, [0x4674, 0x4758][path], 0xFF00_0000, u32::from(to[7]))?;
-    }
-    for i in 0..TIA_GAIN_NUM {
-        phy_m(
-            io,
-            tia[i].0[path],
-            tia[i].1,
-            u32::from(gain.tia_gain[gain_band][path][i]),
+    let tia = &gain.tia_gain[gain_band][path];
+    let le4 = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+
+    let [r_l0, r_l1, r_l2] = if is_2g {
+        [[0x4678, 0x467C, 0x4680], [0x475C, 0x4760, 0x4764]][path]
+    } else {
+        [[0x45DC, 0x4660, 0x4664], [0x4740, 0x4744, 0x4748]][path]
+    };
+    b.phy_m(
+        r_l0,
+        0xFFFF_0000,
+        u32::from(lg[0]) | (u32::from(lg[1]) << 8),
+    )?;
+    b.phy_w(r_l1, le4(&lg[2..6]))?;
+    b.phy_m(
+        r_l2,
+        0xFFFF_00FF,
+        u32::from(lg[6]) | (u32::from(tia[0]) << 16) | (u32::from(tia[1]) << 24),
+    )?;
+    if is_2g {
+        let [r_b0, r_b1, r_b2] = [[0x4BB8, 0x4BBC, 0x4BC0], [0x4C7C, 0x4C80, 0x4C84]][path];
+        b.phy_m(r_b0, 0xFF00_0000, u32::from(lb[0]))?;
+        b.phy_w(r_b1, le4(&lb[1..5]))?;
+        b.phy_m(
+            r_b2,
+            0x0000_FFFF,
+            u32::from(lb[5]) | (u32::from(lb[6]) << 8),
+        )
+    } else {
+        let [r_b0, r_b1] = [[0x4BB4, 0x4BB8], [0x4C78, 0x4C7C]][path];
+        let [r_o0, r_o1, r_t0, r_t1] = [
+            [0x4668, 0x466C, 0x4670, 0x4674],
+            [0x474C, 0x4750, 0x4754, 0x4758],
+        ][path];
+        b.phy_w(r_b0, le4(&lb[0..4]))?;
+        b.phy_m(
+            r_b1,
+            0x00FF_FFFF,
+            u32::from(lb[4]) | (u32::from(lb[5]) << 8) | (u32::from(lb[6]) << 16),
         )?;
+        b.phy_w(r_o0, le4(&lo[0..4]))?;
+        b.phy_m(
+            r_o1,
+            0x00FF_FFFF,
+            u32::from(lo[4]) | (u32::from(lo[5]) << 8) | (u32::from(lo[6]) << 16),
+        )?;
+        b.phy_w(r_t0, le4(&to[0..4]))?;
+        b.phy_w(r_t1, le4(&to[4..8]))
     }
-    Ok(())
 }
 
-/// Applies upstream `rtw8852c_set_gain_offset` using eFuse RX gain calibration.
-fn set_gain_offset_8852c<M: Rtw89Mmio + ?Sized>(
-    io: &M,
+/// Queues upstream `rtw8852c_set_gain_offset` using eFuse RX gain calibration.
+fn queue_gain_offset_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
     efuse: &Rtl8852cEfuse,
+    offset_base_q4: i32,
     is_2g: bool,
     gain_ofst_band: usize,
     path: usize,
 ) -> Result<()> {
-    if !efuse.rx_gain_offset_valid {
-        return Ok(());
-    }
     const RSSI_OFST_ADDR: [u32; 2] = [R_PATH0_G_TIA0_LNA6_OP1DB_V1, R_PATH1_G_TIA0_LNA6_OP1DB_V1];
     const RPL_MASK: [u32; 2] = [B_RPL_PATHA_MASK, B_RPL_PATHB_MASK];
     const RPL_TB_MASK: [u32; 2] = [B_RSSI_M_PATHA_MASK, B_RSSI_M_PATHB_MASK];
 
-    let offset_base_q4 = i32::from(phy_rm(io, R_RPL_BIAS_COMP, B_RPL_BIAS_COMP_MASK)? as u8 as i8);
     if is_2g {
         let cck_q0 = i32::from(efuse.rx_gain_offset[path][gain_offset_idx::BAND_2G_CCK]);
         let tmp = ((-cck_q0 << 3) + (offset_base_q4 >> 1)).clamp(-64, 63);
-        phy_m(io, R_RPL_OFST, B_RPL_OFST_MASK, (tmp & 0x7F) as u32)?;
+        b.phy_m(R_RPL_OFST, B_RPL_OFST_MASK, (tmp & 0x7F) as u32)?;
     }
 
     let offset_q0 = -i32::from(efuse.rx_gain_offset[path][gain_ofst_band]);
     let tmp = (-((offset_q0 << 2) + (offset_base_q4 >> 2))).clamp(-128, 127);
     let tmp_rpl = ((offset_q0 << 4).clamp(-128, 127) & 0xFF) as u32;
-    phy_m(
-        io,
+    b.phy_m(
         RSSI_OFST_ADDR[path],
         B_PATH0_R_G_OFST_MASK,
         (tmp & 0xFF) as u32,
     )?;
-    phy_m(io, R_RPL_PATHAB, RPL_MASK[path], tmp_rpl)?;
-    phy_m(io, R_RSSI_M_PATHAB, RPL_TB_MASK[path], tmp_rpl)
+    b.phy_m(R_RPL_PATHAB, RPL_MASK[path], tmp_rpl)?;
+    b.phy_m(R_RSSI_M_PATHAB, RPL_TB_MASK[path], tmp_rpl)
 }
 
 // ---------------------------------------------------------------------------
 // 6. BB Hardware / GPIO / Reset / TX Power Helpers
 // ---------------------------------------------------------------------------
 
-fn bb_gpio_trsw<M: Rtw89Mmio + ?Sized>(
-    io: &M,
-    path: usize,
-    tx_path_en: u32,
-    trsw_tx: u32,
-    trsw_rx: u32,
-    trsw: u32,
-    trsw_b: u32,
-) -> Result<()> {
-    let base = [0x5868, 0x7868][path];
-    let mask_ofst = 16 + (tx_path_en * 4 + trsw_tx * 2 + trsw_rx) * 2;
-    phy_m(
-        io,
-        base,
-        (B_P0_TRSW_A | B_P0_TRSW_B) << mask_ofst,
-        (trsw << 1) | (trsw_b & 1),
-    )
-}
-
-fn bb_gpio_rfm<M: Rtw89Mmio + ?Sized>(
-    io: &M,
-    path: usize,
-    mask_ofst: u32,
-    rfm_output_val: u32,
-) -> Result<()> {
-    phy_m(
-        io,
-        [0x5894, 0x7894][path],
-        0xFF << mask_ofst,
-        rfm_output_val & 0x1F,
-    )
-}
-
-/// Configures RTL8852C BB TRSW / PAPE / LNAON / RFE GPIO mux (`rtw8852c_bb_gpio_init`).
-fn bb_gpio_init_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
+/// Queues RTL8852C BB TRSW / PAPE / LNAON / RFE GPIO mux (`rtw8852c_bb_gpio_init`).
+fn queue_bb_gpio_init_8852c<M: Rtw89Mmio + ?Sized>(b: &mut MmioBatch<'_, M>) -> Result<()> {
+    let mut trsw_hi = 0u32;
+    for idx in 0..8u32 {
+        let rx_or_tx = u32::from((idx & 3) != 0);
+        trsw_hi |= ((rx_or_tx << 1) | (1 - rx_or_tx)) << (idx * 2);
+    }
     for base in [0x5800u32, 0x7800u32] {
-        phy_write32_set(io, base | 0x68, B_P0_TRSW_A)?;
-        phy_write32_clr(io, base | 0x68, B_P0_TRSW_X | B_P0_TRSW_SO_A2)?;
-        phy_w(io, base | 0x80, 0x7777_7777)?;
-        phy_w(io, base | 0x84, 0x7777_7777)?;
+        b.phy_set(base | 0x68, B_P0_TRSW_A)?;
+        b.phy_clr(base | 0x68, B_P0_TRSW_X | B_P0_TRSW_SO_A2)?;
+        b.phy_w(base | 0x80, 0x7777_7777)?;
+        b.phy_w(base | 0x84, 0x7777_7777)?;
+        b.phy_m(base | 0x68, 0xFFFF_0000, trsw_hi)?;
+        b.phy_m(base | 0x94, 0x00FF_FFFF, 0x0008_0400)?;
     }
     for (r, v) in [
         (R_RFE_E_A2, u32::MAX),
@@ -1206,140 +1234,125 @@ fn bb_gpio_init_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
         (R_RFE_SEL0_A2, 0),
         (R_RFE_SEL32_A2, 0),
     ] {
-        phy_w(io, r, v)?;
-    }
-    for path in 0..2 {
-        for idx in 0..8u32 {
-            let rx_or_tx = u32::from((idx & 3) != 0);
-            bb_gpio_trsw(
-                io,
-                path,
-                idx >> 2,
-                (idx >> 1) & 1,
-                idx & 1,
-                rx_or_tx,
-                1 - rx_or_tx,
-            )?;
-        }
-        for (ofst, val) in [(0, 0x0), (8, 0x4), (16, 0x8)] {
-            bb_gpio_rfm(io, path, ofst, val)?;
-        }
+        b.phy_w(r, v)?;
     }
     Ok(())
 }
 
-/// Performs BB async reset + HW SI reset (`rtw8852c_bb_reset_all`).
-fn bb_reset_all_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
-    phy_m(io, R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 7)?;
-    phy_m(io, R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 7)?;
-    if !io.is_mock() {
-        io.delay_us(1);
-    }
-    phy_m(io, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1)?;
-    phy_m(io, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 0)?;
-    phy_m(io, R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 0)?;
-    phy_m(io, R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 0)?;
-    phy_m(io, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1)
+/// Queues BB async reset + HW SI reset (`rtw8852c_bb_reset_all`).
+fn queue_bb_reset_all_8852c<M: Rtw89Mmio + ?Sized>(b: &mut MmioBatch<'_, M>) -> Result<()> {
+    b.phy_m(R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 7)?;
+    b.phy_m(R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 7)?;
+    b.delay_us(1)?;
+    b.phy_m(R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1)?;
+    b.phy_m(R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 0)?;
+    b.phy_m(R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 0)?;
+    b.phy_m(R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 0)?;
+    b.phy_m(R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1)
 }
 
-/// Enables or disables BB reset and packet detection (`rtw8852c_bb_reset_en`).
-fn bb_reset_en_8852c<M: Rtw89Mmio + ?Sized>(io: &M, is_2g: bool, en: bool) -> Result<()> {
+/// Queues BB reset and packet detection enable/disable (`rtw8852c_bb_reset_en`).
+fn queue_bb_reset_en_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    is_2g: bool,
+    en: bool,
+) -> Result<()> {
     if en {
-        phy_m(io, R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 0)?;
-        phy_m(io, R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 0)?;
-        phy_m(io, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1)?;
+        b.phy_m(R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 0)?;
+        b.phy_m(R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 0)?;
+        b.phy_m(R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1)?;
         if is_2g {
-            phy_m(io, R_RXCCA_V1, B_RXCCA_DIS_V1, 0)?;
+            b.phy_m(R_RXCCA_V1, B_RXCCA_DIS_V1, 0)?;
         }
-        phy_m(io, R_PD_CTRL, B_PD_HIT_DIS, 0)
+        b.phy_m(R_PD_CTRL, B_PD_HIT_DIS, 0)
     } else {
-        phy_m(io, R_RXCCA_V1, B_RXCCA_DIS_V1, 1)?;
-        phy_m(io, R_PD_CTRL, B_PD_HIT_DIS, 1)?;
-        phy_m(io, R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 7)?;
-        phy_m(io, R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 7)?;
-        if !io.is_mock() {
-            io.delay_us(1);
-        }
-        phy_m(io, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 0)
+        b.phy_m(R_RXCCA_V1, B_RXCCA_DIS_V1, 1)?;
+        b.phy_m(R_PD_CTRL, B_PD_HIT_DIS, 1)?;
+        b.phy_m(R_S0_HW_SI_DIS, B_HW_SI_DIS_W_R_TRIG, 7)?;
+        b.phy_m(R_S0_HW_SI_DIS | 0x2000, B_HW_SI_DIS_W_R_TRIG, 7)?;
+        b.delay_us(1)?;
+        b.phy_m(R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 0)
     }
 }
 
 /// Configures 2T2R TMAC TX path (`rtw8852c_ctrl_tx_path_tmac`, Path AB).
-fn ctrl_tx_path_tmac_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
-    phy_m(io, R_MAC_SEL, B_MAC_SEL_MOD, 0)?;
-
-    let mut batch = Vec::with_capacity(144);
+fn queue_ctrl_tx_path_tmac_8852c<M: Rtw89Mmio + ?Sized>(b: &mut MmioBatch<'_, M>) -> Result<()> {
+    b.phy_m(R_MAC_SEL, B_MAC_SEL_MOD, 0)?;
     let mut addr = R_AX_MACID_ANT_TABLE;
     while addr <= R_AX_MACID_ANT_TABLE_LAST {
-        batch.push((addr, 0));
+        b.write32(addr, 0)?;
         addr += 4;
     }
-
     const PATH_COM_AB: [u32; 12] = [
-        0x1999_9980, // COM0_PATHAB
-        0x3333_3333, // COM1_PATHAB
-        0x0120_9333, // COM2_PATHAB
-        0x4924_9249, // COM3_DFVAL
-        0x1C9C_9C49, // COM4_DFVAL
-        0x3939_3939, // COM5_DFVAL
-        0x3939_3939, // COM6_DFVAL
-        0x3939_3939, // COM7_PATHAB
-        0x0000_3939, // COM8_PATHAB
-        0x0000_07C0, // COM9_DFVAL
-        0xE000_0000, // COM10_DFVAL
-        0x0000_0000, // COM11_DFVAL
+        0x1999_9980,
+        0x3333_3333,
+        0x0120_9333,
+        0x4924_9249,
+        0x1C9C_9C49,
+        0x3939_3939,
+        0x3939_3939,
+        0x3939_3939,
+        0x0000_3939,
+        0x0000_07C0,
+        0xE000_0000,
+        0x0000_0000,
     ];
     for (idx, &val) in PATH_COM_AB.iter().enumerate() {
-        batch.push((R_AX_PATH_COM0 + (idx as u32) * 4, val));
+        b.write32(R_AX_PATH_COM0 + (idx as u32) * 4, val)?;
     }
-    flush_batch_ops(io, &mut batch)
+    Ok(())
 }
 
-/// Configures BTG / BT RX path sharing in BB (`rtw8852c_ctrl_btg_bt_rx`).
-fn ctrl_btg_bt_rx_8852c<M: Rtw89Mmio + ?Sized>(io: &M, en_2g_btg: bool) -> Result<()> {
+/// Queues BTG / BT RX path sharing in BB (`rtw8852c_ctrl_btg_bt_rx`).
+fn queue_ctrl_btg_bt_rx_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    en_2g_btg: bool,
+) -> Result<()> {
     let bit = u32::from(en_2g_btg);
     let (lna6, tia0, p1, bt_seg0) = if en_2g_btg {
         (0x20, 0x30, 0, 2)
     } else {
         (0x1A, 0x2A, 0xF, 0)
     };
-    phy_m(io, R_PATH0_BAND_SEL_V1, B_PATH0_BT_SHARE_V1, bit)?;
-    phy_m(io, R_PATH0_BAND_SEL_V1, B_PATH0_BTG_PATH_V1, 0)?;
-    phy_m(io, R_PATH1_G_LNA6_OP1DB_V1, B_PATH1_G_LNA6_OP1DB_V1, lna6)?;
-    phy_m(
-        io,
+    b.phy_m(R_PATH0_BAND_SEL_V1, B_PATH0_BT_SHARE_V1, bit)?;
+    b.phy_m(R_PATH0_BAND_SEL_V1, B_PATH0_BTG_PATH_V1, 0)?;
+    b.phy_m(R_PATH1_G_LNA6_OP1DB_V1, B_PATH1_G_LNA6_OP1DB_V1, lna6)?;
+    b.phy_m(
         R_PATH1_G_TIA0_LNA6_OP1DB_V1,
         B_PATH1_G_TIA0_LNA6_OP1DB_V1,
         tia0,
     )?;
-    phy_m(io, R_PATH1_BAND_SEL_V1, B_PATH1_BT_SHARE_V1, bit)?;
-    phy_m(io, R_PATH1_BAND_SEL_V1, B_PATH1_BTG_PATH_V1, bit)?;
-    phy_m(io, R_PMAC_GNT, B_PMAC_GNT_P1, p1)?;
-    phy_m(io, R_CHBW_MOD, B_BT_SHARE, bit)?;
-    phy_m(io, R_FC0_BW, B_ANT_RX_BT_SEG0, bt_seg0)?;
-    phy_m(io, R_BT_DYN_DC_EST_EN, B_BT_DYN_DC_EST_EN_MSK, bit)?;
-    phy_m(io, R_GNT_BT_WGT_EN, B_GNT_BT_WGT_EN, bit)?;
+    b.phy_m(R_PATH1_BAND_SEL_V1, B_PATH1_BT_SHARE_V1, bit)?;
+    b.phy_m(R_PATH1_BAND_SEL_V1, B_PATH1_BTG_PATH_V1, bit)?;
+    b.phy_m(R_PMAC_GNT, B_PMAC_GNT_P1, p1)?;
+    b.phy_m(R_CHBW_MOD, B_BT_SHARE, bit)?;
+    b.phy_m(R_FC0_BW, B_ANT_RX_BT_SEG0, bt_seg0)?;
+    b.phy_m(R_BT_DYN_DC_EST_EN, B_BT_DYN_DC_EST_EN_MSK, bit)?;
+    b.phy_m(R_GNT_BT_WGT_EN, B_GNT_BT_WGT_EN, bit)?;
     if !en_2g_btg {
-        phy_m(io, R_PMAC_GNT, B_PMAC_GNT_P2, 0x4)?;
+        b.phy_m(R_PMAC_GNT, B_PMAC_GNT_P2, 0x4)?;
     }
     Ok(())
 }
 
-/// Configures 2R RX path (Path A + Path B, `rtw8852c_bb_cfg_rx_path`).
-fn bb_cfg_rx_path_2r_8852c<M: Rtw89Mmio + ?Sized>(io: &M, is_2g: bool) -> Result<()> {
-    phy_m(io, R_CHBW_MOD, B_ANT_RX_SEG0, 3)?;
-    phy_m(io, R_FC0_BW, B_ANT_RX_1RCCA_SEG0, 3)?;
-    phy_m(io, R_FC0_BW, B_ANT_RX_1RCCA_SEG1, 3)?;
-    phy_m(io, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 1)?;
-    phy_m(io, R_RXHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT, 1)?;
-    phy_m(io, R_RXHE, B_RXHE_MAX_NSS, 1)?;
-    phy_m(io, R_RXHE, B_RXHETB_MAX_NSS, 1)?;
-    ctrl_btg_bt_rx_8852c(io, is_2g)?;
+/// Queues 2R RX path (Path A + Path B, `rtw8852c_bb_cfg_rx_path`).
+fn queue_bb_cfg_rx_path_2r_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    is_2g: bool,
+) -> Result<()> {
+    b.phy_m(R_CHBW_MOD, B_ANT_RX_SEG0, 3)?;
+    b.phy_m(R_FC0_BW, B_ANT_RX_1RCCA_SEG0, 3)?;
+    b.phy_m(R_FC0_BW, B_ANT_RX_1RCCA_SEG1, 3)?;
+    b.phy_m(R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 1)?;
+    b.phy_m(R_RXHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT, 1)?;
+    b.phy_m(R_RXHE, B_RXHE_MAX_NSS, 1)?;
+    b.phy_m(R_RXHE, B_RXHETB_MAX_NSS, 1)?;
+    queue_ctrl_btg_bt_rx_8852c(b, is_2g)?;
     for reg in [R_P0_TXPW_RSTB, R_P1_TXPW_RSTB] {
-        phy_m(io, reg, B_TXPW_RSTB_TSSI_MANON, 1)?;
-        phy_m(io, reg, B_TXPW_RSTB_TSSI_MANON, 3)?;
+        b.phy_m(reg, B_TXPW_RSTB_TSSI_MANON, 1)?;
+        b.phy_m(reg, B_TXPW_RSTB_TSSI_MANON, 3)?;
     }
-    phy_m(io, R_RXHE, B_RXHE_USER_MAX, 8)
+    b.phy_m(R_RXHE, B_RXHE_USER_MAX, 8)
 }
 
 /// Calculates BB TX power reference word (`rtw8852c_bb_cal_txpwr_ref`).
@@ -1356,57 +1369,38 @@ fn bb_cal_txpwr_ref(ref_db: i16, pwr_ofst_dec: u16) -> u32 {
     ((tssi_ofst_cw & 0x1FF) << 18) | ((pwr_cw & 0x1FF) << 9) | ((ref_db as u32) & 0x1FF)
 }
 
-/// Programs MAC & BB TX power references (`rtw8852c_set_txpwr_ref`).
-fn set_txpwr_ref_8852c<M: Rtw89Mmio + ?Sized>(io: &M, pwr_ofst: i16) -> Result<()> {
-    io.write32_mask(R_AX_PWR_RATE_CTRL, 0x0FFF_FC00, 0x0)?;
-    let ofst_dec = if pwr_ofst > 0 {
-        [0u16, pwr_ofst as u16]
-    } else {
-        [pwr_ofst.unsigned_abs(), 0u16]
-    };
-    const PATH_BASES: [u32; 2] = [0x5800, 0x7800];
-    for (i, &base) in PATH_BASES.iter().enumerate() {
-        let val = bb_cal_txpwr_ref(0, ofst_dec[i]);
-        phy_m(io, base + 0x04, 0x07FF_FFFF, val)?;
-        phy_m(io, base + 0x08, 0x07FF_FFFF, val)?;
+/// Queues MAC TX power unit & TSSI control registers (`rtw8852c_init_txpwr_unit`).
+fn queue_init_txpwr_unit_8852c<M: Rtw89Mmio + ?Sized>(b: &mut MmioBatch<'_, M>) -> Result<()> {
+    for (reg, val) in [
+        (R_AX_PWR_UL_CTRL2, 0x0776_3333),
+        (R_AX_PWR_COEXT_CTRL, 0x01EB_F000),
+        (R_AX_PWR_UL_CTRL0, 0x0002_F8FF),
+        (R_AX_PWR_UL_TB_1T, 0x0000_0000),
+        (R_AX_PWR_UL_TB_2T, 0xF4F4_F4F4),
+    ] {
+        b.write32(reg, val)?;
     }
-    Ok(())
-}
-
-/// Initializes MAC TX power unit & TSSI control registers (`rtw8852c_init_txpwr_unit`).
-fn init_txpwr_unit_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
-    let mut batch = Vec::with_capacity(48);
-    batch.push((R_AX_PWR_UL_CTRL2, 0x0776_3333));
-    batch.push((R_AX_PWR_COEXT_CTRL, 0x01EB_F000));
-    batch.push((R_AX_PWR_UL_CTRL0, 0x0002_F8FF));
-    // UL TB 1T = 0, 2T = (-3 << 2) = -12 = 0xF4 packed across 4 bytes.
-    batch.push((R_AX_PWR_UL_TB_1T, 0x0000_0000));
-    batch.push((R_AX_PWR_UL_TB_2T, 0xF4F4_F4F4));
-
     let mut addr = R_AX_TSSI_CTRL_HEAD;
     while addr <= R_AX_TSSI_CTRL_TAIL {
-        batch.push((addr, 0));
+        b.write32(addr, 0)?;
         addr += 4;
     }
-    const TSSI_CTRL_INI: [(u32, u32); 6] = [
+    for (reg, val) in [
         (0xD938, 0x0001_0100),
         (0xD93C, 0x0500_D500),
         (0xD940, 0x0000_0500),
         (0xD944, 0x0000_0005),
         (0xD94C, 0x0022_0000),
         (0xD950, 0x0003_0000),
-    ];
-    batch.extend_from_slice(&TSSI_CTRL_INI);
-    flush_batch_ops(io, &mut batch)
+    ] {
+        b.write32(reg, val)?;
+    }
+    Ok(())
 }
 
-/// Programs MAC TX power-by-rate, offset, limit, RU-limit, TX shape, and reference registers
-/// (`rtw8852c_set_txpwr`) so real over-the-air TX radiates ~14–18 dBm instead of 0 dBm!
-fn set_txpwr_8852c<M: Rtw89Mmio + ?Sized>(io: &M, is_2g: bool) -> Result<()> {
+/// Queues MAC TX power-by-rate, offset, limit, RU-limit, and reference registers (`rtw8852c_set_txpwr`).
+fn queue_txpwr_8852c<M: Rtw89Mmio + ?Sized>(b: &mut MmioBatch<'_, M>, is_2g: bool) -> Result<()> {
     let band_id: u8 = if is_2g { 0 } else { 1 };
-
-    // Reconstruct raw quarter-dBm by-rate arrays from `TXPWR_BYRATE_8852C`:
-    // 1SS: CCK[4], OFDM[8], MCS[12], HEDCM[4]; 2SS: MCS[12], HEDCM[4].
     let mut cck = [0x50i8; 4];
     let mut ofdm = [0x48i8; 8];
     let mut mcs = [[0x48i8; 12]; 2];
@@ -1414,14 +1408,11 @@ fn set_txpwr_8852c<M: Rtw89Mmio + ?Sized>(io: &M, is_2g: bool) -> Result<()> {
     let mut rate_ofst = [0i8; 5];
 
     for cfg in TXPWR_BYRATE_8852C {
-        let applies = (cfg.rs == 0 && cfg.band == 0) || cfg.band == band_id;
-        if !applies {
+        if !((cfg.rs == 0 && cfg.band == 0) || cfg.band == band_id) {
             continue;
         }
-        let nss = usize::from(cfg.nss);
-        let shf = usize::from(cfg.shf);
-        let len = usize::from(cfg.len);
-        for k in 0..len {
+        let (nss, shf) = (usize::from(cfg.nss), usize::from(cfg.shf));
+        for k in 0..usize::from(cfg.len) {
             let v = ((cfg.data >> (k * 8)) & 0xFF) as u8 as i8;
             let idx = shf + k;
             match cfg.rs {
@@ -1435,77 +1426,67 @@ fn set_txpwr_8852c<M: Rtw89Mmio + ?Sized>(io: &M, is_2g: bool) -> Result<()> {
         }
     }
 
-    // Scale quarter-dBm (`txpwr_factor_rf = 2`) -> MAC half-dBm (`txpwr_factor_mac = 1`): `v >> 1`.
-    let pack4 = |a: i8, b: i8, c: i8, d: i8| -> u32 {
-        u32::from((a >> 1) as u8)
-            | (u32::from((b >> 1) as u8) << 8)
-            | (u32::from((c >> 1) as u8) << 16)
-            | (u32::from((d >> 1) as u8) << 24)
+    let pack4 = |s: &[i8]| {
+        u32::from_le_bytes([
+            (s[0] >> 1) as u8,
+            (s[1] >> 1) as u8,
+            (s[2] >> 1) as u8,
+            (s[3] >> 1) as u8,
+        ])
     };
-
-    let mut batch = Vec::with_capacity(48);
-    // `R_AX_PWR_BY_RATE` (`0xD2C0..=0xD2E8`, 11 dwords).
     let byr_dwords = [
-        pack4(cck[0], cck[1], cck[2], cck[3]),
-        pack4(ofdm[0], ofdm[1], ofdm[2], ofdm[3]),
-        pack4(ofdm[4], ofdm[5], ofdm[6], ofdm[7]),
-        pack4(mcs[0][0], mcs[0][1], mcs[0][2], mcs[0][3]),
-        pack4(mcs[0][4], mcs[0][5], mcs[0][6], mcs[0][7]),
-        pack4(mcs[0][8], mcs[0][9], mcs[0][10], mcs[0][11]),
-        pack4(hedcm[0][0], hedcm[0][1], hedcm[0][2], hedcm[0][3]),
-        pack4(mcs[1][0], mcs[1][1], mcs[1][2], mcs[1][3]),
-        pack4(mcs[1][4], mcs[1][5], mcs[1][6], mcs[1][7]),
-        pack4(mcs[1][8], mcs[1][9], mcs[1][10], mcs[1][11]),
-        pack4(hedcm[1][0], hedcm[1][1], hedcm[1][2], hedcm[1][3]),
+        pack4(&cck[0..4]),
+        pack4(&ofdm[0..4]),
+        pack4(&ofdm[4..8]),
+        pack4(&mcs[0][0..4]),
+        pack4(&mcs[0][4..8]),
+        pack4(&mcs[0][8..12]),
+        pack4(&hedcm[0][0..4]),
+        pack4(&mcs[1][0..4]),
+        pack4(&mcs[1][4..8]),
+        pack4(&mcs[1][8..12]),
+        pack4(&hedcm[1][0..4]),
     ];
     for (idx, &dw) in byr_dwords.iter().enumerate() {
-        batch.push((R_AX_PWR_BY_RATE + (idx as u32) * 4, dw));
+        b.write32(R_AX_PWR_BY_RATE + (idx as u32) * 4, dw)?;
     }
 
-    // `R_AX_PWR_LMT` (`0xD2EC..=0xD338`, 20 dwords = 2 x 40B pages for 1TX and 2TX).
     let (lmt_1tx, lmt_2tx) = if is_2g {
         (TXPWR_LMT_2G_1TX_MAC_DEFAULT, TXPWR_LMT_2G_2TX_MAC_DEFAULT)
     } else {
         (TXPWR_LMT_5G_1TX_MAC_DEFAULT, TXPWR_LMT_5G_2TX_MAC_DEFAULT)
     };
-    let lmt_1tx_dw = u32::from_le_bytes([lmt_1tx as u8; 4]);
-    let lmt_2tx_dw = u32::from_le_bytes([lmt_2tx as u8; 4]);
-    for i in 0..10u32 {
-        batch.push((R_AX_PWR_LMT + i * 4, lmt_1tx_dw));
+    let (lmt_1tx_dw, lmt_2tx_dw) = (
+        u32::from_le_bytes([lmt_1tx as u8; 4]),
+        u32::from_le_bytes([lmt_2tx as u8; 4]),
+    );
+    for i in 0..20u32 {
+        b.write32(
+            R_AX_PWR_LMT + i * 4,
+            if i < 10 { lmt_1tx_dw } else { lmt_2tx_dw },
+        )?;
     }
-    for i in 10..20u32 {
-        batch.push((R_AX_PWR_LMT + i * 4, lmt_2tx_dw));
+    for i in 0..12u32 {
+        b.write32(
+            R_AX_PWR_RU_LMT + i * 4,
+            if i < 6 { lmt_1tx_dw } else { lmt_2tx_dw },
+        )?;
     }
 
-    // `R_AX_PWR_RU_LMT` (`0xD33C..=0xD368`, 12 dwords = 2 x 24B pages for 1TX and 2TX).
-    for i in 0..6u32 {
-        batch.push((R_AX_PWR_RU_LMT + i * 4, lmt_1tx_dw));
+    let ofst_val = rate_ofst.iter().enumerate().fold(0u32, |acc, (i, &v)| {
+        acc | (u32::from((v >> 1) as u8 & 0x0F) << (i * 4))
+    });
+    let ref_val = bb_cal_txpwr_ref(0, 0);
+    b.mask32(R_AX_PWR_RATE_OFST_CTRL, 0x000F_FFFF, ofst_val)?;
+    b.phy_set(R_P0_DAC_COMP_POST_DPD_EN, B_DAC_COMP_POST_DPD_EN)?;
+    b.phy_set(R_P0_DAC_COMP_POST_DPD_EN | 0x2000, B_DAC_COMP_POST_DPD_EN)?;
+    b.mask32(R_AX_PWR_RATE_CTRL, 0x0FFF_FC00, 0x0)?;
+    for base in [0x5800u32, 0x7800u32] {
+        b.phy_m(base + 0x04, 0x07FF_FFFF, ref_val)?;
+        b.phy_m(base + 0x08, 0x07FF_FFFF, ref_val)?;
     }
-    for i in 6..12u32 {
-        batch.push((R_AX_PWR_RU_LMT + i * 4, lmt_2tx_dw));
-    }
-    flush_batch_ops(io, &mut batch)?;
-
-    // `R_AX_PWR_RATE_OFST_CTRL` (`0xD204` bits `[19:0]`).
-    let ofst_val = u32::from((rate_ofst[0] >> 1) as u8 & 0x0F)
-        | (u32::from((rate_ofst[1] >> 1) as u8 & 0x0F) << 4)
-        | (u32::from((rate_ofst[2] >> 1) as u8 & 0x0F) << 8)
-        | (u32::from((rate_ofst[3] >> 1) as u8 & 0x0F) << 12)
-        | (u32::from((rate_ofst[4] >> 1) as u8 & 0x0F) << 16);
-    io.write32_mask(R_AX_PWR_RATE_OFST_CTRL, 0x000F_FFFF, ofst_val)?;
-
-    // Post-DPD DAC compensation enable (`rtw8852c_set_tx_shape`).
-    phy_write32_set(io, R_P0_DAC_COMP_POST_DPD_EN, B_DAC_COMP_POST_DPD_EN)?;
-    phy_write32_set(
-        io,
-        R_P0_DAC_COMP_POST_DPD_EN | 0x2000,
-        B_DAC_COMP_POST_DPD_EN,
-    )?;
-
-    // Reference power & SAR upper cap (63 MAC half-dBm -> 126 RF quarter-dBm = max unthrottled).
-    set_txpwr_ref_8852c(io, 0)?;
-    phy_m(io, R_TXPWRB, B_TXPWRB_MAX, 126)?;
-    phy_m(io, R_TXPWRB | 0x2000, B_TXPWRB_MAX, 126)
+    b.phy_m(R_TXPWRB, B_TXPWRB_MAX, 126)?;
+    b.phy_m(R_TXPWRB | 0x2000, B_TXPWRB_MAX, 126)
 }
 
 // ---------------------------------------------------------------------------
@@ -1531,53 +1512,54 @@ pub fn init_bb_and_rf_8852c<M: Rtw89Mmio + ?Sized>(io: &M, efuse: &Rtl8852cEfuse
     // 2. Load BB init table via batch MMIO (`rtw89_phy_init_bb_reg`).
     let bb_written = load_bb_table(io, BB_INIT_TABLE_8852C, rfe, cv)?;
 
-    // 3. Initialize TX power unit & TSSI control (`rtw8852c_init_txpwr_unit`).
-    init_txpwr_unit_8852c(io)?;
-
-    // 4. Configure BB hardware, clear MACID power-limit table, and configure TRSW/RFE GPIOs (`rtw8852c_bb_sethw`).
-    phy_write32_set(io, R_DBCC_80P80_SEL_EVM_RPT, 1)?;
-    phy_write32_set(io, R_DBCC_80P80_SEL_EVM_RPT | 0x2000, 1)?;
-    let mut macid_zeros = Vec::with_capacity(128);
+    // 3-5. TX power unit, BB HW, MACID power-limit clear, TRSW/RFE GPIOs, and BB reset in 1 batch!
+    let mut init_b = MmioBatch::new(io, 224);
+    queue_init_txpwr_unit_8852c(&mut init_b)?;
+    init_b.phy_set(R_DBCC_80P80_SEL_EVM_RPT, 1)?;
+    init_b.phy_set(R_DBCC_80P80_SEL_EVM_RPT | 0x2000, 1)?;
     let mut addr = R_AX_PWR_MACID_LMT_TABLE0;
     while addr <= R_AX_PWR_MACID_LMT_TABLE127 {
-        macid_zeros.push((addr, 0));
+        init_b.write32(addr, 0)?;
         addr += 4;
     }
-    flush_batch_ops(io, &mut macid_zeros)?;
-    bb_gpio_init_8852c(io)?;
+    queue_bb_gpio_init_8852c(&mut init_b)?;
+    queue_bb_reset_all_8852c(&mut init_b)?;
+    init_b.flush()?;
 
-    // 5. Release BB reset so BB starts clocking (`rtw8852c_bb_reset_all`).
-    bb_reset_all_8852c(io)?;
-
-    // 6. Load RF Path B then Path A tables via SWSI V1 / D-die direct (`rtw89_phy_init_rf_reg`).
+    // 6. Load RF Path B then Path A tables via batched SWSI V1 / D-die direct IOCTLs.
     let mut rf_b_written = 0usize;
     let mut rf_a_written = 0usize;
     if !io.is_mock() && has_bb_space(io, R_SWSI_V1) {
+        let _ = wait_swsi_idle(io)?;
+        let mut rf_b = MmioBatch::new(io, REGPROXY_MAX_BATCH_OPS);
         for (rf_path, table, counter) in [
             (1u8, RADIOB_INIT_TABLE_8852C, &mut rf_b_written),
             (0u8, RADIOA_INIT_TABLE_8852C, &mut rf_a_written),
         ] {
             eval_phy_table(table, rfe, cv, |reg_addr, data| {
                 if reg_addr == 0xFE {
-                    io.delay_us(50_000);
+                    rf_b.delay_us(50_000)?;
                     return Ok(());
                 }
-                rf_w(io, rf_path, reg_addr, RFREG_MASK, data)?;
+                rf_b.rf_w(rf_path, reg_addr, RFREG_MASK, data)?;
                 *counter += 1;
                 Ok(())
             })?;
         }
+        rf_b.flush()?;
+        let _ = wait_swsi_idle(io)?;
     }
 
     // 7. Pre-init IQK/DPK clocks & load NCTL table (`rtw89_phy_init_rf_nctl`).
-    phy_write32_set(io, R_IOQ_IQK_DPK, 0x3)?;
-    phy_write32_set(io, R_GNT_BT_WGT_EN, 0x1)?;
-    phy_write32_set(io, R_P0_PATH_RST, 0x0800_0000)?;
-    phy_write32_set(io, R_P0_PATH_RST | 0x2000, 0x0800_0000)?;
-    phy_w(io, R_NCTL_CFG, 0x8)?;
+    init_b.phy_set(R_IOQ_IQK_DPK, 0x3)?;
+    init_b.phy_set(R_GNT_BT_WGT_EN, 0x1)?;
+    init_b.phy_set(R_P0_PATH_RST, 0x0800_0000)?;
+    init_b.phy_set(R_P0_PATH_RST | 0x2000, 0x0800_0000)?;
+    init_b.phy_w(R_NCTL_CFG, 0x8)?;
+    init_b.flush()?;
     if !io.is_mock() && has_bb_space(io, 0x8080) {
         for _ in 0..100u32 {
-            phy_w(io, 0x8080, 0x4)?;
+            io.write32(BB_CR_BASE + 0x8080, 0x4)?;
             io.delay_us(10);
             if phy_r(io, 0x8080)? == 0x4 {
                 break;
@@ -1586,16 +1568,15 @@ pub fn init_bb_and_rf_8852c<M: Rtw89Mmio + ?Sized>(io: &M, efuse: &Rtl8852cEfuse
     }
     let nctl_written = load_bb_table(io, NCTL_INIT_TABLE_8852C, rfe, cv)?;
 
-    // 8. Enable 2R RX path, 2T TMAC TX path, 5 GHz BB gain error & initial 5 GHz TX power.
-    let bb_gain = BbGainTable::decode(rfe, cv);
-    set_gain_error_8852c(io, &bb_gain, 3, false, 0)?; // 5G_H default
-    set_gain_error_8852c(io, &bb_gain, 3, false, 1)?;
-    bb_cfg_rx_path_2r_8852c(io, false)?;
-    ctrl_tx_path_tmac_8852c(io)?;
-    set_txpwr_8852c(io, false)?;
-
-    // Final BB reset release & packet-detect enable so BB actively demodulates frames.
-    bb_reset_en_8852c(io, false, true)?;
+    // 8. Enable 2R RX path, 2T TMAC TX path, 5 GHz BB gain error, TX power & BB reset release in 1 batch!
+    let bb_gain = BbGainTable::cached(rfe, cv);
+    queue_gain_error_8852c(&mut init_b, &bb_gain, 3, false, 0)?; // 5G_H default
+    queue_gain_error_8852c(&mut init_b, &bb_gain, 3, false, 1)?;
+    queue_bb_cfg_rx_path_2r_8852c(&mut init_b, false)?;
+    queue_ctrl_tx_path_tmac_8852c(&mut init_b)?;
+    queue_txpwr_8852c(&mut init_b, false)?;
+    queue_bb_reset_en_8852c(&mut init_b, false, true)?;
+    init_b.flush()?;
 
     tracing::info!(
         cv = format_args!("0x{cv:02X}"),
@@ -1743,28 +1724,14 @@ pub fn tune_channel_8852b<M: Rtw89Mmio + ?Sized>(
     bw: ChannelBandwidth,
 ) -> Result<()> {
     let info = compute_chan_info(channel, bw)?;
-
-    // 1. AX-MAC channel bandwidth, sub-carrier, and CCK/OFDM rate-check (`rtw8852bx_set_channel_mac`).
-    mac_write8_mask(io, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
-    io.write32(R_AX_TX_SUB_CARRIER_VALUE, info.txsc_val)?;
-    let mut chk = io.read8(R_AX_TXRATE_CHK)?;
-    if info.is_2g {
-        chk |= B_AX_BAND_MODE;
-        chk &= !(B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6);
-    } else {
-        chk &= !B_AX_BAND_MODE;
-        chk |= B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6;
-    }
-    io.write8(R_AX_TXRATE_CHK, chk)?;
-
-    // 2. BB center frequency, primary subchannel, and CCK enable/disable (when BB BAR space mapped).
-    phy_m(io, R_FC0_V1, B_FC0_MSK_V1, u32::from(info.central_freq))?;
-    phy_m(io, R_CHBW_MOD, B_CHBW_MOD_SBW, u32::from(info.bw_code))?;
-    phy_m(io, R_CHBW_MOD, B_CHBW_MOD_PRICH, u32::from(info.pri_ch_idx))?;
-    phy_m(io, R_UPD_CLK_ADC, B_ENABLE_CCK, u32::from(info.is_2g))?;
-
-    // 3. Program conservative AX-MAC TX power limits + update WL->BT scoreboard/PTA state.
-    set_txpwr_8852c(io, info.is_2g)?;
+    let mut b = MmioBatch::new(io, 64);
+    queue_channel_mac_8852c(&mut b, &info)?;
+    b.phy_m(R_FC0_V1, B_FC0_MSK_V1, u32::from(info.central_freq))?;
+    b.phy_m(R_CHBW_MOD, B_CHBW_MOD_SBW, u32::from(info.bw_code))?;
+    b.phy_m(R_CHBW_MOD, B_CHBW_MOD_PRICH, u32::from(info.pri_ch_idx))?;
+    b.phy_m(R_UPD_CLK_ADC, B_ENABLE_CCK, u32::from(info.is_2g))?;
+    queue_txpwr_8852c(&mut b, info.is_2g)?;
+    b.flush()?;
     notify_btc_channel_state(
         io,
         R_AX_SCOREBOARD,
@@ -1772,7 +1739,6 @@ pub fn tune_channel_8852b<M: Rtw89Mmio + ?Sized>(
         efuse.is_shared_antenna(),
         MacGen::AxV0,
     )?;
-
     tracing::info!(
         channel,
         central_ch = info.central_ch,
@@ -1792,23 +1758,24 @@ pub fn tune_channel_8922a<M: Rtw89Mmio + ?Sized>(
     bw: ChannelBandwidth,
 ) -> Result<()> {
     let info = compute_chan_info(channel, bw)?;
-
-    // BE CMAC registers live at >= 0x10000; guard against 64 KiB mock BARs cleanly.
+    let mut b = MmioBatch::new(io, 4);
     if u64::from(R_BE_WMAC_RFMOD) + 4 <= io.bar_length() {
-        mac_write8_mask(io, R_BE_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
+        b.mask8(R_BE_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
     }
     if u64::from(R_BE_TXRATE_CHK) + 4 <= io.bar_length() {
-        let mut chk = io.read8(R_BE_TXRATE_CHK)?;
-        if info.is_2g {
-            chk |= B_AX_BAND_MODE;
-            chk &= !(B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6);
+        let chk_mask = B_AX_BAND_MODE | B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6;
+        let chk_val = if info.is_2g {
+            B_AX_BAND_MODE
         } else {
-            chk &= !B_AX_BAND_MODE;
-            chk |= B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6;
-        }
-        io.write8(R_BE_TXRATE_CHK, chk)?;
+            B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6
+        };
+        b.push(RegProxyBatchOp::mask_write8(
+            R_BE_TXRATE_CHK,
+            chk_mask,
+            chk_val,
+        ))?;
     }
-
+    b.flush()?;
     notify_btc_channel_state(
         io,
         R_AX_SCOREBOARD,
@@ -1816,7 +1783,6 @@ pub fn tune_channel_8922a<M: Rtw89Mmio + ?Sized>(
         efuse.is_shared_antenna(),
         MacGen::Be,
     )?;
-
     tracing::info!(
         channel,
         central_ch = info.central_ch,
@@ -1828,15 +1794,14 @@ pub fn tune_channel_8922a<M: Rtw89Mmio + ?Sized>(
 }
 
 /// Programs RTL8852C PTA GNT software control (`rtw89_mac_cfg_gnt_v1` -> `R_AX_GNT_SW_CTRL`).
-fn cfg_gnt_v1_8852c<M: Rtw89Mmio + ?Sized>(
-    io: &M,
+fn gnt_v1_word(
     gnt_wl_sw: bool,
     gnt_wl: bool,
     gnt_bt_sw: bool,
     gnt_bt: bool,
     wl_act_sw: bool,
     wl_act: bool,
-) -> Result<()> {
+) -> u32 {
     let mut val = 0u32;
     if gnt_bt {
         val |= B_AX_GNT_BT_RFC_S0_VAL
@@ -1871,15 +1836,35 @@ fn cfg_gnt_v1_8852c<M: Rtw89Mmio + ?Sized>(
     if wl_act {
         val |= B_AX_WL_ACT_VAL;
     }
-    io.write32(R_AX_GNT_SW_CTRL, val)
+    val
 }
 
-/// Programs RF TRX mask table entry (`rtw8852c_set_trx_mask`).
-fn set_trx_mask_8852c<M: Rtw89Mmio + ?Sized>(io: &M, path: u8, group: u32, val: u32) -> Result<()> {
-    rf_w(io, path, RR_LUTWE, RFREG_MASK, 0x20000)?;
-    rf_w(io, path, RR_LUTWA, RFREG_MASK, group)?;
-    rf_w(io, path, RR_LUTWD0, RFREG_MASK, val)?;
-    rf_w(io, path, RR_LUTWE, RFREG_MASK, 0x0)
+fn cfg_gnt_v1_8852c<M: Rtw89Mmio + ?Sized>(
+    io: &M,
+    gnt_wl_sw: bool,
+    gnt_wl: bool,
+    gnt_bt_sw: bool,
+    gnt_bt: bool,
+    wl_act_sw: bool,
+    wl_act: bool,
+) -> Result<()> {
+    io.write32(
+        R_AX_GNT_SW_CTRL,
+        gnt_v1_word(gnt_wl_sw, gnt_wl, gnt_bt_sw, gnt_bt, wl_act_sw, wl_act),
+    )
+}
+
+/// Queues RF TRX mask table entry (`rtw8852c_set_trx_mask`) into an active [`MmioBatch`].
+fn queue_trx_mask_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    path: u8,
+    group: u32,
+    val: u32,
+) -> Result<()> {
+    b.rf_w(path, RR_LUTWE, RFREG_MASK, 0x20000)?;
+    b.rf_w(path, RR_LUTWA, RFREG_MASK, group)?;
+    b.rf_w(path, RR_LUTWD0, RFREG_MASK, val)?;
+    b.rf_w(path, RR_LUTWE, RFREG_MASK, 0x0)
 }
 
 /// Configures 5 GHz Minimal Bluetooth Coexistence (BTC / PTA / Scoreboard) on RTL8852CE:
@@ -1892,41 +1877,58 @@ pub fn init_5g_min_btc_8852c<M: Rtw89Mmio + ?Sized>(io: &M, efuse: &Rtl8852cEfus
     // 1. Signal WLAN active & on in hardware scoreboard.
     write_scoreboard_8852c(io, BTC_WSCB_ACTIVE | BTC_WSCB_ON)?;
 
-    // 2. PTA init (`rtw89_mac_coex_init_v1`, RTK mode).
-    mac_write32_set(io, R_AX_BTC_CFG, B_AX_BTC_EN | B_AX_BTG_LNA1_GAIN_SEL)?;
-    mac_write32_set(io, R_AX_BT_CNT_CFG, B_AX_BT_CNT_EN)?;
-    mac_write16_set(io, R_AX_CCA_CFG_0, B_AX_BTCCA_EN as u16)?;
-    mac_write16_clr(io, R_AX_CCA_CFG_0, B_AX_BTCCA_BRK_TXOP_EN)?;
-    io.write32_mask(R_AX_BTC_CFG, B_AX_BTC_MODE_MASK, 0)?; // MAC_AX_RTK_MODE = 0
-    io.write32_mask(R_AX_RTK_MODE_CFG_V1, B_AX_SAMPLE_CLK_MASK, MAC_AX_RTK_RATE)?;
+    let mut b = MmioBatch::new(io, 64);
 
-    // 3. WL TX response & beacon Hi-Pri (`rtw8852c_btc_set_wl_pri`).
-    mac_write32_set(io, R_BTC_COEX_WL_REQ, B_BTC_RSP_ACK_HI | B_BTC_TX_BCN_HI)?;
+    // 2. PTA init (`rtw89_mac_coex_init_v1`, RTK mode) & WL TX-resp/beacon Hi-Pri.
+    b.rmw32(
+        R_AX_BTC_CFG,
+        B_AX_BTC_EN | B_AX_BTG_LNA1_GAIN_SEL | B_AX_BTC_MODE_MASK,
+        B_AX_BTC_EN | B_AX_BTG_LNA1_GAIN_SEL,
+    )?;
+    b.rmw32(R_AX_BT_CNT_CFG, B_AX_BT_CNT_EN, B_AX_BT_CNT_EN)?;
+    b.push(RegProxyBatchOp::mask_write16(
+        R_AX_CCA_CFG_0,
+        (B_AX_BTCCA_EN as u16) | B_AX_BTCCA_BRK_TXOP_EN,
+        B_AX_BTCCA_EN as u16,
+    ))?;
+    b.mask32(R_AX_RTK_MODE_CFG_V1, B_AX_SAMPLE_CLK_MASK, MAC_AX_RTK_RATE)?;
+    b.rmw32(
+        R_BTC_COEX_WL_REQ,
+        B_BTC_RSP_ACK_HI | B_BTC_TX_BCN_HI,
+        B_BTC_RSP_ACK_HI | B_BTC_TX_BCN_HI,
+    )?;
 
     // 4. Disable RF GNT debug override and configure TRX mask per `efuse.rfe_type`.
-    rf_w(io, 0, RR_WLSEL, RFREG_MASK, 0)?;
-    rf_w(io, 1, RR_WLSEL, RFREG_MASK, 0)?;
-    if efuse.is_shared_antenna() {
-        // 2-antenna shared BTG (`BTC_BT_SS_GROUP = 0`, `BTC_BT_TX_GROUP = 1`).
-        set_trx_mask_8852c(io, 0, 0, 0x5FF)?;
-        set_trx_mask_8852c(io, 1, 0, 0x5FF)?;
-        set_trx_mask_8852c(io, 0, 1, 0x5FF)?;
+    b.rf_w(0, RR_WLSEL, RFREG_MASK, 0)?;
+    b.rf_w(1, RR_WLSEL, RFREG_MASK, 0)?;
+    let trx_val = if efuse.is_shared_antenna() {
+        0x5FF
     } else {
-        // 3-antenna dedicated BT.
-        set_trx_mask_8852c(io, 0, 0, 0x5DF)?;
-        set_trx_mask_8852c(io, 1, 0, 0x5DF)?;
+        0x5DF
+    };
+    queue_trx_mask_8852c(&mut b, 0, 0, trx_val)?;
+    queue_trx_mask_8852c(&mut b, 1, 0, trx_val)?;
+    if efuse.is_shared_antenna() {
+        queue_trx_mask_8852c(&mut b, 0, 1, 0x5FF)?;
     }
 
-    // 5. PTA break table & BT counter enable.
-    io.write32(R_AX_BT_BREAK_TABLE, BTC_BREAK_PARAM)?;
-    mac_write32_set(io, R_AX_BT_CNT_CFG, B_AX_BT_CNT_EN | B_AX_BT_CNT_RST_V1)?;
-
-    // 6. 5 GHz FREERUN GNT (`GNT_WL=SW_HI`, `GNT_BT=SW_HI`, `WLAN_ACT=SW_LO`).
-    cfg_gnt_v1_8852c(io, true, true, true, true, true, false)?;
-
-    // 7. Enable WL GNT on BT PLT & keep 2.4 GHz BTG sharing disabled for 5 GHz.
-    io.write16(R_AX_BT_PLT, B_AX_TX_PLT_GNT_WL | B_AX_RX_PLT_GNT_WL)?;
-    ctrl_btg_bt_rx_8852c(io, false)?;
+    // 5-7. Break table, BT counter, 5 GHz FREERUN GNT, BT PLT, and disable 2.4G BTG sharing.
+    b.write32(R_AX_BT_BREAK_TABLE, BTC_BREAK_PARAM)?;
+    b.rmw32(
+        R_AX_BT_CNT_CFG,
+        B_AX_BT_CNT_EN | B_AX_BT_CNT_RST_V1,
+        B_AX_BT_CNT_EN | B_AX_BT_CNT_RST_V1,
+    )?;
+    b.write32(
+        R_AX_GNT_SW_CTRL,
+        gnt_v1_word(true, true, true, true, true, false),
+    )?;
+    b.push(RegProxyBatchOp::write16(
+        R_AX_BT_PLT,
+        B_AX_TX_PLT_GNT_WL | B_AX_RX_PLT_GNT_WL,
+    ))?;
+    queue_ctrl_btg_bt_rx_8852c(&mut b, false)?;
+    b.flush()?;
 
     tracing::info!(
         rfe_type = format_args!("0x{:02X}", efuse.rfe_type),
@@ -1988,18 +1990,23 @@ fn compute_chan_info(channel: u16, bw: ChannelBandwidth) -> Result<Rtw8852cChanI
 }
 
 /// Programs MAC channel width, sub-carrier, and band rate-check registers (`rtw8852c_set_channel_mac`).
-fn set_channel_mac_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) -> Result<()> {
-    mac_write8_mask(io, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
-    io.write32(R_AX_TX_SUB_CARRIER_VALUE, info.txsc_val)?;
-
-    let cur = io.read8(R_AX_TXRATE_CHK)?;
-    let cleared = cur & !(B_AX_BAND_MODE | B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6);
-    let mask = if info.is_2g {
+fn queue_channel_mac_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    info: &Rtw8852cChanInfo,
+) -> Result<()> {
+    b.mask8(R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, info.bw_code)?;
+    b.write32(R_AX_TX_SUB_CARRIER_VALUE, info.txsc_val)?;
+    let rate_mask = B_AX_BAND_MODE | B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6;
+    let rate_val = if info.is_2g {
         B_AX_BAND_MODE
     } else {
         B_AX_CHECK_CCK_EN | B_AX_RTS_LIMIT_IN_OFDM6
     };
-    io.write8(R_AX_TXRATE_CHK, cleared | mask)
+    b.push(RegProxyBatchOp::mask_write8(
+        R_AX_TXRATE_CHK,
+        rate_mask,
+        rate_val,
+    ))
 }
 
 /// Encodes `(primary_ch, is_2g)` for `R_MAC_PIN_SEL` `B_CH_IDX_SEG0` (`rtw89_encode_chan_idx`).
@@ -2019,10 +2026,11 @@ fn encode_chan_idx_8852c(ch: u8, is_2g: bool) -> u8 {
 }
 
 /// Programs BB channel, bandwidth, gain error/offset, spur CSI/NBI, 5M mask, and TX path
-/// (`rtw8852c_set_channel_bb`).
-fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
-    io: &M,
+/// (`rtw8852c_set_channel_bb`) in a single batched MMIO sequence.
+fn queue_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
     efuse: &Rtl8852cEfuse,
+    offset_base_q4: Option<i32>,
     info: &Rtw8852cChanInfo,
     cv: u8,
 ) -> Result<()> {
@@ -2036,14 +2044,12 @@ fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
             usize::from(info.central_ch.saturating_add(1))
         }
         .min(13);
-        phy_m(
-            io,
+        b.phy_m(
             R_BK_FC0_INV_V1,
             B_SCO_FC0_INV_MSK_V1,
             SCO_BARKER_THRESHOLD_2G[ch_elem],
         )?;
-        phy_m(
-            io,
+        b.phy_m(
             R_CCK_FC0_INV_V1,
             B_SCO_FC0_INV_MSK_V1,
             SCO_CCK_THRESHOLD_2G[ch_elem],
@@ -2051,10 +2057,12 @@ fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
     }
 
     // 2. BB gain error + eFuse RX gain offset + band select (`rtw8852c_ctrl_ch`).
-    let bb_gain = BbGainTable::decode(efuse.rfe_type, cv);
+    let bb_gain = BbGainTable::cached(efuse.rfe_type, cv);
     for path in 0..2 {
-        set_gain_error_8852c(io, &bb_gain, info.gain_band, info.is_2g, path)?;
-        set_gain_offset_8852c(io, efuse, info.is_2g, info.gain_ofst_band, path)?;
+        queue_gain_error_8852c(b, &bb_gain, info.gain_band, info.is_2g, path)?;
+        if let Some(base_q4) = offset_base_q4 {
+            queue_gain_offset_8852c(b, efuse, base_q4, info.is_2g, info.gain_ofst_band, path)?;
+        }
     }
 
     let is_2g = u32::from(info.is_2g);
@@ -2073,28 +2081,28 @@ fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
     let is_40m = u32::from(info.bw_code == 1);
     let snd_en = if info.bw_code == 0 { 0xFF } else { 0x00 };
 
-    phy_write32_clr(io, R_2P4G_BAND, B_2P4G_BAND_SEL)?;
-    phy_m(io, R_PATH0_BAND_SEL_V1, B_PATH0_BAND_SEL_MSK_V1, is_2g)?;
-    phy_m(io, R_PATH1_BAND_SEL_V1, B_PATH1_BAND_SEL_MSK_V1, is_2g)?;
-    phy_m(io, R_FC0_V1, B_FC0_MSK_V1, u32::from(info.central_freq))?;
-    phy_m(io, R_FC0_BW, B_FC0_BW_INV, sco)?;
-    phy_m(io, R_MAC_PIN_SEL, B_CH_IDX_SEG0, chan_idx)?;
-    phy_m(io, R_FC0_BW, B_FC0_BW_SET, u32::from(info.bw_code))?;
-    phy_m(io, R_CHBW_MOD, B_CHBW_MOD_SBW, 0)?;
-    phy_m(io, R_CHBW_MOD, B_CHBW_MOD_PRICH, pri_ch)?;
+    b.phy_clr(R_2P4G_BAND, B_2P4G_BAND_SEL)?;
+    b.phy_m(R_PATH0_BAND_SEL_V1, B_PATH0_BAND_SEL_MSK_V1, is_2g)?;
+    b.phy_m(R_PATH1_BAND_SEL_V1, B_PATH1_BAND_SEL_MSK_V1, is_2g)?;
+    b.phy_m(R_FC0_V1, B_FC0_MSK_V1, u32::from(info.central_freq))?;
+    b.phy_m(R_FC0_BW, B_FC0_BW_INV, sco)?;
+    b.phy_m(R_MAC_PIN_SEL, B_CH_IDX_SEG0, chan_idx)?;
+    b.phy_m(R_FC0_BW, B_FC0_BW_SET, u32::from(info.bw_code))?;
+    b.phy_m(R_CHBW_MOD, B_CHBW_MOD_SBW, 0)?;
+    b.phy_m(R_CHBW_MOD, B_CHBW_MOD_PRICH, pri_ch)?;
     for sh in [0u32, 0x100] {
-        phy_m(io, R_P0_CFCH_BW0 | sh, B_P0_CFCH_BW0, sampl_dly)?;
-        phy_m(io, R_P0_CFCH_BW1 | sh, B_P0_CFCH_BW1, bw_sel)?;
-        phy_m(io, 0xC0EC | sh, 0x6000, 0x0)?;
-        phy_m(io, 0xC0E4 | sh, 0x30, 0x2)?;
+        b.phy_m(R_P0_CFCH_BW0 | sh, B_P0_CFCH_BW0, sampl_dly)?;
+        b.phy_m(R_P0_CFCH_BW1 | sh, B_P0_CFCH_BW1, bw_sel)?;
+        b.phy_m(0xC0EC | sh, 0x6000, 0x0)?;
+        b.phy_m(0xC0E4 | sh, 0x30, 0x2)?;
     }
-    phy_m(io, R_FC0_V1, B_RX_BW40_2XFFT_EN_MSK_V1, is_40m)?;
-    phy_m(io, R_T2F_GI_COMB, B_T2F_GI_COMB_EN, is_40m)?;
-    phy_m(io, R_SNDCCA_A1, B_SNDCCA_A1_EN, snd_en)?;
-    phy_m(io, R_SNDCCA_A2, B_SNDCCA_A2_VAL, 0)?;
-    phy_m(io, R_UPD_CLK_ADC, B_ENABLE_CCK, is_2g)?;
-    phy_m(io, R_RXCCA_V1, B_RXCCA_DIS_V1, 1 - is_2g)?;
-    phy_m(io, R_PD_ARBITER_OFF, B_PD_ARBITER_OFF, 1 - is_2g)?;
+    b.phy_m(R_FC0_V1, B_RX_BW40_2XFFT_EN_MSK_V1, is_40m)?;
+    b.phy_m(R_T2F_GI_COMB, B_T2F_GI_COMB_EN, is_40m)?;
+    b.phy_m(R_SNDCCA_A1, B_SNDCCA_A1_EN, snd_en)?;
+    b.phy_m(R_SNDCCA_A2, B_SNDCCA_A2_VAL, 0)?;
+    b.phy_m(R_UPD_CLK_ADC, B_ENABLE_CCK, is_2g)?;
+    b.phy_m(R_RXCCA_V1, B_RXCCA_DIS_V1, 1 - is_2g)?;
+    b.phy_m(R_PD_ARBITER_OFF, B_PD_ARBITER_OFF, 1 - is_2g)?;
 
     // 5. Spur CSI/NBI elimination (`rtw8852c_spur_elimination`, important for ch155 / 5760 MHz!).
     let spur_freq: u32 = if info.is_2g {
@@ -2115,17 +2123,17 @@ fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
 
     const NBI_REGS: [(u32, u32); 2] = [(0x4C14, 0x4C20), (0x4CD8, 0x4CE4)];
     if spur_freq == 0 {
-        phy_m(io, R_SEG0CSI_EN, B_SEG0CSI_EN, 0)?;
+        b.phy_m(R_SEG0CSI_EN, B_SEG0CSI_EN, 0)?;
         for &(n1, n2) in &NBI_REGS {
-            phy_m(io, n1, 0x1000, 0)?;
-            phy_m(io, n2, 0x1000, 0)?;
+            b.phy_m(n1, 0x1000, 0)?;
+            b.phy_m(n2, 0x1000, 0)?;
         }
     } else {
         let freq_diff = (spur_freq as i64 - i64::from(info.central_freq)) * 1_000_000;
         let round = if freq_diff >= 0 { 39_062 } else { -39_062 };
         let csi_tone = ((freq_diff + round) / 78_125).rem_euclid(2048) as u32;
-        phy_m(io, R_SEG0CSI, B_SEG0CSI_IDX, csi_tone)?;
-        phy_m(io, R_SEG0CSI_EN, B_SEG0CSI_EN, 1)?;
+        b.phy_m(R_SEG0CSI, B_SEG0CSI_IDX, csi_tone)?;
+        b.phy_m(R_SEG0CSI_EN, B_SEG0CSI_EN, 1)?;
         let nbi_idx = freq_diff.div_euclid(312_500);
         let nbi_tone = match info.bw_code {
             0 => (nbi_idx + 32).rem_euclid(64) as u32,
@@ -2134,49 +2142,49 @@ fn set_channel_bb_8852c<M: Rtw89Mmio + ?Sized>(
         };
         let nbi_frac = ((freq_diff.rem_euclid(312_500) + 39_062) / 78_125) as u32;
         for &(n1, n2) in &NBI_REGS {
-            phy_m(io, n1, 0xFF, nbi_tone)?;
-            phy_m(io, n1, 0xC00, nbi_frac)?;
-            phy_m(io, n1, 0x1000, 0)?;
-            phy_m(io, n1, 0x1000, 1)?;
-            phy_m(io, n2, 0x1000, 0)?;
+            b.phy_m(n1, 0xFF, nbi_tone)?;
+            b.phy_m(n1, 0xC00, nbi_frac)?;
+            b.phy_m(n1, 0x1000, 0)?;
+            b.phy_m(n1, 0x1000, 1)?;
+            b.phy_m(n2, 0x1000, 0)?;
         }
     }
-    phy_m(io, R_PD_BOOST_EN, B_PD_BOOST_EN, 1)?;
+    b.phy_m(R_PD_BOOST_EN, B_PD_BOOST_EN, 1)?;
 
     // 6. BTG RX sharing (disabled on 5 GHz, enabled on 2.4 GHz) & 5M mask (`rtw8852c_5m_mask`).
-    ctrl_btg_bt_rx_8852c(io, info.is_2g)?;
+    queue_ctrl_btg_bt_rx_8852c(b, info.is_2g)?;
     let (mask_5m_en, mask_5m_low) = match info.bw_code {
         1 => (true, info.pri_ch_idx == 2),
         2 => (matches!(info.pri_ch_idx, 3 | 4), info.pri_ch_idx == 4),
         _ => (false, false),
     };
     if !mask_5m_en {
-        phy_m(io, R_PATH0_5MDET, B_PATH_5MDET_EN, 0)?;
-        phy_m(io, R_PATH1_5MDET, B_PATH_5MDET_EN, 0)?;
-        phy_m(io, R_ASSIGN_SBD_OPT, B_ASSIGN_SBD_OPT_EN, 0)?;
+        b.phy_m(R_PATH0_5MDET, B_PATH_5MDET_EN, 0)?;
+        b.phy_m(R_PATH1_5MDET, B_PATH_5MDET_EN, 0)?;
+        b.phy_m(R_ASSIGN_SBD_OPT, B_ASSIGN_SBD_OPT_EN, 0)?;
     } else {
         for reg in [R_PATH0_5MDET, R_PATH1_5MDET] {
-            phy_m(io, reg, B_PATH_5MDET_TH, 0x4)?;
-            phy_m(io, reg, B_PATH_5MDET_EN, 0x1)?;
-            phy_m(io, reg, B_PATH_5MDET_SB2, u32::from(!mask_5m_low))?;
-            phy_m(io, reg, B_PATH_5MDET_SB0, u32::from(mask_5m_low))?;
+            b.phy_m(reg, B_PATH_5MDET_TH, 0x4)?;
+            b.phy_m(reg, B_PATH_5MDET_EN, 0x1)?;
+            b.phy_m(reg, B_PATH_5MDET_SB2, u32::from(!mask_5m_low))?;
+            b.phy_m(reg, B_PATH_5MDET_SB0, u32::from(mask_5m_low))?;
         }
-        phy_m(io, R_ASSIGN_SBD_OPT, B_ASSIGN_SBD_OPT_EN, 1)?;
+        b.phy_m(R_ASSIGN_SBD_OPT, B_ASSIGN_SBD_OPT_EN, 1)?;
     }
 
     // 7. CDD EVM check, TXPW_RSTB pulse, MUIC off (non-6G), 2T TMAC TX path, BB async reset.
-    phy_m(io, R_CDD_EVM_CHK_EN, B_CDD_EVM_CHK_EN, 1)?;
+    b.phy_m(R_CDD_EVM_CHK_EN, B_CDD_EVM_CHK_EN, 1)?;
     for reg in [R_P0_TXPW_RSTB, R_P1_TXPW_RSTB] {
-        phy_m(io, reg, B_TXPW_RSTB_TSSI_MANON, 1)?;
-        phy_m(io, reg, B_TXPW_RSTB_TSSI_MANON, 3)?;
+        b.phy_m(reg, B_TXPW_RSTB_TSSI_MANON, 1)?;
+        b.phy_m(reg, B_TXPW_RSTB_TSSI_MANON, 3)?;
     }
-    phy_write32_clr(io, R_MUIC, B_MUIC_EN)?;
-    ctrl_tx_path_tmac_8852c(io)?;
-    bb_reset_all_8852c(io)
+    b.phy_clr(R_MUIC, B_MUIC_EN)?;
+    queue_ctrl_tx_path_tmac_8852c(b)?;
+    queue_bb_reset_all_8852c(b)
 }
 
 /// Programs BOTH A-die (`0x18`) and D-die (`0x10018`) RF channel/BW registers + RXBB/TIA BW
-/// (`rtw8852c_set_channel_rf`).
+/// (`rtw8852c_set_channel_rf`), batching all step-2 RF/BB writes into one IOCTL.
 fn set_channel_rf_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) -> Result<()> {
     let band_bits: u32 = u32::from(!info.is_2g);
     let rf_bw: u32 = match info.bw_code {
@@ -2195,38 +2203,41 @@ fn set_channel_rf_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) 
         (0x3, 0xF)
     };
 
-    // 1. `_ctrl_ch`: update channel & band on BOTH A-die (`0x18`) and D-die (`0x10018`).
+    // 1. Read existing RF18 values once, then program channel/band + 100 us settle + BW/RXBB/TIA in 1 batch.
+    let mut vals = [[0u32; 2]; 2];
     for path in 0..2u8 {
-        for reg18 in [RR_CFGCH, RR_CFGCH_V1] {
+        for (ri, reg18) in [RR_CFGCH, RR_CFGCH_V1].into_iter().enumerate() {
             let mut val = rf_r(io, path, reg18, RFREG_MASK)?;
             val &= !(RR_CFGCH_BAND1 | RR_CFGCH_BAND0 | RR_CFGCH_CH);
             val |= u32::from(info.central_ch) & RR_CFGCH_CH;
             val |= (band_bits << 8) & RR_CFGCH_BAND0;
             val |= (band_bits << 16) & RR_CFGCH_BAND1;
-            rf_w(io, path, reg18, RFREG_MASK, val)?;
-            if !io.is_mock() {
-                io.delay_us(100);
-            }
+            vals[usize::from(path)][ri] = val;
         }
     }
 
-    // 2. `_ctrl_bw` + 3. `_rxbb_bw` & `_set_tia_bw`.
+    let mut b = MmioBatch::new(io, 64);
+    for path in 0..2u8 {
+        for (ri, reg18) in [RR_CFGCH, RR_CFGCH_V1].into_iter().enumerate() {
+            b.rf_w(path, reg18, RFREG_MASK, vals[usize::from(path)][ri])?;
+            b.delay_us(100)?;
+        }
+    }
     for path in 0..2u8 {
         let sh = u32::from(path) << 8;
-        for reg18 in [RR_CFGCH, RR_CFGCH_V1] {
-            let val =
-                (rf_r(io, path, reg18, RFREG_MASK)? & !RR_CFGCH_BW) | ((rf_bw << 10) & RR_CFGCH_BW);
-            phy_m(io, R_P0_CFCH_BW0 | sh, B_P0_CFCH_BW0, cfch_bw0)?;
-            phy_m(io, R_P0_CFCH_BW1 | sh, B_P0_CFCH_BW1, cfch_bw1)?;
-            rf_w(io, path, reg18, RFREG_MASK, val)?;
+        for (ri, reg18) in [RR_CFGCH, RR_CFGCH_V1].into_iter().enumerate() {
+            let val = (vals[usize::from(path)][ri] & !RR_CFGCH_BW) | ((rf_bw << 10) & RR_CFGCH_BW);
+            b.phy_m(R_P0_CFCH_BW0 | sh, B_P0_CFCH_BW0, cfch_bw0)?;
+            b.phy_m(R_P0_CFCH_BW1 | sh, B_P0_CFCH_BW1, cfch_bw1)?;
+            b.rf_w(path, reg18, RFREG_MASK, val)?;
         }
-        rf_w(io, path, RR_LUTWE2, RR_LUTWE2_RTXBW, 0x1)?;
-        rf_w(io, path, RR_LUTWA, RR_LUTWA_M2, 0xA)?;
-        rf_w(io, path, RR_LUTWD0, RR_LUTWD0_LB, rxbb_val)?;
-        rf_w(io, path, RR_LUTWE2, RR_LUTWE2_RTXBW, 0x0)?;
-        rf_w(io, path, RR_RXBB2, RR_RXBB2_EBW, 0x2)?;
+        b.rf_w(path, RR_LUTWE2, RR_LUTWE2_RTXBW, 0x1)?;
+        b.rf_w(path, RR_LUTWA, RR_LUTWA_M2, 0xA)?;
+        b.rf_w(path, RR_LUTWD0, RR_LUTWD0_LB, rxbb_val)?;
+        b.rf_w(path, RR_LUTWE2, RR_LUTWE2_RTXBW, 0x0)?;
+        b.rf_w(path, RR_RXBB2, RR_RXBB2_EBW, 0x2)?;
     }
-    Ok(())
+    b.flush()
 }
 
 /// Tunes RTL8852CE MAC, BB, RF (A-die + D-die), and TX power tables to `(channel, bw)`
@@ -2239,25 +2250,31 @@ pub fn tune_channel_8852c<M: Rtw89Mmio + ?Sized>(
 ) -> Result<()> {
     let info = compute_chan_info(channel, bw)?;
     let cv = read_chip_cv(io)?;
+    let offset_base_q4 = if efuse.rx_gain_offset_valid {
+        Some(i32::from(
+            phy_rm(io, R_RPL_BIAS_COMP, B_RPL_BIAS_COMP_MASK)? as u8 as i8,
+        ))
+    } else {
+        None
+    };
 
-    // Enter channel switch (`rtw8852c_set_channel_help(enter=true)`).
-    phy_m(io, R_UPD_P0, B_UPD_P0_EN, 0)?;
-    phy_m(io, R_ADC_FIFO, B_ADC_FIFO_RST, 0xF)?;
-    if !io.is_mock() {
-        io.delay_us(40);
-    }
-    bb_reset_en_8852c(io, info.is_2g, false)?;
+    // Enter channel switch + MAC + BB in one batched MMIO pass.
+    let mut b = MmioBatch::new(io, REGPROXY_MAX_BATCH_OPS);
+    b.phy_m(R_UPD_P0, B_UPD_P0_EN, 0)?;
+    b.phy_m(R_ADC_FIFO, B_ADC_FIFO_RST, 0xF)?;
+    b.delay_us(40)?;
+    queue_bb_reset_en_8852c(&mut b, info.is_2g, false)?;
+    queue_channel_mac_8852c(&mut b, &info)?;
+    queue_channel_bb_8852c(&mut b, efuse, offset_base_q4, &info, cv)?;
+    b.flush()?;
 
-    // Program MAC, BB, RF, and TX power.
-    set_channel_mac_8852c(io, &info)?;
-    set_channel_bb_8852c(io, efuse, &info, cv)?;
+    // Program RF, then batch TX power + channel-switch leave in ONE IOCTL.
     set_channel_rf_8852c(io, &info)?;
-    set_txpwr_8852c(io, info.is_2g)?;
-
-    // Leave channel switch (`rtw8852c_set_channel_help(enter=false)`).
-    phy_m(io, R_ADC_FIFO, B_ADC_FIFO_RST, 0x0)?;
-    phy_m(io, R_UPD_P0, B_UPD_P0_EN, 1)?;
-    bb_reset_en_8852c(io, info.is_2g, true)?;
+    queue_txpwr_8852c(&mut b, info.is_2g)?;
+    b.phy_m(R_ADC_FIFO, B_ADC_FIFO_RST, 0x0)?;
+    b.phy_m(R_UPD_P0, B_UPD_P0_EN, 1)?;
+    queue_bb_reset_en_8852c(&mut b, info.is_2g, true)?;
+    b.flush()?;
 
     tracing::info!(
         channel,
@@ -2273,46 +2290,57 @@ pub fn tune_channel_8852c<M: Rtw89Mmio + ?Sized>(
 // 10. Essential Bounded RFK Routines (RCK / DACK / RX DCK / IQK / TSSI)
 // ---------------------------------------------------------------------------
 
-fn txck_force<M: Rtw89Mmio + ?Sized>(io: &M, path: u8, force: bool, ck: u32) -> Result<()> {
+fn queue_txck_force<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    path: u8,
+    force: bool,
+    ck: u32,
+) -> Result<()> {
     let reg = R_P0_RXCK | (u32::from(path) << 13);
-    phy_m(io, reg, B_P0_TXCK_ON, 0)?;
-    if !force {
-        return Ok(());
+    b.phy_m(reg, B_P0_TXCK_ON, 0)?;
+    if force {
+        b.phy_m(reg, B_P0_TXCK_VAL, ck)?;
+        b.phy_m(reg, B_P0_TXCK_ON, 1)?;
     }
-    phy_m(io, reg, B_P0_TXCK_VAL, ck)?;
-    phy_m(io, reg, B_P0_TXCK_ON, 1)
+    Ok(())
 }
 
-fn rxck_force<M: Rtw89Mmio + ?Sized>(io: &M, path: u8, force: bool, ck: u32) -> Result<()> {
+fn queue_rxck_force<M: Rtw89Mmio + ?Sized>(
+    b: &mut MmioBatch<'_, M>,
+    path: u8,
+    force: bool,
+    ck: u32,
+) -> Result<()> {
     let reg = R_P0_RXCK | (u32::from(path) << 13);
-    phy_m(io, reg, B_P0_RXCK_ON, 0)?;
+    b.phy_m(reg, B_P0_RXCK_ON, 0)?;
     if !force {
         return Ok(());
     }
-    phy_m(io, reg, B_P0_RXCK_VAL, ck)?;
-    phy_m(io, reg, B_P0_RXCK_ON, 1)?;
-
     let (ctl, en, bw0, bw1, mul, lp) = match ck {
         1 => (0x8, 0x2, 0x3, 0xF, 0x0, 0x9), // ADC_480M
         2 => (0x8, 0x2, 0x2, 0x8, 0x0, 0x9), // ADC_960M
         _ => (0x8, 0x0, 0x2, 0x4, 0x6, 0x9), // ADC_1920M
     };
     let sh = u32::from(path) << 8;
-    phy_m(io, R_P0_CFCH_BW0 | sh, B_P0_CFCH_CTL, ctl)?;
-    phy_m(io, R_P0_CFCH_BW0 | sh, B_P0_CFCH_EN, en)?;
-    phy_m(io, R_P0_CFCH_BW0 | sh, B_P0_CFCH_BW0, bw0)?;
-    phy_m(io, R_P0_CFCH_BW1 | sh, B_P0_CFCH_BW1, bw1)?;
-    phy_m(io, R_DRCK | sh, B_DRCK_MUL, mul)?;
-    phy_m(io, R_ADCMOD | sh, B_ADCMOD_LP, lp)
+    b.phy_m(reg, B_P0_RXCK_VAL, ck)?;
+    b.phy_m(reg, B_P0_RXCK_ON, 1)?;
+    b.phy_m(R_P0_CFCH_BW0 | sh, B_P0_CFCH_CTL, ctl)?;
+    b.phy_m(R_P0_CFCH_BW0 | sh, B_P0_CFCH_EN, en)?;
+    b.phy_m(R_P0_CFCH_BW0 | sh, B_P0_CFCH_BW0, bw0)?;
+    b.phy_m(R_P0_CFCH_BW1 | sh, B_P0_CFCH_BW1, bw1)?;
+    b.phy_m(R_DRCK | sh, B_DRCK_MUL, mul)?;
+    b.phy_m(R_ADCMOD | sh, B_ADCMOD_LP, lp)
 }
 
 /// RC calibration on Path A & B (`rtw8852c_rck`).
 fn run_rck_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
+    let mut b = MmioBatch::new(io, 8);
     for path in 0..2u8 {
         let rf_reg5 = rf_r(io, path, RR_RSV1, RFREG_MASK)?;
-        rf_w(io, path, RR_RSV1, RR_RSV1_RST, 0)?;
-        rf_w(io, path, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX)?;
-        rf_w(io, path, RR_RCKC, RFREG_MASK, 0x00240)?;
+        b.rf_w(path, RR_RSV1, RR_RSV1_RST, 0)?;
+        b.rf_w(path, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX)?;
+        b.rf_w(path, RR_RCKC, RFREG_MASK, 0x00240)?;
+        b.flush()?;
         for _ in 0..15u32 {
             if rf_r(io, path, RR_RCKS, 1 << 3)? != 0 {
                 break;
@@ -2320,8 +2348,9 @@ fn run_rck_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
             io.delay_us(2);
         }
         let rck_val = rf_r(io, path, RR_RCKC, RR_RCKC_CA)?;
-        rf_w(io, path, RR_RCKC, RFREG_MASK, rck_val)?;
-        rf_w(io, path, RR_RSV1, RFREG_MASK, rf_reg5)?;
+        b.rf_w(path, RR_RCKC, RFREG_MASK, rck_val)?;
+        b.rf_w(path, RR_RSV1, RFREG_MASK, rf_reg5)?;
+        b.flush()?;
     }
     Ok(())
 }
@@ -2332,42 +2361,47 @@ fn run_dack_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
         rf_r(io, 0, RR_MOD, RFREG_MASK)?,
         rf_r(io, 1, RR_MOD, RFREG_MASK)?,
     ];
+    let mut b = MmioBatch::new(io, 64);
 
     // 1. DRCK (`_drck`).
     phy_m(io, R_DRCK, B_DRCK_EN, 1)?;
     let _ = poll_phy(io, R_DRCK_RES, 1 << 3, None, 500, 20)?;
-    run_rfk_ops(io, rtw8852c_tables::DRCK_DEFS)?;
+    b.rfk_ops(rtw8852c_tables::DRCK_DEFS)?;
+    b.flush()?;
     let drck_val = phy_rm(io, R_DRCK_RES, B_DRCK_RES)?;
-    phy_m(io, R_DRCK, B_DRCK_IDLE, 0)?;
-    phy_m(io, R_DRCK, B_DRCK_VAL, drck_val)?;
+    b.phy_m(R_DRCK, B_DRCK_IDLE, 0)?;
+    b.phy_m(R_DRCK, B_DRCK_VAL, drck_val)?;
 
     // 2. ADDCK (`_addck` + backup + reload): put BOTH paths into 0x337E1 standby first.
     for (reg, mask, val) in [(RR_RSV1, RR_RSV1_RST, 0), (RR_MOD, RFREG_MASK, 0x337E1)] {
         for path in 0..2u8 {
-            rf_w(io, path, reg, mask, val)?;
+            b.rf_w(path, reg, mask, val)?;
         }
     }
     for path in 0..2u8 {
         let sh = u32::from(path) << 8;
         let (addck, res_reg, rl_reg) = (R_ADDCK0 + sh, R_ADDCKR0 + sh, R_ADDCK0_RL + sh);
-        phy_m(io, addck, B_ADDCK0_RST, 1)?;
-        phy_m(io, addck, B_ADDCK0_EN, 1)?;
-        phy_m(io, addck, B_ADDCK0_EN, 0)?;
-        io.delay_us(1);
-        phy_m(io, addck, B_ADDCK0, 1)?;
+        b.phy_m(addck, B_ADDCK0_RST, 1)?;
+        b.phy_m(addck, B_ADDCK0_EN, 1)?;
+        b.phy_m(addck, B_ADDCK0_EN, 0)?;
+        b.delay_us(1)?;
+        b.phy_m(addck, B_ADDCK0, 1)?;
+        b.flush()?;
         let _ = poll_phy(io, res_reg, 1, None, 500, 20)?;
-        phy_m(io, addck, B_ADDCK0_RST, 0)?;
-        phy_m(io, addck, B_ADDCK0, 0)?;
-        let a0 = phy_rm(io, res_reg, B_ADDCKR0_A0)?;
-        let a1 = phy_rm(io, res_reg, B_ADDCKR0_A1)?;
-        phy_m(io, rl_reg, B_ADDCK0_RL1, a0)?;
-        phy_m(io, rl_reg, B_ADDCK0_RL0, a1)?;
-        phy_m(io, rl_reg, B_ADDCK0_RLS, 3)?;
+        let res = phy_r(io, res_reg)?;
+        let a0 = (res & B_ADDCKR0_A0) >> B_ADDCKR0_A0.trailing_zeros();
+        let a1 = (res & B_ADDCKR0_A1) >> B_ADDCKR0_A1.trailing_zeros();
+        b.phy_m(addck, B_ADDCK0_RST, 0)?;
+        b.phy_m(addck, B_ADDCK0, 0)?;
+        b.phy_m(rl_reg, B_ADDCK0_RL1, a0)?;
+        b.phy_m(rl_reg, B_ADDCK0_RL0, a1)?;
+        b.phy_m(rl_reg, B_ADDCK0_RLS, 3)?;
     }
 
     // 3. S0 & S1 DACK (`_dack_s0` & `_dack_s1`; Path 1 registers sit at +0x100 / +0x2000).
-    rf_w(io, 0, RR_MODOPT, RFREG_MASK, 0)?;
-    rf_w(io, 1, RR_MODOPT, RFREG_MASK, 0)?;
+    b.rf_w(0, RR_MODOPT, RFREG_MASK, 0)?;
+    b.rf_w(1, RR_MODOPT, RFREG_MASK, 0)?;
+    b.flush()?;
     let dack_tables = [
         (
             rtw8852c_tables::DACK_DEFS_S0,
@@ -2382,114 +2416,138 @@ fn run_dack_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
         let path = path_idx as u8;
         let sh = (path_idx as u32) << 8;
         let dbg_reg = R_P0_NRBW | ((path_idx as u32) << 13);
-        txck_force(io, path, true, 3)?; // DAC_160M
-        run_rfk_ops(io, defs)?;
-        run_rfk_ops(io, reset)?;
-
-        phy_m(io, R_DCOF1 + sh, B_DCOF1_S, 1)?;
-        let ok_polls = [
-            (R_DACK_S0P0 + sh, B_DACK_S0P0_OK),
-            (R_DACK_S0P1 + sh, B_DACK_S0P1_OK),
-            (R_DACK_S0P2 + sh, B_DACK_S0P2_OK),
-            (R_DACK_S0P3 + sh, B_DACK_S0P3_OK),
+        queue_txck_force(&mut b, path, true, 3)?; // DAC_160M
+        b.rfk_ops(defs)?;
+        b.rfk_ops(reset)?;
+        b.phy_m(R_DCOF1 + sh, B_DCOF1_S, 1)?;
+        b.flush()?;
+        let mut ok_ops = [
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_S0P0 + sh),
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_S0P1 + sh),
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_S0P2 + sh),
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_S0P3 + sh),
+        ];
+        let ok_masks = [
+            B_DACK_S0P0_OK,
+            B_DACK_S0P1_OK,
+            B_DACK_S0P2_OK,
+            B_DACK_S0P3_OK,
         ];
         for _ in 0..500u32 {
-            let mut all_ok = true;
-            for &(r, m) in &ok_polls {
-                if phy_rm(io, r, m)? == 0 {
-                    all_ok = false;
-                    break;
-                }
-            }
-            if all_ok {
+            io.batch_ops(&mut ok_ops)?;
+            if ok_ops
+                .iter()
+                .zip(ok_masks)
+                .all(|(op, m)| (op.value & m) != 0)
+            {
                 break;
             }
             io.delay_us(20);
         }
-        phy_m(io, R_DCOF1 + sh, B_DCOF1_S, 0)?;
-        txck_force(io, path, false, 7)?; // DAC_960M
+        b.phy_m(R_DCOF1 + sh, B_DCOF1_S, 0)?;
+        queue_txck_force(&mut b, path, false, 7)?; // DAC_960M
+        b.phy_m(dbg_reg, B_P0_NRBW_DBG, 1)?;
+        b.flush()?;
 
-        // Backup & reload MSBK/bias/DADCK.
-        let mut msbk = [[0u32; 16]; 2];
+        // Backup MSBK (64 ops) + bias/DADCK (4 reads) in ONE batch IOCTL instead of 132 IOCTLs!
+        let mut bk_ops = Vec::with_capacity(68);
         let msbk_sel = [
             (R_DCOF0 + sh, B_DCOF0_V, R_DACK_S0P2 + sh, B_DACK_S0M0),
             (R_DCOF8 + sh, B_DCOF8_V, R_DACK_S0P3 + sh, B_DACK_S0M1),
         ];
-        phy_m(io, dbg_reg, B_P0_NRBW_DBG, 1)?;
         for i in 0..16u32 {
-            for (ch, &(wr_r, wr_m, rd_r, rd_m)) in msbk_sel.iter().enumerate() {
-                phy_m(io, wr_r, wr_m, i)?;
-                msbk[ch][i as usize] = phy_rm(io, rd_r, rd_m)?;
+            for &(wr_r, wr_m, rd_r, _) in &msbk_sel {
+                bk_ops.push(RegProxyBatchOp::mask_write32(
+                    BB_CR_BASE + wr_r,
+                    wr_m,
+                    i.wrapping_shl(wr_m.trailing_zeros()),
+                ));
+                bk_ops.push(RegProxyBatchOp::read32(BB_CR_BASE + rd_r));
+            }
+        }
+        bk_ops.extend_from_slice(&[
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_BIAS00 + sh),
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_BIAS01 + sh),
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_DADCK00 + sh),
+            RegProxyBatchOp::read32(BB_CR_BASE + R_DACK_DADCK01 + sh),
+        ]);
+        io.batch_ops(&mut bk_ops)?;
+
+        let mut msbk = [[0u32; 16]; 2];
+        for i in 0..16usize {
+            for (ch, &(_, _, _, rd_m)) in msbk_sel.iter().enumerate() {
+                let raw = bk_ops[i * 4 + ch * 2 + 1].value;
+                msbk[ch][i] = (raw & rd_m) >> rd_m.trailing_zeros();
             }
         }
         let biask = [
-            phy_rm(io, R_DACK_BIAS00 + sh, B_DACK_BIAS00)?,
-            phy_rm(io, R_DACK_BIAS01 + sh, B_DACK_BIAS01)?,
+            (bk_ops[64].value & B_DACK_BIAS00) >> B_DACK_BIAS00.trailing_zeros(),
+            (bk_ops[65].value & B_DACK_BIAS01) >> B_DACK_BIAS01.trailing_zeros(),
         ];
         let dadck = [
-            phy_rm(io, R_DACK_DADCK00 + sh, B_DACK_DADCK00)?,
-            phy_rm(io, R_DACK_DADCK01 + sh, B_DACK_DADCK01)?,
+            (bk_ops[66].value & B_DACK_DADCK00) >> B_DACK_DADCK00.trailing_zeros(),
+            (bk_ops[67].value & B_DACK_DADCK01) >> B_DACK_DADCK01.trailing_zeros(),
         ];
 
         for idx in 0..2usize {
             let offset = (idx as u32) * 0x14 + (path_idx as u32) * 0x28;
-            run_rfk_ops(io, rtw8852c_tables::DACK_RELOAD_DEFS)?;
+            b.rfk_ops(rtw8852c_tables::DACK_RELOAD_DEFS)?;
             for (blk, base_i) in [(0u32, 12usize), (4, 8), (8, 4), (12, 0)] {
                 let val = (msbk[idx][base_i] & 0xFF)
                     | ((msbk[idx][base_i + 1] & 0xFF) << 8)
                     | ((msbk[idx][base_i + 2] & 0xFF) << 16)
                     | ((msbk[idx][base_i + 3] & 0xFF) << 24);
-                phy_w(io, 0xC200 + offset + blk, val)?;
+                b.phy_w(0xC200 + offset + blk, val)?;
             }
-            phy_w(io, 0xC210 + offset, (biask[idx] << 22) | (dadck[idx] << 14))?;
-            phy_write32_set(io, 0xC210 + offset, 1)?;
+            let bias_word = (biask[idx] << 22) | (dadck[idx] << 14);
+            b.phy_w(0xC210 + offset, bias_word)?;
+            b.phy_w(0xC210 + offset, bias_word | 1)?;
         }
-        phy_m(io, dbg_reg, B_P0_NRBW_DBG, 0)?;
+        b.phy_m(dbg_reg, B_P0_NRBW_DBG, 0)?;
     }
 
     for path in 0..2u8 {
-        rf_w(io, path, RR_MOD, RFREG_MASK, rf_mod[usize::from(path)])?;
-        rf_w(io, path, RR_RSV1, RR_RSV1_RST, 1)?;
+        b.rf_w(path, RR_MOD, RFREG_MASK, rf_mod[usize::from(path)])?;
+        b.rf_w(path, RR_RSV1, RR_RSV1_RST, 1)?;
     }
-    Ok(())
+    b.flush()
 }
 
 /// RX DC offset calibration on Path A & B (`rtw8852c_rx_dck`).
 fn run_rx_dck_8852c<M: Rtw89Mmio + ?Sized>(io: &M) -> Result<()> {
-    let toggle = |io: &M, path: u8| -> Result<()> {
-        rf_w(io, path, RR_DCK, RR_DCK_LV, 0)?;
-        rf_w(io, path, RR_DCK, RR_DCK_LV, 1)?;
+    let mut b = MmioBatch::new(io, 16);
+    let toggle = |b: &mut MmioBatch<'_, M>, path: u8| -> Result<()> {
+        b.rf_w(path, RR_DCK, RR_DCK_LV, 0)?;
+        b.rf_w(path, RR_DCK, RR_DCK_LV, 1)?;
+        b.flush()?;
         for _ in 0..200u32 {
-            if rf_r(io, path, RR_DCK1, RR_DCK1_DONE)? != 0 {
+            if rf_r(b.io, path, RR_DCK1, RR_DCK1_DONE)? != 0 {
                 break;
             }
-            io.delay_us(10);
+            b.io.delay_us(10);
         }
-        rf_w(io, path, RR_DCK, RR_DCK_LV, 0)
+        b.rf_w(path, RR_DCK, RR_DCK_LV, 0)
     };
 
     for path in 0..2u8 {
         let rf_reg5 = rf_r(io, path, RR_RSV1, RFREG_MASK)?;
-        rf_w(io, path, RR_RSV1, RR_RSV1_RST, 0)?;
-        rf_w(io, path, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX)?;
-        rf_w(io, path, RR_MOD, RR_MOD_LO_SEL, 0)?;
-        rf_w(io, path, RR_DCK1, RR_DCK1_CLR, 0)?;
-        toggle(io, path)?;
+        b.rf_w(path, RR_RSV1, RR_RSV1_RST, 0)?;
+        b.rf_w(path, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX)?;
+        b.rf_w(path, RR_MOD, RR_MOD_LO_SEL, 0)?;
+        b.rf_w(path, RR_DCK1, RR_DCK1_CLR, 0)?;
+        toggle(&mut b, path)?;
+        b.flush()?;
         if rf_r(io, path, RR_DCKC, RR_DCKC_CHK)? != 0 {
             let res = rf_r(io, path, RR_DCK, RR_DCK_DONE)?;
             if res > 1 {
-                rf_w(io, path, RR_RXBB2, RR_RXBB2_IDAC, res)?;
-                toggle(io, path)?;
-                rf_w(io, path, RR_RXBB2, RR_RXBB2_IDAC, 1)?;
+                b.rf_w(path, RR_RXBB2, RR_RXBB2_IDAC, res)?;
+                toggle(&mut b, path)?;
+                b.rf_w(path, RR_RXBB2, RR_RXBB2_IDAC, 1)?;
             }
         }
-        rf_w(io, path, RR_RSV1, RFREG_MASK, rf_reg5)?;
-        phy_m(
-            io,
-            R_P0_TSSI_TRK + (u32::from(path) << 13),
-            B_P0_TSSI_TRK_EN,
-            0,
-        )?;
+        b.rf_w(path, RR_RSV1, RFREG_MASK, rf_reg5)?;
+        b.phy_m(R_P0_TSSI_TRK + (u32::from(path) << 13), B_P0_TSSI_TRK_EN, 0)?;
+        b.flush()?;
     }
     Ok(())
 }
@@ -2502,12 +2560,15 @@ fn iqk_one_shot<M: Rtw89Mmio + ?Sized>(
     rfc_ctl_val: u32,
 ) -> Result<bool> {
     let addr_rfc_ctl = R_UPD_CLK + (u32::from(path) << 13);
-    phy_m(io, addr_rfc_ctl, 0x0000_0002, rfc_ctl_val)?;
-    phy_w(io, R_NCTL_CFG, cmd_base + 1)?;
-    io.delay_us(15);
+    let mut b = MmioBatch::new(io, 4);
+    b.phy_m(addr_rfc_ctl, 0x0000_0002, rfc_ctl_val)?;
+    b.phy_w(R_NCTL_CFG, cmd_base + 1)?;
+    b.delay_us(15)?;
+    b.flush()?;
     let done = poll_phy(io, 0xBFF8, 0xFF, Some(0x55), 410, 20)?;
-    phy_write32_clr(io, R_NCTL_N1, 0xFF)?;
-    phy_m(io, addr_rfc_ctl, 0x0000_0002, 0x0)?;
+    b.phy_clr(R_NCTL_N1, 0xFF)?;
+    b.phy_m(addr_rfc_ctl, 0x0000_0002, 0x0)?;
+    b.flush()?;
     Ok(!done)
 }
 
@@ -2526,7 +2587,8 @@ fn run_iqk_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) -> Resu
     const RXK_G_ATT: [u32; 4] = [0x00, 0x07, 0x00, 0x03];
 
     let band_id = u32::from(!info.is_2g);
-    phy_w(io, R_IQKINF, 0)?;
+    let mut b = MmioBatch::new(io, 96);
+    b.phy_w(R_IQKINF, 0)?;
 
     for path in 0..2u8 {
         let p_u32 = u32::from(path);
@@ -2534,89 +2596,85 @@ fn run_iqk_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) -> Resu
         let p_sh13 = p_u32 << 13;
 
         // Record IQK channel info.
-        phy_m(io, R_IQKINF, B_IQKINF_VER, 0x2A)?;
-        phy_m(io, R_IQKCH, B_IQKCH_BAND << (p_u32 * 16), band_id)?;
-        phy_m(
-            io,
-            R_IQKCH,
-            B_IQKCH_BW << (p_u32 * 16),
-            u32::from(info.bw_code),
-        )?;
-        phy_m(
-            io,
+        b.phy_m(R_IQKINF, B_IQKINF_VER, 0x2A)?;
+        b.phy_m(R_IQKCH, B_IQKCH_BAND << (p_u32 * 16), band_id)?;
+        b.phy_m(R_IQKCH, B_IQKCH_BW << (p_u32 * 16), u32::from(info.bw_code))?;
+        b.phy_m(
             R_IQKCH,
             B_IQKCH_CH << (p_u32 * 16),
             u32::from(info.central_ch),
         )?;
-        phy_m(io, R_IQKINF2, B_IQKINF2_NCTLV, 0x0D)?;
+        b.phy_m(R_IQKINF2, B_IQKINF2_NCTLV, 0x0D)?;
+        b.flush()?;
 
-        // Backup BB and RF registers.
-        let mut bk_bb = [0u32; 8];
+        // Backup 8 BB registers in ONE batch IOCTL + 7 RF registers.
+        let mut bb_rd = [RegProxyBatchOp::default(); BACKUP_BB.len()];
         for (i, &r) in BACKUP_BB.iter().enumerate() {
-            bk_bb[i] = phy_r(io, r)?;
+            bb_rd[i] = RegProxyBatchOp::read32(BB_CR_BASE + r);
         }
-        let mut bk_rf = [0u32; 7];
+        io.batch_ops(&mut bb_rd)?;
+        let mut bk_rf = [0u32; BACKUP_RF.len()];
         for (i, &r) in BACKUP_RF.iter().enumerate() {
             bk_rf[i] = rf_r(io, path, r, RFREG_MASK)?;
         }
 
         let agc = [(R_P0_AGC_CTL, B_P0_AGC_EN), (R_P1_AGC_CTL, B_P1_AGC_EN)][usize::from(path)];
 
-        // `_iqk_macbb_setting` + `_iqk_preset`.
-        rf_w(io, path, RR_BBDC, RR_BBDC_SEL, 0)?;
-        phy_m(io, R_ADC_FIFO, B_ADC_FIFO_A0 << p_u32, 1)?;
-        phy_m(io, R_ADC_FIFO, B_ADC_FIFO_A1 << p_u32, 0)?;
-        phy_m(io, R_ADC_FIFO, B_ADC_FIFO_A2 << p_u32, 1)?;
-        phy_m(io, R_ADC_FIFO, B_ADC_FIFO_A3 << p_u32, 0)?;
-        phy_m(io, agc.0, agc.1, 0)?;
-        phy_w(io, R_UPD_CLK | p_sh13, 0xF801_FFFD)?;
-        phy_m(io, R_UPD_CLK | p_sh13, B_DPD_DIS, 1)?;
-        phy_m(io, R_UPD_CLK | p_sh13, B_DAC_VAL, 1)?;
-        txck_force(io, path, true, 7)?; // DAC_960M
-        phy_m(io, R_UPD_CLK | p_sh13, B_DPD_GDIS, 1)?;
-        rxck_force(io, path, true, 3)?; // ADC_1920M
-        phy_m(io, R_UPD_CLK | p_sh13, B_ACK_VAL, 2)?;
-        phy_m(io, R_P0_NRBW | p_sh13, B_P0_NRBW_DBG, 1)?;
-        phy_m(io, R_ANAPAR_PW15, B_ANAPAR_PW15, 0x1F)?;
-        phy_m(io, R_ANAPAR_PW15, B_ANAPAR_PW15, 0x13)?;
-        phy_m(io, R_ANAPAR, B_ANAPAR_15, 0x0001)?;
-        phy_m(io, R_ANAPAR, B_ANAPAR_15, 0x0041)?;
-        phy_m(io, R_ADC_FIFO, B_ADC_FIFO_A1 << p_u32, 1)?;
-        phy_m(io, R_ADC_FIFO, B_ADC_FIFO_A3 << p_u32, 1)?;
-        phy_m(io, R_COEF_SEL + p_sh8, B_COEF_SEL_IQC, 0)?;
-        phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_G3, 0)?;
-        rf_w(io, path, RR_RSV1, RR_RSV1_RST, 0)?;
-        phy_w(io, R_NCTL_RPT, 0x0000_0080)?;
-        phy_w(io, R_KIP_SYSCFG, 0x81FF_010A)?;
+        // `_iqk_macbb_setting` + `_iqk_preset` + `_iqk_txk_setting` in ONE batch IOCTL!
+        b.rf_w(path, RR_BBDC, RR_BBDC_SEL, 0)?;
+        b.phy_m(R_ADC_FIFO, B_ADC_FIFO_A0 << p_u32, 1)?;
+        b.phy_m(R_ADC_FIFO, B_ADC_FIFO_A1 << p_u32, 0)?;
+        b.phy_m(R_ADC_FIFO, B_ADC_FIFO_A2 << p_u32, 1)?;
+        b.phy_m(R_ADC_FIFO, B_ADC_FIFO_A3 << p_u32, 0)?;
+        b.phy_m(agc.0, agc.1, 0)?;
+        b.phy_w(R_UPD_CLK | p_sh13, 0xF801_FFFD)?;
+        b.phy_m(R_UPD_CLK | p_sh13, B_DPD_DIS, 1)?;
+        b.phy_m(R_UPD_CLK | p_sh13, B_DAC_VAL, 1)?;
+        queue_txck_force(&mut b, path, true, 7)?; // DAC_960M
+        b.phy_m(R_UPD_CLK | p_sh13, B_DPD_GDIS, 1)?;
+        queue_rxck_force(&mut b, path, true, 3)?; // ADC_1920M
+        b.phy_m(R_UPD_CLK | p_sh13, B_ACK_VAL, 2)?;
+        b.phy_m(R_P0_NRBW | p_sh13, B_P0_NRBW_DBG, 1)?;
+        b.phy_m(R_ANAPAR_PW15, B_ANAPAR_PW15, 0x1F)?;
+        b.phy_m(R_ANAPAR_PW15, B_ANAPAR_PW15, 0x13)?;
+        b.phy_m(R_ANAPAR, B_ANAPAR_15, 0x0001)?;
+        b.phy_m(R_ANAPAR, B_ANAPAR_15, 0x0041)?;
+        b.phy_m(R_ADC_FIFO, B_ADC_FIFO_A1 << p_u32, 1)?;
+        b.phy_m(R_ADC_FIFO, B_ADC_FIFO_A3 << p_u32, 1)?;
+        b.phy_m(R_COEF_SEL + p_sh8, B_COEF_SEL_IQC, 0)?;
+        b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_G3, 0)?;
+        b.rf_w(path, RR_RSV1, RR_RSV1_RST, 0)?;
+        b.phy_w(R_NCTL_RPT, 0x0000_0080)?;
+        b.phy_w(R_KIP_SYSCFG, 0x81FF_010A)?;
 
-        // `_iqk_txk_setting`.
         if info.is_2g {
-            rf_w(io, path, RR_TXG1, RR_TXG1_ATT2, 0)?;
-            rf_w(io, path, RR_TXG1, RR_TXG1_ATT1, 0)?;
-            rf_w(io, path, RR_TXG2, RR_TXG2_ATT0, 1)?;
+            b.rf_w(path, RR_TXG1, RR_TXG1_ATT2, 0)?;
+            b.rf_w(path, RR_TXG1, RR_TXG1_ATT1, 0)?;
+            b.rf_w(path, RR_TXG2, RR_TXG2_ATT0, 1)?;
         } else {
-            rf_w(io, path, RR_TXATANK, RR_TXATANK_LBSW2, 0)?;
-            rf_w(io, path, RR_TXPOW, RR_TXPOW_TXAS, 1)?;
+            b.rf_w(path, RR_TXATANK, RR_TXATANK_LBSW2, 0)?;
+            b.rf_w(path, RR_TXPOW, RR_TXPOW_TXAS, 1)?;
         }
-        rf_w(io, path, RR_TXA2, RR_TXA2_LDO, 0xF)?;
-        rf_w(io, path, RR_TXGA, RR_TXGA_LOK_EXT, 0)?;
-        rf_w(io, path, RR_LUTWE, RR_LUTWE_LOK, 1)?;
-        rf_w(io, path, RR_MOD, RFREG_MASK, 0x403E1)?;
-        io.delay_us(10);
-        rf_w(io, path, RR_TXIG, RR_TXIG_GR0, 0)?;
-        rf_w(io, path, RR_TXIG, RR_TXIG_GR1, 6)?;
+        b.rf_w(path, RR_TXA2, RR_TXA2_LDO, 0xF)?;
+        b.rf_w(path, RR_TXGA, RR_TXGA_LOK_EXT, 0)?;
+        b.rf_w(path, RR_LUTWE, RR_LUTWE_LOK, 1)?;
+        b.rf_w(path, RR_MOD, RFREG_MASK, 0x403E1)?;
+        b.delay_us(10)?;
+        b.rf_w(path, RR_TXIG, RR_TXIG_GR0, 0)?;
+        b.rf_w(path, RR_TXIG, RR_TXIG_GR1, 6)?;
+        b.phy_m(R_IQK_DIF4, B_IQK_DIF4_TXT, IQK_DF4_TXT_8_25MHZ)?;
 
         // `_iqk_lok` (4-step coarse / vbuffer / fine / vbuffer).
         let path_bit = 1u32 << (4 + p_u32);
-        phy_m(io, R_IQK_DIF4, B_IQK_DIF4_TXT, IQK_DF4_TXT_8_25MHZ)?;
         for (tg, iqsw, base_cmd) in [
             (0x6, 0x9, if info.is_2g { 0x108 } else { 0x008 }),
             (0x12, 0x1B, 0x308),
             (0x6, 0x9, if info.is_2g { 0x208 } else { 0x508 }),
             (0x12, 0x1B, 0x308),
         ] {
-            rf_w(io, path, RR_TXIG, RR_TXIG_TG, tg)?;
-            phy_m(io, R_KIP_IQP + p_sh8, B_KIP_IQP_IQSW, iqsw)?;
+            b.rf_w(path, RR_TXIG, RR_TXIG_TG, tg)?;
+            b.phy_m(R_KIP_IQP + p_sh8, B_KIP_IQP_IQSW, iqsw)?;
+            b.flush()?;
             let _ = iqk_one_shot(io, path, base_cmd | path_bit, 1)?;
         }
 
@@ -2628,16 +2686,17 @@ fn run_iqk_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) -> Resu
             (&TXK_A_TRACK, &TXK_A_GAIN)
         };
         for gp in 0..3usize {
-            rf_w(io, path, RR_TXIG, RR_TXIG_GR0, 0)?;
-            rf_w(io, path, RR_TXIG, RR_TXIG_GR1, tracks[gp])?;
-            rf_w(io, path, RR_TXIG, RR_TXIG_TG, gains[gp])?;
-            phy_w(io, R_KIP_IQP + p_sh8, 0x12)?;
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_SEL, 1)?;
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_SET, 1)?;
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_G2, 0)?;
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_GP, (gp + 1) as u32)?;
-            phy_m(io, R_IQK_DIF4, B_IQK_DIF4_TXT, 0x00B)?;
-            phy_m(io, R_NCTL_N1, B_NCTL_N1_CIP, 0)?;
+            b.rf_w(path, RR_TXIG, RR_TXIG_GR0, 0)?;
+            b.rf_w(path, RR_TXIG, RR_TXIG_GR1, tracks[gp])?;
+            b.rf_w(path, RR_TXIG, RR_TXIG_TG, gains[gp])?;
+            b.phy_w(R_KIP_IQP + p_sh8, 0x12)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_SEL, 1)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_SET, 1)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_G2, 0)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_GP, (gp + 1) as u32)?;
+            b.phy_m(R_IQK_DIF4, B_IQK_DIF4_TXT, 0x00B)?;
+            b.phy_m(R_NCTL_N1, B_NCTL_N1_CIP, 0)?;
+            b.flush()?;
             let cmd = 0x008 | path_bit | ((0x8 + u32::from(info.bw_code)) << 8);
             tx_fail = iqk_one_shot(io, path, cmd, 0)?;
         }
@@ -2645,90 +2704,94 @@ fn run_iqk_8852c<M: Rtw89Mmio + ?Sized>(io: &M, info: &Rtw8852cChanInfo) -> Resu
 
         // `_iqk_rxk_setting` + `_rxk_group_sel`.
         let (adc_ck, ack_val) = if info.bw_code == 2 { (2, 1) } else { (1, 0) };
-        phy_m(
-            io,
+        b.phy_m(
             R_ADC_FIFO,
             B_ADC_FIFO_RXK,
             if path == 0 { 0x0101 } else { 0x0202 },
         )?;
-        phy_m(io, R_UPD_CLK + p_sh13, B_DPD_GDIS, 1)?;
-        rxck_force(io, path, true, adc_ck)?;
-        phy_m(io, R_UPD_CLK + p_sh13, B_ACK_VAL, ack_val)?;
-        rf_w(io, path, RR_RXBB2, RR_RXBB2_CKT, 1)?;
-        phy_m(io, R_P0_NRBW + p_sh13, B_P0_NRBW_DBG, 1)?;
-        run_rfk_ops(io, rtw8852c_tables::IQK_RXK_CFG_DEFS)?;
-        phy_m(
-            io,
+        b.phy_m(R_UPD_CLK + p_sh13, B_DPD_GDIS, 1)?;
+        queue_rxck_force(&mut b, path, true, adc_ck)?;
+        b.phy_m(R_UPD_CLK + p_sh13, B_ACK_VAL, ack_val)?;
+        b.rf_w(path, RR_RXBB2, RR_RXBB2_CKT, 1)?;
+        b.phy_m(R_P0_NRBW + p_sh13, B_P0_NRBW_DBG, 1)?;
+        b.rfk_ops(rtw8852c_tables::IQK_RXK_CFG_DEFS)?;
+        b.phy_m(
             R_ADC_FIFO,
             B_ADC_FIFO_RXK,
             if path == 0 { 0x1101 } else { 0x2202 },
         )?;
+        if path == 1 {
+            b.rf_w(1, RR_IQKPLL, RR_IQKPLL_MOD, 3)?;
+        }
+        b.flush()?;
 
         let bkrf0 = rf_r(io, path, RR_MOD, RR_MOD_NBW)?;
         if path == 1 {
-            rf_w(io, 1, RR_IQKPLL, RR_IQKPLL_MOD, 3)?;
-            let t1 = rf_r(io, 1, RR_CHTR, RR_CHTR_MOD)?;
-            let t2 = rf_r(io, 1, RR_CHTR, RR_CHTR_TXRX)?;
-            rf_w(io, 1, RR_RSV4, RR_RSV4_AGH, t1)?;
-            rf_w(io, 1, RR_RSV4, RR_RSV4_PLLCH, t2)?;
+            let chtr = rf_r(io, 1, RR_CHTR, RFREG_MASK)?;
+            let t1 = (chtr & RR_CHTR_MOD) >> RR_CHTR_MOD.trailing_zeros();
+            let t2 = (chtr & RR_CHTR_TXRX) >> RR_CHTR_TXRX.trailing_zeros();
+            b.rf_w(1, RR_RSV4, RR_RSV4_AGH, t1)?;
+            b.rf_w(1, RR_RSV4, RR_RSV4_PLLCH, t2)?;
         }
         let (rx_r, rx_m, rx_v) = if info.is_2g {
             (RR_RXG, RR_RXG_IQKMOD, 9)
         } else {
             (RR_RXAE, RR_RXAE_IQKMOD, 8)
         };
-        rf_w(io, path, RR_MOD, RR_MOD_MASK, 0xC)?;
-        rf_w(io, path, RR_MOD, RR_MOD_NBW, 0)?;
-        rf_w(io, path, rx_r, rx_m, rx_v)?;
-        io.delay_us(10);
+        b.rf_w(path, RR_MOD, RR_MOD_MASK, 0xC)?;
+        b.rf_w(path, RR_MOD, RR_MOD_NBW, 0)?;
+        b.rf_w(path, rx_r, rx_m, rx_v)?;
+        b.delay_us(10)?;
 
         let mut rx_fail = false;
         for gp in 0..4usize {
             if info.is_2g {
-                rf_w(io, path, RR_MOD, RR_MOD_M_RXG, RXK_G_GAIN[gp])?;
-                rf_w(io, path, RR_RXBB, RR_RXBB_VOBUF, RXK_G_ATT[gp])?;
+                b.rf_w(path, RR_MOD, RR_MOD_M_RXG, RXK_G_GAIN[gp])?;
+                b.rf_w(path, RR_RXBB, RR_RXBB_VOBUF, RXK_G_ATT[gp])?;
             } else {
-                rf_w(io, path, RR_MOD, RR_MOD_M_RXG, RXK_A_GAIN[gp])?;
-                rf_w(io, path, RR_RXA2, RR_RXA2_IATT, 0)?;
+                b.rf_w(path, RR_MOD, RR_MOD_M_RXG, RXK_A_GAIN[gp])?;
+                b.rf_w(path, RR_RXA2, RR_RXA2_IATT, 0)?;
             }
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_SEL, 1)?;
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_SET, 0)?;
-            phy_m(io, R_CFIR_LUT + p_sh8, B_CFIR_LUT_GP_V1, gp as u32)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_SEL, 1)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_SET, 0)?;
+            b.phy_m(R_CFIR_LUT + p_sh8, B_CFIR_LUT_GP_V1, gp as u32)?;
+            b.flush()?;
             let cmd = 0x008 | path_bit | ((0xC + u32::from(info.bw_code)) << 8);
             rx_fail = iqk_one_shot(io, path, cmd, 1)?;
         }
-        if path == 1 {
-            rf_w(io, 1, RR_IQKPLL, RR_IQKPLL_MOD, 0)?;
-        }
-        rf_w(io, path, RR_MOD, RR_MOD_NBW, bkrf0)?;
         let nb_rxcfir = if rx_fail { 0x4000_0002 } else { 0x4000_0000 };
 
         // `_iqk_restore` + `_iqk_afebb_restore`.
-        phy_w(io, R_TXIQC + p_sh8, nb_txcfir)?;
-        phy_w(io, R_RXIQC + p_sh8, nb_rxcfir)?;
-        phy_w(io, R_NCTL_CFG, 0x0000_1219 + (p_u32 << 4))?;
-        io.delay_us(200);
+        if path == 1 {
+            b.rf_w(1, RR_IQKPLL, RR_IQKPLL_MOD, 0)?;
+        }
+        b.rf_w(path, RR_MOD, RR_MOD_NBW, bkrf0)?;
+        b.phy_w(R_TXIQC + p_sh8, nb_txcfir)?;
+        b.phy_w(R_RXIQC + p_sh8, nb_rxcfir)?;
+        b.phy_w(R_NCTL_CFG, 0x0000_1219 + (p_u32 << 4))?;
+        b.delay_us(200)?;
+        b.flush()?;
         let _ = poll_phy(io, 0xBFF8, 0xFF, Some(0x55), 200, 20)?;
-        phy_write32_clr(io, R_NCTL_N1, 0xFF)?;
-        phy_m(io, R_NCTL_N1, B_NCTL_N1_CIP, 0)?;
-        phy_w(io, R_NCTL_RPT, 0)?;
-        phy_w(io, R_KIP_SYSCFG, 0x8000_0000)?;
-        rf_w(io, path, RR_LUTWE, RR_LUTWE_LOK, 0)?;
-        rf_w(io, path, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX)?;
-        rf_w(io, path, RR_RSV1, RR_RSV1_RST, 1)?;
-
+        b.phy_clr(R_NCTL_N1, 0xFF)?;
+        b.phy_m(R_NCTL_N1, B_NCTL_N1_CIP, 0)?;
+        b.phy_w(R_NCTL_RPT, 0)?;
+        b.phy_w(R_KIP_SYSCFG, 0x8000_0000)?;
+        b.rf_w(path, RR_LUTWE, RR_LUTWE_LOK, 0)?;
+        b.rf_w(path, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX)?;
+        b.rf_w(path, RR_RSV1, RR_RSV1_RST, 1)?;
         let restore = [
             rtw8852c_tables::IQK_AFEBB_RESTORE_DEFS_A,
             rtw8852c_tables::IQK_AFEBB_RESTORE_DEFS_B,
         ];
-        run_rfk_ops(io, restore[usize::from(path)])?;
-        phy_m(io, agc.0, agc.1, 1)?;
+        b.rfk_ops(restore[usize::from(path)])?;
+        b.phy_m(agc.0, agc.1, 1)?;
         for (i, &r) in BACKUP_BB.iter().enumerate() {
-            phy_w(io, r, bk_bb[i])?;
+            b.phy_w(r, bb_rd[i].value)?;
         }
         for (i, &r) in BACKUP_RF.iter().enumerate() {
-            rf_w(io, path, r, RFREG_MASK, bk_rf[i])?;
+            b.rf_w(path, r, RFREG_MASK, bk_rf[i])?;
         }
+        b.flush()?;
     }
     Ok(())
 }
@@ -2763,15 +2826,16 @@ fn tssi_ofdm_de_for_channel(efuse: &Rtl8852cEfuse, path: usize, info: &Rtw8852cC
     }
 }
 
-/// Programs TSSI closed-loop TX power calibration (`rtw8852c_tssi`).
+/// Programs TSSI closed-loop TX power calibration (`rtw8852c_tssi`) using a single shared batch.
 fn run_tssi_8852c<M: Rtw89Mmio + ?Sized>(
     io: &M,
     efuse: &Rtl8852cEfuse,
     info: &Rtw8852cChanInfo,
 ) -> Result<()> {
     use rtw8852c_tables as t;
-    run_rfk_ops(io, t::TSSI_DISABLE_DEFS_A)?;
-    run_rfk_ops(io, t::TSSI_DISABLE_DEFS_B)?;
+    let mut b = MmioBatch::new(io, REGPROXY_MAX_BATCH_OPS);
+    b.rfk_ops(t::TSSI_DISABLE_DEFS_A)?;
+    b.rfk_ops(t::TSSI_DISABLE_DEFS_B)?;
 
     let clk = u32::from(info.bw_code == 2);
     let band_idx = usize::from(info.is_2g);
@@ -2823,21 +2887,16 @@ fn run_tssi_8852c<M: Rtw89Mmio + ?Sized>(
 
     for path in 0..2usize {
         let sh = (path as u32) << 13;
-        let (adc_clk, tmeter, rfctm, tssi_base) = (
-            R_P0_TSSI_ADC_CLK | sh,
-            R_P0_TMETER | sh,
-            R_P0_RFCTM | sh,
-            R_P0_TSSI_BASE | sh,
-        );
-        run_rfk_ops(io, t::TSSI_SYS_DEFS)?;
-        phy_m(io, adc_clk, B_TSSI_ADC_CLK, clk)?;
+        let (tmeter, rfctm, tssi_base) = (R_P0_TMETER | sh, R_P0_RFCTM | sh, R_P0_TSSI_BASE | sh);
+        b.rfk_ops(t::TSSI_SYS_DEFS)?;
+        b.phy_m(R_P0_TSSI_ADC_CLK | sh, B_TSSI_ADC_CLK, clk)?;
         for ops in pre_ops[path] {
-            run_rfk_ops(io, ops)?;
+            b.rfk_ops(ops)?;
         }
 
         // `_tssi_set_tmeter_tbl`.
-        phy_m(io, tmeter, B_TMETER_DIS, 0)?;
-        phy_m(io, tmeter, B_TMETER_TRK, 1)?;
+        b.phy_m(tmeter, B_TMETER_DIS, 0)?;
+        b.phy_m(tmeter, B_TMETER_TRK, 1)?;
         let (thm_up, thm_down) = match (info.is_2g, path) {
             (true, 0) => (&TXPWR_TRACK_2GA_P, &TXPWR_TRACK_2GA_N),
             (true, _) => (&TXPWR_TRACK_2GB_P, &TXPWR_TRACK_2GB_N),
@@ -2850,7 +2909,6 @@ fn run_tssi_8852c<M: Rtw89Mmio + ?Sized>(
                 &TXPWR_TRACK_5GB_N[info.tssi_subband],
             ),
         };
-
         let mut thm_ofst = [0i8; 64];
         let thermal = thermals[path];
         let th_val = if thermal == 0xFF {
@@ -2858,8 +2916,8 @@ fn run_tssi_8852c<M: Rtw89Mmio + ?Sized>(
         } else {
             u32::from(thermal)
         };
-        phy_m(io, tmeter, B_TMETER_VAL, th_val)?;
-        phy_m(io, rfctm, B_RFCTM_VAL, th_val)?;
+        b.phy_m(tmeter, B_TMETER_VAL, th_val)?;
+        b.phy_m(rfctm, B_RFCTM_VAL, th_val)?;
         if thermal != 0xFF {
             for (j, slot) in thm_ofst[..32].iter_mut().enumerate() {
                 *slot = -thm_down[j.min(29)];
@@ -2875,16 +2933,16 @@ fn run_tssi_8852c<M: Rtw89Mmio + ?Sized>(
                 thm_ofst[i + 2] as u8,
                 thm_ofst[i + 3] as u8,
             ]);
-            phy_w(io, tssi_base + (i as u32), dw)?;
+            b.phy_w(tssi_base + (i as u32), dw)?;
         }
-        phy_m(io, rfctm, B_RFCTM_RDY, 1)?;
-        phy_m(io, rfctm, B_RFCTM_RDY, 0)?;
+        b.phy_m(rfctm, B_RFCTM_RDY, 1)?;
+        b.phy_m(rfctm, B_RFCTM_RDY, 0)?;
         for ops in post_ops[path] {
-            run_rfk_ops(io, ops)?;
+            b.rfk_ops(ops)?;
         }
     }
 
-    // 2. Enable TSSI (`_tssi_enable`).
+    // 2. Enable TSSI (`_tssi_enable`) & apply eFuse delta-E (`_tssi_set_efuse_to_de`).
     for ops in [
         t::TSSI_TRACK_DEFS_A,
         t::TSSI_TXAGC_OFST_MV_AVG_DEFS_A,
@@ -2893,22 +2951,20 @@ fn run_tssi_8852c<M: Rtw89Mmio + ?Sized>(
         t::TSSI_TXAGC_OFST_MV_AVG_DEFS_B,
         t::TSSI_ENABLE_DEFS_B,
     ] {
-        run_rfk_ops(io, ops)?;
+        b.rfk_ops(ops)?;
     }
-
-    // 3. Apply eFuse TSSI delta-E (`_tssi_set_efuse_to_de`).
     const TSSI_DE_MASK: u32 = 0x003F_F000;
     for path in 0..2usize {
         let sh = (path as u32) << 13;
         let cck_de = (i32::from(efuse.tssi_cck[path][0]) & 0x3FF) as u32;
-        phy_m(io, 0x5858 | sh, TSSI_DE_MASK, cck_de)?;
-        phy_m(io, 0x5860 | sh, TSSI_DE_MASK, cck_de)?;
+        b.phy_m(0x5858 | sh, TSSI_DE_MASK, cck_de)?;
+        b.phy_m(0x5860 | sh, TSSI_DE_MASK, cck_de)?;
         let ofdm_de = (tssi_ofdm_de_for_channel(efuse, path, info) & 0x3FF) as u32;
         for reg in [0x5828u32, 0x5830, 0x5838, 0x5840, 0x5848, 0x5850] {
-            phy_m(io, reg | sh, TSSI_DE_MASK, ofdm_de)?;
+            b.phy_m(reg | sh, TSSI_DE_MASK, ofdm_de)?;
         }
     }
-    Ok(())
+    b.flush()
 }
 
 /// Runs the essential bounded RTL8852CE RF calibration pipeline (**RCK -> DACK -> RX DCK ->
@@ -3057,6 +3113,25 @@ mod tests {
             Ok(())
         }
 
+        fn batch_ops(&self, ops: &mut [RegProxyBatchOp]) -> Result<()> {
+            if !ops.is_empty() {
+                *self.batch_calls.borrow_mut() += 1;
+            }
+            for op in ops.iter_mut() {
+                match op.op {
+                    REGPROXY_BATCH_OP_READ => op.value = self.read32(op.offset)?,
+                    REGPROXY_BATCH_OP_WRITE => self.write32(op.offset, op.value)?,
+                    REGPROXY_BATCH_OP_MASK_WRITE => {
+                        let cur = self.read32(op.offset)?;
+                        self.write32(op.offset, (cur & !op.mask) | (op.value & op.mask))?;
+                    }
+                    REGPROXY_BATCH_OP_DELAY_US => {}
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
         fn delay_us(&self, _us: u32) {}
 
         fn bar_length(&self) -> u64 {
@@ -3093,7 +3168,8 @@ mod tests {
         };
 
         init_bb_and_rf_8852c(&io, &efuse).expect("init_bb_and_rf");
-        assert!(*io.batch_calls.borrow() >= 3);
+        let after_init = *io.batch_calls.borrow();
+        assert!((3..40).contains(&after_init), "init batches={after_init}");
         // BB async reset released (`R_RSTB_ASYNC` BIT(1) == 1) & PD hit enabled (`B_PD_HIT_DIS == 0`).
         assert_ne!(
             io.read32(BB_CR_BASE + R_RSTB_ASYNC).unwrap() & B_RSTB_ASYNC_ALL,
@@ -3113,7 +3189,12 @@ mod tests {
         assert_ne!(gnt & B_AX_GNT_BT_RFC_S0_VAL, 0);
         assert_eq!(gnt & B_AX_WL_ACT_VAL, 0);
 
+        let before_tune = *io.batch_calls.borrow();
         tune_channel_8852c(&io, &efuse, 149, ChannelBandwidth::Mhz80).expect("tune ch149/80M");
+        assert!(
+            *io.batch_calls.borrow() - before_tune <= 10,
+            "tune_channel_8852c should batch into <=10 IOCTLs"
+        );
         assert_eq!(
             io.read32(BB_CR_BASE + R_FC0_V1).unwrap() & B_FC0_MSK_V1,
             5775
@@ -3176,8 +3257,14 @@ mod tests {
             u32::from_le_bytes([TXPWR_LMT_5G_1TX_MAC_DEFAULT as u8; 4])
         );
 
+        let before_rfk = *io.batch_calls.borrow();
         let rfk = run_essential_rfk_8852c(&io, &efuse, 149, ChannelBandwidth::Mhz80)
             .expect("essential rfk");
+        assert!(
+            *io.batch_calls.borrow() - before_rfk <= 120,
+            "run_essential_rfk_8852c batches={}",
+            *io.batch_calls.borrow() - before_rfk
+        );
         assert!(!rfk.skipped_mock);
         assert!(rfk.rck_done && rfk.dack_done && rfk.rxdck_done && rfk.iqk_done && rfk.tssi_done);
         // WLRFK cleared after RFK finishes.

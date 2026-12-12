@@ -13,10 +13,13 @@ use crate::error::{CoreError, Result};
 use owly_awdl::driver::Netif;
 use owly_awdl::{Ipv6Packet, MacAddr};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 use tokio::sync::{mpsc, watch};
 
 /// Default Windows Wintun adapter name for AWDL.
@@ -246,6 +249,22 @@ pub fn compute_file_sha256(path: &Path) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Process-wide cache of verified `(path, len, mtime) -> sha256` entries so repeated
+/// `WintunNetif::open` / `verify_dll_sha256` calls avoid re-reading and re-hashing `wintun.dll`.
+type DllShaCacheKey = (PathBuf, u64, SystemTime);
+const MAX_DLL_SHA_CACHE_ENTRIES: usize = 16;
+
+static VERIFIED_DLL_SHA_CACHE: LazyLock<Mutex<HashMap<DllShaCacheKey, [u8; 32]>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Verifies that `path` is an explicit file path (not a bare filename susceptible to
 /// Windows DLL search-order hijacking) and that its SHA-256 matches `expected_hex`.
 pub fn verify_dll_sha256(path: &Path, expected_hex: &str) -> Result<[u8; 32]> {
@@ -258,17 +277,34 @@ pub fn verify_dll_sha256(path: &Path, expected_hex: &str) -> Result<[u8; 32]> {
     }
 
     let expected = parse_sha256_hex(expected_hex)?;
-    let actual = compute_file_sha256(path)?;
 
-    // Constant-time comparison to avoid any side-channel habit.
-    let mut diff = 0u8;
-    for (&a, &b) in actual.iter().zip(expected.iter()) {
-        diff |= a ^ b;
+    // Fast path: reuse verified `(path, len, mtime) -> sha256` cached in this process.
+    let cache_key = std::fs::metadata(path).ok().and_then(|meta| {
+        meta.modified()
+            .ok()
+            .map(|mtime| (path.to_path_buf(), meta.len(), mtime))
+    });
+    if let Some(ref key) = cache_key
+        && let Ok(guard) = VERIFIED_DLL_SHA_CACHE.lock()
+        && let Some(cached) = guard.get(key)
+        && ct_eq_32(cached, &expected)
+    {
+        return Ok(*cached);
     }
-    if diff != 0 {
+
+    let actual = compute_file_sha256(path)?;
+    if !ct_eq_32(&actual, &expected) {
         return Err(CoreError::WintunIntegrityMismatch {
             reason: "SHA-256 digest of wintun.dll does not match expected hash".to_string(),
         });
+    }
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = VERIFIED_DLL_SHA_CACHE.lock()
+    {
+        if guard.len() >= MAX_DLL_SHA_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, actual);
     }
     Ok(actual)
 }
@@ -304,6 +340,7 @@ pub struct WintunNetif {
     session: std::sync::Arc<wintun::Session>,
     rx: mpsc::Receiver<io::Result<Ipv6Packet>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cleanup_wake: std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>,
     reader: Option<std::thread::JoinHandle<()>>,
     ipv6_cleanup: Option<std::thread::JoinHandle<()>>,
     interface_index: u32,
@@ -371,26 +408,37 @@ impl WintunNetif {
 
         let (tx, rx) = mpsc::channel(512);
         let stop = Arc::new(AtomicBool::new(false));
+        let cleanup_wake = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
 
-        let cleanup_stop = Arc::clone(&stop);
+        let wake_clone = Arc::clone(&cleanup_wake);
         let ipv6_cleanup = std::thread::Builder::new()
             .name("justdrop-wintun-ll-prune".to_string())
             .spawn(move || {
-                // Sweep at +150ms, +500ms, +1500ms after link-up (interruptible on stop).
-                for total_ms in [150u64, 350u64, 1000u64] {
-                    let mut remaining = total_ms;
-                    while remaining > 0 {
-                        if cleanup_stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let step = remaining.min(25);
-                        std::thread::sleep(Duration::from_millis(step));
-                        remaining -= step;
-                    }
-                    if cleanup_stop.load(Ordering::Acquire) {
+                // Sweep at +150ms, +500ms, +1500ms after link-up via Condvar (0 idle wakeups,
+                // instant wakeup on Drop).
+                let (lock, cvar) = &*wake_clone;
+                let mut stopped = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                for delay_ms in [150u64, 350u64, 1000u64] {
+                    if *stopped {
                         return;
                     }
+                    let (g, _) = match cvar.wait_timeout(stopped, Duration::from_millis(delay_ms)) {
+                        Ok(res) => res,
+                        Err(_) => return,
+                    };
+                    stopped = g;
+                    if *stopped {
+                        return;
+                    }
+                    drop(stopped);
                     let _ = prune_extra_link_local_ipv6(luid_raw, local_ipv6);
+                    stopped = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
                 }
             })
             .ok();
@@ -409,16 +457,23 @@ impl WintunNetif {
                     match reader_session.receive_blocking() {
                         Ok(packet) => {
                             let bytes = packet.bytes();
-                            // Filter to IPv6 packets only (version nibble == 6) and derive
-                            // AWDL link-layer MACs from modified EUI-64 / multicast addresses.
+                            // Skip non-IPv6 chatter (ARP, IPv4 SSDP/mDNS/DHCP/NBNS) before any
+                            // heap allocation.
+                            if bytes.len() < 40 || (bytes[0] >> 4) != 6 {
+                                continue;
+                            }
                             if let Some(ipv6) = Ipv6Packet::from_ip(bytes.to_vec()) {
                                 if tx.blocking_send(Ok(ipv6)).is_err() {
                                     break;
                                 }
-                            } else if bytes.len() >= 40 && (bytes[0] >> 4) == 6 {
+                            } else {
                                 dropped_mismatch_count = dropped_mismatch_count.saturating_add(1);
-                                let src = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).unwrap_or([0; 16]));
-                                let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).unwrap_or([0; 16]));
+                                let src = Ipv6Addr::from(
+                                    <[u8; 16]>::try_from(&bytes[8..24]).unwrap_or([0; 16]),
+                                );
+                                let dst = Ipv6Addr::from(
+                                    <[u8; 16]>::try_from(&bytes[24..40]).unwrap_or([0; 16]),
+                                );
                                 let now = Instant::now();
                                 if last_mismatch_log
                                     .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
@@ -461,6 +516,7 @@ impl WintunNetif {
             session,
             rx,
             stop,
+            cleanup_wake,
             reader: Some(reader),
             ipv6_cleanup,
             interface_index,
@@ -484,6 +540,13 @@ impl Drop for WintunNetif {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
         self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.cleanup_wake;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+            }
+            cvar.notify_all();
+        }
         let _ = self.session.shutdown();
         // Close and drain the bounded RX channel before joining so a worker blocked in
         // `tx.blocking_send(...)` on a full channel wakes immediately instead of deadlocking.
@@ -593,7 +656,6 @@ fn configure_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> Result<u32>
         });
     }
 
-    let _ = prune_extra_link_local_ipv6(luid_raw, local_ipv6);
     Ok(if_index)
 }
 
@@ -651,4 +713,38 @@ fn prune_extra_link_local_ipv6(luid_raw: u64, local_ipv6: Ipv6Addr) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_dll_sha256_caches_verified_digest_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let dll = dir.path().join("wintun-cache-test.dll");
+        let v1 = b"wintun-v1-binary-payload";
+        std::fs::write(&dll, v1).unwrap();
+        let h1: String = Sha256::digest(v1)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let d1 = verify_dll_sha256(&dll, &h1).unwrap();
+        // Second call hits cache and still rejects a mismatched hash.
+        assert_eq!(verify_dll_sha256(&dll, &h1).unwrap(), d1);
+        assert!(verify_dll_sha256(&dll, &"0".repeat(64)).is_err());
+
+        // Changing file length invalidates cache immediately.
+        let v2 = b"wintun-v2-modified-binary-payload-longer";
+        std::fs::write(&dll, v2).unwrap();
+        let h2: String = Sha256::digest(v2)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(verify_dll_sha256(&dll, &h1).is_err());
+        assert_eq!(
+            verify_dll_sha256(&dll, &h2).unwrap(),
+            Into::<[u8; 32]>::into(Sha256::digest(v2))
+        );
+    }
 }

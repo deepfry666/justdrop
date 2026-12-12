@@ -92,14 +92,15 @@ public sealed class ActiveTransferState
 
     public static AppleDeviceKind ClassifyDeviceModel(string? modelName, string? computerName = null)
     {
-        var text = $"{modelName} {computerName}";
-        if (text.Contains("iPad", StringComparison.OrdinalIgnoreCase))
+        if (ContainsIgnoreCase(modelName, "iPad") || ContainsIgnoreCase(computerName, "iPad"))
             return AppleDeviceKind.IPad;
-        if (text.Contains("Mac", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("iMac", StringComparison.OrdinalIgnoreCase))
+        if (ContainsIgnoreCase(modelName, "Mac") || ContainsIgnoreCase(computerName, "Mac"))
             return AppleDeviceKind.Mac;
         return AppleDeviceKind.IPhone;
     }
+
+    private static bool ContainsIgnoreCase(string? value, string needle) =>
+        value is not null && value.Contains(needle, StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>

@@ -10,7 +10,8 @@
 //!   explicit [`IdentityManager::sign_out`].
 
 use crate::cert::{
-    cert_sha256_fingerprint, parse_pem_or_der_certificate, parse_pem_or_der_private_key,
+    MAX_CERT_OR_KEY_BYTES, cert_sha256_fingerprint, parse_pem_or_der_certificate,
+    parse_pem_or_der_private_key, validate_asn1_der_sequence,
 };
 use crate::contacts::{
     BleShortHash, CertFingerprint, ContactBook, ContactHash, TrustedContact, VerifiedOwnDevice,
@@ -23,7 +24,7 @@ use crate::policy::{
 use crate::secret_store::SecretStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -55,22 +56,23 @@ fn sanitize_user_sid_suffix(user_sid: &str) -> Result<String> {
     Ok(sanitized)
 }
 
+fn scoped_key_for_user_sid(prefix: &str, user_sid: &str) -> Result<String> {
+    let sanitized = sanitize_user_sid_suffix(user_sid)?;
+    let key = format!("{prefix}_{sanitized}");
+    crate::secret_store::validate_secret_key(&key)?;
+    Ok(key)
+}
+
 /// Builds a validated per-user-SID secret store key (`apple_id_session_v1_<sid>`) so a
 /// SYSTEM service never shares one Apple ID session across multiple Windows accounts (Issue #19).
 pub fn session_key_for_user_sid(user_sid: &str) -> Result<String> {
-    let sanitized = sanitize_user_sid_suffix(user_sid)?;
-    let key = format!("{SESSION_SECRET_KEY}_{sanitized}");
-    crate::secret_store::validate_secret_key(&key)?;
-    Ok(key)
+    scoped_key_for_user_sid(SESSION_SECRET_KEY, user_sid)
 }
 
 /// Builds a validated per-user-SID secret store key (`trusted_contacts_v1_<sid>`) for
 /// standalone local trusted contacts.
 pub fn contacts_key_for_user_sid(user_sid: &str) -> Result<String> {
-    let sanitized = sanitize_user_sid_suffix(user_sid)?;
-    let key = format!("{CONTACTS_SECRET_KEY}_{sanitized}");
-    crate::secret_store::validate_secret_key(&key)?;
-    Ok(key)
+    scoped_key_for_user_sid(CONTACTS_SECRET_KEY, user_sid)
 }
 
 /// Default renewal lead time before certificate/session expiry (7 days).
@@ -245,27 +247,21 @@ struct StoredIdentitySession {
 mod opt_bytes_b64 {
     use crate::cert::{decode_base64, encode_base64};
     use serde::{Deserialize, Deserializer, Serializer};
-
     pub fn serialize<S: Serializer>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
+        v: &Option<Vec<u8>>,
+        s: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        match value {
-            Some(bytes) => serializer.serialize_some(&encode_base64(bytes)),
-            None => serializer.serialize_none(),
+        match v {
+            Some(b) => s.serialize_some(&encode_base64(b)),
+            None => s.serialize_none(),
         }
     }
-
     pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
+        d: D,
     ) -> std::result::Result<Option<Vec<u8>>, D::Error> {
-        let opt = Option::<String>::deserialize(deserializer)?;
-        match opt {
-            Some(encoded) => decode_base64(&encoded)
-                .map(Some)
-                .map_err(serde::de::Error::custom),
-            None => Ok(None),
-        }
+        Option::<String>::deserialize(d)?
+            .map(|e| decode_base64(&e).map_err(serde::de::Error::custom))
+            .transpose()
     }
 }
 
@@ -273,41 +269,30 @@ mod zeroizing_bytes_b64 {
     use crate::cert::{decode_base64, encode_base64};
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
-
     pub fn serialize<S: Serializer>(
-        value: &Zeroizing<Vec<u8>>,
-        serializer: S,
+        v: &Zeroizing<Vec<u8>>,
+        s: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let encoded = Zeroizing::new(encode_base64(value.as_slice()));
-        serializer.serialize_str(&encoded)
+        s.serialize_str(&Zeroizing::new(encode_base64(v.as_slice())))
     }
-
     pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
+        d: D,
     ) -> std::result::Result<Zeroizing<Vec<u8>>, D::Error> {
-        let encoded = Zeroizing::new(String::deserialize(deserializer)?);
-        let decoded = decode_base64(&encoded).map_err(serde::de::Error::custom)?;
-        Ok(Zeroizing::new(decoded))
+        let encoded = Zeroizing::new(String::deserialize(d)?);
+        decode_base64(&encoded)
+            .map(Zeroizing::new)
+            .map_err(serde::de::Error::custom)
     }
 }
 
 mod bytes_b64 {
     use crate::cert::{decode_base64, encode_base64};
     use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        value: &[u8],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let encoded = encode_base64(value);
-        serializer.serialize_str(&encoded)
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&encode_base64(v))
     }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Vec<u8>, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        decode_base64(&encoded).map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+        decode_base64(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -337,6 +322,7 @@ pub struct IdentityManager<S: SecretStore> {
     renewal_window_secs: u64,
     session: Option<StoredIdentitySession>,
     local_contacts: ContactBook,
+    loaded: bool,
 }
 
 impl<S: SecretStore> fmt::Debug for IdentityManager<S> {
@@ -355,14 +341,7 @@ impl<S: SecretStore> IdentityManager<S> {
     /// Creates a new [`IdentityManager`] backed by `store` using [`SESSION_SECRET_KEY`] and
     /// [`DEFAULT_RENEWAL_WINDOW_SECS`].
     pub fn new(store: S) -> Self {
-        Self {
-            store,
-            secret_key: SESSION_SECRET_KEY.to_string(),
-            contacts_secret_key: CONTACTS_SECRET_KEY.to_string(),
-            renewal_window_secs: DEFAULT_RENEWAL_WINDOW_SECS,
-            session: None,
-            local_contacts: ContactBook::new(),
-        }
+        Self::with_renewal_window(store, DEFAULT_RENEWAL_WINDOW_SECS)
     }
 
     /// Creates a new [`IdentityManager`] with a custom pre-expiry renewal window (in seconds).
@@ -374,21 +353,16 @@ impl<S: SecretStore> IdentityManager<S> {
             renewal_window_secs,
             session: None,
             local_contacts: ContactBook::new(),
+            loaded: false,
         }
     }
 
     /// Creates a new [`IdentityManager`] scoped to a specific Windows user SID (Issue #19).
     pub fn for_user_sid(store: S, user_sid: &str) -> Result<Self> {
-        let secret_key = session_key_for_user_sid(user_sid)?;
-        let contacts_secret_key = contacts_key_for_user_sid(user_sid)?;
-        Ok(Self {
-            store,
-            secret_key,
-            contacts_secret_key,
-            renewal_window_secs: DEFAULT_RENEWAL_WINDOW_SECS,
-            session: None,
-            local_contacts: ContactBook::new(),
-        })
+        let mut mgr = Self::new(store);
+        mgr.secret_key = session_key_for_user_sid(user_sid)?;
+        mgr.contacts_secret_key = contacts_key_for_user_sid(user_sid)?;
+        Ok(mgr)
     }
 
     /// Returns the active [`SecretStore`] key used for the Apple ID session by this manager.
@@ -401,21 +375,32 @@ impl<S: SecretStore> IdentityManager<S> {
         &self.contacts_secret_key
     }
 
+    /// Updates active keys for `user_sid`, returning `true` if keys were already selected & loaded.
+    fn select_user_sid_keys(&mut self, user_sid: &str) -> Result<bool> {
+        let next_key = session_key_for_user_sid(user_sid)?;
+        let next_contacts_key = contacts_key_for_user_sid(user_sid)?;
+        if self.secret_key == next_key && self.contacts_secret_key == next_contacts_key {
+            return Ok(self.loaded);
+        }
+        self.session = None;
+        self.local_contacts = ContactBook::new();
+        self.secret_key = next_key;
+        self.contacts_secret_key = next_contacts_key;
+        self.loaded = false;
+        Ok(false)
+    }
+
     /// Switches the active [`SecretStore`] keys to a specific Windows user SID, clearing any
     /// cached in-memory session/contacts from a previous user and loading the new user's persisted
     /// state.
     ///
-    /// If a persisted blob for `user_sid` is corrupted or can no longer be decrypted (for
-    /// example after a Windows password reset or DPAPI scope transition), the unreadable blob is
-    /// wiped and the manager resets cleanly instead of deadlocking subsequent sign-in attempts.
+    /// If this manager already loaded `user_sid`, returns the cached in-memory status without
+    /// redundant disk reads or DPAPI decryption. If a persisted blob for `user_sid` is corrupted
+    /// or undecryptable, the unreadable blob is wiped and the manager resets cleanly instead of
+    /// deadlocking subsequent sign-in attempts.
     pub fn switch_user_sid(&mut self, user_sid: &str) -> Result<IdentityStatus> {
-        let next_key = session_key_for_user_sid(user_sid)?;
-        let next_contacts_key = contacts_key_for_user_sid(user_sid)?;
-        if self.secret_key != next_key || self.contacts_secret_key != next_contacts_key {
-            self.session = None;
-            self.local_contacts = ContactBook::new();
-            self.secret_key = next_key;
-            self.contacts_secret_key = next_contacts_key;
+        if self.select_user_sid_keys(user_sid)? {
+            return Ok(self.status(unix_now()));
         }
         self.load_session_recovering()
     }
@@ -424,14 +409,7 @@ impl<S: SecretStore> IdentityManager<S> {
     /// previous blob, clearing any in-memory session/contacts so a fresh
     /// [`Self::sign_in_with_session`] can cleanly overwrite broken persisted state.
     pub fn select_user_sid_for_sign_in(&mut self, user_sid: &str) -> Result<()> {
-        let next_key = session_key_for_user_sid(user_sid)?;
-        let next_contacts_key = contacts_key_for_user_sid(user_sid)?;
-        if self.secret_key != next_key || self.contacts_secret_key != next_contacts_key {
-            self.session = None;
-            self.local_contacts = ContactBook::new();
-            self.secret_key = next_key;
-            self.contacts_secret_key = next_contacts_key;
-        }
+        let _ = self.select_user_sid_keys(user_sid)?;
         Ok(())
     }
 
@@ -458,7 +436,10 @@ impl<S: SecretStore> IdentityManager<S> {
             }
         }
         match self.load_session_record_at(now_unix) {
-            Ok(status) => Ok(status),
+            Ok(status) => {
+                self.loaded = true;
+                Ok(status)
+            }
             Err(err) if err.is_unrecoverable_credential_error() => {
                 tracing::warn!(
                     key = %self.secret_key,
@@ -466,6 +447,7 @@ impl<S: SecretStore> IdentityManager<S> {
                     "persisted identity credential blob is corrupted or undecryptable; clearing it and resetting to SignedOut"
                 );
                 self.session = None;
+                self.loaded = true;
                 let _ = self.store.delete(&self.secret_key);
                 Ok(IdentityStatus::SignedOut)
             }
@@ -504,16 +486,12 @@ impl<S: SecretStore> IdentityManager<S> {
                 reason: "session token cannot be empty".to_string(),
             });
         }
-        if input.expires_at_unix <= input.issued_at_unix {
-            return Err(IdentityError::InvalidSession {
-                reason: "session expiry must be strictly after issuance timestamp".to_string(),
-            });
-        }
-        if input.expires_at_unix <= now_unix {
-            return Err(IdentityError::InvalidSession {
-                reason: "cannot sign in with an already-expired session".to_string(),
-            });
-        }
+        validate_expiry_window(
+            input.issued_at_unix,
+            input.expires_at_unix,
+            now_unix,
+            "session",
+        )?;
 
         let cert_der = parse_pem_or_der_certificate(&input.identity_cert)?;
         let key_der = parse_pem_or_der_private_key(&input.identity_key)?;
@@ -538,6 +516,7 @@ impl<S: SecretStore> IdentityManager<S> {
 
         self.persist_record(&record)?;
         self.session = Some(record);
+        self.loaded = true;
 
         tracing::info!(
             cert_fp = %fingerprint,
@@ -554,7 +533,9 @@ impl<S: SecretStore> IdentityManager<S> {
     /// Deterministic-clock variant of [`Self::load_session`].
     pub fn load_session_at(&mut self, now_unix: u64) -> Result<IdentityStatus> {
         self.load_local_contacts()?;
-        self.load_session_record_at(now_unix)
+        let status = self.load_session_record_at(now_unix)?;
+        self.loaded = true;
+        Ok(status)
     }
 
     fn load_local_contacts(&mut self) -> Result<()> {
@@ -596,10 +577,19 @@ impl<S: SecretStore> IdentityManager<S> {
             });
         }
 
-        // Re-validate stored DER structures and certificate fingerprint integrity.
-        let validated_cert = parse_pem_or_der_certificate(&record.identity_cert_der)?;
-        let _validated_key = parse_pem_or_der_private_key(&record.identity_key_der)?;
-        let computed_fp = cert_sha256_fingerprint(&validated_cert);
+        // Re-validate stored raw DER structures and certificate fingerprint in-place (zero copies).
+        if record.identity_cert_der.len() > MAX_CERT_OR_KEY_BYTES
+            || record.identity_key_der.len() > MAX_CERT_OR_KEY_BYTES
+        {
+            return Err(IdentityError::InvalidCertificate {
+                reason: format!(
+                    "persisted certificate or key exceeds maximum allowed size ({MAX_CERT_OR_KEY_BYTES} bytes)"
+                ),
+            });
+        }
+        validate_asn1_der_sequence(&record.identity_cert_der, "X.509 certificate")?;
+        validate_asn1_der_sequence(&record.identity_key_der, "private key")?;
+        let computed_fp = cert_sha256_fingerprint(&record.identity_cert_der);
         if computed_fp != record.cert_fingerprint_sha256 {
             return Err(IdentityError::InvalidSession {
                 reason: "persisted certificate fingerprint does not match certificate DER"
@@ -611,37 +601,58 @@ impl<S: SecretStore> IdentityManager<S> {
         Ok(self.status(now_unix))
     }
 
+    fn unique_contact_count(&self, session_book: &ContactBook) -> usize {
+        if self.local_contacts.contact_count() == 0 {
+            return session_book.contact_count();
+        }
+        if session_book.contact_count() == 0 {
+            return self.local_contacts.contact_count();
+        }
+        let mut ids: HashSet<&str> = HashSet::with_capacity(
+            session_book.contact_count() + self.local_contacts.contact_count(),
+        );
+        for c in session_book.contacts() {
+            ids.insert(c.contact_id.as_str());
+        }
+        for c in self.local_contacts.contacts() {
+            ids.insert(c.contact_id.as_str());
+        }
+        ids.len()
+    }
+
     /// Computes the non-secret [`IdentityStatus`] at `now_unix`.
     pub fn status(&self, now_unix: u64) -> IdentityStatus {
         let Some(sess) = self.session.as_ref() else {
             return IdentityStatus::SignedOut;
         };
-
-        if now_unix >= sess.expires_at_unix {
+        let account_hint_redacted = sess.account_hint_redacted.clone();
+        let expires_at_unix = sess.expires_at_unix;
+        let cert_fingerprint_sha256 = sess.cert_fingerprint_sha256.to_hex();
+        if now_unix >= expires_at_unix {
             return IdentityStatus::Expired {
-                account_hint_redacted: sess.account_hint_redacted.clone(),
-                expires_at_unix: sess.expires_at_unix,
-                cert_fingerprint_sha256: sess.cert_fingerprint_sha256.to_hex(),
+                account_hint_redacted,
+                expires_at_unix,
+                cert_fingerprint_sha256,
             };
         }
-
-        let contact_count = self.all_trusted_contacts().len();
-        let remaining = sess.expires_at_unix - now_unix;
+        let contact_count = self.unique_contact_count(&sess.contact_book);
+        let own_device_count = sess.contact_book.own_device_count();
+        let remaining = expires_at_unix - now_unix;
         if remaining <= self.renewal_window_secs {
             IdentityStatus::ExpiringSoon {
-                account_hint_redacted: sess.account_hint_redacted.clone(),
-                expires_at_unix: sess.expires_at_unix,
-                cert_fingerprint_sha256: sess.cert_fingerprint_sha256.to_hex(),
-                own_device_count: sess.contact_book.own_device_count(),
+                account_hint_redacted,
+                expires_at_unix,
+                cert_fingerprint_sha256,
+                own_device_count,
                 contact_count,
                 seconds_remaining: remaining,
             }
         } else {
             IdentityStatus::Active {
-                account_hint_redacted: sess.account_hint_redacted.clone(),
-                expires_at_unix: sess.expires_at_unix,
-                cert_fingerprint_sha256: sess.cert_fingerprint_sha256.to_hex(),
-                own_device_count: sess.contact_book.own_device_count(),
+                account_hint_redacted,
+                expires_at_unix,
+                cert_fingerprint_sha256,
+                own_device_count,
                 contact_count,
             }
         }
@@ -650,10 +661,9 @@ impl<S: SecretStore> IdentityManager<S> {
     /// Returns `true` when a signed-in session is expiring soon or already expired and
     /// requires certificate/session renewal.
     pub fn needs_renewal(&self, now_unix: u64) -> bool {
-        matches!(
-            self.status(now_unix),
-            IdentityStatus::ExpiringSoon { .. } | IdentityStatus::Expired { .. }
-        )
+        self.session.as_ref().is_some_and(|sess| {
+            sess.expires_at_unix.saturating_sub(now_unix) <= self.renewal_window_secs
+        })
     }
 
     /// Rotates the active identity certificate, private key, and optional session token,
@@ -671,17 +681,12 @@ impl<S: SecretStore> IdentityManager<S> {
         let Some(existing) = self.session.as_ref() else {
             return Err(IdentityError::NotSignedIn);
         };
-
-        if rotation.expires_at_unix <= rotation.issued_at_unix {
-            return Err(IdentityError::InvalidSession {
-                reason: "rotated certificate expiry must be strictly after issuance".to_string(),
-            });
-        }
-        if rotation.expires_at_unix <= now_unix {
-            return Err(IdentityError::InvalidSession {
-                reason: "cannot rotate to an already-expired certificate".to_string(),
-            });
-        }
+        validate_expiry_window(
+            rotation.issued_at_unix,
+            rotation.expires_at_unix,
+            now_unix,
+            "rotated certificate",
+        )?;
         if let Some(ref token) = rotation.new_session_token
             && token.is_empty()
         {
@@ -810,26 +815,24 @@ impl<S: SecretStore> IdentityManager<S> {
     pub fn generate_active_ble_short_hashes_at(&self, now_unix: u64) -> Vec<BleShortHash> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
+        let mut push = |short: BleShortHash| {
+            if seen.insert(short) {
+                out.push(short);
+            }
+        };
         if let Some(sess) = self.session.as_ref() {
             if now_unix >= sess.expires_at_unix {
                 return Vec::new();
             }
             for hash in &sess.self_identifiers {
-                let short = hash.ble_short_hash();
-                if seen.insert(short) {
-                    out.push(short);
-                }
+                push(hash.ble_short_hash());
             }
             for short in sess.contact_book.contact_ble_short_hashes() {
-                if seen.insert(short) {
-                    out.push(short);
-                }
+                push(short);
             }
         }
         for short in self.local_contacts.contact_ble_short_hashes() {
-            if seen.insert(short) {
-                out.push(short);
-            }
+            push(short);
         }
         out
     }
@@ -921,9 +924,21 @@ impl<S: SecretStore> IdentityManager<S> {
     /// Stores or clears the Apple-signed CMS `SenderRecordData` blob for outbound authenticated
     /// AirDrop `/Discover` and `/Ask` requests, persisting it via [`SecretStore`].
     pub fn set_identity_sender_record(&mut self, record: Option<Vec<u8>>) -> Result<()> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        sess.sender_record_cms = record.filter(|b| !b.is_empty());
-        self.persist_current()
+        let next = record.filter(|b| !b.is_empty());
+        let prev = {
+            let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
+            if sess.sender_record_cms == next {
+                return Ok(());
+            }
+            std::mem::replace(&mut sess.sender_record_cms, next)
+        };
+        if let Err(err) = self.persist_current() {
+            if let Some(sess) = self.session.as_mut() {
+                sess.sender_record_cms = prev;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Returns the active session's Apple ID DSID, if signed in.
@@ -946,16 +961,14 @@ impl<S: SecretStore> IdentityManager<S> {
     /// standalone local contact book, deduplicated by `contact_id`.
     pub fn all_trusted_contacts(&self) -> Vec<TrustedContact> {
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        if let Some(sess) = self.session.as_ref() {
-            for contact in sess.contact_book.contacts() {
-                if seen.insert(contact.contact_id.clone()) {
-                    out.push(contact.clone());
-                }
-            }
-        }
-        for contact in self.local_contacts.contacts() {
-            if seen.insert(contact.contact_id.clone()) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for contact in self
+            .session
+            .iter()
+            .flat_map(|s| s.contact_book.contacts())
+            .chain(self.local_contacts.contacts())
+        {
+            if seen.insert(contact.contact_id.as_str()) {
                 out.push(contact.clone());
             }
         }
@@ -980,124 +993,173 @@ impl<S: SecretStore> IdentityManager<S> {
         self.session.as_ref().map(|s| s.identity_key_der.as_slice())
     }
 
+    fn mutate_session_book<R>(
+        &mut self,
+        f: impl FnOnce(&mut StoredIdentitySession) -> Result<(bool, R)>,
+    ) -> Result<R> {
+        let (changed, res, prev) = {
+            let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
+            let prev = sess.contact_book.clone();
+            let (changed, res) = f(sess)?;
+            (changed, res, prev)
+        };
+        if changed && let Err(err) = self.persist_current() {
+            if let Some(sess) = self.session.as_mut() {
+                sess.contact_book = prev;
+            }
+            return Err(err);
+        }
+        Ok(res)
+    }
+
     /// Adds or replaces a trusted contact and re-persists via [`SecretStore`].
     ///
     /// When signed into an Apple ID session, updates the session contact book; when signed
     /// out, persists into the standalone per-user local trusted contact book so users can
     /// authorize trusted contacts without importing an Apple ID PEM session.
     pub fn upsert_trusted_contact(&mut self, contact: TrustedContact) -> Result<()> {
-        if let Some(sess) = self.session.as_mut() {
-            sess.contact_book.upsert_contact(contact);
-            self.persist_current()
+        if self.session.is_some() {
+            self.mutate_session_book(|s| {
+                s.contact_book.upsert_contact(contact);
+                Ok((true, ()))
+            })
         } else {
+            let prev = self.local_contacts.clone();
             self.local_contacts.upsert_contact(contact);
-            self.persist_local_contacts()
+            if let Err(err) = self.persist_local_contacts() {
+                self.local_contacts = prev;
+                return Err(err);
+            }
+            Ok(())
         }
+    }
+
+    fn mutate_contacts_and_persist(
+        &mut self,
+        mut op: impl FnMut(&mut ContactBook) -> bool,
+    ) -> Result<bool> {
+        let prev_sess = self.session.as_ref().map(|s| s.contact_book.clone());
+        let prev_local = self.local_contacts.clone();
+        let removed_session = self
+            .session
+            .as_mut()
+            .is_some_and(|s| op(&mut s.contact_book));
+        let removed_local = op(&mut self.local_contacts);
+        if removed_session && let Err(err) = self.persist_current() {
+            if let (Some(sess), Some(prev)) = (self.session.as_mut(), prev_sess) {
+                sess.contact_book = prev;
+            }
+            self.local_contacts = prev_local;
+            return Err(err);
+        }
+        if removed_local && let Err(err) = self.persist_local_contacts() {
+            self.local_contacts = prev_local;
+            return Err(err);
+        }
+        Ok(removed_session || removed_local)
     }
 
     /// Removes a trusted contact by ID across both the active session (if signed in) and the
     /// standalone local trusted contact book, re-persisting whichever changed.
     pub fn remove_trusted_contact(&mut self, contact_id: &str) -> Result<bool> {
-        let mut removed_session = false;
-        if let Some(sess) = self.session.as_mut() {
-            removed_session = sess.contact_book.remove_contact(contact_id);
-        }
-        let removed_local = self.local_contacts.remove_contact(contact_id);
-        if removed_session {
-            self.persist_current()?;
-        }
-        if removed_local {
-            self.persist_local_contacts()?;
-        }
-        Ok(removed_session || removed_local)
+        self.mutate_contacts_and_persist(|book| book.remove_contact(contact_id))
     }
 
     /// Removes a trusted contact identifier by its SHA-256 [`ContactHash`] across both the
     /// active session (if signed in) and standalone local trusted contacts, re-persisting.
     pub fn remove_trusted_contact_by_hash(&mut self, hash: &ContactHash) -> Result<bool> {
-        let mut removed_session = false;
-        if let Some(sess) = self.session.as_mut() {
-            removed_session = sess.contact_book.remove_contact_by_hash(hash);
-        }
-        let removed_local = self.local_contacts.remove_contact_by_hash(hash);
-        if removed_session {
-            self.persist_current()?;
-        }
-        if removed_local {
-            self.persist_local_contacts()?;
-        }
-        Ok(removed_session || removed_local)
+        self.mutate_contacts_and_persist(|book| book.remove_contact_by_hash(hash))
     }
 
     /// Registers or updates a cryptographically verified own device belonging to the active
     /// session's Apple ID DSID and re-persists.
     pub fn register_own_device(&mut self, device: VerifiedOwnDevice) -> Result<()> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        if device.apple_dsid != sess.account_dsid {
-            return Err(IdentityError::InvalidIdentifier {
-                kind: "apple_dsid",
-                reason: "own device DSID does not match active Apple ID session".to_string(),
-            });
-        }
-        sess.contact_book.upsert_own_device(device)?;
-        self.persist_current()
+        self.mutate_session_book(|sess| {
+            if device.apple_dsid != sess.account_dsid {
+                return Err(IdentityError::InvalidIdentifier {
+                    kind: "apple_dsid",
+                    reason: "own device DSID does not match active Apple ID session".to_string(),
+                });
+            }
+            sess.contact_book.upsert_own_device(device)?;
+            Ok((true, ()))
+        })
     }
 
     /// Removes a verified own device by certificate fingerprint and re-persists.
     pub fn remove_own_device(&mut self, cert_fingerprint: &CertFingerprint) -> Result<bool> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        let removed = sess.contact_book.remove_own_device(cert_fingerprint);
-        if removed {
-            self.persist_current()?;
-        }
-        Ok(removed)
+        self.mutate_session_book(|sess| {
+            let removed = sess.contact_book.remove_own_device(cert_fingerprint);
+            Ok((removed, removed))
+        })
     }
 
     /// Enables or disables cryptographic own-device auto-accept and re-persists.
     pub fn set_auto_accept_own_devices(&mut self, enabled: bool) -> Result<()> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        sess.auto_accept_own_devices = enabled;
-        self.persist_current()
+        let prev = {
+            let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
+            if sess.auto_accept_own_devices == enabled {
+                return Ok(());
+            }
+            std::mem::replace(&mut sess.auto_accept_own_devices, enabled)
+        };
+        if let Err(err) = self.persist_current() {
+            if let Some(sess) = self.session.as_mut() {
+                sess.auto_accept_own_devices = prev;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Adds one of the signed-in user's own canonicalized identifier hashes for BLE wake
     /// advertisements and re-persists.
     pub fn add_self_identifier(&mut self, hash: ContactHash) -> Result<()> {
-        let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
-        if !sess.self_identifiers.iter().any(|h| h == &hash) {
-            sess.self_identifiers.push(hash);
-            self.persist_current()?;
+        let added = {
+            let sess = self.session.as_mut().ok_or(IdentityError::NotSignedIn)?;
+            if !sess.self_identifiers.iter().any(|h| h == &hash) {
+                sess.self_identifiers.push(hash);
+                true
+            } else {
+                false
+            }
+        };
+        if added && let Err(err) = self.persist_current() {
+            if let Some(sess) = self.session.as_mut() {
+                sess.self_identifiers.pop();
+            }
+            return Err(err);
         }
         Ok(())
+    }
+
+    fn persist_json<T: Serialize>(&self, key: &str, value: &T, label: &str) -> Result<()> {
+        let serialized = Zeroizing::new(serde_json::to_vec(value).map_err(|_| {
+            IdentityError::Serialization {
+                reason: format!("failed to serialize {label}"),
+            }
+        })?);
+        self.store.store(key, &serialized)
     }
 
     fn persist_local_contacts(&self) -> Result<()> {
         if self.local_contacts.contact_count() == 0 && self.local_contacts.own_device_count() == 0 {
             return self.store.delete(&self.contacts_secret_key);
         }
-        let serialized =
-            Zeroizing::new(serde_json::to_vec(&self.local_contacts).map_err(|_| {
-                IdentityError::Serialization {
-                    reason: "failed to serialize local trusted contacts".to_string(),
-                }
-            })?);
-        self.store.store(&self.contacts_secret_key, &serialized)
+        self.persist_json(
+            &self.contacts_secret_key,
+            &self.local_contacts,
+            "local trusted contacts",
+        )
     }
 
     fn persist_current(&self) -> Result<()> {
-        let Some(sess) = self.session.as_ref() else {
-            return Err(IdentityError::NotSignedIn);
-        };
+        let sess = self.session.as_ref().ok_or(IdentityError::NotSignedIn)?;
         self.persist_record(sess)
     }
 
     fn persist_record(&self, record: &StoredIdentitySession) -> Result<()> {
-        let serialized = Zeroizing::new(serde_json::to_vec(record).map_err(|_| {
-            IdentityError::Serialization {
-                reason: "failed to serialize identity session".to_string(),
-            }
-        })?);
-        self.store.store(&self.secret_key, &serialized)
+        self.persist_json(&self.secret_key, record, "identity session")
     }
 }
 
@@ -1113,28 +1175,33 @@ pub fn redact_account_hint(raw: &str) -> String {
         return "***".to_string();
     }
 
+    fn take_prefix(s: &str, n: usize) -> &str {
+        s.char_indices().nth(n).map_or(s, |(idx, _)| &s[..idx])
+    }
+
     if let Some((local, domain)) = trimmed.split_once('@') {
-        let local_chars: Vec<char> = local.chars().collect();
-        let prefix: String = if local_chars.len() >= 3 {
-            local_chars[..2].iter().collect()
+        let prefix = if local.chars().nth(2).is_some() {
+            take_prefix(local, 2)
         } else {
-            String::new()
+            ""
         };
         let domain_lower = domain.to_ascii_lowercase();
         return format!("{prefix}***@{domain_lower}");
     }
 
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 4 {
+    let char_count = trimmed.chars().count();
+    if char_count <= 4 {
         return "***".to_string();
     }
-    if chars[0] == '+' && chars.len() >= 7 {
-        let head: String = chars[..2].iter().collect();
-        let tail: String = chars[chars.len() - 4..].iter().collect();
-        return format!("{head}***{tail}");
+    let head = take_prefix(trimmed, 2);
+    if trimmed.starts_with('+') && char_count >= 7 {
+        let tail_start = trimmed
+            .char_indices()
+            .nth(char_count - 4)
+            .map_or(0, |(idx, _)| idx);
+        return format!("{head}***{}", &trimmed[tail_start..]);
     }
 
-    let head: String = chars[..2].iter().collect();
     format!("{head}***")
 }
 
@@ -1151,19 +1218,12 @@ fn collect_ble_short_hashes(identifiers: &[ContactHash]) -> Vec<BleShortHash> {
 }
 
 fn hashes_to_advert_slots(hashes: Vec<BleShortHash>) -> [[u8; 2]; 4] {
-    let mut slots = [[0u8; 2]; 4];
-    for (slot, hash) in slots.iter_mut().zip(hashes) {
-        *slot = hash.into_bytes();
-    }
-    slots
+    hashes_to_rotating_advert_slots(&hashes, 0)
 }
 
 fn hashes_to_rotating_advert_slots(hashes: &[BleShortHash], window_index: usize) -> [[u8; 2]; 4] {
-    if hashes.is_empty() {
-        return [[0u8; 2]; 4];
-    }
+    let mut slots = [[0u8; 2]; 4];
     if hashes.len() <= 4 {
-        let mut slots = [[0u8; 2]; 4];
         for (slot, hash) in slots.iter_mut().zip(hashes.iter().copied()) {
             *slot = hash.into_bytes();
         }
@@ -1171,22 +1231,35 @@ fn hashes_to_rotating_advert_slots(hashes: &[BleShortHash], window_index: usize)
     }
     let num_windows = hashes.len().div_ceil(4);
     let start = (window_index % num_windows) * 4;
-    let mut slots = [[0u8; 2]; 4];
     for (offset, slot) in slots.iter_mut().enumerate() {
-        let idx = (start + offset) % hashes.len();
-        *slot = hashes[idx].into_bytes();
+        *slot = hashes[(start + offset) % hashes.len()].into_bytes();
     }
     slots
 }
 
 fn dedup_hashes(hashes: Vec<ContactHash>) -> Vec<ContactHash> {
+    let mut seen = HashSet::with_capacity(hashes.len());
     let mut out = Vec::with_capacity(hashes.len());
     for h in hashes {
-        if !out.iter().any(|existing| existing == &h) {
+        if seen.insert(h) {
             out.push(h);
         }
     }
     out
+}
+
+fn validate_expiry_window(issued: u64, expires: u64, now: u64, label: &str) -> Result<()> {
+    if expires <= issued {
+        return Err(IdentityError::InvalidSession {
+            reason: format!("{label} expiry must be strictly after issuance"),
+        });
+    }
+    if expires <= now {
+        return Err(IdentityError::InvalidSession {
+            reason: format!("cannot use an already-expired {label}"),
+        });
+    }
+    Ok(())
 }
 
 /// Returns the current Unix timestamp in seconds.
@@ -1576,5 +1649,79 @@ mod tests {
         assert_eq!(slots[1], expected_phone.into_bytes());
         assert_eq!(slots[2], [0, 0]);
         assert_eq!(slots[3], [0, 0]);
+    }
+
+    #[test]
+    fn manager_skips_redundant_io_and_rolls_back_state_on_store_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: InMemorySecretStore,
+            loads: AtomicUsize,
+            stores: AtomicUsize,
+            fail_store: AtomicBool,
+        }
+        impl SecretStore for CountingStore {
+            fn store(&self, key: &str, plaintext: &[u8]) -> Result<()> {
+                self.stores.fetch_add(1, Ordering::Relaxed);
+                if self.fail_store.load(Ordering::Relaxed) {
+                    return Err(IdentityError::SecretStore {
+                        reason: "injected".into(),
+                    });
+                }
+                self.inner.store(key, plaintext)
+            }
+            fn load(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                self.inner.load(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+        }
+
+        let store = CountingStore {
+            inner: InMemorySecretStore::new(),
+            loads: AtomicUsize::new(0),
+            stores: AtomicUsize::new(0),
+            fail_store: AtomicBool::new(false),
+        };
+        let mut mgr = IdentityManager::new(store);
+        let sid = "S-1-5-21-999";
+        let _ = mgr.switch_user_sid(sid).unwrap();
+        let loads_after_first = mgr.secret_store().loads.load(Ordering::Relaxed);
+        // Repeat switch_user_sid for already-loaded SID must NOT re-read from SecretStore.
+        let _ = mgr.switch_user_sid(sid).unwrap();
+        assert_eq!(
+            mgr.secret_store().loads.load(Ordering::Relaxed),
+            loads_after_first
+        );
+
+        let (input, _) = sample_session_input(42);
+        mgr.sign_in_with_session_at(input, NOW).unwrap();
+        let stores_base = mgr.secret_store().stores.load(Ordering::Relaxed);
+
+        // No-op mutations must NOT rewrite DPAPI blobs.
+        mgr.set_auto_accept_own_devices(false).unwrap();
+        mgr.set_identity_sender_record(None).unwrap();
+        assert_eq!(
+            mgr.secret_store().stores.load(Ordering::Relaxed),
+            stores_base
+        );
+
+        // Failed store must roll back in-memory state cleanly (no state divergence).
+        mgr.secret_store().fail_store.store(true, Ordering::Relaxed);
+        assert!(mgr.set_auto_accept_own_devices(true).is_err());
+        assert!(!mgr.auto_accept_own_devices());
+        assert!(mgr.set_identity_sender_record(Some(vec![1, 2, 3])).is_err());
+        assert!(mgr.identity_sender_record().is_none());
+        let h = ContactHash::from_email("rollback@example.com").unwrap();
+        assert!(
+            mgr.upsert_trusted_contact(TrustedContact::new("rb", vec![h]))
+                .is_err()
+        );
+        assert_eq!(mgr.contact_book().unwrap().contact_count(), 0);
+        assert!(mgr.add_self_identifier(h).is_err());
+        assert!(!mgr.self_identifiers().contains(&h));
     }
 }

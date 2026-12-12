@@ -10,7 +10,11 @@
 //!   `tx_wp_stale_reclaimed`, VHT80/MCS rate ladder, and A-MPDU / ADDBA stats).
 
 use crate::commands::receive::VerifyingMotwWriter;
-use crate::commands::rpc_client::{RpcSession, connect_windows_pipe};
+use crate::commands::rpc_client::{
+    RpcSession, TransferWaitResult, connect_windows_pipe, snapshot_event_seq,
+    wait_for_transfer_events,
+};
+use crate::commands::send::strip_windows_verbatim_drive_prefix;
 use crate::error::{
     CliError, Result, format_bytes, hex_encode, sanitize_terminal_text, sha256_file_hex,
 };
@@ -22,14 +26,15 @@ use justdrop_core::{
     MotwWriter, SendOutcome, VisibilityMode,
 };
 use justdrop_radio_proto::{ChannelBandwidth, MockAirConfig, MockAirMedium, RadioBackend};
-use justdrop_service::{CONTROL_PIPE_PATH, SendFilesResult, WaitEventsParams};
+use justdrop_service::{CONTROL_PIPE_PATH, SendFilesResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -147,6 +152,31 @@ pub struct BenchRunRecord {
     /// Error reason if `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl BenchRunRecord {
+    fn fail(
+        iteration: usize,
+        size_bytes: u64,
+        elapsed_ms: u64,
+        progress_updates: usize,
+        sha256_verified: Option<bool>,
+        transfer_id: Option<u64>,
+        error: String,
+    ) -> Self {
+        Self {
+            iteration,
+            size_bytes,
+            ok: false,
+            elapsed_ms,
+            throughput_mb_s: 0.0,
+            data_phase_mb_s: None,
+            progress_updates,
+            sha256_verified,
+            transfer_id,
+            error: Some(error),
+        }
+    }
 }
 
 /// Aggregated statistics for one payload size across `--repeat` runs.
@@ -466,21 +496,33 @@ fn resolve_sizes(args: &BenchArgs) -> Result<Vec<SizeSpec>> {
 }
 
 /// Writes a deterministic incompressible binary payload of `size_bytes` to `path` using streaming
-/// 64 KiB writes and returns its lowercase SHA-256 hex digest.
+/// 256 KiB writes and returns its lowercase SHA-256 hex digest.
 pub fn write_deterministic_payload(path: &Path, size_bytes: u64, seed: u64) -> Result<String> {
-    let file = File::create(path)
+    Ok(
+        write_deterministic_payload_inner(path, size_bytes, seed, true)?
+            .expect("sha256 computed when requested"),
+    )
+}
+
+fn write_deterministic_payload_inner(
+    path: &Path,
+    size_bytes: u64,
+    seed: u64,
+    compute_sha256: bool,
+) -> Result<Option<String>> {
+    const CHUNK_LEN: usize = 256 * 1024;
+    let mut file = File::create(path)
         .map_err(|e| CliError::io(format!("create benchmark payload {}", path.display()), e))?;
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
+    let mut hasher = compute_sha256.then(Sha256::new);
     let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
     if state == 0 {
         state = 0xD1B5_4A32_D192_ED03;
     }
 
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0u8; CHUNK_LEN];
     let mut remaining = size_bytes;
     while remaining > 0 {
-        let to_write = (remaining as usize).min(chunk.len());
+        let to_write = (remaining as usize).min(CHUNK_LEN);
         let mut i = 0;
         while i + 8 <= to_write {
             state ^= state >> 12;
@@ -498,17 +540,17 @@ pub fn write_deterministic_payload(path: &Path, size_bytes: u64, seed: u64) -> R
             chunk[i] = val as u8;
             i += 1;
         }
-        writer
-            .write_all(&chunk[..to_write])
+        file.write_all(&chunk[..to_write])
             .map_err(|e| CliError::io(format!("write benchmark payload {}", path.display()), e))?;
-        hasher.update(&chunk[..to_write]);
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk[..to_write]);
+        }
         remaining -= to_write as u64;
     }
-    writer
-        .flush()
+    file.flush()
         .map_err(|e| CliError::io(format!("flush benchmark payload {}", path.display()), e))?;
 
-    Ok(hex_encode(&hasher.finalize()))
+    Ok(hasher.map(|h| hex_encode(&h.finalize())))
 }
 
 // ============================================================================
@@ -582,11 +624,25 @@ async fn run_loopback(args: &BenchArgs) -> Result<BenchReport> {
                     }
                 };
                 offer.accept();
-                match tokio::time::timeout(Duration::from_secs(60), rx_events.recv()).await {
-                    Ok(Some(EngineEvent::TransferReceived(tr))) => Ok(tr),
-                    Ok(Some(other)) => Err(format!("expected TransferReceived, got {other:?}")),
-                    Ok(None) => Err("receiver channel closed before TransferReceived".to_string()),
-                    Err(_) => Err("timed out awaiting TransferReceived".to_string()),
+                let transfer_deadline = Instant::now() + Duration::from_secs(args.timeout_secs);
+                loop {
+                    let rem = transfer_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err("timed out awaiting TransferReceived".to_string());
+                    }
+                    match tokio::time::timeout(rem, rx_events.recv()).await {
+                        Ok(Some(EngineEvent::TransferReceived(tr))) => return Ok(tr),
+                        Ok(Some(EngineEvent::Discovered { .. })) => continue,
+                        Ok(Some(other)) => {
+                            return Err(format!("expected TransferReceived, got {other:?}"));
+                        }
+                        Ok(None) => {
+                            return Err(
+                                "receiver channel closed before TransferReceived".to_string()
+                            );
+                        }
+                        Err(_) => return Err("timed out awaiting TransferReceived".to_string()),
+                    }
                 }
             };
 
@@ -636,30 +692,33 @@ async fn run_loopback(args: &BenchArgs) -> Result<BenchReport> {
                         error: err_msg,
                     });
                 }
-                (Ok(outcome), _) => runs.push(BenchRunRecord {
-                    iteration: iter,
-                    size_bytes: spec.bytes,
-                    ok: false,
+                (Ok(SendOutcome::Delivered), Err(recv_err)) => runs.push(BenchRunRecord::fail(
+                    iter,
+                    spec.bytes,
                     elapsed_ms,
-                    throughput_mb_s: 0.0,
-                    data_phase_mb_s: None,
                     progress_updates,
-                    sha256_verified: Some(false),
-                    transfer_id: None,
-                    error: Some(format!("unexpected send outcome: {outcome:?}")),
-                }),
-                (Err(err), _) => runs.push(BenchRunRecord {
-                    iteration: iter,
-                    size_bytes: spec.bytes,
-                    ok: false,
+                    Some(false),
+                    None,
+                    recv_err,
+                )),
+                (Ok(outcome), _) => runs.push(BenchRunRecord::fail(
+                    iter,
+                    spec.bytes,
                     elapsed_ms,
-                    throughput_mb_s: 0.0,
-                    data_phase_mb_s: None,
                     progress_updates,
-                    sha256_verified: Some(false),
-                    transfer_id: None,
-                    error: Some(err.to_string()),
-                }),
+                    Some(false),
+                    None,
+                    format!("unexpected send outcome: {outcome:?}"),
+                )),
+                (Err(err), _) => runs.push(BenchRunRecord::fail(
+                    iter,
+                    spec.bytes,
+                    elapsed_ms,
+                    progress_updates,
+                    Some(false),
+                    None,
+                    err.to_string(),
+                )),
             }
         }
 
@@ -805,31 +864,23 @@ where
     // Snapshot byte offsets of log files before the benchmark window starts.
     let log_offsets = snapshot_log_offsets(&candidate_log_paths);
 
-    // Snapshot initial event sequence cursor so we only observe new events.
-    let mut since_seq = {
-        let val = session
-            .call_result(
-                "WaitEvents",
-                serde_json::to_value(WaitEventsParams {
-                    since_seq: 0,
-                    timeout_ms: Some(0),
-                })?,
-            )
-            .await?;
-        val.get("latest_seq")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
+    let mut since_seq = snapshot_event_seq(session).await?;
 
     let mut summaries = Vec::with_capacity(sizes.len());
     for (idx, spec) in sizes.iter().enumerate() {
         let filename = format!("justdrop_bench_{}.bin", spec.label);
         let payload_path = payload_dir.path().join(&filename);
-        let _ = write_deterministic_payload(
+        let _ = write_deterministic_payload_inner(
             &payload_path,
             spec.bytes,
             0x4A44_BEEFu64.wrapping_add(idx as u64).wrapping_mul(53),
+            false,
         )?;
+        let abs_payload = fs::canonicalize(&payload_path)
+            .map_err(|e| CliError::io(format!("canonicalize {}", payload_path.display()), e))?;
+        let rpc_payload_path = PathBuf::from(strip_windows_verbatim_drive_prefix(
+            &abs_payload.to_string_lossy(),
+        ));
 
         let repeat = args.repeat as usize;
         let mut runs = Vec::with_capacity(repeat);
@@ -841,7 +892,7 @@ where
             let run_record = run_live_iteration(
                 session,
                 &peer,
-                &payload_path,
+                &rpc_payload_path,
                 spec.bytes,
                 iter,
                 &mut since_seq,
@@ -929,201 +980,115 @@ where
             });
         }
         SendOutcome::Declined => {
-            return Ok(BenchRunRecord {
+            return Ok(BenchRunRecord::fail(
                 iteration,
                 size_bytes,
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                throughput_mb_s: 0.0,
-                data_phase_mb_s: None,
-                progress_updates: 0,
-                sha256_verified: None,
-                transfer_id: send_res.transfer_id,
-                error: Some("receiver declined AirDrop offer".to_string()),
-            });
+                started.elapsed().as_millis() as u64,
+                0,
+                None,
+                send_res.transfer_id,
+                "receiver declined AirDrop offer".to_string(),
+            ));
         }
         SendOutcome::Failed(reason) => {
-            return Ok(BenchRunRecord {
+            return Ok(BenchRunRecord::fail(
                 iteration,
                 size_bytes,
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                throughput_mb_s: 0.0,
-                data_phase_mb_s: None,
-                progress_updates: 0,
-                sha256_verified: None,
-                transfer_id: send_res.transfer_id,
-                error: Some(reason),
-            });
+                started.elapsed().as_millis() as u64,
+                0,
+                None,
+                send_res.transfer_id,
+                reason,
+            ));
         }
         SendOutcome::Queued => {}
     }
 
     let Some(tid) = send_res.transfer_id else {
-        return Ok(BenchRunRecord {
+        return Ok(BenchRunRecord::fail(
             iteration,
             size_bytes,
-            ok: false,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            throughput_mb_s: 0.0,
-            data_phase_mb_s: None,
-            progress_updates: 0,
-            sha256_verified: None,
-            transfer_id: None,
-            error: Some("service returned Queued without transfer_id".to_string()),
-        });
+            started.elapsed().as_millis() as u64,
+            0,
+            None,
+            None,
+            "service returned Queued without transfer_id".to_string(),
+        ));
     };
 
-    let deadline = started + timeout;
     let mut progress_updates = 0usize;
-    let mut poll_round: u64 = 0;
     // `(poll_round, timestamp, bytes_transferred)` captured on first intermediate progress sample.
     let mut first_progress: Option<(u64, Instant, u64)> = None;
 
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            // Best-effort cancellation so a timed-out transfer does not continue occupying the radio.
-            let _ = session
-                .call("CancelTransfer", json!({ "transfer_id": tid }))
-                .await;
-            return Ok(BenchRunRecord {
+    match wait_for_transfer_events(session, tid, since_seq, started, timeout, |ev| {
+        progress_updates += 1;
+        let declared_total = ev.total_bytes.unwrap_or(size_bytes);
+        if ev.bytes_transferred > 0
+            && ev.bytes_transferred < declared_total
+            && first_progress.is_none()
+        {
+            first_progress = Some((ev.poll_round, ev.received_at, ev.bytes_transferred));
+        }
+    })
+    .await?
+    {
+        TransferWaitResult::Completed {
+            completed_at,
+            poll_round,
+            total_bytes,
+        } => {
+            let elapsed = completed_at.saturating_duration_since(started);
+            let effective_bytes = total_bytes.unwrap_or(size_bytes);
+            let mib = (effective_bytes as f64) / (1024.0 * 1024.0);
+            let throughput_mb_s = mib / elapsed.as_secs_f64().max(0.000_001);
+            // Compute data-phase speed only across distinct poll rounds with a real
+            // elapsed delta (>= 10 ms) and remaining bytes (`effective - first_bytes`),
+            // avoiding astronomical inflation when progress & completion arrive together.
+            let data_phase_mb_s = first_progress.and_then(|(fp_round, fp_at, fp_bytes)| {
+                if poll_round <= fp_round {
+                    return None;
+                }
+                let delta_bytes = effective_bytes.saturating_sub(fp_bytes);
+                let delta_dur = completed_at.saturating_duration_since(fp_at);
+                if delta_bytes == 0 || delta_dur < Duration::from_millis(10) {
+                    return None;
+                }
+                Some((delta_bytes as f64) / (1024.0 * 1024.0) / delta_dur.as_secs_f64())
+            });
+            Ok(BenchRunRecord {
                 iteration,
-                size_bytes,
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                throughput_mb_s: 0.0,
-                data_phase_mb_s: None,
+                size_bytes: effective_bytes,
+                ok: true,
+                elapsed_ms: elapsed.as_millis() as u64,
+                throughput_mb_s,
+                data_phase_mb_s,
                 progress_updates,
                 sha256_verified: None,
                 transfer_id: Some(tid),
-                error: Some(format!(
-                    "timed out after {}s waiting for transfer #{tid}",
-                    timeout.as_secs()
-                )),
-            });
+                error: None,
+            })
         }
-
-        let poll_ms = deadline
-            .saturating_duration_since(now)
-            .as_millis()
-            .clamp(50, 2_000) as u64;
-        let poll_val = session
-            .call_result(
-                "WaitEvents",
-                serde_json::to_value(WaitEventsParams {
-                    since_seq: *since_seq,
-                    timeout_ms: Some(poll_ms),
-                })?,
-            )
-            .await?;
-        poll_round = poll_round.saturating_add(1);
-        if let Some(latest) = poll_val
-            .get("latest_seq")
-            .and_then(serde_json::Value::as_u64)
-        {
-            *since_seq = (*since_seq).max(latest);
-        }
-
-        if let Some(events) = poll_val.get("events").and_then(serde_json::Value::as_array) {
-            for item in events {
-                if let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) {
-                    *since_seq = (*since_seq).max(seq);
-                }
-                let Some(ev) = item.get("event") else {
-                    continue;
-                };
-                let ev_kind = ev.get("event").and_then(serde_json::Value::as_str);
-                let ev_tid = ev.get("transfer_id").and_then(serde_json::Value::as_u64);
-                if ev_tid != Some(tid) {
-                    continue;
-                }
-                match ev_kind {
-                    Some("transfer_progress") => {
-                        progress_updates += 1;
-                        let bytes = ev
-                            .get("bytes_transferred")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0);
-                        let declared_total = ev
-                            .get("total_bytes")
-                            .and_then(serde_json::Value::as_u64)
-                            .filter(|&t| t > 0)
-                            .unwrap_or(size_bytes);
-                        if bytes > 0 && bytes < declared_total && first_progress.is_none() {
-                            first_progress = Some((poll_round, Instant::now(), bytes));
-                        }
-                    }
-                    Some("transfer_completed") => {
-                        let completed_at = Instant::now();
-                        let elapsed = completed_at.saturating_duration_since(started);
-                        let elapsed_ms = elapsed.as_millis() as u64;
-                        let total_bytes = ev
-                            .get("total_bytes")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0);
-                        let effective_bytes = if total_bytes > 0 {
-                            total_bytes
-                        } else {
-                            size_bytes
-                        };
-                        let mib = (effective_bytes as f64) / (1024.0 * 1024.0);
-                        let throughput_mb_s = mib / elapsed.as_secs_f64().max(0.000_001);
-                        // Compute data-phase speed only across distinct poll rounds with a real
-                        // elapsed delta (>= 10 ms) and remaining bytes (`effective - first_bytes`),
-                        // avoiding astronomical inflation when progress & completion arrive together.
-                        let data_phase_mb_s =
-                            first_progress.and_then(|(fp_round, fp_at, fp_bytes)| {
-                                if poll_round <= fp_round {
-                                    return None;
-                                }
-                                let delta_bytes = effective_bytes.saturating_sub(fp_bytes);
-                                let delta_dur = completed_at.saturating_duration_since(fp_at);
-                                if delta_bytes == 0 || delta_dur < Duration::from_millis(10) {
-                                    return None;
-                                }
-                                Some(
-                                    (delta_bytes as f64)
-                                        / (1024.0 * 1024.0)
-                                        / delta_dur.as_secs_f64(),
-                                )
-                            });
-                        return Ok(BenchRunRecord {
-                            iteration,
-                            size_bytes: effective_bytes,
-                            ok: true,
-                            elapsed_ms,
-                            throughput_mb_s,
-                            data_phase_mb_s,
-                            progress_updates,
-                            sha256_verified: None,
-                            transfer_id: Some(tid),
-                            error: None,
-                        });
-                    }
-                    Some("transfer_failed") => {
-                        let reason = ev
-                            .get("reason")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("transfer failed")
-                            .to_string();
-                        return Ok(BenchRunRecord {
-                            iteration,
-                            size_bytes,
-                            ok: false,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            throughput_mb_s: 0.0,
-                            data_phase_mb_s: None,
-                            progress_updates,
-                            sha256_verified: None,
-                            transfer_id: Some(tid),
-                            error: Some(reason),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
+        TransferWaitResult::Failed { reason } => Ok(BenchRunRecord::fail(
+            iteration,
+            size_bytes,
+            started.elapsed().as_millis() as u64,
+            progress_updates,
+            None,
+            Some(tid),
+            reason,
+        )),
+        TransferWaitResult::TimedOut => Ok(BenchRunRecord::fail(
+            iteration,
+            size_bytes,
+            started.elapsed().as_millis() as u64,
+            progress_updates,
+            None,
+            Some(tid),
+            format!(
+                "timed out after {}s waiting for transfer #{tid}",
+                timeout.as_secs()
+            ),
+        )),
     }
 }
 
@@ -1143,24 +1108,28 @@ fn create_bench_tempdir(base: Option<&Path>) -> Result<tempfile::TempDir> {
 // Statistics Aggregation
 // ============================================================================
 
+fn percentile_idx(len: usize, p: f64) -> usize {
+    (((p / 100.0) * (len as f64)).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)
+}
+
 /// Computes nearest-rank percentile `p` (`0.0..=100.0`) on a non-empty sorted slice of `f64`.
 pub fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
-        return 0.0;
+        0.0
+    } else {
+        sorted[percentile_idx(sorted.len(), p)]
     }
-    let rank = ((p / 100.0) * (sorted.len() as f64)).ceil() as usize;
-    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
-    sorted[idx]
 }
 
 /// Computes nearest-rank percentile `p` (`0.0..=100.0`) on a non-empty sorted slice of `u64`.
 pub fn percentile_u64(sorted: &[u64], p: f64) -> u64 {
     if sorted.is_empty() {
-        return 0;
+        0
+    } else {
+        sorted[percentile_idx(sorted.len(), p)]
     }
-    let rank = ((p / 100.0) * (sorted.len() as f64)).ceil() as usize;
-    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
-    sorted[idx]
 }
 
 fn aggregate_size_summary(
@@ -1243,6 +1212,7 @@ fn build_bench_report(
 ) -> BenchReport {
     let mut total_bytes = 0u64;
     let mut total_elapsed_ms = 0u64;
+    let mut total_elapsed_secs = 0.0f64;
     let mut all_ok = awdl_mock.as_ref().is_none_or(|a| a.passed);
 
     for s in &sizes {
@@ -1253,13 +1223,20 @@ fn build_bench_report(
             if r.ok {
                 total_bytes = total_bytes.saturating_add(r.size_bytes);
                 total_elapsed_ms = total_elapsed_ms.saturating_add(r.elapsed_ms);
+                let run_secs = if r.elapsed_ms > 0 {
+                    r.elapsed_ms as f64 / 1000.0
+                } else if r.throughput_mb_s > 0.0 {
+                    (r.size_bytes as f64) / (1024.0 * 1024.0) / r.throughput_mb_s
+                } else {
+                    0.0
+                };
+                total_elapsed_secs += run_secs;
             }
         }
     }
 
     let overall_avg_mb_s = if total_bytes > 0 {
-        let secs = (total_elapsed_ms as f64 / 1000.0).max(0.000_001);
-        (total_bytes as f64) / (1024.0 * 1024.0) / secs
+        (total_bytes as f64) / (1024.0 * 1024.0) / total_elapsed_secs.max(0.000_001)
     } else {
         0.0
     };
@@ -1303,6 +1280,13 @@ pub const fn rate_ladder_rung_label(rung: u8) -> &'static str {
 
 fn expand_log_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |path: PathBuf| {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            files.push(path);
+        }
+    };
     for p in paths {
         if p.is_dir() {
             if let Ok(entries) = fs::read_dir(p) {
@@ -1320,10 +1304,12 @@ fn expand_log_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
                     })
                     .collect();
                 dir_files.sort();
-                files.extend(dir_files);
+                for f in dir_files {
+                    push_unique(f);
+                }
             }
         } else {
-            files.push(p.clone());
+            push_unique(p.clone());
         }
     }
     files
@@ -1381,19 +1367,30 @@ pub fn summarize_log_paths(
     } else {
         let mut all_lines = Vec::new();
         for file_path in &files {
-            if !file_path.exists() {
-                return Err(CliError::InvalidArgument(format!(
-                    "log file does not exist: {}",
-                    file_path.display()
-                )));
-            }
-            let f = File::open(file_path)
-                .map_err(|e| CliError::io(format!("open log file {}", file_path.display()), e))?;
+            let f = match File::open(file_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "log file does not exist: {}",
+                        file_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(CliError::io(
+                        format!("open log file {}", file_path.display()),
+                        e,
+                    ));
+                }
+            };
             let reader = BufReader::new(f);
-            let file_lines: Vec<String> =
-                reader.lines().map_while(std::result::Result::ok).collect();
-            let start = file_lines.len().saturating_sub(FALLBACK_TAIL_LINES);
-            all_lines.extend_from_slice(&file_lines[start..]);
+            let mut tail = VecDeque::with_capacity(FALLBACK_TAIL_LINES);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if tail.len() == FALLBACK_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+            all_lines.extend(tail);
         }
         ("recent_tail".to_string(), all_lines)
     };
@@ -1641,9 +1638,9 @@ pub fn parse_telemetry_lines<S: AsRef<str>>(lines: &[S]) -> TelemetryLogSummary 
     summary
 }
 
-fn strip_ansi(input: &str) -> String {
+fn strip_ansi(input: &str) -> Cow<'_, str> {
     if !input.as_bytes().contains(&0x1B) {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -1659,7 +1656,7 @@ fn strip_ansi(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn find_kv_token<'a>(line: &'a str, key: &str) -> Option<&'a str> {

@@ -454,32 +454,36 @@ impl ControlPacket {
     }
 }
 
-/// Encodes a [`ControlPacket`] into a length-prefixed, CRC-32-protected binary frame.
-pub fn encode_control_packet(packet: &ControlPacket) -> Result<Vec<u8>> {
-    let payload = serde_json::to_vec(&packet.message)
+fn encode_control_packet_into(packet: &ControlPacket, out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    out.resize(CONTROL_FRAME_HEADER_SIZE, 0);
+    serde_json::to_writer(&mut *out, &packet.message)
         .map_err(|e| RadioError::Serialization(e.to_string()))?;
-    if payload.len() > MAX_CONTROL_MESSAGE_BYTES {
+    let payload_len = out.len() - CONTROL_FRAME_HEADER_SIZE;
+    if payload_len > MAX_CONTROL_MESSAGE_BYTES {
         return Err(RadioError::FrameTooLarge {
-            len: payload.len(),
+            len: payload_len,
             max: MAX_CONTROL_MESSAGE_BYTES,
         });
     }
 
-    let mut header = [0u8; CONTROL_FRAME_HEADER_SIZE];
-    header[0..4].copy_from_slice(&CONTROL_FRAME_MAGIC.to_le_bytes());
-    header[4..6].copy_from_slice(&packet.version.to_le_bytes());
-    header[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags: 0 = JSON UTF-8
-    header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    out[0..4].copy_from_slice(&CONTROL_FRAME_MAGIC.to_le_bytes());
+    out[4..6].copy_from_slice(&packet.version.to_le_bytes());
+    out[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags: 0 = JSON UTF-8
+    out[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
 
     let mut hasher = Crc32Hasher::new();
-    hasher.update(&header[0..12]);
-    hasher.update(&payload);
+    hasher.update(&out[0..12]);
+    hasher.update(&out[CONTROL_FRAME_HEADER_SIZE..]);
     let checksum = hasher.finalize();
-    header[12..16].copy_from_slice(&checksum.to_le_bytes());
+    out[12..16].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
 
-    let mut out = Vec::with_capacity(CONTROL_FRAME_HEADER_SIZE + payload.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&payload);
+/// Encodes a [`ControlPacket`] into a length-prefixed, CRC-32-protected binary frame.
+pub fn encode_control_packet(packet: &ControlPacket) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256);
+    encode_control_packet_into(packet, &mut out)?;
     Ok(out)
 }
 
@@ -598,12 +602,18 @@ fn parse_control_header(header: &[u8]) -> Result<(u16, usize, u32)> {
 /// (e.g., Windows Named Pipe file handle, TCP/Unix socket, or cursor).
 pub struct FramedControlStream<S> {
     stream: S,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
 }
 
 impl<S> FramedControlStream<S> {
     /// Wraps an underlying I/O stream.
     pub fn new(stream: S) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            tx_buf: Vec::new(),
+            rx_buf: Vec::new(),
+        }
     }
 
     /// Borrows the underlying stream.
@@ -625,14 +635,31 @@ impl<S> FramedControlStream<S> {
 impl<S: Write> FramedControlStream<S> {
     /// Writes a framed [`ControlPacket`] onto the stream.
     pub fn send_packet(&mut self, packet: &ControlPacket) -> Result<()> {
-        write_framed_packet(&mut self.stream, packet)
+        encode_control_packet_into(packet, &mut self.tx_buf)?;
+        self.stream.write_all(&self.tx_buf)?;
+        self.stream.flush()?;
+        if self.tx_buf.capacity() > 64 * 1024 {
+            self.tx_buf.clear();
+            self.tx_buf.shrink_to(4096);
+        }
+        Ok(())
     }
 }
 
 impl<S: Read> FramedControlStream<S> {
     /// Reads the next framed [`ControlPacket`] from the stream.
     pub fn recv_packet(&mut self) -> Result<ControlPacket> {
-        read_framed_packet(&mut self.stream)
+        let mut header = [0u8; CONTROL_FRAME_HEADER_SIZE];
+        read_exact_or_disconnect(&mut self.stream, &mut header)?;
+        let (version, payload_len, expected_crc) = parse_control_header(&header)?;
+        self.rx_buf.resize(payload_len, 0);
+        read_exact_or_disconnect(&mut self.stream, &mut self.rx_buf)?;
+        let pkt = decode_control_payload(&header[0..12], version, &self.rx_buf, expected_crc);
+        if self.rx_buf.capacity() > 64 * 1024 {
+            self.rx_buf.clear();
+            self.rx_buf.shrink_to(4096);
+        }
+        pkt
     }
 }
 

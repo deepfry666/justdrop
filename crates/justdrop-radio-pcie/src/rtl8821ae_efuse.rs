@@ -5,6 +5,7 @@
 //! every write to [`REG_EFUSE_CTRL`] explicitly masks off [`EFUSE_CTRL_VALID`] (bit 31 = `0`),
 //! and [`REG_EFUSE_ACCESS`] is always restored to [`EFUSE_ACCESS_OFF`] on exit.
 
+use crate::abi::RegProxyBatchOp;
 use crate::error::{PcieRadioError, Result};
 use crate::regproxy::RegProxyTransport;
 use crate::rtl8821ae_regs::{
@@ -552,26 +553,59 @@ pub fn parse_logical_efuse_map(
 /// Reads the RTL8821AE logical eFuse map over `transport` in strictly read-only mode.
 ///
 /// Enables the eFuse read gate (`REG_EFUSE_ACCESS = 0x69`) and loader/8 MHz clocks if needed,
-/// reads until the `0xFF` sentinel, and unconditionally restores `REG_EFUSE_ACCESS = 0x00`.
+/// prefetches physical eFuse bytes in 64-byte `batch_reg` chunks until the `0xFF` sentinel
+/// (falling back to single-byte polling if any byte isn't ready within 20 us), and
+/// unconditionally restores `REG_EFUSE_ACCESS = 0x00`.
 pub fn read_rtl8821ae_efuse<T: RegProxyTransport + ?Sized>(
     transport: &T,
 ) -> Result<Rtl8821aeEfuse> {
-    transport.write8(REG_EFUSE_ACCESS, EFUSE_ACCESS_ON)?;
+    let needed_clks = SYS_CLKR_LOADER_EN | SYS_CLKR_ANA8M;
+    let mut open_ops = [
+        RegProxyBatchOp::write8(REG_EFUSE_ACCESS, EFUSE_ACCESS_ON),
+        RegProxyBatchOp::mask_write16(REG_SYS_FUNC_EN, SYS_FUNC_EN_ELDR, SYS_FUNC_EN_ELDR),
+        RegProxyBatchOp::mask_write16(REG_SYS_CLKR, needed_clks, needed_clks),
+        RegProxyBatchOp::read32(REG_EFUSE_CTRL),
+    ];
+    transport.batch_reg(&mut open_ops)?;
 
     let res = (|| -> Result<Rtl8821aeEfuse> {
-        let sys_func = transport.read16(REG_SYS_FUNC_EN)?;
-        if (sys_func & SYS_FUNC_EN_ELDR) == 0 {
-            transport.write16(REG_SYS_FUNC_EN, sys_func | SYS_FUNC_EN_ELDR)?;
-        }
+        const CHUNK: usize = 64;
+        let ctrl_base = open_ops[3].value;
+        let mut cache = [0u8; CHUNK];
+        let mut cache_start = usize::MAX;
+        let mut ops = Vec::with_capacity(CHUNK * 3);
 
-        let sys_clkr = transport.read16(REG_SYS_CLKR)?;
-        let needed_clks = SYS_CLKR_LOADER_EN | SYS_CLKR_ANA8M;
-        if (sys_clkr & needed_clks) != needed_clks {
-            transport.write16(REG_SYS_CLKR, sys_clkr | needed_clks)?;
-        }
-
-        let (map, phys_bytes) =
-            decode_logical_efuse_map(|addr| read_efuse_physical_byte(transport, addr))?;
+        let (map, phys_bytes) = decode_logical_efuse_map(|addr| {
+            let a = addr as usize;
+            if a >= EFUSE_MAX_PHYSICAL_LEN {
+                return Err(PcieRadioError::InvalidState(format!(
+                    "RTL8821AE eFuse physical address {addr:#x} out of range (max {EFUSE_MAX_PHYSICAL_LEN})"
+                )));
+            }
+            if cache_start == usize::MAX || a < cache_start || a >= cache_start + CHUNK {
+                let start = (a / CHUNK) * CHUNK;
+                let count = CHUNK.min(EFUSE_MAX_PHYSICAL_LEN - start);
+                ops.clear();
+                for i in 0..count {
+                    let cmd = encode_efuse_read_cmd(ctrl_base, (start + i) as u16);
+                    debug_assert_eq!(cmd & EFUSE_CTRL_VALID, 0);
+                    ops.push(RegProxyBatchOp::write32(REG_EFUSE_CTRL, cmd));
+                    ops.push(RegProxyBatchOp::delay_us(20));
+                    ops.push(RegProxyBatchOp::read32(REG_EFUSE_CTRL));
+                }
+                transport.batch_reg(&mut ops)?;
+                for i in 0..count {
+                    let reg = ops[i * 3 + 2].value;
+                    cache[i] = if (reg & EFUSE_CTRL_VALID) != 0 {
+                        (reg & EFUSE_CTRL_DATA_MASK) as u8
+                    } else {
+                        read_efuse_physical_byte(transport, (start + i) as u16)?
+                    };
+                }
+                cache_start = start;
+            }
+            Ok(cache[a - cache_start])
+        })?;
         Ok(parse_logical_efuse_map(&map, phys_bytes))
     })();
 
@@ -588,30 +622,33 @@ pub fn probe_rtl8821ae_hardware<T: RegProxyTransport + ?Sized>(
     transport: &T,
 ) -> Result<Rtl8821aeHardwareProbe> {
     let info = transport.device_info()?;
-    let sys_cfg = transport.read32(REG_SYS_CFG)?;
+    let mut snap = [
+        RegProxyBatchOp::read32(REG_SYS_CFG),
+        RegProxyBatchOp::read16(REG_SYS_FUNC_EN),
+        RegProxyBatchOp::read16(REG_CR),
+        RegProxyBatchOp::read32(REG_PCIE_CTRL_REG),
+        RegProxyBatchOp::read32(REG_HIMR0),
+        RegProxyBatchOp::read32(REG_HISR0),
+        RegProxyBatchOp::read32(REG_HIMR1),
+        RegProxyBatchOp::read32(REG_HISR1),
+        RegProxyBatchOp::read32(REG_MACID0),
+        RegProxyBatchOp::read16(REG_MACID0 + 4),
+    ];
+    transport.batch_reg(&mut snap)?;
+
+    let sys_cfg = snap[0].value;
     if sys_cfg == 0xFFFF_FFFF {
         return Err(PcieRadioError::Transport(
             "RTL8821AE BAR read returned 0xFFFFFFFF (PCIe link down or BAR unmapped)".to_string(),
         ));
     }
 
-    let sys_func_en = transport.read16(REG_SYS_FUNC_EN)?;
-    let cr = transport.read16(REG_CR)?;
-    let pcie_ctrl = transport.read32(REG_PCIE_CTRL_REG)?;
-    let irq_regs = [
-        transport.read32(REG_HIMR0)?,
-        transport.read32(REG_HISR0)?,
-        transport.read32(REG_HIMR1)?,
-        transport.read32(REG_HISR1)?,
-    ];
-
-    let mac_lo = transport.read32(REG_MACID0)?.to_le_bytes();
-    let mac_hi = transport.read16(REG_MACID0 + 4)?.to_le_bytes();
+    let mac_lo = snap[8].value.to_le_bytes();
+    let mac_hi = (snap[9].value as u16).to_le_bytes();
     let reg_mac = [
         mac_lo[0], mac_lo[1], mac_lo[2], mac_lo[3], mac_hi[0], mac_hi[1],
     ];
     let macid0_register = is_valid_unicast_mac(reg_mac).then(|| format_mac(reg_mac));
-
     let efuse = read_rtl8821ae_efuse(transport)?;
 
     Ok(Rtl8821aeHardwareProbe {
@@ -627,10 +664,10 @@ pub fn probe_rtl8821ae_hardware<T: RegProxyTransport + ?Sized>(
         chip_cut: ((sys_cfg & SYS_CFG_CHIP_VER_MASK) >> SYS_CFG_CHIP_VER_SHIFT) as u8,
         vendor_umc: (sys_cfg & SYS_CFG_VENDOR_UMC) != 0,
         bt_combo: (sys_cfg & SYS_CFG_BT_FUNC) != 0,
-        sys_func_en,
-        cr,
-        pcie_ctrl,
-        irq_regs,
+        sys_func_en: snap[1].value as u16,
+        cr: snap[2].value as u16,
+        pcie_ctrl: snap[3].value,
+        irq_regs: [snap[4].value, snap[5].value, snap[6].value, snap[7].value],
         macid0_register,
         efuse,
     })

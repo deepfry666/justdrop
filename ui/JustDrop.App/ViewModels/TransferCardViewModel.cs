@@ -27,6 +27,8 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
 
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
+    private TransferCardStage? _lastBoundStage;
+    private ulong _lastBoundTotalBytes;
     private bool _disposed;
 
     [ObservableProperty]
@@ -233,7 +235,26 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
 
     public void Bind(ActiveTransferState state)
     {
+        // Fast path for 10Hz in-progress ticks on the same transfer: update only progress
+        // bindings instead of forcing a full 35-property visual-tree re-evaluation.
+        if (ReferenceEquals(Transfer, state)
+            && _lastBoundStage == state.Stage
+            && state.Stage == TransferCardStage.InProgress)
+        {
+            if (_lastBoundTotalBytes != state.TotalBytes)
+            {
+                _lastBoundTotalBytes = state.TotalBytes;
+                OnPropertyChanged(nameof(FileSummaryText));
+            }
+            OnPropertyChanged(nameof(ProgressPercent));
+            OnPropertyChanged(nameof(ProgressStatusLine));
+            OnPropertyChanged(nameof(IsProgressIndeterminate));
+            return;
+        }
+
         Transfer = state;
+        _lastBoundStage = state.Stage;
+        _lastBoundTotalBytes = state.TotalBytes;
         CopiedBadgeVisible = false;
         IsAccepting = false;
         OnPropertyChanged(string.Empty);
@@ -275,6 +296,7 @@ public sealed partial class TransferCardViewModel : ObservableObject, IDisposabl
 
                 transfer.Stage = TransferCardStage.Failed;
                 transfer.FailureReason = reason;
+                _lastBoundStage = TransferCardStage.Failed;
                 OnPropertyChanged(string.Empty);
                 StageLocallyChanged?.Invoke(this, TransferCardStage.Failed);
             }

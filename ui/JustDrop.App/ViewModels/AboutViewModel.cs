@@ -3,7 +3,7 @@
 using System;
 using System.ComponentModel;
 using System.IO;
-using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -22,6 +22,7 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     private readonly AppStateStore _store;
     private readonly Action _requestGracefulShutdown;
     private readonly UpdateService _updater = new();
+    private readonly CancellationTokenSource _cts = new();
     private UpdateManifestDto? _availableManifest;
     private string? _availableReleaseUrl;
     private bool _availableFromMirror;
@@ -126,14 +127,21 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _cts.Cancel();
+        _cts.Dispose();
         _store.Localization.LanguageChanged -= OnLanguageChanged;
         _store.PropertyChanged -= OnStorePropertyChanged;
     }
 
+    private bool HasActiveTransferInFlight() =>
+        _store.HasActiveTransfer
+        || _store.CurrentTrayVisualState == TrayVisualState.ActiveTransfer
+        || _store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer };
+
     [RelayCommand]
     private async Task CheckForUpdatesAsync()
     {
-        if (IsUpdateBusy) return;
+        if (_disposed || IsUpdateBusy) return;
 
         IsCheckingUpdates = true;
         ActionFeedbackMessage = null;
@@ -142,7 +150,9 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         DownloadStatusText = string.Empty;
         try
         {
-            var outcome = await _updater.CheckForUpdatesAsync();
+            var outcome = await _updater.CheckForUpdatesAsync(ct: _cts.Token);
+            if (_disposed) return;
+
             if (outcome.IsUpdateAvailable && outcome.Manifest is not null)
             {
                 _availableManifest = outcome.Manifest;
@@ -159,13 +169,13 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
                 ActionFeedbackMessage = Loc.Format("AboutUpdateUpToDateFmt", outcome.CurrentVersion);
             }
         }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            // Page navigated away during check
+        }
         catch (TaskCanceledException)
         {
             UpdateErrorMessage = Loc.Get("AboutUpdateTimeout");
-        }
-        catch (HttpRequestException ex)
-        {
-            UpdateErrorMessage = Loc.Format("AboutUpdateCheckFailedFmt", LocalizationService.SanitizeErrorText(ex.Message));
         }
         catch (Exception ex)
         {
@@ -173,20 +183,19 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsCheckingUpdates = false;
+            if (!_disposed)
+                IsCheckingUpdates = false;
         }
     }
 
     [RelayCommand]
     private async Task DownloadAndInstallUpdateAsync()
     {
-        if (_availableManifest is null || IsDownloadingUpdate)
+        if (_disposed || _availableManifest is null || IsDownloadingUpdate)
             return;
 
         // Idle-only install guard matching crates/justdrop-service/src/updater.rs
-        if (_store.HasActiveTransfer
-            || _store.CurrentTrayVisualState == TrayVisualState.ActiveTransfer
-            || _store.ActiveTransfer is { Stage: TransferCardStage.InProgress or TransferCardStage.IncomingOffer })
+        if (HasActiveTransferInFlight())
         {
             UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
             return;
@@ -197,12 +206,17 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         ActionFeedbackMessage = null;
         ActionWarningMessage = null;
         DownloadProgressPercent = 0;
-        DownloadStatusText = Loc.Format("AboutUpdateDownloadingFmt", 0, "0.0 MB", LocalizationService.FormatBytes((ulong)_availableManifest.SizeBytes));
+        DownloadStatusText = Loc.Format(
+            "AboutUpdateDownloadingFmt",
+            0,
+            "0.0 MB",
+            LocalizationService.FormatBytes((ulong)Math.Max(0, _availableManifest.SizeBytes)));
 
         try
         {
             var progress = new Progress<UpdateDownloadProgress>(p =>
             {
+                if (_disposed) return;
                 DownloadProgressPercent = p.Percent;
                 var pct = (int)Math.Round(p.Percent);
                 var received = LocalizationService.FormatBytes((ulong)Math.Max(0, p.BytesReceived));
@@ -210,7 +224,17 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
                 DownloadStatusText = Loc.Format("AboutUpdateDownloadingFmt", pct, received, total);
             });
 
-            var installerPath = await _updater.DownloadAndVerifyInstallerAsync(_availableManifest, progress);
+            var installerPath = await _updater.DownloadAndVerifyInstallerAsync(_availableManifest, progress, _cts.Token);
+            if (_disposed) return;
+
+            // Re-check idle guard after download finishes so transfers started mid-download are never interrupted.
+            if (HasActiveTransferInFlight())
+            {
+                DownloadStatusText = string.Empty;
+                UpdateErrorMessage = Loc.Get("AboutUpdateTransferBusy");
+                return;
+            }
+
             DownloadProgressPercent = 100;
             DownloadStatusText = Loc.Get("AboutUpdateLaunching");
 
@@ -224,6 +248,10 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
 
             _requestGracefulShutdown();
         }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            // Page navigated away during download
+        }
         catch (InvalidDataException)
         {
             DownloadStatusText = string.Empty;
@@ -236,7 +264,8 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsDownloadingUpdate = false;
+            if (!_disposed)
+                IsDownloadingUpdate = false;
         }
     }
 
@@ -261,6 +290,8 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         try
         {
             var report = await _store.RestoreWifiAsync(emitTrayNotification: false);
+            if (_disposed) return;
+
             if (report is not null)
             {
                 var summary = Loc.IsChinese ? report.SummaryZh : report.SummaryEn;
@@ -296,7 +327,8 @@ public sealed partial class AboutViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsRestoringWifi = false;
+            if (!_disposed)
+                IsRestoringWifi = false;
         }
     }
 

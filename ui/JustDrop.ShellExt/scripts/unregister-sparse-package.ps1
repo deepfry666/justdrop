@@ -22,6 +22,7 @@ $ShellExtClsid = "{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}"
 $ClassicFallbackSubKeys = @(
     "Software\Classes\*\shell\JustDropSend",
     "Software\Classes\Directory\shell\JustDropSend",
+    "Software\Classes\AllFilesystemObjects\shell\JustDropSend",
     "Software\Classes\CLSID\$ShellExtClsid"
 )
 

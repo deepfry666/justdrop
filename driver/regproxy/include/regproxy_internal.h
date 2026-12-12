@@ -111,6 +111,7 @@ typedef struct _REGPROXY_DEVICE_CONTEXT {
     /* Interrupt Latch, Wait Mask & Monotonic Clock */
     volatile LONG        PendingIrqMask;
     UINT32               ActiveIrqWaitMask;
+    UINT64               IrqWaitDeadlineUs;
     UINT64               LastIrqTimestampUs;
     LARGE_INTEGER        QpcFrequency;
 
@@ -139,11 +140,22 @@ EVT_WDF_INTERRUPT_WORKITEM         RegProxyEvtInterruptWorkItem;
 UINT64 RegProxyQueryTimestampUs(_In_ const REGPROXY_DEVICE_CONTEXT* ctx);
 
 /* src/queue.cpp */
+#define REGPROXY_MAX_CANCELLED_IRQ_REQS 8u
+typedef struct _REGPROXY_CANCELLED_IRQ_LIST {
+    WDFREQUEST Requests[REGPROXY_MAX_CANCELLED_IRQ_REQS];
+    UINT32     Count;
+} REGPROXY_CANCELLED_IRQ_LIST;
+
 NTSTATUS RegProxyQueueInitialize(_In_ PREGPROXY_DEVICE_CONTEXT ctx);
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL RegProxyEvtIoDeviceControl;
-VOID RegProxyCancelPendingIrqRequests(
-    _In_ PREGPROXY_DEVICE_CONTEXT ctx,
-    _In_ UINT32 statusCode
+VOID RegProxyDequeuePendingIrqRequestsLocked(
+    _In_  PREGPROXY_DEVICE_CONTEXT     ctx,
+    _Out_ REGPROXY_CANCELLED_IRQ_LIST* outList
+);
+VOID RegProxyCompleteCancelledIrqRequests(
+    _In_ PREGPROXY_DEVICE_CONTEXT           ctx,
+    _In_ const REGPROXY_CANCELLED_IRQ_LIST* list,
+    _In_ UINT32                             statusCode
 );
 VOID RegProxySignalIrqWaiters(
     _In_ PREGPROXY_DEVICE_CONTEXT ctx,

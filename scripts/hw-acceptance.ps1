@@ -2368,7 +2368,7 @@ try {
         if ($midCleanLive2.RegProxyBoundCount -gt 0 -and -not [string]::IsNullOrWhiteSpace($resolvedOemScript)) {
             try {
                 $fallbackScriptInvoked = $true
-                & $resolvedOemScript
+                & $resolvedOemScript -FullCleanup
                 Start-Sleep -Seconds 2
             } catch {
                 $cleanupNotes.Add("restore-oem-wifi.ps1 异常: $($_.Exception.Message)")

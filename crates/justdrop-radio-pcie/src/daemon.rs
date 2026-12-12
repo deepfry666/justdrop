@@ -250,6 +250,16 @@ impl<D: PcieRadioDriver> RadioBackend for PcieRadioAdapter<D> {
             return Ok(None);
         }
 
+        // Fast path: when a single frame arrives and local queue was already empty,
+        // return it directly without locking or bouncing through `rx_queue`.
+        if frames.len() == 1 {
+            let frame = frames.into_iter().next().unwrap();
+            self.rx_frames.fetch_add(1, Ordering::Relaxed);
+            self.rx_bytes
+                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+            return Ok(Some(frame));
+        }
+
         let mut queue = self.rx_queue.lock().map_err(|_| RadioError::Disconnected)?;
         for frame in frames {
             if queue.len() >= MAX_LOCAL_RX_QUEUE {

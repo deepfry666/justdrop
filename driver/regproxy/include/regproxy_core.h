@@ -600,6 +600,31 @@ inline ValidationStatus validate_batch_ops(
     return ValidationStatus::Ok;
 }
 
+/**
+ * Filters a raw 32-bit hardware ISR register read: returns 0 on PCIe surprise-
+ * removal / bus-timeout sentinel (`0xFFFFFFFF`) so the ISR never enters an
+ * infinite storm acknowledging disconnected MMIO space.
+ */
+inline constexpr uint32_t sanitize_hw_isr32(uint32_t raw_isr) noexcept {
+    return (raw_isr == 0xFFFFFFFFu) ? 0u : raw_isr;
+}
+
+/**
+ * Splits `isr_value` against a waiter's requested `wait_mask` (`0` = all bits):
+ * returns bits matching the waiter in `matched_out` and unrequested bits to
+ * re-latch into `PendingIrqMask` in `unmatched_out`.
+ */
+inline constexpr void split_irq_mask(
+    uint32_t isr_value,
+    uint32_t wait_mask,
+    uint32_t& matched_out,
+    uint32_t& unmatched_out
+) noexcept {
+    const uint32_t effective = (wait_mask == 0u) ? 0xFFFFFFFFu : wait_mask;
+    matched_out   = isr_value & effective;
+    unmatched_out = isr_value & ~effective;
+}
+
 template <typename MmioReadFn, typename MmioWriteFn, typename DelayUsFn>
 inline void execute_batch_ops(
     RegProxyBatchOp* ops,

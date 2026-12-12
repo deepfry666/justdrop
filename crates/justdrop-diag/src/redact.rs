@@ -14,6 +14,7 @@ use crate::report::{
 };
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -261,137 +262,80 @@ impl RedactionSession {
         out = scrub_unix_user_paths(&out, self);
 
         // 2. Replace UNC hostnames (`\\HOSTNAME\share`)
-        out = unc_host_re()
-            .replace_all(&out, |caps: &Captures| {
-                let host = &caps[1];
-                // Preserve Windows device namespace prefixes `\\.\` and `\\?\`
-                if host == "." || host == "?" || host.starts_with("[HOST-") {
-                    caps[0].to_string()
-                } else {
-                    let token = self.redact_host(host);
-                    format!("\\\\{token}\\")
-                }
-            })
-            .into_owned();
+        if let Cow::Owned(next) = unc_host_re().replace_all(&out, |caps: &Captures| {
+            let host = &caps[1];
+            // Preserve Windows device namespace prefixes `\\.\` and `\\?\`
+            if host == "." || host == "?" || host.starts_with("[HOST-") {
+                caps[0].to_string()
+            } else {
+                let token = self.redact_host(host);
+                format!("\\\\{token}\\")
+            }
+        }) {
+            out = next;
+        }
 
         // 3. Replace explicit key=value SSID / peer / file tags in logs
-        out = ssid_kv_re()
-            .replace_all(&out, |caps: &Captures| {
-                let prefix = &caps[1];
-                let val = caps
-                    .get(2)
-                    .or_else(|| caps.get(3))
-                    .or_else(|| caps.get(4))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                if val.is_empty() || val.starts_with("[SSID-") {
-                    caps[0].to_string()
-                } else {
-                    let token = self.redact_ssid(val);
-                    if caps.get(2).is_some() {
-                        format!("{prefix}\"{token}\"")
-                    } else if caps.get(3).is_some() {
-                        format!("{prefix}'{token}'")
-                    } else {
-                        format!("{prefix}{token}")
-                    }
-                }
-            })
-            .into_owned();
-
-        out = peer_kv_re()
-            .replace_all(&out, |caps: &Captures| {
-                let prefix = &caps[1];
-                let val = caps
-                    .get(2)
-                    .or_else(|| caps.get(3))
-                    .or_else(|| caps.get(4))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                if val.is_empty() || is_redacted_placeholder(val) {
-                    caps[0].to_string()
-                } else {
-                    let token = self.redact_peer(val);
-                    if caps.get(2).is_some() {
-                        format!("{prefix}\"{token}\"")
-                    } else if caps.get(3).is_some() {
-                        format!("{prefix}'{token}'")
-                    } else {
-                        format!("{prefix}{token}")
-                    }
-                }
-            })
-            .into_owned();
-
-        out = file_kv_re()
-            .replace_all(&out, |caps: &Captures| {
-                let prefix = &caps[1];
-                let val = caps
-                    .get(2)
-                    .or_else(|| caps.get(3))
-                    .or_else(|| caps.get(4))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                if val.is_empty()
-                    || is_redacted_placeholder(val)
-                    || val.contains("[FILE-")
-                    || val.contains("[USER-")
-                {
-                    caps[0].to_string()
-                } else {
-                    let token = self.redact_file(val);
-                    if caps.get(2).is_some() {
-                        format!("{prefix}\"{token}\"")
-                    } else if caps.get(3).is_some() {
-                        format!("{prefix}'{token}'")
-                    } else {
-                        format!("{prefix}{token}")
-                    }
-                }
-            })
-            .into_owned();
+        scrub_kv_field(
+            &mut out,
+            ssid_kv_re(),
+            |v| v.starts_with("[SSID-"),
+            |v| self.redact_ssid(v),
+        );
+        scrub_kv_field(&mut out, peer_kv_re(), is_redacted_placeholder, |v| {
+            self.redact_peer(v)
+        });
+        scrub_kv_field(
+            &mut out,
+            file_kv_re(),
+            |v| is_redacted_placeholder(v) || v.contains("[FILE-") || v.contains("[USER-"),
+            |v| self.redact_file(v),
+        );
 
         // 4. Replace MAC addresses (colon/hyphen separated + WinRT Bluetooth#BluetoothXXXXXXXXXXXX)
-        out = mac_re()
-            .replace_all(&out, |caps: &Captures| self.redact_mac(&caps[0]))
-            .into_owned();
-
-        out = bt_device_id_mac_re()
-            .replace_all(&out, |caps: &Captures| {
-                let prefix = &caps[1];
-                let mac_a = format_compact_mac(&caps[2]);
-                let tok_a = self.redact_mac(&mac_a);
-                if let Some(m_b) = caps.get(3) {
-                    let mac_b = format_compact_mac(m_b.as_str());
-                    let tok_b = self.redact_mac(&mac_b);
-                    format!("{prefix}{tok_a}-{tok_b}")
-                } else {
-                    format!("{prefix}{tok_a}")
-                }
-            })
-            .into_owned();
+        if let Cow::Owned(next) =
+            mac_re().replace_all(&out, |caps: &Captures| self.redact_mac(&caps[0]))
+        {
+            out = next;
+        }
+        if let Cow::Owned(next) = bt_device_id_mac_re().replace_all(&out, |caps: &Captures| {
+            let prefix = &caps[1];
+            let mac_a = format_compact_mac(&caps[2]);
+            let tok_a = self.redact_mac(&mac_a);
+            if let Some(m_b) = caps.get(3) {
+                let mac_b = format_compact_mac(m_b.as_str());
+                let tok_b = self.redact_mac(&mac_b);
+                format!("{prefix}{tok_a}-{tok_b}")
+            } else {
+                format!("{prefix}{tok_a}")
+            }
+        }) {
+            out = next;
+        }
 
         // 5. Replace IPv6 addresses (boundary-checked & validated via `Ipv6Addr::parse`
         //    to avoid false positives on timestamps like `12:34:56` or Rust paths like `foo::bar`)
         out = scrub_ipv6_tokens(&out, self);
 
         // 6. Replace IPv4 addresses (validated via `Ipv4Addr::parse`)
-        out = ipv4_re()
-            .replace_all(&out, |caps: &Captures| {
-                let matched = &caps[0];
-                if matched.parse::<Ipv4Addr>().is_ok() {
-                    self.redact_ip(matched)
-                } else {
-                    matched.to_string()
-                }
-            })
-            .into_owned();
+        if let Cow::Owned(next) = ipv4_re().replace_all(&out, |caps: &Captures| {
+            let matched = &caps[0];
+            if matched.parse::<Ipv4Addr>().is_ok() {
+                self.redact_ip(matched)
+            } else {
+                matched.to_string()
+            }
+        }) {
+            out = next;
+        }
 
         // 7. Replace all registered literal secrets (longest first, case-insensitive)
         for secret in &self.literal_secrets {
             if let Some(re) = &secret.regex {
-                out = re.replace_all(&out, secret.token.as_str()).into_owned();
-            } else {
+                if let Cow::Owned(next) = re.replace_all(&out, secret.token.as_str()) {
+                    out = next;
+                }
+            } else if out.contains(&secret.raw) {
                 out = out.replace(&secret.raw, &secret.token);
             }
         }
@@ -686,344 +630,270 @@ impl RedactedDiagnosticReport {
     /// Uses the exact same pseudonymized tags already assigned in this [`RedactedDiagnosticReport`].
     pub fn to_markdown(&self, locale: Locale) -> String {
         let mut md = String::new();
+        let zh = matches!(locale, Locale::ZhCn);
+        let t = |z: &'static str, e: &'static str| if zh { z } else { e };
+        let sep = t("：", ": ");
         let verdict_text = i18n::verdict_badge(self.verdict, locale);
 
-        match locale {
-            Locale::ZhCn => {
-                let _ = writeln!(md, "# JustDrop 硬件兼容性与脱敏诊断报告");
-                let _ = writeln!(md);
-                let _ = writeln!(md, "- **采集时间 (UTC)**：`{}`", self.collected_at_utc);
-                let _ = writeln!(
-                    md,
-                    "- **总体结论**：**{}** (`{:?}`)",
-                    verdict_text, self.verdict
-                );
-                let (recv_line, send_line) =
-                    i18n::format_capabilities_summary_lines(&self.capabilities, locale);
-                let _ = writeln!(md, "- **能力概览**：");
-                let _ = writeln!(md, "  - {recv_line}");
-                let _ = writeln!(md, "  - {send_line}");
-                let _ = writeln!(
-                    md,
-                    "- **操作系统**：{} {} ({})",
-                    self.os.product_name,
-                    self.os.version_summary(),
-                    self.os.arch
-                );
-                if let Some(host) = &self.host.hostname {
-                    let _ = writeln!(md, "- **主机标识（已脱敏）**：`{host}`");
-                }
-                if let Some(user) = &self.host.username {
-                    let _ = writeln!(md, "- **用户标识（已脱敏）**：`{user}`");
-                }
-                let _ = writeln!(md);
-                let _ = writeln!(md, "## 无线网卡清单");
-                let _ = writeln!(md);
-                if self.adapters.is_empty() {
-                    let _ = writeln!(md, "_未检测到无线网卡。_");
+        let _ = writeln!(
+            md,
+            "# {}",
+            t(
+                "JustDrop 硬件兼容性与脱敏诊断报告",
+                "JustDrop Hardware Compatibility & Redacted Diagnostic Report"
+            )
+        );
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "- **{}**{sep}`{}`",
+            t("采集时间 (UTC)", "Collected At (UTC)"),
+            self.collected_at_utc
+        );
+        let _ = writeln!(
+            md,
+            "- **{}**{sep}**{}** (`{:?}`)",
+            t("总体结论", "Overall Verdict"),
+            verdict_text,
+            self.verdict
+        );
+        let (recv_line, send_line) =
+            i18n::format_capabilities_summary_lines(&self.capabilities, locale);
+        let _ = writeln!(
+            md,
+            "- **{}**{}",
+            t("能力概览", "Transfer Capabilities"),
+            t("：", ":")
+        );
+        let _ = writeln!(md, "  - {recv_line}");
+        let _ = writeln!(md, "  - {send_line}");
+        let _ = writeln!(
+            md,
+            "- **{}**{sep}{} {} ({})",
+            t("操作系统", "Operating System"),
+            self.os.product_name,
+            self.os.version_summary(),
+            self.os.arch
+        );
+        if let Some(host) = &self.host.hostname {
+            let _ = writeln!(
+                md,
+                "- **{}**{sep}`{host}`",
+                t("主机标识（已脱敏）", "Host (Redacted)")
+            );
+        }
+        if let Some(user) = &self.host.username {
+            let _ = writeln!(
+                md,
+                "- **{}**{sep}`{user}`",
+                t("用户标识（已脱敏）", "User (Redacted)")
+            );
+        }
+
+        let _ = writeln!(md);
+        let _ = writeln!(md, "## {}", t("无线网卡清单", "Wireless Adapters"));
+        let _ = writeln!(md);
+        if self.adapters.is_empty() {
+            let _ = writeln!(
+                md,
+                "_{}_",
+                t("未检测到无线网卡。", "No wireless adapters detected.")
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "{}",
+                t(
+                    "| 芯片 / 名称 | 硬件 ID | 驱动版本 | 支持等级 | 推荐模式 | 脱敏网络标识 |",
+                    "| Chipset / Adapter | Hardware ID | Driver Version | Tier | Recommended Mode | Redacted Network IDs |"
+                )
+            );
+            let _ = writeln!(md, "|---|---|---|---|---|---|");
+            for a in &self.adapters {
+                let tier_str = i18n::tier_label(a.tier, locale);
+                let mode_str = i18n::radio_mode_label(a.recommended_mode, locale);
+                let drv = a.driver_version.as_deref().unwrap_or("-");
+                let net = format_redacted_net(a);
+                let ms = if a.needs_modeswitch {
+                    t(" [需切模]", " [ModeSwitch Needed]")
                 } else {
-                    let _ = writeln!(
-                        md,
-                        "| 芯片 / 名称 | 硬件 ID | 驱动版本 | 支持等级 | 推荐模式 | 脱敏网络标识 |"
-                    );
-                    let _ = writeln!(md, "|---|---|---|---|---|---|");
-                    for a in &self.adapters {
-                        let tier_str = i18n::tier_label(a.tier, locale);
-                        let mode_str = i18n::radio_mode_label(a.recommended_mode, locale);
-                        let drv = a.driver_version.as_deref().unwrap_or("-");
-                        let net = format_redacted_net(a);
-                        let ms = if a.needs_modeswitch {
-                            " [需切模]"
-                        } else {
-                            ""
-                        };
-                        let _ = writeln!(
-                            md,
-                            "| {}{} | `{}` | `{}` | {} | {} | {} |",
-                            a.chipset, ms, a.hardware_id_display, drv, tier_str, mode_str, net
-                        );
-                    }
-                }
-                let _ = writeln!(md);
-                let _ = writeln!(md, "## 蓝牙 LE 广播能力");
-                let _ = writeln!(md);
+                    ""
+                };
                 let _ = writeln!(
                     md,
-                    "- **蓝牙诊断结论**：{}",
-                    i18n::ble_root_cause_label(self.ble_root_cause, locale)
+                    "| {}{} | `{}` | `{}` | {} | {} | {} |",
+                    a.chipset, ms, a.hardware_id_display, drv, tier_str, mode_str, net
                 );
-                let _ = writeln!(
-                    md,
-                    "- **蓝牙适配器存在**：{}",
-                    yes_no(self.ble.adapter_present, locale)
-                );
-                if let Some(start_type) = self.ble.bluetooth_service_start_type {
-                    let _ = writeln!(
-                        md,
-                        "- **蓝牙服务启动类型 / 运行状态**：`{start_type:?}` / `{}`",
-                        self.ble
-                            .bluetooth_service_state
-                            .as_deref()
-                            .unwrap_or("unknown")
-                    );
-                }
-                if let Some(pnp) = &self.ble.pnp_device {
-                    let _ = writeln!(
-                        md,
-                        "- **蓝牙 PnP 硬件存在**：{}（problem_code: {}）",
-                        yes_no(pnp.device_present, locale),
-                        pnp.problem_code
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    );
-                }
-                let _ = writeln!(
-                    md,
-                    "- **低功耗蓝牙 (BLE)**：{}",
-                    yes_no(self.ble.is_low_energy_supported, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **外设广播角色 (Peripheral Role)**：{}",
-                    yes_no(self.ble.is_peripheral_role_supported, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **广播硬件卸载 (Advertisement Offload)**：{}",
-                    yes_no(self.ble.is_advertisement_offload_supported, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **蓝牙开关已开启**：{}",
-                    yes_no(self.ble.is_radio_on, locale)
-                );
-                let _ = writeln!(md);
-                let _ = writeln!(md, "## 环境与安全检查");
-                let _ = writeln!(md);
-                let _ = writeln!(
-                    md,
-                    "- **SeLockMemoryPrivilege（仅 M3 PCIe DMA 需要）**：{}",
-                    yes_no(self.security.se_lock_memory_privilege, locale)
-                );
-                if self.conflicting_virtual_adapters.is_empty() {
-                    let _ = writeln!(md, "- **冲突虚拟网卡**：无");
-                } else {
-                    let names: Vec<&str> = self
-                        .conflicting_virtual_adapters
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect();
-                    let _ = writeln!(md, "- **冲突虚拟网卡**：`{}`", names.join(", "));
-                }
-                if self.telemetry.awdl_channel.is_some() || self.telemetry.throughput_mbps.is_some()
-                {
-                    let _ = writeln!(md);
-                    let _ = writeln!(md, "## 信道与吞吐统计");
-                    let _ = writeln!(md);
-                    if let Some(ch) = self.telemetry.awdl_channel {
-                        let _ = writeln!(md, "- **AWDL 信道**：`{ch}`");
-                    }
-                    if let Some(mbps) = self.telemetry.throughput_mbps {
-                        let _ = writeln!(md, "- **吞吐统计**：`{mbps:.2} MB/s`");
-                    }
-                }
-                if !self.guidance.is_empty() {
-                    let _ = writeln!(md);
-                    let _ = writeln!(md, "## 诊断说明与建议");
-                    let _ = writeln!(md);
-                    for g in &self.guidance {
-                        let _ = writeln!(md, "### [{:?}] {:?}", g.severity, g.code);
-                        let _ = writeln!(md, "- **发生了什么**：{}", g.what_happened);
-                        let _ = writeln!(md, "- **为什么**：{}", g.why);
-                        let _ = writeln!(md, "- **怎么解决**：{}", g.how_to_fix);
-                        let _ = writeln!(md);
-                    }
-                }
-                if !self.telemetry.recent_error_lines.is_empty() {
-                    let _ = writeln!(
-                        md,
-                        "## 最近错误日志摘要（已脱敏，共 {} 行）",
-                        self.telemetry.recent_error_lines.len()
-                    );
-                    let _ = writeln!(md);
-                    let _ = writeln!(md, "```text");
-                    for line in &self.telemetry.recent_error_lines {
-                        let _ = writeln!(md, "{line}");
-                    }
-                    let _ = writeln!(md, "```");
-                }
             }
-            Locale::EnUs => {
+        }
+
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "## {}",
+            t("蓝牙 LE 广播能力", "Bluetooth LE Capabilities")
+        );
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "- **{}**{sep}{}",
+            t("蓝牙诊断结论", "Diagnosed Root Cause"),
+            i18n::ble_root_cause_label(self.ble_root_cause, locale)
+        );
+        let _ = writeln!(
+            md,
+            "- **{}**{sep}{}",
+            t("蓝牙适配器存在", "Adapter Present"),
+            yes_no(self.ble.adapter_present, locale)
+        );
+        if let Some(start_type) = self.ble.bluetooth_service_start_type {
+            let _ = writeln!(
+                md,
+                "- **{}**{sep}`{start_type:?}` / `{}`",
+                t(
+                    "蓝牙服务启动类型 / 运行状态",
+                    "Bluetooth Service Startup / State"
+                ),
+                self.ble
+                    .bluetooth_service_state
+                    .as_deref()
+                    .unwrap_or("unknown")
+            );
+        }
+        if let Some(pnp) = &self.ble.pnp_device {
+            let code = pnp
+                .problem_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            if zh {
                 let _ = writeln!(
                     md,
-                    "# JustDrop Hardware Compatibility & Redacted Diagnostic Report"
+                    "- **蓝牙 PnP 硬件存在**：{}（problem_code: {code}）",
+                    yes_no(pnp.device_present, locale)
                 );
-                let _ = writeln!(md);
-                let _ = writeln!(md, "- **Collected At (UTC)**: `{}`", self.collected_at_utc);
+            } else {
                 let _ = writeln!(
                     md,
-                    "- **Overall Verdict**: **{}** (`{:?}`)",
-                    verdict_text, self.verdict
+                    "- **Bluetooth PnP Device Present**: {} (problem_code: {code})",
+                    yes_no(pnp.device_present, locale)
                 );
-                let (recv_line, send_line) =
-                    i18n::format_capabilities_summary_lines(&self.capabilities, locale);
-                let _ = writeln!(md, "- **Transfer Capabilities**:");
-                let _ = writeln!(md, "  - {recv_line}");
-                let _ = writeln!(md, "  - {send_line}");
-                let _ = writeln!(
-                    md,
-                    "- **Operating System**: {} {} ({})",
-                    self.os.product_name,
-                    self.os.version_summary(),
-                    self.os.arch
-                );
-                if let Some(host) = &self.host.hostname {
-                    let _ = writeln!(md, "- **Host (Redacted)**: `{host}`");
-                }
-                if let Some(user) = &self.host.username {
-                    let _ = writeln!(md, "- **User (Redacted)**: `{user}`");
-                }
-                let _ = writeln!(md);
-                let _ = writeln!(md, "## Wireless Adapters");
-                let _ = writeln!(md);
-                if self.adapters.is_empty() {
-                    let _ = writeln!(md, "_No wireless adapters detected._");
-                } else {
-                    let _ = writeln!(
-                        md,
-                        "| Chipset / Adapter | Hardware ID | Driver Version | Tier | Recommended Mode | Redacted Network IDs |"
-                    );
-                    let _ = writeln!(md, "|---|---|---|---|---|---|");
-                    for a in &self.adapters {
-                        let tier_str = i18n::tier_label(a.tier, locale);
-                        let mode_str = i18n::radio_mode_label(a.recommended_mode, locale);
-                        let drv = a.driver_version.as_deref().unwrap_or("-");
-                        let net = format_redacted_net(a);
-                        let ms = if a.needs_modeswitch {
-                            " [ModeSwitch Needed]"
-                        } else {
-                            ""
-                        };
-                        let _ = writeln!(
-                            md,
-                            "| {}{} | `{}` | `{}` | {} | {} | {} |",
-                            a.chipset, ms, a.hardware_id_display, drv, tier_str, mode_str, net
-                        );
-                    }
-                }
-                let _ = writeln!(md);
-                let _ = writeln!(md, "## Bluetooth LE Capabilities");
-                let _ = writeln!(md);
-                let _ = writeln!(
-                    md,
-                    "- **Diagnosed Root Cause**: {}",
-                    i18n::ble_root_cause_label(self.ble_root_cause, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **Adapter Present**: {}",
-                    yes_no(self.ble.adapter_present, locale)
-                );
-                if let Some(start_type) = self.ble.bluetooth_service_start_type {
-                    let _ = writeln!(
-                        md,
-                        "- **Bluetooth Service Startup / State**: `{start_type:?}` / `{}`",
-                        self.ble
-                            .bluetooth_service_state
-                            .as_deref()
-                            .unwrap_or("unknown")
-                    );
-                }
-                if let Some(pnp) = &self.ble.pnp_device {
-                    let _ = writeln!(
-                        md,
-                        "- **Bluetooth PnP Device Present**: {} (problem_code: {})",
-                        yes_no(pnp.device_present, locale),
-                        pnp.problem_code
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    );
-                }
-                let _ = writeln!(
-                    md,
-                    "- **Low Energy Supported**: {}",
-                    yes_no(self.ble.is_low_energy_supported, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **Peripheral Role Supported**: {}",
-                    yes_no(self.ble.is_peripheral_role_supported, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **Advertisement Offload Supported**: {}",
-                    yes_no(self.ble.is_advertisement_offload_supported, locale)
-                );
-                let _ = writeln!(
-                    md,
-                    "- **Bluetooth Radio On**: {}",
-                    yes_no(self.ble.is_radio_on, locale)
-                );
-                let _ = writeln!(md);
-                let _ = writeln!(md, "## Environment & Security");
-                let _ = writeln!(md);
-                let _ = writeln!(
-                    md,
-                    "- **SeLockMemoryPrivilege (M3 PCIe DMA only)**: {}",
-                    yes_no(self.security.se_lock_memory_privilege, locale)
-                );
-                if self.conflicting_virtual_adapters.is_empty() {
-                    let _ = writeln!(md, "- **Conflicting Virtual Adapters**: None");
-                } else {
-                    let names: Vec<&str> = self
-                        .conflicting_virtual_adapters
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect();
-                    let _ = writeln!(
-                        md,
-                        "- **Conflicting Virtual Adapters**: `{}`",
-                        names.join(", ")
-                    );
-                }
-                if self.telemetry.awdl_channel.is_some() || self.telemetry.throughput_mbps.is_some()
-                {
-                    let _ = writeln!(md);
-                    let _ = writeln!(md, "## Channel & Throughput Telemetry");
-                    let _ = writeln!(md);
-                    if let Some(ch) = self.telemetry.awdl_channel {
-                        let _ = writeln!(md, "- **AWDL Channel**: `{ch}`");
-                    }
-                    if let Some(mbps) = self.telemetry.throughput_mbps {
-                        let _ = writeln!(md, "- **Throughput**: `{mbps:.2} MB/s`");
-                    }
-                }
-                if !self.guidance.is_empty() {
-                    let _ = writeln!(md);
-                    let _ = writeln!(md, "## Guidance & Next Steps");
-                    let _ = writeln!(md);
-                    for g in &self.guidance {
-                        let _ = writeln!(md, "### [{:?}] {:?}", g.severity, g.code);
-                        let _ = writeln!(md, "- **What happened**: {}", g.what_happened);
-                        let _ = writeln!(md, "- **Why**: {}", g.why);
-                        let _ = writeln!(md, "- **How to fix**: {}", g.how_to_fix);
-                        let _ = writeln!(md);
-                    }
-                }
-                if !self.telemetry.recent_error_lines.is_empty() {
-                    let _ = writeln!(
-                        md,
-                        "## Recent Error Log Summary (Redacted, {} lines)",
-                        self.telemetry.recent_error_lines.len()
-                    );
-                    let _ = writeln!(md);
-                    let _ = writeln!(md, "```text");
-                    for line in &self.telemetry.recent_error_lines {
-                        let _ = writeln!(md, "{line}");
-                    }
-                    let _ = writeln!(md, "```");
-                }
             }
+        }
+        for (zh_lbl, en_lbl, flag) in [
+            (
+                "低功耗蓝牙 (BLE)",
+                "Low Energy Supported",
+                self.ble.is_low_energy_supported,
+            ),
+            (
+                "外设广播角色 (Peripheral Role)",
+                "Peripheral Role Supported",
+                self.ble.is_peripheral_role_supported,
+            ),
+            (
+                "广播硬件卸载 (Advertisement Offload)",
+                "Advertisement Offload Supported",
+                self.ble.is_advertisement_offload_supported,
+            ),
+            ("蓝牙开关已开启", "Bluetooth Radio On", self.ble.is_radio_on),
+        ] {
+            let _ = writeln!(
+                md,
+                "- **{}**{sep}{}",
+                t(zh_lbl, en_lbl),
+                yes_no(flag, locale)
+            );
+        }
+
+        let _ = writeln!(md);
+        let _ = writeln!(md, "## {}", t("环境与安全检查", "Environment & Security"));
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "- **{}**{sep}{}",
+            t(
+                "SeLockMemoryPrivilege（仅 M3 PCIe DMA 需要）",
+                "SeLockMemoryPrivilege (M3 PCIe DMA only)"
+            ),
+            yes_no(self.security.se_lock_memory_privilege, locale)
+        );
+        if self.conflicting_virtual_adapters.is_empty() {
+            let _ = writeln!(
+                md,
+                "- **{}**{sep}{}",
+                t("冲突虚拟网卡", "Conflicting Virtual Adapters"),
+                t("无", "None")
+            );
+        } else {
+            let names: Vec<&str> = self
+                .conflicting_virtual_adapters
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **{}**{sep}`{}`",
+                t("冲突虚拟网卡", "Conflicting Virtual Adapters"),
+                names.join(", ")
+            );
+        }
+
+        if self.telemetry.awdl_channel.is_some() || self.telemetry.throughput_mbps.is_some() {
+            let _ = writeln!(md);
+            let _ = writeln!(
+                md,
+                "## {}",
+                t("信道与吞吐统计", "Channel & Throughput Telemetry")
+            );
+            let _ = writeln!(md);
+            if let Some(ch) = self.telemetry.awdl_channel {
+                let _ = writeln!(md, "- **{}**{sep}`{ch}`", t("AWDL 信道", "AWDL Channel"));
+            }
+            if let Some(mbps) = self.telemetry.throughput_mbps {
+                let _ = writeln!(
+                    md,
+                    "- **{}**{sep}`{mbps:.2} MB/s`",
+                    t("吞吐统计", "Throughput")
+                );
+            }
+        }
+
+        if !self.guidance.is_empty() {
+            let _ = writeln!(md);
+            let _ = writeln!(md, "## {}", t("诊断说明与建议", "Guidance & Next Steps"));
+            let _ = writeln!(md);
+            for g in &self.guidance {
+                let _ = writeln!(md, "### [{:?}] {:?}", g.severity, g.code);
+                let _ = writeln!(
+                    md,
+                    "- **{}**{sep}{}",
+                    t("发生了什么", "What happened"),
+                    g.what_happened
+                );
+                let _ = writeln!(md, "- **{}**{sep}{}", t("为什么", "Why"), g.why);
+                let _ = writeln!(
+                    md,
+                    "- **{}**{sep}{}",
+                    t("怎么解决", "How to fix"),
+                    g.how_to_fix
+                );
+                let _ = writeln!(md);
+            }
+        }
+
+        if !self.telemetry.recent_error_lines.is_empty() {
+            let n = self.telemetry.recent_error_lines.len();
+            if zh {
+                let _ = writeln!(md, "## 最近错误日志摘要（已脱敏，共 {n} 行）");
+            } else {
+                let _ = writeln!(md, "## Recent Error Log Summary (Redacted, {n} lines)");
+            }
+            let _ = writeln!(md);
+            let _ = writeln!(md, "```text");
+            for line in &self.telemetry.recent_error_lines {
+                let _ = writeln!(md, "{line}");
+            }
+            let _ = writeln!(md, "```");
         }
 
         md
@@ -1058,19 +928,50 @@ impl RedactedDiagnosticReport {
     }
 }
 
+fn scrub_kv_field(
+    out: &mut String,
+    re: &Regex,
+    skip: impl Fn(&str) -> bool,
+    mut redact: impl FnMut(&str) -> String,
+) {
+    if let Cow::Owned(next) = re.replace_all(out, |caps: &Captures| {
+        let prefix = &caps[1];
+        let val = caps
+            .get(2)
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if val.is_empty() || skip(val) {
+            caps[0].to_string()
+        } else {
+            let token = redact(val);
+            if caps.get(2).is_some() {
+                format!("{prefix}\"{token}\"")
+            } else if caps.get(3).is_some() {
+                format!("{prefix}'{token}'")
+            } else {
+                format!("{prefix}{token}")
+            }
+        }
+    }) {
+        *out = next;
+    }
+}
+
 fn format_redacted_net(adapter: &RedactedAdapter) -> String {
-    let mut parts = Vec::new();
-    if let Some(mac) = &adapter.mac_address {
-        parts.push(mac.clone());
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(mac) = adapter.mac_address.as_deref() {
+        parts.push(mac);
     }
     for ip in &adapter.ipv4_addresses {
-        parts.push(ip.clone());
+        parts.push(ip.as_str());
     }
     for ip in &adapter.ipv6_addresses {
-        parts.push(ip.clone());
+        parts.push(ip.as_str());
     }
-    if let Some(ssid) = &adapter.connected_ssid {
-        parts.push(ssid.clone());
+    if let Some(ssid) = adapter.connected_ssid.as_deref() {
+        parts.push(ssid);
     }
     if parts.is_empty() {
         "-".into()

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// Maximum accepted certificate or key size (64 KiB) to guard against malformed huge inputs.
-const MAX_CERT_OR_KEY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CERT_OR_KEY_BYTES: usize = 64 * 1024;
 
 /// Computes the SHA-256 fingerprint of a raw DER-encoded X.509 certificate.
 pub fn cert_sha256_fingerprint(der: &[u8]) -> CertFingerprint {
@@ -18,62 +18,48 @@ pub fn cert_sha256_fingerprint(der: &[u8]) -> CertFingerprint {
     CertFingerprint::from_bytes(digest)
 }
 
-/// Validates and normalizes an X.509 certificate supplied as either raw DER or
-/// `-----BEGIN CERTIFICATE-----` PEM, returning raw DER bytes.
-pub fn parse_pem_or_der_certificate(input: &[u8]) -> Result<Vec<u8>> {
+fn parse_pem_or_der(
+    input: &[u8],
+    kind: &str,
+    der_label: &str,
+    allowed_labels: &[&str],
+) -> Result<Zeroizing<Vec<u8>>> {
     if input.is_empty() {
         return Err(IdentityError::InvalidCertificate {
-            reason: "certificate input is empty".to_string(),
+            reason: format!("{kind} input is empty"),
         });
     }
     if input.len() > MAX_CERT_OR_KEY_BYTES {
         return Err(IdentityError::InvalidCertificate {
-            reason: format!(
-                "certificate exceeds maximum allowed size ({} bytes)",
-                MAX_CERT_OR_KEY_BYTES
-            ),
+            reason: format!("{kind} exceeds maximum allowed size ({MAX_CERT_OR_KEY_BYTES} bytes)"),
         });
     }
-
-    let der = if looks_like_pem(input) {
-        decode_pem_block(input, &["CERTIFICATE"])?
+    let der = Zeroizing::new(if looks_like_pem(input) {
+        decode_pem_block(input, allowed_labels)?
     } else {
         input.to_vec()
-    };
-
-    validate_asn1_der_sequence(&der, "X.509 certificate")?;
+    });
+    validate_asn1_der_sequence(&der, der_label)?;
     Ok(der)
+}
+
+/// Validates and normalizes an X.509 certificate supplied as either raw DER or
+/// `-----BEGIN CERTIFICATE-----` PEM, returning raw DER bytes.
+pub fn parse_pem_or_der_certificate(input: &[u8]) -> Result<Vec<u8>> {
+    let der = parse_pem_or_der(input, "certificate", "X.509 certificate", &["CERTIFICATE"])?;
+    Ok(der.to_vec())
 }
 
 /// Validates and normalizes a private key supplied as either raw DER (PKCS#8 / SEC1 / PKCS#1)
 /// or PEM (`PRIVATE KEY`, `EC PRIVATE KEY`, `RSA PRIVATE KEY`), returning `Zeroizing<Vec<u8>>`
 /// DER bytes.
 pub fn parse_pem_or_der_private_key(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if input.is_empty() {
-        return Err(IdentityError::InvalidCertificate {
-            reason: "private key input is empty".to_string(),
-        });
-    }
-    if input.len() > MAX_CERT_OR_KEY_BYTES {
-        return Err(IdentityError::InvalidCertificate {
-            reason: format!(
-                "private key exceeds maximum allowed size ({} bytes)",
-                MAX_CERT_OR_KEY_BYTES
-            ),
-        });
-    }
-
-    let der = if looks_like_pem(input) {
-        Zeroizing::new(decode_pem_block(
-            input,
-            &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"],
-        )?)
-    } else {
-        Zeroizing::new(input.to_vec())
-    };
-
-    validate_asn1_der_sequence(&der, "private key")?;
-    Ok(der)
+    parse_pem_or_der(
+        input,
+        "private key",
+        "private key",
+        &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"],
+    )
 }
 
 /// Validates that `bytes` is a complete, exact-length ASN.1 DER `SEQUENCE` (`0x30`).
@@ -205,7 +191,7 @@ fn decode_pem_block(input: &[u8], allowed_labels: &[&str]) -> Result<Vec<u8>> {
     }
 
     let expected_end = format!("-----END {label}-----");
-    let mut b64_payload = String::new();
+    let mut b64_payload = Zeroizing::new(String::with_capacity(input.len()));
     let mut found_end = false;
 
     for line in lines {
@@ -329,16 +315,25 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+const B64_DECODE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        lut[B64_ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    lut
+};
+
+#[inline]
 fn decode_b64_digit(byte: u8) -> Result<u8> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(IdentityError::InvalidCertificate {
+    let val = B64_DECODE_LUT[usize::from(byte)];
+    if val != 0xFF {
+        Ok(val)
+    } else {
+        Err(IdentityError::InvalidCertificate {
             reason: "invalid character in PEM base64 body".to_string(),
-        }),
+        })
     }
 }
 

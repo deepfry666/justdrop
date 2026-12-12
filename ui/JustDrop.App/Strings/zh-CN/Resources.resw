@@ -39,7 +39,6 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="AppDisplayName" xml:space="preserve"><value>JustDrop</value></data>
   <data name="DeviceDefaultLabel" xml:space="preserve"><value>苹果设备</value></data>
   <data name="SwitchStateOn" xml:space="preserve"><value>已开启</value></data>
   <data name="SwitchStateOff" xml:space="preserve"><value>已关闭</value></data>
@@ -77,11 +76,9 @@
   <data name="ContactsSetupGuideTitle" xml:space="preserve"><value>尚未添加受信任联系人</value></data>
   <data name="ContactsSetupGuideBody" xml:space="preserve"><value>请先在「设置 → 受信任联系人」中添加对方的邮箱或手机号，即可使用「仅限联系人」模式。</value></data>
   <data name="ContactsSetupGuideActionBtn" xml:space="preserve"><value>前往添加联系人</value></data>
-  <data name="FlyoutTitle" xml:space="preserve"><value>JustDrop 快捷面板</value></data>
   <data name="FlyoutVisibilityLabel" xml:space="preserve"><value>接收范围</value></data>
   <data name="FlyoutDropZoneTitle" xml:space="preserve"><value>点击选择文件发送给附近苹果设备</value></data>
   <data name="FlyoutDropZoneSubtitle" xml:space="preserve"><value>如需拖放文件，请先点击右上角固定此面板</value></data>
-  <data name="FlyoutDropZoneSubtitlePinned" xml:space="preserve"><value>面板已固定，可直接拖入文件、文件夹或链接</value></data>
   <data name="FlyoutPinTooltip" xml:space="preserve"><value>固定窗口以便拖放文件</value></data>
   <data name="FlyoutUnpinTooltip" xml:space="preserve"><value>取消固定</value></data>
   <data name="FlyoutErrorOpenMainBtn" xml:space="preserve"><value>查看</value></data>
@@ -128,7 +125,6 @@
   <data name="RadarSendingToFmt" xml:space="preserve"><value>正在向「{0}」发起发送…</value></data>
   <data name="RadarFilesSelectedSingleFmt" xml:space="preserve"><value>{0} · {1}</value></data>
   <data name="RadarFilesSelectedMultiFmt" xml:space="preserve"><value>{0} 及另外 {1} 个项目 · {2}</value></data>
-  <data name="RadarFilesSelectedNoSizeMultiFmt" xml:space="preserve"><value>{0} 等 {1} 个项目</value></data>
   <data name="RadarFolderSelectedFmt" xml:space="preserve"><value>文件夹：{0}</value></data>
   <data name="RadarFolderSelectedSizeFmt" xml:space="preserve"><value>文件夹：{0} · {1}</value></data>
   <data name="RadarBtnAddFiles" xml:space="preserve"><value>追加更多文件</value></data>
@@ -161,8 +157,6 @@
   <data name="OverviewDropZoneLinkBtn.Content" xml:space="preserve"><value>发送链接</value></data>
   <data name="OverviewRecentTransfersTitle.Text" xml:space="preserve"><value>最近传输</value></data>
   <data name="OverviewClearHistoryBtn.Content" xml:space="preserve"><value>清空</value></data>
-  <data name="OverviewClearHistoryConfirmTitle" xml:space="preserve"><value>清空传输记录？</value></data>
-  <data name="OverviewClearHistoryConfirmBody" xml:space="preserve"><value>这只会清除列表中的历史记录，不会删除已保存到电脑的文件。</value></data>
   <data name="OverviewRecentTransfersEmpty.Text" xml:space="preserve"><value>暂无传输记录。收到或发送的项目会显示在这里。</value></data>
   <data name="OverviewOpenFolderBtn.Content" xml:space="preserve"><value>打开文件夹</value></data>
   <data name="OverviewHistoryFileMissingNotice" xml:space="preserve"><value>该文件已被移动、重命名或删除，无法直接定位。</value></data>
@@ -212,8 +206,6 @@
   <data name="CompatBleRadioOff" xml:space="preserve"><value>未开启</value></data>
   <data name="CompatBlePeripheralLabel" xml:space="preserve"><value>蓝牙唤醒广播</value></data>
   <data name="CompatBleOffloadLabel" xml:space="preserve"><value>后台省电广播</value></data>
-  <data name="CompatBleCanSend" xml:space="preserve"><value>蓝牙工作正常，可主动搜索并唤醒附近的苹果设备。</value></data>
-  <data name="CompatBleReceiveOnly" xml:space="preserve"><value>蓝牙未开启或硬件不支持主动发现，目前仅支持接收他人投送。</value></data>
   <data name="CompatEnableUsbBtn" xml:space="preserve"><value>立即开启隔空投送</value></data>
   <data name="CompatEnablePcieBtn" xml:space="preserve"><value>授权使用内置 Wi-Fi 并开启</value></data>
   <data name="CompatEnablePcieAuthorizedBtn" xml:space="preserve"><value>立即开启隔空投送</value></data>
@@ -391,39 +383,23 @@
   <data name="AboutCheckingUpdatesAutomation" xml:space="preserve"><value>正在检查更新</value></data>
   <data name="AboutDownloadProgressAutomation" xml:space="preserve"><value>更新包下载进度</value></data>
   <data name="AboutRestoreWifiFailedFallback" xml:space="preserve"><value>未能恢复 Windows Wi-Fi，请确认后台服务正在运行后重试。</value></data>
-  <data name="AboutUpdateUpToDate" xml:space="preserve"><value>当前已是最新预览版本（0.1.0-alpha.1）。</value></data>
-  <data name="AboutVersionValue" xml:space="preserve"><value>0.1.0-alpha.1</value></data>
   <data name="CompatAdaptersEmptyText" xml:space="preserve"><value>未检测到任何无线网卡。</value></data>
   <data name="CompatExportWriteFailedDetailFmt" xml:space="preserve"><value>无法保存到「{0}」（{1}）。请检查桌面目录写入权限或 Windows Defender 受控文件夹访问设置后重试。</value></data>
   <data name="CompatExportWriteFailedTitle" xml:space="preserve"><value>无法写入诊断包文件</value></data>
-  <data name="CompatModeswitchBadge" xml:space="preserve"><value>需先切换 USB 模式</value></data>
   <data name="CompatOfflineEmptyDesc" xml:space="preserve"><value>后台服务当前未连接或检测未完成。请确认「JustDrop AirDrop Service」已启动后点击下方按钮重新检测。</value></data>
   <data name="CompatOfflineEmptyTitle" xml:space="preserve"><value>尚未获取到硬件诊断报告</value></data>
   <data name="CompatProgressAutomation" xml:space="preserve"><value>正在运行硬件兼容性检测</value></data>
-  <data name="CompatTier1Label" xml:space="preserve"><value>Tier 1 · 推荐独立 USB 无线电（零断网）</value></data>
-  <data name="CompatTier2Label" xml:space="preserve"><value>Tier 2 · 内置支持（按需接管）</value></data>
-  <data name="CompatTier3Label" xml:space="preserve"><value>Tier 3 · 实验性支持</value></data>
-  <data name="CompatTier4Label" xml:space="preserve"><value>Tier 4 · 暂不支持</value></data>
-  <data name="ErrorFileReadFix" xml:space="preserve"><value>请确认文件仍存在于原路径且未被占用后重新发起发送。</value></data>
-  <data name="ErrorFileReadWhat" xml:space="preserve"><value>无法读取要发送的本地文件。</value></data>
-  <data name="ErrorFileReadWhy" xml:space="preserve"><value>部分所选文件已被移动、删除，或正被其他程序独占占用。</value></data>
-  <data name="ErrorLabelFix" xml:space="preserve"><value>建议操作</value></data>
-  <data name="ErrorLabelWhat" xml:space="preserve"><value>发生了什么</value></data>
-  <data name="ErrorLabelWhy" xml:space="preserve"><value>原因</value></data>
-  <data name="FlyoutDeviceNameLabel" xml:space="preserve"><value>本机可见名称</value></data>
   <data name="FlyoutDropZoneAutomation" xml:space="preserve"><value>拖入或点击选择要通过 JustDrop 发送的文件</value></data>
   <data name="FlyoutDropZonePinnedSubtitle" xml:space="preserve"><value>已固定在顶层 · 可直接从资源管理器拖入文件或文件夹</value></data>
   <data name="FlyoutOpenSettingsAction" xml:space="preserve"><value>前往设置</value></data>
   <data name="FlyoutPcieAuthHint" xml:space="preserve"><value>内置 PCIe 网卡需授权后方可临时借用，也可接入独立 USB 网卡。</value></data>
   <data name="FlyoutPinAutomation" xml:space="preserve"><value>固定快捷浮层在顶层</value></data>
-  <data name="FlyoutRadioModeLabel" xml:space="preserve"><value>无线电模式</value></data>
   <data name="FlyoutSendFolderAutomation" xml:space="preserve"><value>选择要通过隔空投送发送的文件夹</value></data>
   <data name="FlyoutSendLinkAutomation" xml:space="preserve"><value>通过隔空投送发送网页链接</value></data>
   <data name="FlyoutTier3AuthHint" xml:space="preserve"><value>检测到实验性 Tier 3 网卡，需手动确认后启用。</value></data>
   <data name="FlyoutToggleAutomation" xml:space="preserve"><value>开启或关闭 JustDrop 隔空投送</value></data>
   <data name="FlyoutUnpinAutomation" xml:space="preserve"><value>取消固定快捷浮层</value></data>
   <data name="MainNavAutomation" xml:space="preserve"><value>JustDrop 主导航</value></data>
-  <data name="OverviewAirDropSwitch.Header" xml:space="preserve"><value>JustDrop 无线电开关</value></data>
   <data name="OverviewClearHistoryConfirmBtn" xml:space="preserve"><value>清空记录</value></data>
   <data name="OverviewClearHistoryDialogBodyFmt" xml:space="preserve"><value>将永久删除最近的 {0} 条传输记录（不会删除磁盘上已保存的文件），此操作无法撤销。</value></data>
   <data name="OverviewClearHistoryDialogBodySingle" xml:space="preserve"><value>将永久删除最近 1 条传输记录（不会删除磁盘上已保存的文件），此操作无法撤销。</value></data>
@@ -443,18 +419,12 @@
   <data name="RadarPickFolderAutomation" xml:space="preserve"><value>选择要发送的文件夹</value></data>
   <data name="RadarRadioOffHint" xml:space="preserve"><value>无线电未开启，请先在托盘浮层或主窗口开启 JustDrop 后重新扫描。</value></data>
   <data name="RadarRescanAutomation" xml:space="preserve"><value>重新扫描附近 Apple 设备</value></data>
-  <data name="RadarScanning" xml:space="preserve"><value>正在搜索附近设备…</value></data>
   <data name="RadarScanningAutomation" xml:space="preserve"><value>正在搜索附近 Apple 设备</value></data>
   <data name="RadarSwitchLinkAutomation" xml:space="preserve"><value>切换到发送链接模式</value></data>
   <data name="RadarUrlInputAutomation" xml:space="preserve"><value>要通过隔空投送发送的网页链接</value></data>
   <data name="RadarWakingRadioHint" xml:space="preserve"><value>正在自动唤醒 JustDrop 无线电…</value></data>
-  <data name="RadioStateRunningPcie" xml:space="preserve"><value>内置 PCIe 无线电 · 按需接管中</value></data>
-  <data name="RadioStateRunningUsb" xml:space="preserve"><value>USB 独立无线电 · 就绪</value></data>
-  <data name="SettingsContactKindEmail" xml:space="preserve"><value>电子邮箱</value></data>
-  <data name="SettingsContactKindPhone" xml:space="preserve"><value>手机号码（E.164）</value></data>
   <data name="SettingsDefaultVisibilitySavedFmt" xml:space="preserve"><value>默认接收模式已更新为「{0}」并同步到后台服务。</value></data>
   <data name="SettingsDefaultVisibilitySavedOfflineFmt" xml:space="preserve"><value>默认接收模式已本地保存为「{0}」，后台服务重连后将自动应用。</value></data>
-  <data name="SettingsDialogContactKindHeader" xml:space="preserve"><value>标识类型</value></data>
   <data name="SettingsDialogOperationFailed" xml:space="preserve"><value>操作未能完成，请检查输入或确认后台服务在线后重试。</value></data>
   <data name="SettingsDialogSenderRecordHeader" xml:space="preserve"><value>发送方身份校验记录（可选，Base64）</value></data>
   <data name="SettingsDialogSenderRecordPlaceholder" xml:space="preserve"><value>可选，粘贴导出身份信息中的 Base64 验证记录</value></data>
@@ -480,7 +450,6 @@
   <data name="TransferSendingLinkStatus" xml:space="preserve"><value>正在发送网页链接…</value></data>
   <data name="TransferSendingStatus" xml:space="preserve"><value>正在发送</value></data>
   <data name="TransferThumbnailAutomation" xml:space="preserve"><value>来件图片预览</value></data>
-  <data name="TransferWaitingForRecipient" xml:space="preserve"><value>等待对方接受…</value></data>
   <data name="CompatVerdictExperimentalAvailable" xml:space="preserve"><value>可手动开启实验性支持</value></data>
   <data name="CompatCapabilitySummaryHeading.Text" xml:space="preserve"><value>收发能力概览</value></data>
   <data name="CompatCapabilityReceiveLabel.Text" xml:space="preserve"><value>接收文件</value></data>

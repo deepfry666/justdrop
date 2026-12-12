@@ -118,8 +118,8 @@ mod tests {
         FAST_STATE_PROBE_LIMIT, FAST_TITLE_PROBE_LIMIT, MAX_SELECTED_PATHS,
         MAX_VIRTUAL_ITEMS_TO_SKIP, SelectionCache, SelectionClassification, ShellSendRequest,
         activation_pipe_retry_delay_ms, classify_selection_with, collect_unique_valid_paths_with,
-        format_cold_start_command_line, quick_exceeds_limit_probe_with, validate_selected_paths,
-        write_temp_manifest,
+        format_cold_start_command_line, prune_stale_manifests, quick_exceeds_limit_probe_with,
+        resolve_activation_manifest_dir, validate_selected_paths, write_temp_manifest,
     };
     use crate::i18n::{
         AppLanguagePreference, DEFAULT_ICON_RESOURCE, MAX_SETTINGS_JSON_BYTES, MENU_TITLE_EN,
@@ -337,7 +337,33 @@ mod tests {
         assert!(format_cold_start_command_line("JustDrop.App.exe", "a.json\n--evil").is_err());
         assert!(format_cold_start_command_line("JustDrop.App.exe", r"C:\dir\").is_err());
 
-        let _ = std::fs::remove_file(&manifest_path);
+        // Safe manifest directory resolution rejects UNC / NUL / empty and falls back to temp dir.
+        let fallback = Path::new("/tmp/jd-fallback");
+        assert_eq!(
+            resolve_activation_manifest_dir(Some(r"\\attacker\share"), fallback),
+            fallback.join("JustDrop-Activation")
+        );
+        assert_eq!(
+            resolve_activation_manifest_dir(Some("//attacker/share"), fallback),
+            fallback.join("JustDrop-Activation")
+        );
+        assert_eq!(
+            resolve_activation_manifest_dir(Some("C:\\bad\0path"), fallback),
+            fallback.join("JustDrop-Activation")
+        );
+        assert_eq!(
+            resolve_activation_manifest_dir(Some(" /tmp/local "), fallback),
+            Path::new("/tmp/local").join("JustDrop").join("Activation")
+        );
+
+        // Stale manifest pruning removes old justdrop-send-*.json files without touching unrelated files.
+        let unrelated = base_dir.join("keep-me.json");
+        std::fs::write(&unrelated, b"{}").unwrap();
+        prune_stale_manifests(&base_dir, std::time::Duration::ZERO);
+        assert!(!manifest_path.exists());
+        assert!(unrelated.exists());
+
+        let _ = std::fs::remove_file(&unrelated);
         let _ = std::fs::remove_dir(&base_dir);
     }
 
@@ -936,7 +962,9 @@ mod tests {
         assert!(register.contains("Register-ClassicContextMenuFallback"));
         assert!(register.contains("Remove-ClassicContextMenuFallback"));
 
-        // unregister script must remove both Sparse MSIX and HKCU fallback keys.
+        // unregister script must remove both Sparse MSIX and HKCU fallback keys (including AllFilesystemObjects).
+        assert!(register.contains(r"Software\Classes\AllFilesystemObjects\shell\JustDropSend"));
+        assert!(unregister.contains(r"Software\Classes\AllFilesystemObjects\shell\JustDropSend"));
         assert!(unregister.contains("Remove-AppxPackage"));
         assert!(unregister.contains("DeleteSubKeyTree"));
     }

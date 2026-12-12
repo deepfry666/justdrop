@@ -29,6 +29,7 @@ public sealed partial class TransferCardWindow : Window
     private readonly AppStateStore _store;
     private readonly DispatcherTimer _autoDismissTimer = new();
     private TransferCardStage? _lastStage;
+    private string? _lastDeviceGlyphKey;
     private string? _lastThumbnailSignature;
     private bool _isPointerHovering;
     private bool _hasAnimatedIn;
@@ -62,6 +63,7 @@ public sealed partial class TransferCardWindow : Window
         _isClosed = true;
         _isDismissing = true;
         _autoDismissTimer.Stop();
+        _autoDismissTimer.Tick -= OnAutoDismissTick;
         ViewModel.StageLocallyChanged -= OnStageLocallyChanged;
         _store.Theme.UnregisterWindow(this);
         ViewModel.Dispose();
@@ -235,8 +237,13 @@ public sealed partial class TransferCardWindow : Window
 
     private void UpdateDeviceGlyphs()
     {
-        if (Application.Current.Resources.TryGetValue(ViewModel.DeviceGlyphKey, out var obj) && obj is string pathData)
+        var key = ViewModel.DeviceGlyphKey;
+        if (string.Equals(key, _lastDeviceGlyphKey, StringComparison.Ordinal))
+            return;
+
+        if (Application.Current.Resources.TryGetValue(key, out var obj) && obj is string pathData)
         {
+            _lastDeviceGlyphKey = key;
             OfferDeviceGlyph.Data = (Geometry)Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry), pathData);
             ProgressDeviceGlyph.Data = (Geometry)Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry), pathData);
         }
@@ -324,7 +331,7 @@ public sealed partial class TransferCardWindow : Window
     private async void OnAutoDismissTick(object? sender, object e)
     {
         _autoDismissTimer.Stop();
-        if (_isPointerHovering)
+        if (_isClosed || _isPointerHovering)
             return;
 
         await DismissGracefullyAsync();

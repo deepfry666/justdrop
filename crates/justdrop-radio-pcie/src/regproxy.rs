@@ -243,6 +243,22 @@ fn write_bar_width(bar: &mut [u8], off: usize, width: u8, value: u32) {
     }
 }
 
+fn read_bar32_checked(bar: &[u8], reg: u32) -> u32 {
+    let off = reg as usize;
+    if off + 4 <= bar.len() {
+        read_bar_width(bar, off, 4)
+    } else {
+        0
+    }
+}
+
+fn write_bar32_checked(bar: &mut [u8], reg: u32, val: u32) {
+    let off = reg as usize;
+    if off + 4 <= bar.len() {
+        write_bar_width(bar, off, 4, val);
+    }
+}
+
 /// Executes `ops` via individual single-register `RegProxyTransport` calls when
 /// `REGPROXY_FLAG_BATCH_IOCTL` is unavailable on an older driver binding.
 pub fn execute_batch_fallback<T: RegProxyTransport + ?Sized>(
@@ -408,6 +424,7 @@ pub struct MockRegProxyTransport {
     device_path: String,
     state: Mutex<MockState>,
     reset_dma_calls: AtomicU64,
+    reg_ioctl_calls: AtomicU64,
 }
 
 impl MockRegProxyTransport {
@@ -497,7 +514,18 @@ impl MockRegProxyTransport {
                 hw_powered_on: false,
             }),
             reset_dma_calls: AtomicU64::new(0),
+            reg_ioctl_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the total count of BAR register IOCTLs (`read*`, `write*`, and `batch_reg` chunks).
+    pub fn reg_ioctl_calls(&self) -> u64 {
+        self.reg_ioctl_calls.load(Ordering::Acquire)
+    }
+
+    /// Resets the recorded BAR register IOCTL counter to zero (for scoped efficiency tests).
+    pub fn reset_reg_ioctl_calls(&self) {
+        self.reg_ioctl_calls.store(0, Ordering::Release);
     }
 
     /// Returns a [`PcieDeviceInfo`] snapshot for this mock device, if it matches the catalog.
@@ -748,6 +776,7 @@ impl MockRegProxyTransport {
             offset,
             width as u32,
         )?;
+        self.reg_ioctl_calls.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.lock_connected()?;
         let off = offset as usize;
         let val = Self::read_mock_bar_locked(&guard, offset, width);
@@ -783,6 +812,7 @@ impl MockRegProxyTransport {
             offset,
             width as u32,
         )?;
+        self.reg_ioctl_calls.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.lock_connected()?;
         Self::apply_write_locked(&mut guard, self.is_be_chip(), offset, width, value);
         Ok(())
@@ -801,37 +831,22 @@ impl MockRegProxyTransport {
         prev: u32,
     ) {
         use rtl8821ae_regs::*;
-        let write_bar32 = |bar: &mut [u8], reg: u32, val: u32| {
-            let off = reg as usize;
-            if off + 4 <= bar.len() {
-                write_bar_width(bar, off, 4, val);
-            }
-        };
-        let read_bar32 = |bar: &[u8], reg: u32| -> u32 {
-            let off = reg as usize;
-            if off + 4 <= bar.len() {
-                read_bar_width(bar, off, 4)
-            } else {
-                0
-            }
-        };
-
         if offset == REG_EFUSE_CTRL && width == 4 && (value & EFUSE_CTRL_VALID) == 0 {
             let addr = ((value & EFUSE_CTRL_ADDR_MASK) >> EFUSE_CTRL_ADDR_SHIFT) as usize;
             let byte = guard.rtl8821ae_efuse_rom.get(addr).copied().unwrap_or(0xFF);
             let resp = (value & !EFUSE_CTRL_DATA_MASK) | EFUSE_CTRL_VALID | (byte as u32);
-            write_bar32(&mut guard.bar, REG_EFUSE_CTRL, resp);
+            write_bar32_checked(&mut guard.bar, REG_EFUSE_CTRL, resp);
             return;
         }
 
         match offset {
             REG_LDOA15_CTRL | REG_SYS_ISO_CTRL => {
                 // Once LDO/isolation is released, assert power-ready (`APS_FSMCO_SUS_HOST`).
-                let cur = read_bar32(&guard.bar, REG_APS_FSMCO);
-                write_bar32(&mut guard.bar, REG_APS_FSMCO, cur | APS_FSMCO_SUS_HOST);
+                let cur = read_bar32_checked(&guard.bar, REG_APS_FSMCO);
+                write_bar32_checked(&mut guard.bar, REG_APS_FSMCO, cur | APS_FSMCO_SUS_HOST);
             }
             o if (REG_APS_FSMCO..REG_APS_FSMCO + 4).contains(&o) => {
-                let mut cur = read_bar32(&guard.bar, REG_APS_FSMCO);
+                let mut cur = read_bar32_checked(&guard.bar, REG_APS_FSMCO);
                 if (cur & APS_FSMCO_APFM_ONMAC) != 0 {
                     guard.hw_powered_on = true;
                     cur = (cur | APS_FSMCO_SUS_HOST) & !APS_FSMCO_APFM_ONMAC;
@@ -840,28 +855,26 @@ impl MockRegProxyTransport {
                     guard.hw_powered_on = false;
                     cur &= !APS_FSMCO_APFM_OFF;
                 }
-                write_bar32(&mut guard.bar, REG_APS_FSMCO, cur);
+                write_bar32_checked(&mut guard.bar, REG_APS_FSMCO, cur);
             }
             o if (REG_MCUFWDL..REG_MCUFWDL + 4).contains(&o) => {
-                let mut cur = read_bar32(&guard.bar, REG_MCUFWDL);
+                let mut cur = read_bar32_checked(&guard.bar, REG_MCUFWDL);
                 if (cur & MCUFWDL_RDY) != 0 {
                     cur |= MCUFWDL_WINTINI_RDY | MCUFWDL_RAM_DL_SEL;
                 }
-                write_bar32(&mut guard.bar, REG_MCUFWDL, cur);
+                write_bar32_checked(&mut guard.bar, REG_MCUFWDL, cur);
             }
             REG_HISR0 | REG_HISR1 if width == 4 => {
-                // Hardware interrupt status registers are write-1-to-clear (`W1C`).
-                write_bar32(&mut guard.bar, offset, prev & !value);
+                write_bar32_checked(&mut guard.bar, offset, prev & !value);
             }
             o if (REG_HMEBOX0..REG_HMEBOX0 + 16).contains(&o) && width == 4 => {
-                // Emulate immediate 8051 H2C mailbox consumption (`REG_HMETFR` clears).
                 let off = REG_HMETFR as usize;
                 if off < guard.bar.len() {
                     guard.bar[off] = 0;
                 }
             }
             REG_LLT_INIT if width == 4 => {
-                write_bar32(&mut guard.bar, REG_LLT_INIT, value & !LLT_INIT_OP_MASK);
+                write_bar32_checked(&mut guard.bar, REG_LLT_INIT, value & !LLT_INIT_OP_MASK);
             }
             REG_CCK_CHECK => {
                 if (value as u8 & CCK_CHECK_5GHZ) != 0 {
@@ -873,32 +886,29 @@ impl MockRegProxyTransport {
             }
             REG_BB_LSSI_PARAM_A if width == 4 => {
                 let rf_addr = ((value >> 20) & 0xFF) as usize;
-                let rf_val = value & 0x000F_FFFF;
-                guard.rtl8821ae_rf_regs[rf_addr] = rf_val;
+                guard.rtl8821ae_rf_regs[rf_addr] = value & 0x000F_FFFF;
             }
             REG_BB_HSSI_PARAM2 if width == 4 => {
-                let rf_addr = (value & 0xFF) as usize;
-                let rf_val = guard.rtl8821ae_rf_regs[rf_addr] & 0x000F_FFFF;
-                write_bar32(&mut guard.bar, REG_BB_HSPI_READBACK_A, rf_val);
-                write_bar32(&mut guard.bar, REG_BB_LSSI_READBACK_A, rf_val);
+                let rf_val = guard.rtl8821ae_rf_regs[(value & 0xFF) as usize] & 0x000F_FFFF;
+                write_bar32_checked(&mut guard.bar, REG_BB_HSPI_READBACK_A, rf_val);
+                write_bar32_checked(&mut guard.bar, REG_BB_LSSI_READBACK_A, rf_val);
             }
             REG_PCIE_CTRL_REG if width == 2 || width == 4 => {
                 let poll = (value & 0xFFFF) as u16;
-                let ring_regs: &[(u16, u32)] =
-                    &[(PCIE_POLL_MGQ, REG_MGQ_DESA), (PCIE_POLL_BEQ, REG_BEQ_DESA)];
-                for &(bit, desa_reg) in ring_regs {
+                for &(bit, desa_reg) in
+                    &[(PCIE_POLL_MGQ, REG_MGQ_DESA), (PCIE_POLL_BEQ, REG_BEQ_DESA)]
+                {
                     if (poll & bit) == 0 {
                         continue;
                     }
-                    let ring_addr = read_bar32(&guard.bar, desa_reg) as u64;
+                    let ring_addr = read_bar32_checked(&guard.bar, desa_reg) as u64;
                     if ring_addr == 0 {
                         continue;
                     }
                     for buf in guard.dma_buffers.values_mut() {
                         let end = buf.device_addr.saturating_add(buf.data.len() as u64);
                         if ring_addr >= buf.device_addr && ring_addr < end {
-                            let start = (ring_addr - buf.device_addr) as usize;
-                            let mut pos = start;
+                            let mut pos = (ring_addr - buf.device_addr) as usize;
                             while pos + R21AE_TX_DESC_SIZE <= buf.data.len() {
                                 buf.data[pos + 3] &= !TX_FLAGS0_OWN;
                                 pos += R21AE_TX_DESC_SIZE;
@@ -930,21 +940,6 @@ impl MockRegProxyTransport {
             BE_FWDL_STATUS_FWDL_RDY, R_BE_HAXI_INIT_CFG1,
         };
         use rtw8852c_regs::*;
-        let write_bar32 = |bar: &mut [u8], reg: u32, val: u32| {
-            let off = reg as usize;
-            if off + 4 <= bar.len() {
-                write_bar_width(bar, off, 4, val);
-            }
-        };
-        let read_bar32 = |bar: &[u8], reg: u32| -> u32 {
-            let off = reg as usize;
-            if off + 4 <= bar.len() {
-                read_bar_width(bar, off, 4)
-            } else {
-                0
-            }
-        };
-
         if guard.device_id == RTL8821AE_PCI_DEVICE_ID {
             Self::emulate_rtl8821ae_write(guard, offset, width, value, prev);
             return;
@@ -955,14 +950,14 @@ impl MockRegProxyTransport {
                 if (value & B_AX_EN_WLON) != 0 {
                     guard.hw_powered_on = true;
                 }
-                write_bar32(
+                write_bar32_checked(
                     &mut guard.bar,
                     R_AX_SYS_PW_CTRL,
                     (value | B_AX_RDY_SYSPWR) & !B_AX_APFN_ONMAC,
                 );
             }
             R_AX_WLAN_XTAL_SI_CTRL if width == 4 => {
-                write_bar32(
+                write_bar32_checked(
                     &mut guard.bar,
                     R_AX_WLAN_XTAL_SI_CTRL,
                     value & !B_AX_WL_XTAL_SI_CMD_POLL,
@@ -971,38 +966,35 @@ impl MockRegProxyTransport {
             R_AX_HAXI_INIT_CFG1
                 if width == 4 && guard.hw_powered_on && (value & B_AX_RST_BDRAM) != 0 =>
             {
-                write_bar32(&mut guard.bar, R_AX_HAXI_INIT_CFG1, value & !B_AX_RST_BDRAM);
+                write_bar32_checked(&mut guard.bar, R_AX_HAXI_INIT_CFG1, value & !B_AX_RST_BDRAM);
             }
-            R_BE_HAXI_INIT_CFG1 if width == 4 => {
-                // Only `B_BE_SET_BDRAM_BOUND` (BIT(16)) self-clears; preserve `B_BE_RXDMA_ALIGN64B_EN` (BIT(6)).
-                if (value & B_BE_SET_BDRAM_BOUND) != 0 {
-                    write_bar32(
-                        &mut guard.bar,
-                        R_BE_HAXI_INIT_CFG1,
-                        value & !B_BE_SET_BDRAM_BOUND,
-                    );
-                }
+            R_BE_HAXI_INIT_CFG1 if width == 4 && (value & B_BE_SET_BDRAM_BOUND) != 0 => {
+                write_bar32_checked(
+                    &mut guard.bar,
+                    R_BE_HAXI_INIT_CFG1,
+                    value & !B_BE_SET_BDRAM_BOUND,
+                );
             }
             R_AX_SS_CTRL if (width == 1 || width == 4) && (value & B_AX_SS_EN) != 0 => {
-                let cur = read_bar32(&guard.bar, R_AX_SS_CTRL);
-                write_bar32(&mut guard.bar, R_AX_SS_CTRL, cur | B_AX_SS_INIT_DONE_1);
+                let cur = read_bar32_checked(&guard.bar, R_AX_SS_CTRL);
+                write_bar32_checked(&mut guard.bar, R_AX_SS_CTRL, cur | B_AX_SS_INIT_DONE_1);
             }
             R_AX_ADDR_CAM_CTRL if width == 4 && (value & B_AX_ADDR_CAM_CLR) != 0 => {
-                write_bar32(
+                write_bar32_checked(
                     &mut guard.bar,
                     R_AX_ADDR_CAM_CTRL,
                     value & !B_AX_ADDR_CAM_CLR,
                 );
             }
             R_AX_RESPBA_CAM_CTRL if width == 4 && (value & B_AX_BACAM_RST_MASK) != 0 => {
-                write_bar32(
+                write_bar32_checked(
                     &mut guard.bar,
                     R_AX_RESPBA_CAM_CTRL,
                     value & !B_AX_BACAM_RST_MASK,
                 );
             }
             R_AX_DMAC_FUNC_EN if width == 4 => {
-                write_bar32(
+                write_bar32_checked(
                     &mut guard.bar,
                     R_AX_WDE_INI_STATUS,
                     if (value & (1 << 26)) != 0 {
@@ -1011,7 +1003,7 @@ impl MockRegProxyTransport {
                         0
                     },
                 );
-                write_bar32(
+                write_bar32_checked(
                     &mut guard.bar,
                     R_AX_PLE_INI_STATUS,
                     if (value & (1 << 23)) != 0 {
@@ -1022,36 +1014,24 @@ impl MockRegProxyTransport {
                 );
             }
             R_AX_PLATFORM_ENABLE if width == 1 || width == 4 => {
-                let plat = read_bar32(&guard.bar, R_AX_PLATFORM_ENABLE);
+                let plat = read_bar32_checked(&guard.bar, R_AX_PLATFORM_ENABLE);
                 let wcpu_en = (plat as u8 & B_AX_WCPU_EN) != 0;
-                let fw_ctrl = read_bar32(&guard.bar, R_AX_WCPU_FW_CTRL);
-                if is_be {
-                    let hold = (plat & B_BE_HOLD_AFTER_RESET) != 0;
-                    if wcpu_en
-                        && !hold
-                        && (fw_ctrl & B_BE_WLANCPU_FWDL_EN) != 0
-                        && (fw_ctrl & B_BE_H2C_PATH_RDY) == 0
-                    {
-                        write_bar32(
-                            &mut guard.bar,
-                            R_AX_WCPU_FW_CTRL,
-                            fw_ctrl | B_BE_H2C_PATH_RDY,
-                        );
-                    }
+                let fw_ctrl = read_bar32_checked(&guard.bar, R_AX_WCPU_FW_CTRL);
+                let (ready_cond, fwdl_en, h2c_rdy) = if is_be {
+                    (
+                        (plat & B_BE_HOLD_AFTER_RESET) == 0,
+                        B_BE_WLANCPU_FWDL_EN,
+                        B_BE_H2C_PATH_RDY,
+                    )
                 } else {
-                    let cpu_clk_en =
-                        (read_bar32(&guard.bar, R_AX_SYS_CLK_CTRL) & B_AX_CPU_CLK_EN) != 0;
-                    if wcpu_en
-                        && cpu_clk_en
-                        && (fw_ctrl & B_AX_WCPU_FWDL_EN) != 0
-                        && (fw_ctrl & B_AX_H2C_PATH_RDY) == 0
-                    {
-                        write_bar32(
-                            &mut guard.bar,
-                            R_AX_WCPU_FW_CTRL,
-                            fw_ctrl | B_AX_H2C_PATH_RDY,
-                        );
-                    }
+                    (
+                        (read_bar32_checked(&guard.bar, R_AX_SYS_CLK_CTRL) & B_AX_CPU_CLK_EN) != 0,
+                        B_AX_WCPU_FWDL_EN,
+                        B_AX_H2C_PATH_RDY,
+                    )
+                };
+                if wcpu_en && ready_cond && (fw_ctrl & fwdl_en) != 0 && (fw_ctrl & h2c_rdy) == 0 {
+                    write_bar32_checked(&mut guard.bar, R_AX_WCPU_FW_CTRL, fw_ctrl | h2c_rdy);
                 }
             }
             // AX V0/V1 (`0x1058`/`0x1078`) and BE (`0xB100`/`0xB120`) data/mgmt TXBD doorbells
@@ -1059,38 +1039,37 @@ impl MockRegProxyTransport {
                 if width == 2 || width == 4 =>
             {
                 let host_idx = value & 0x0FFF;
-                write_bar32(&mut guard.bar, offset, (host_idx << 16) | host_idx);
+                write_bar32_checked(&mut guard.bar, offset, (host_idx << 16) | host_idx);
             }
             // AX V0/V1 (`0x1080`) and BE (`0xB130`) CH12 firmware/H2C TXBD doorbell
             R_AX_CH12_TXBD_IDX | 0xB130 if width == 2 || width == 4 => {
                 let host_idx = value & 0x0FFF;
-                write_bar32(&mut guard.bar, offset, (host_idx << 16) | host_idx);
-                let fw_ctrl = read_bar32(&guard.bar, R_AX_WCPU_FW_CTRL);
-                if is_be {
-                    if (fw_ctrl & B_BE_WLANCPU_FWDL_EN) != 0 {
-                        if (fw_ctrl & B_BE_DLFW_PATH_RDY) == 0 {
-                            write_bar32(
-                                &mut guard.bar,
-                                R_AX_WCPU_FW_CTRL,
-                                fw_ctrl | B_BE_DLFW_PATH_RDY,
-                            );
-                        } else if (fw_ctrl & B_BE_WCPU_FWDL_STATUS_MASK) == 0 {
-                            let fwdl_rdy = (fw_ctrl & !B_BE_WCPU_FWDL_STATUS_MASK)
-                                | ((BE_FWDL_STATUS_FWDL_RDY as u32) << B_BE_WCPU_FWDL_STATUS_SHIFT);
-                            write_bar32(&mut guard.bar, R_AX_WCPU_FW_CTRL, fwdl_rdy);
-                        }
-                    }
-                } else if (fw_ctrl & B_AX_WCPU_FWDL_EN) != 0 {
-                    if (fw_ctrl & B_AX_FWDL_PATH_RDY) == 0 {
-                        write_bar32(
+                write_bar32_checked(&mut guard.bar, offset, (host_idx << 16) | host_idx);
+                let fw_ctrl = read_bar32_checked(&guard.bar, R_AX_WCPU_FW_CTRL);
+                let (fwdl_en, path_rdy, sts_mask, sts_rdy) = if is_be {
+                    (
+                        B_BE_WLANCPU_FWDL_EN,
+                        B_BE_DLFW_PATH_RDY,
+                        B_BE_WCPU_FWDL_STATUS_MASK,
+                        (BE_FWDL_STATUS_FWDL_RDY as u32) << B_BE_WCPU_FWDL_STATUS_SHIFT,
+                    )
+                } else {
+                    (
+                        B_AX_WCPU_FWDL_EN,
+                        B_AX_FWDL_PATH_RDY,
+                        B_AX_WCPU_FWDL_STS_MASK,
+                        (RTW89_FWDL_WCPU_FWDL_RDY as u32) << B_AX_WCPU_FWDL_STS_SHIFT,
+                    )
+                };
+                if (fw_ctrl & fwdl_en) != 0 {
+                    if (fw_ctrl & path_rdy) == 0 {
+                        write_bar32_checked(&mut guard.bar, R_AX_WCPU_FW_CTRL, fw_ctrl | path_rdy);
+                    } else if (fw_ctrl & sts_mask) == 0 {
+                        write_bar32_checked(
                             &mut guard.bar,
                             R_AX_WCPU_FW_CTRL,
-                            fw_ctrl | B_AX_FWDL_PATH_RDY,
+                            (fw_ctrl & !sts_mask) | sts_rdy,
                         );
-                    } else if (fw_ctrl & B_AX_WCPU_FWDL_STS_MASK) == 0 {
-                        let fwdl_rdy = (fw_ctrl & !B_AX_WCPU_FWDL_STS_MASK)
-                            | ((RTW89_FWDL_WCPU_FWDL_RDY as u32) << B_AX_WCPU_FWDL_STS_SHIFT);
-                        write_bar32(&mut guard.bar, R_AX_WCPU_FW_CTRL, fwdl_rdy);
                     }
                 }
             }
@@ -1219,7 +1198,8 @@ impl RegProxyTransport for MockRegProxyTransport {
 
     fn wait_irq(&self, _timeout_ms: u32, mask: u32) -> Result<IrqStatus> {
         let mut guard = self.lock_connected()?;
-        let matched = guard.pending_isr & mask;
+        let effective = if mask == 0 { u32::MAX } else { mask };
+        let matched = guard.pending_isr & effective;
         if matched != 0 {
             guard.pending_isr &= !matched;
             Ok(IrqStatus {
@@ -1249,6 +1229,7 @@ impl RegProxyTransport for MockRegProxyTransport {
         for chunk in ops.chunks_mut(REGPROXY_MAX_BATCH_OPS) {
             // Atomic fail-closed validation before any op mutates BAR state.
             validate_batch_ops(bar_index, bar_length, chunk)?;
+            self.reg_ioctl_calls.fetch_add(1, Ordering::Relaxed);
             let mut guard = self.lock_connected()?;
             for op in chunk.iter_mut() {
                 match op.op {

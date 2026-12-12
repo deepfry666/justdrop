@@ -1,12 +1,14 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using JustDrop.App.Models;
@@ -263,13 +265,6 @@ public sealed class ControlPipeClient : IDisposable
             DefaultCallTimeout,
             ct);
 
-    public Task<RpcCallResult<TrustedContactDto>> AddContactAsync(
-        string label,
-        string identifier,
-        string kind,
-        CancellationToken ct) =>
-        AddContactAsync(label, identifier, kind, defaultCountryCode: null, ct);
-
     public Task<RpcCallResult<RemoveContactResult>> RemoveContactAsync(
         string hashHex,
         CancellationToken ct = default) =>
@@ -326,9 +321,7 @@ public sealed class ControlPipeClient : IDisposable
         CancellationToken ct)
     {
         if (_disposed)
-        {
-            return CreateOfflineFailure<T>();
-        }
+            return CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
 
         using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         callCts.CancelAfter(timeout);
@@ -339,79 +332,31 @@ public sealed class ControlPipeClient : IDisposable
         }
         catch (ObjectDisposedException)
         {
-            return CreateOfflineFailure<T>();
+            return CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             // Timed out waiting on _ioGate while another RPC holds the shared pipe; do NOT reset _pipe.
-            return CreatePipeBrokenFailure<T>();
+            return CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorPipeBroken");
         }
 
-        var startedIo = false;
         try
         {
             if (_disposed)
-            {
-                return CreateOfflineFailure<T>();
-            }
+                return CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
 
-            var pipe = await EnsureConnectedAsync(callCts.Token).ConfigureAwait(false);
-            var id = (ulong)Interlocked.Increment(ref _nextRequestId);
-            var request = BuildRpcRequest(id, method, parameters);
-
-            startedIo = true;
-            await WriteFrameAsync(pipe, request, callCts.Token).ConfigureAwait(false);
-            var response = await ReadFrameAsync<ControlRpcResponse>(pipe, callCts.Token).ConfigureAwait(false);
-            return ParseRpcResponse<T>(response, id, onInvalidFrame: ResetConnection);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            if (startedIo)
-            {
-                ResetConnection();
-            }
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            ResetConnection();
-            return startedIo ? CreatePipeBrokenFailure<T>() : CreateOfflineFailure<T>();
-        }
-        catch (UnauthorizedAccessException)
-        {
-            ResetConnection();
-            return CreatePermissionDeniedFailure<T>();
-        }
-        catch (TimeoutException)
-        {
-            ResetConnection();
-            return CreateOfflineFailure<T>();
-        }
-        catch (IOException)
-        {
-            ResetConnection();
-            return CreatePipeBrokenFailure<T>();
-        }
-        catch (JsonException)
-        {
-            ResetConnection();
-            return CreateInvalidResponseFailure<T>();
-        }
-        catch (ObjectDisposedException)
-        {
-            ResetConnection();
-            return CreateOfflineFailure<T>();
+            return await ExecuteCallAsync<T>(
+                () => EnsureConnectedAsync(callCts.Token),
+                disposePipe: false,
+                method,
+                parameters,
+                onFault: ResetConnection,
+                callCts.Token,
+                ct).ConfigureAwait(false);
         }
         finally
         {
-            try
-            {
-                _ioGate.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore if disposed concurrently during shutdown
-            }
+            try { _ioGate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -428,68 +373,108 @@ public sealed class ControlPipeClient : IDisposable
         CancellationToken ct)
     {
         if (_disposed)
-        {
-            return CreateOfflineFailure<T>();
-        }
+            return CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
 
         using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         callCts.CancelAfter(timeout);
 
+        return await ExecuteCallAsync<T>(
+            () => OpenVerifiedPipeAsync(callCts.Token),
+            disposePipe: true,
+            method,
+            parameters,
+            onFault: null,
+            callCts.Token,
+            ct).ConfigureAwait(false);
+    }
+
+    private async Task<RpcCallResult<T>> ExecuteCallAsync<T>(
+        Func<Task<NamedPipeClientStream>> getPipeAsync,
+        bool disposePipe,
+        string method,
+        object? parameters,
+        Action? onFault,
+        CancellationToken callToken,
+        CancellationToken callerToken)
+    {
         var startedIo = false;
+        NamedPipeClientStream? ownedPipe = null;
         try
         {
-            using var pipe = await OpenVerifiedPipeAsync(callCts.Token).ConfigureAwait(false);
+            var pipe = await getPipeAsync().ConfigureAwait(false);
+            if (disposePipe) ownedPipe = pipe;
+
             var id = (ulong)Interlocked.Increment(ref _nextRequestId);
-            var request = BuildRpcRequest(id, method, parameters);
+            var request = new OutboundRpcRequest
+            {
+                Version = JustDropProtocol.ControlRpcVersion,
+                Id = id,
+                Method = method,
+                Params = parameters,
+            };
 
             startedIo = true;
-            await WriteFrameAsync(pipe, request, callCts.Token).ConfigureAwait(false);
-            var response = await ReadFrameAsync<ControlRpcResponse>(pipe, callCts.Token).ConfigureAwait(false);
-            return ParseRpcResponse<T>(response, id, onInvalidFrame: null);
+            await WriteFrameAsync(pipe, request, callToken).ConfigureAwait(false);
+            var response = await ReadFrameAsync<ControlRpcResponse>(pipe, callToken).ConfigureAwait(false);
+            return ParseRpcResponse<T>(response, id, onInvalidFrame: onFault);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
         {
+            if (startedIo) onFault?.Invoke();
             throw;
         }
         catch (OperationCanceledException)
         {
-            return startedIo ? CreatePipeBrokenFailure<T>() : CreateOfflineFailure<T>();
+            onFault?.Invoke();
+            return startedIo
+                ? CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorPipeBroken")
+                : CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
         }
         catch (UnauthorizedAccessException)
         {
-            return CreatePermissionDeniedFailure<T>();
+            onFault?.Invoke();
+            return CreateFailure<T>(ServiceErrorCode.SddlPolicyViolation, "ErrorPermissionDenied");
         }
         catch (TimeoutException)
         {
-            return CreateOfflineFailure<T>();
+            onFault?.Invoke();
+            return CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
         }
         catch (IOException)
         {
-            return CreatePipeBrokenFailure<T>();
+            onFault?.Invoke();
+            return CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorPipeBroken");
         }
         catch (JsonException)
         {
-            return CreateInvalidResponseFailure<T>();
+            onFault?.Invoke();
+            return CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorInvalidResponse");
         }
         catch (ObjectDisposedException)
         {
-            return CreateOfflineFailure<T>();
+            onFault?.Invoke();
+            return CreateFailure<T>(ServiceErrorCode.ServiceOffline, "ErrorOffline");
+        }
+        finally
+        {
+            ownedPipe?.Dispose();
         }
     }
 
-    private static ControlRpcRequest BuildRpcRequest(ulong id, string method, object? parameters)
+    private sealed class OutboundRpcRequest
     {
-        JsonElement? paramElement = parameters is null
-            ? null
-            : JsonSerializer.SerializeToElement(parameters, JustDropProtocol.WireJsonOptions);
+        [JsonPropertyName("version")]
+        public uint Version { get; init; } = JustDropProtocol.ControlRpcVersion;
 
-        return new ControlRpcRequest
-        {
-            Version = JustDropProtocol.ControlRpcVersion,
-            Id = id,
-            Method = method,
-            Params = paramElement,
-        };
+        [JsonPropertyName("id")]
+        public ulong Id { get; init; }
+
+        [JsonPropertyName("method")]
+        public string Method { get; init; } = string.Empty;
+
+        [JsonPropertyName("params")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+        public object? Params { get; init; }
     }
 
     private RpcCallResult<T> ParseRpcResponse<T>(ControlRpcResponse? response, ulong expectedId, Action? onInvalidFrame)
@@ -497,7 +482,7 @@ public sealed class ControlPipeClient : IDisposable
         if (response is null || response.Version != JustDropProtocol.ControlRpcVersion || response.Id != expectedId)
         {
             onInvalidFrame?.Invoke();
-            return CreateInvalidResponseFailure<T>();
+            return CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorInvalidResponse");
         }
 
         if (!response.Ok)
@@ -506,54 +491,21 @@ public sealed class ControlPipeClient : IDisposable
             {
                 return RpcCallResult<T>.Fail(_localization.FromRpcError(response.Error));
             }
-            return CreateInvalidResponseFailure<T>();
+            return CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorInvalidResponse");
         }
 
         if (response.Result is null)
-        {
-            return CreateInvalidResponseFailure<T>();
-        }
+            return CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorInvalidResponse");
 
         var value = response.Result.Value.Deserialize<T>(JustDropProtocol.WireJsonOptions);
-        if (value is null)
-        {
-            return CreateInvalidResponseFailure<T>();
-        }
-
-        return RpcCallResult<T>.Ok(value);
+        return value is null
+            ? CreateFailure<T>(ServiceErrorCode.IpcError, "ErrorInvalidResponse")
+            : RpcCallResult<T>.Ok(value);
     }
 
-    private RpcCallResult<T> CreateOfflineFailure<T>() =>
+    private RpcCallResult<T> CreateFailure<T>(ServiceErrorCode code, string keyPrefix) =>
         RpcCallResult<T>.Fail(
-            _localization.CreateThreePartError(
-                ServiceErrorCode.ServiceOffline,
-                "ErrorOfflineWhat",
-                "ErrorOfflineWhy",
-                "ErrorOfflineFix"));
-
-    private RpcCallResult<T> CreatePipeBrokenFailure<T>() =>
-        RpcCallResult<T>.Fail(
-            _localization.CreateThreePartError(
-                ServiceErrorCode.IpcError,
-                "ErrorPipeBrokenWhat",
-                "ErrorPipeBrokenWhy",
-                "ErrorPipeBrokenFix"));
-
-    private RpcCallResult<T> CreatePermissionDeniedFailure<T>() =>
-        RpcCallResult<T>.Fail(
-            _localization.CreateThreePartError(
-                ServiceErrorCode.SddlPolicyViolation,
-                "ErrorPermissionDeniedWhat",
-                "ErrorPermissionDeniedWhy",
-                "ErrorPermissionDeniedFix"));
-
-    private RpcCallResult<T> CreateInvalidResponseFailure<T>() =>
-        RpcCallResult<T>.Fail(
-            _localization.CreateThreePartError(
-                ServiceErrorCode.IpcError,
-                "ErrorInvalidResponseWhat",
-                "ErrorInvalidResponseWhy",
-                "ErrorInvalidResponseFix"));
+            _localization.CreateThreePartError(code, keyPrefix + "What", keyPrefix + "Why", keyPrefix + "Fix"));
 
     private async Task<NamedPipeClientStream> EnsureConnectedAsync(CancellationToken ct)
     {
@@ -632,42 +584,60 @@ public sealed class ControlPipeClient : IDisposable
             throw new IOException("RPC frame size exceeds 4 MiB protocol limit.");
         }
 
-        var header = new byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(header, (uint)bytes.Length);
-        await stream.WriteAsync(header, ct).ConfigureAwait(false);
-        await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        var totalLen = 4 + bytes.Length;
+        var frame = ArrayPool<byte>.Shared.Rent(totalLen);
+        try
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(0, 4), (uint)bytes.Length);
+            bytes.CopyTo(frame, 4);
+            await stream.WriteAsync(frame.AsMemory(0, totalLen), ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
 
     public static async Task<T?> ReadFrameAsync<T>(Stream stream, CancellationToken ct)
     {
-        var header = new byte[4];
-        if (!await ReadExactAsync(stream, header, ct).ConfigureAwait(false))
+        var header = ArrayPool<byte>.Shared.Rent(4);
+        uint length;
+        try
         {
-            return default;
+            if (!await ReadExactAsync(stream, header.AsMemory(0, 4), ct).ConfigureAwait(false))
+                return default;
+            length = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
         }
 
-        var length = BinaryPrimitives.ReadUInt32LittleEndian(header);
         if (length == 0 || length > JustDropProtocol.MaxRpcFrameBytes)
-        {
             throw new IOException("Invalid RPC frame length.");
-        }
 
-        var payload = new byte[length];
-        if (!await ReadExactAsync(stream, payload, ct).ConfigureAwait(false))
+        var payloadLen = (int)length;
+        var payload = ArrayPool<byte>.Shared.Rent(payloadLen);
+        try
         {
-            throw new EndOfStreamException("Unexpected EOF while reading RPC frame payload.");
-        }
+            if (!await ReadExactAsync(stream, payload.AsMemory(0, payloadLen), ct).ConfigureAwait(false))
+                throw new EndOfStreamException("Unexpected EOF while reading RPC frame payload.");
 
-        return JsonSerializer.Deserialize<T>(payload, JustDropProtocol.WireJsonOptions);
+            return JsonSerializer.Deserialize<T>(payload.AsSpan(0, payloadLen), JustDropProtocol.WireJsonOptions);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(payload);
+        }
     }
 
-    private static async Task<bool> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    private static async Task<bool> ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
     {
         var offset = 0;
         while (offset < buffer.Length)
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), ct).ConfigureAwait(false);
+            var read = await stream.ReadAsync(buffer[offset..], ct).ConfigureAwait(false);
             if (read == 0)
             {
                 return offset == 0 ? false : throw new EndOfStreamException("Truncated IPC frame.");

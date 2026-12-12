@@ -103,11 +103,9 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task ToggleAirDropAsync(bool enabled)
     {
-        if (enabled)
-        {
-            _store.DismissOnboarding();
-        }
-        await _store.SetAirDropEnabledAsync(enabled);
+        if (enabled) _store.DismissOnboarding();
+        if (!await _store.SetAirDropEnabledAsync(enabled))
+            OnPropertyChanged(nameof(IsAirDropEnabled));
     }
 
     [RelayCommand]
@@ -118,34 +116,19 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private void DismissOnboarding()
-    {
-        _store.DismissOnboarding();
-    }
+    private void DismissOnboarding() => _store.DismissOnboarding();
 
     [RelayCommand]
-    private async Task AuthorizeAndEnablePcieAsync()
-    {
-        await _store.AuthorizeAndEnablePcieAsync();
-    }
+    private Task AuthorizeAndEnablePcieAsync() => _store.AuthorizeAndEnablePcieAsync();
 
     [RelayCommand]
-    private async Task AuthorizeAndEnableExperimentalTier3Async()
-    {
-        await _store.AuthorizeAndEnableExperimentalTier3Async();
-    }
+    private Task AuthorizeAndEnableExperimentalTier3Async() => _store.AuthorizeAndEnableExperimentalTier3Async();
 
     [RelayCommand]
-    private void OpenCompatibility()
-    {
-        _windows.ShowMainWindow("Compatibility");
-    }
+    private void OpenCompatibility() => _windows.ShowMainWindow("Compatibility");
 
     [RelayCommand]
-    private void OpenSettings()
-    {
-        _windows.ShowMainWindow("Settings");
-    }
+    private void OpenSettings() => _windows.ShowMainWindow("Settings");
 
     [RelayCommand]
     private async Task SetVisibilityAsync(string modeName)
@@ -156,19 +139,14 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
             "Everyone" => ServiceVisibilityMode.Everyone,
             _ => ServiceVisibilityMode.Off,
         };
-        await _store.SetVisibilityAsync(mode, promptContactsIfEmpty: false);
+        if (!await _store.SetVisibilityAsync(mode, promptContactsIfEmpty: false))
+            OnPropertyChanged(nameof(SelectedVisibilityIndex));
     }
 
     [RelayCommand]
-    private void OpenSaveFolder()
-    {
-        _store.OpenDownloadsFolder();
-    }
+    private void OpenSaveFolder() => _store.OpenDownloadsFolder();
 
-    public void ConfirmClearHistory()
-    {
-        _store.ClearTransferHistory();
-    }
+    public void ConfirmClearHistory() => _store.ClearTransferHistory();
 
     public void RevealTransferItem(TransferHistoryItem item)
     {
@@ -216,8 +194,66 @@ public sealed partial class OverviewViewModel : ObservableObject, IDisposable
         _windows.ShowSendRadarForUrls(initialUrls);
     }
 
-    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) =>
-        OnPropertyChanged(string.Empty);
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(AppStateStore.EveryoneCountdownText):
+                OnPropertyChanged(nameof(CountdownText));
+                break;
+
+            case nameof(AppStateStore.IsEveryoneCountdownVisible):
+                OnPropertyChanged(nameof(IsCountdownVisible));
+                break;
+
+            case nameof(AppStateStore.VisibilityMode):
+                OnPropertyChanged(nameof(SelectedVisibilityIndex));
+                break;
+
+            case nameof(AppStateStore.Settings):
+                OnPropertyChanged(nameof(ActiveDeviceDetail));
+                OnPropertyChanged(nameof(ShowOnboardingCard));
+                OnPropertyChanged(nameof(ShowBuiltInWifiNotice));
+                NotifyAuthActionProperties();
+                break;
+
+            case nameof(AppStateStore.LastError):
+                OnPropertyChanged(nameof(HasError));
+                OnPropertyChanged(nameof(CurrentError));
+                OnPropertyChanged(nameof(ErrorDetailMessage));
+                OnPropertyChanged(nameof(ShowOnboardingCard));
+                NotifyAuthActionProperties();
+                break;
+
+            case nameof(AppStateStore.IsServiceConnected):
+            case nameof(AppStateStore.RadioState):
+            case nameof(AppStateStore.UnsupportedReason):
+            case nameof(AppStateStore.IsAirDropEnabled):
+            case nameof(AppStateStore.IsRadioReady):
+            case nameof(AppStateStore.IsUsingBuiltInWifiMode):
+            case nameof(AppStateStore.IsPcieAuthorizationRequired):
+            case nameof(AppStateStore.IsExperimentalTier3AuthorizationRequired):
+                OnPropertyChanged(nameof(IsAirDropEnabled));
+                OnPropertyChanged(nameof(IsRadioReady));
+                OnPropertyChanged(nameof(RadioStatusLabel));
+                OnPropertyChanged(nameof(ShowBuiltInWifiNotice));
+                OnPropertyChanged(nameof(ShowOnboardingCard));
+                NotifyAuthActionProperties();
+                break;
+
+            case "":
+            case null:
+                OnPropertyChanged(string.Empty);
+                break;
+        }
+    }
+
+    private void NotifyAuthActionProperties()
+    {
+        OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+        OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
+        OnPropertyChanged(nameof(ShowOpenCompatibilityAction));
+    }
 
     private void OnRecentTransfersChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {

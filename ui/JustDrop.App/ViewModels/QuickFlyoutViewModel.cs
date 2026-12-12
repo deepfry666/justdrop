@@ -139,16 +139,13 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private void TogglePin()
-    {
-        IsPinned = !IsPinned;
-    }
+    private void TogglePin() => IsPinned = !IsPinned;
 
     [RelayCommand]
     private async Task ToggleAirDropAsync(bool isOn)
     {
-        await _store.SetAirDropEnabledAsync(isOn);
-        RaiseAllProperties();
+        if (!await _store.SetAirDropEnabledAsync(isOn))
+            OnPropertyChanged(nameof(IsAirDropEnabled));
     }
 
     [RelayCommand]
@@ -160,74 +157,106 @@ public sealed partial class QuickFlyoutViewModel : ObservableObject, IDisposable
             "Everyone" => ServiceVisibilityMode.Everyone,
             _ => ServiceVisibilityMode.Off,
         };
-        await _store.SetVisibilityAsync(mode);
-        RaiseAllProperties();
+        if (!await _store.SetVisibilityAsync(mode))
+            OnPropertyChanged(nameof(SelectedVisibilityIndex));
     }
 
     [RelayCommand]
-    private async Task AuthorizePcieAsync()
-    {
-        await _store.AuthorizeAndEnablePcieAsync();
-        RaiseAllProperties();
-    }
+    private Task AuthorizePcieAsync() => _store.AuthorizeAndEnablePcieAsync();
 
     [RelayCommand]
-    private async Task AuthorizeExperimentalTier3Async()
-    {
-        await _store.AuthorizeAndEnableExperimentalTier3Async();
-        RaiseAllProperties();
-    }
+    private Task AuthorizeExperimentalTier3Async() => _store.AuthorizeAndEnableExperimentalTier3Async();
 
     [RelayCommand]
-    private void OpenMainForError()
-    {
-        _windows.CloseQuickFlyout();
-        _windows.ShowMainWindow("Overview");
-    }
+    private void OpenMainForError() => _windows.ShowMainWindow("Overview");
 
     [RelayCommand]
-    private void OpenCompatibility()
-    {
-        _windows.CloseQuickFlyout();
-        _windows.ShowMainWindow("Compatibility");
-    }
+    private void OpenCompatibility() => _windows.ShowMainWindow("Compatibility");
 
     [RelayCommand]
-    private void OpenHistory()
-    {
-        _windows.CloseQuickFlyout();
-        _windows.ShowMainWindow("Overview");
-    }
+    private void OpenHistory() => _windows.ShowMainWindow("Overview");
 
     [RelayCommand]
-    private void OpenSettings()
-    {
-        _windows.CloseQuickFlyout();
-        _windows.ShowMainWindow("Settings");
-    }
+    private void OpenSettings() => _windows.ShowMainWindow("Settings");
 
     public void LaunchSendRadar(IReadOnlyList<string> paths)
     {
-        if (paths.Count == 0) return;
-        _windows.ShowSendRadar(paths);
+        if (paths.Count > 0)
+            _windows.ShowSendRadar(paths);
     }
 
-    public void LaunchSendLinkRadar(string? initialUrl)
+    public void LaunchSendLinkRadar(string? initialUrl) =>
+        _windows.ShowSendRadarForUrls(string.IsNullOrWhiteSpace(initialUrl) ? null : new[] { initialUrl });
+
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        IReadOnlyList<string>? initialUrls = string.IsNullOrWhiteSpace(initialUrl)
-            ? null
-            : new[] { initialUrl };
-        _windows.ShowSendRadarForUrls(initialUrls);
+        switch (e.PropertyName)
+        {
+            case nameof(AppStateStore.EveryoneCountdownText):
+                OnPropertyChanged(nameof(CountdownText));
+                break;
+
+            case nameof(AppStateStore.IsEveryoneCountdownVisible):
+                OnPropertyChanged(nameof(IsCountdownVisible));
+                break;
+
+            case nameof(AppStateStore.VisibilityMode):
+                OnPropertyChanged(nameof(SelectedVisibilityIndex));
+                break;
+
+            case nameof(AppStateStore.ActiveRadio):
+                OnPropertyChanged(nameof(IsReceiveOnly));
+                break;
+
+            case nameof(AppStateStore.Settings):
+                OnPropertyChanged(nameof(DeviceName));
+                NotifyErrorBannerProperties();
+                break;
+
+            case nameof(AppStateStore.LastError):
+            case nameof(AppStateStore.UnsupportedReason):
+            case nameof(AppStateStore.IsPcieAuthorizationRequired):
+            case nameof(AppStateStore.IsExperimentalTier3AuthorizationRequired):
+                OnPropertyChanged(nameof(RadioModeLabel));
+                NotifyErrorBannerProperties();
+                break;
+
+            case nameof(AppStateStore.IsServiceConnected):
+            case nameof(AppStateStore.RadioState):
+            case nameof(AppStateStore.IsAirDropEnabled):
+            case nameof(AppStateStore.IsRadioReady):
+                OnPropertyChanged(nameof(IsAirDropEnabled));
+                OnPropertyChanged(nameof(IsRadioReady));
+                OnPropertyChanged(nameof(RadioModeLabel));
+                OnPropertyChanged(nameof(IsReceiveOnly));
+                NotifyErrorBannerProperties();
+                break;
+
+            case "":
+            case null:
+                OnPropertyChanged(string.Empty);
+                break;
+        }
     }
 
-    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) => RaiseAllProperties();
-
-    private void OnLanguageChanged(object? sender, string locale) => RaiseAllProperties();
-
-    private void RaiseAllProperties()
+    private void NotifyErrorBannerProperties()
     {
+        OnPropertyChanged(nameof(HasError));
+        OnPropertyChanged(nameof(IsPcieAuthorizationRequired));
+        OnPropertyChanged(nameof(IsExperimentalTier3AuthorizationRequired));
+        OnPropertyChanged(nameof(ShowErrorBanner));
+        OnPropertyChanged(nameof(ErrorTitle));
+        OnPropertyChanged(nameof(ErrorDetail));
+        OnPropertyChanged(nameof(ShowPcieAuthAction));
+        OnPropertyChanged(nameof(ShowTier3AuthAction));
+        OnPropertyChanged(nameof(ShowIdentitySettingsAction));
+        OnPropertyChanged(nameof(ShowCompatAction));
+        OnPropertyChanged(nameof(ShowGenericErrorAction));
+        OnPropertyChanged(nameof(HasErrorAction));
+    }
+
+    private void OnLanguageChanged(object? sender, string locale) =>
         OnPropertyChanged(string.Empty);
-    }
 
     public void Dispose()
     {

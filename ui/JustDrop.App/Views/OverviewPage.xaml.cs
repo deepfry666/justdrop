@@ -2,6 +2,7 @@
 
 using System;
 using System.ComponentModel;
+using System.Threading.Tasks;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
 using Microsoft.UI;
@@ -19,6 +20,8 @@ public sealed partial class OverviewPage : Page, IReleasablePage
 
     public OverviewViewModel ViewModel { get; private set; } = null!;
     private AppStateStore? _store;
+    private SolidColorBrush? _dropActiveBgBrush;
+    private SolidColorBrush? _dropActiveBorderBrush;
     private bool _suppressToggle;
     private bool _isReleased;
     private bool _animationsPaused;
@@ -213,7 +216,7 @@ public sealed partial class OverviewPage : Page, IReleasablePage
 
     private async void OnRadioSwitchToggled(object sender, RoutedEventArgs e)
     {
-        if (_suppressToggle) return;
+        if (_suppressToggle || _isReleased) return;
         if (sender is ToggleSwitch sw && sw.IsOn != ViewModel.IsAirDropEnabled)
         {
             _suppressToggle = true;
@@ -221,8 +224,16 @@ public sealed partial class OverviewPage : Page, IReleasablePage
             {
                 await ViewModel.ToggleAirDropCommand.ExecuteAsync(sw.IsOn);
             }
+            catch
+            {
+                // Handled via Store.LastError
+            }
             finally
             {
+                if (!_isReleased)
+                {
+                    sw.IsOn = ViewModel.IsAirDropEnabled;
+                }
                 _suppressToggle = false;
             }
         }
@@ -230,98 +241,110 @@ public sealed partial class OverviewPage : Page, IReleasablePage
 
     private async void OnVisibilitySelectionRequested(object? sender, string modeName)
     {
-        if (string.Equals(modeName, "ContactsOnly", StringComparison.Ordinal) && _store is not null)
+        if (_isReleased) return;
+        try
         {
-            if (!_store.HasContactsOrIdentity)
+            if (string.Equals(modeName, "ContactsOnly", StringComparison.Ordinal) && _store is not null)
             {
-                await _store.RefreshIdentityAndContactsAsync();
+                if (!_store.HasContactsOrIdentity)
+                {
+                    await _store.RefreshIdentityAndContactsAsync();
+                    if (_isReleased) return;
+                }
+
+                if (!_store.HasContactsOrIdentity)
+                {
+                    VisibilitySegment.SelectedIndex = ViewModel.SelectedVisibilityIndex;
+                    await ShowContactsSetupGuideDialogAsync();
+                    return;
+                }
             }
 
-            if (!_store.HasContactsOrIdentity)
+            await ViewModel.SetVisibilityCommand.ExecuteAsync(modeName);
+            if (!_isReleased)
             {
                 VisibilitySegment.SelectedIndex = ViewModel.SelectedVisibilityIndex;
-                await ShowContactsSetupGuideDialogAsync();
-                return;
             }
         }
-
-        await ViewModel.SetVisibilityCommand.ExecuteAsync(modeName);
+        catch
+        {
+            if (!_isReleased)
+            {
+                VisibilitySegment.SelectedIndex = ViewModel.SelectedVisibilityIndex;
+            }
+        }
     }
 
-    private async System.Threading.Tasks.Task ShowContactsSetupGuideDialogAsync()
+    private async Task<bool> ShowConfirmDialogAsync(
+        string title,
+        string body,
+        string primaryButtonText,
+        ContentDialogButton defaultButton)
     {
         if (_isDialogOpen || XamlRoot is null)
-            return;
+            return false;
 
         _isDialogOpen = true;
         try
         {
-            var loc = ViewModel.Loc;
             var dialog = new ContentDialog
             {
                 XamlRoot = XamlRoot,
                 RequestedTheme = ActualTheme,
-                Title = loc.Get("ContactsSetupGuideTitle"),
-                Content = new TextBlock
-                {
-                    Text = loc.Get("ContactsSetupGuideBody"),
-                    TextWrapping = TextWrapping.Wrap,
-                },
-                PrimaryButtonText = loc.Get("ContactsSetupGuideActionBtn"),
-                CloseButtonText = loc.Get("RadarBtnCancel"),
-                DefaultButton = ContentDialogButton.Primary,
+                Title = title,
+                Content = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = primaryButtonText,
+                CloseButtonText = ViewModel.Loc.Get("RadarBtnCancel"),
+                DefaultButton = defaultButton,
             };
-
-            var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary)
-            {
-                ViewModel.OpenSettingsCommand.Execute(null);
-            }
+            return await dialog.ShowAsync() == ContentDialogResult.Primary;
         }
         finally
         {
             _isDialogOpen = false;
+        }
+    }
+
+    private async Task ShowContactsSetupGuideDialogAsync()
+    {
+        var loc = ViewModel.Loc;
+        if (await ShowConfirmDialogAsync(
+                loc.Get("ContactsSetupGuideTitle"),
+                loc.Get("ContactsSetupGuideBody"),
+                loc.Get("ContactsSetupGuideActionBtn"),
+                ContentDialogButton.Primary)
+            && !_isReleased)
+        {
+            ViewModel.OpenSettingsCommand.Execute(null);
         }
     }
 
     private async void OnClearHistoryClicked(object sender, RoutedEventArgs e)
     {
-        if (_isDialogOpen || XamlRoot is null || ViewModel.RecentTransfers.Count == 0)
+        if (_isReleased || ViewModel.RecentTransfers.Count == 0)
             return;
 
-        _isDialogOpen = true;
+        var loc = ViewModel.Loc;
+        var count = ViewModel.RecentTransfers.Count;
+        var body = count == 1
+            ? loc.Get("OverviewClearHistoryDialogBodySingle")
+            : loc.Format("OverviewClearHistoryDialogBodyFmt", count);
+
         try
         {
-            var loc = ViewModel.Loc;
-            var count = ViewModel.RecentTransfers.Count;
-            var body = count == 1
-                ? loc.Get("OverviewClearHistoryDialogBodySingle")
-                : loc.Format("OverviewClearHistoryDialogBodyFmt", count);
-
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                RequestedTheme = ActualTheme,
-                Title = loc.Get("OverviewClearHistoryDialogTitle"),
-                Content = new TextBlock
-                {
-                    Text = body,
-                    TextWrapping = TextWrapping.Wrap,
-                },
-                PrimaryButtonText = loc.Get("OverviewClearHistoryConfirmBtn"),
-                CloseButtonText = loc.Get("RadarBtnCancel"),
-                DefaultButton = ContentDialogButton.Close,
-            };
-
-            var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary)
+            if (await ShowConfirmDialogAsync(
+                    loc.Get("OverviewClearHistoryDialogTitle"),
+                    body,
+                    loc.Get("OverviewClearHistoryConfirmBtn"),
+                    ContentDialogButton.Close)
+                && !_isReleased)
             {
                 ViewModel.ConfirmClearHistory();
             }
         }
-        finally
+        catch
         {
-            _isDialogOpen = false;
+            // Ignore non-fatal dialog teardown faults
         }
     }
 
@@ -353,6 +376,7 @@ public sealed partial class OverviewPage : Page, IReleasablePage
     {
         SetDropZoneHighlight(active: false);
         var payload = await FilePickerHelper.ExtractDroppedPayloadAsync(e);
+        if (_isReleased) return;
         if (payload.HasFiles && payload.FilePaths is not null)
         {
             ViewModel.SendDroppedFiles(payload.FilePaths);
@@ -373,9 +397,9 @@ public sealed partial class OverviewPage : Page, IReleasablePage
         {
             var accent = _store.Theme.ResolveActiveAccentColor();
             var isDark = _store.Theme.IsEffectiveDarkTheme();
-            byte bgAlpha = isDark ? (byte)0x28 : (byte)0x1A;
-            DropZoneBorder.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
-            DropZoneBorder.BorderBrush = new SolidColorBrush(accent);
+            var bgColor = Windows.UI.Color.FromArgb(isDark ? (byte)0x28 : (byte)0x1A, accent.R, accent.G, accent.B);
+            DropZoneBorder.Background = ThemeService.GetOrUpdateBrush(ref _dropActiveBgBrush, bgColor);
+            DropZoneBorder.BorderBrush = ThemeService.GetOrUpdateBrush(ref _dropActiveBorderBrush, accent);
         }
         else
         {
@@ -395,23 +419,27 @@ public sealed partial class OverviewPage : Page, IReleasablePage
 
     private async void OnBrowseFilesClicked(object sender, RoutedEventArgs e)
     {
+        if (_isReleased || XamlRoot is null) return;
         var hwnd = Win32Interop.GetWindowFromWindowId(XamlRoot.ContentIslandEnvironment.AppWindowId);
         var paths = await FilePickerHelper.PickMultipleFilesAsync(hwnd);
-        if (paths is not null)
+        if (!_isReleased && paths is not null)
             ViewModel.SendDroppedFiles(paths);
     }
 
     private async void OnBrowseFolderClicked(object sender, RoutedEventArgs e)
     {
+        if (_isReleased || XamlRoot is null) return;
         var hwnd = Win32Interop.GetWindowFromWindowId(XamlRoot.ContentIslandEnvironment.AppWindowId);
         var folder = await FilePickerHelper.PickSingleFolderAsync(hwnd);
-        if (!string.IsNullOrWhiteSpace(folder))
+        if (!_isReleased && !string.IsNullOrWhiteSpace(folder))
             ViewModel.SendDroppedFiles(new[] { folder });
     }
 
     private async void OnSendLinkClicked(object sender, RoutedEventArgs e)
     {
+        if (_isReleased) return;
         var clipboardUrl = await FilePickerHelper.TryReadClipboardUrlAsync();
-        ViewModel.OpenSendLinkRadar(clipboardUrl);
+        if (!_isReleased)
+            ViewModel.OpenSendLinkRadar(clipboardUrl);
     }
 }

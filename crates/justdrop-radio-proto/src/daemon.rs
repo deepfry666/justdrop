@@ -296,7 +296,7 @@ pub mod windows_pipe {
     use std::sync::Mutex;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::{
@@ -312,10 +312,67 @@ pub mod windows_pipe {
         stream: Mutex<FramedControlStream<File>>,
     }
 
+    /// Bound Windows Named Pipe listener created via [`NamedPipeControlServer::bind`].
+    ///
+    /// Publishing the pipe before slow hardware/firmware initialization lets `justdrop-service`
+    /// connect and open SHM rings immediately in parallel; dropping the listener before
+    /// [`Self::accept`] cleanly closes the pipe handle.
+    pub struct NamedPipeListener {
+        pipe_path: String,
+        handle: HANDLE,
+    }
+
+    impl NamedPipeListener {
+        /// Returns the bound Windows Named Pipe path.
+        pub fn pipe_path(&self) -> &str {
+            &self.pipe_path
+        }
+
+        /// Waits for (or completes) a client connection on the already-bound Named Pipe.
+        pub fn accept(mut self) -> ProtoResult<NamedPipeControlServer> {
+            let handle = std::mem::replace(&mut self.handle, INVALID_HANDLE_VALUE);
+            // SAFETY: `handle` is our owned, valid Win32 Named Pipe handle created in `bind`.
+            let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+            if connected == 0 {
+                let last_err = unsafe { GetLastError() };
+                if last_err != ERROR_PIPE_CONNECTED {
+                    let io_err = std::io::Error::from_raw_os_error(last_err as i32);
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return Err(RadioError::Io(std::io::Error::other(format!(
+                        "ConnectNamedPipe('{}') failed: {io_err}",
+                        self.pipe_path
+                    ))));
+                }
+            }
+
+            // SAFETY: `handle` is an owned, valid Win32 Named Pipe handle; `File` takes ownership
+            // and closes it cleanly on drop.
+            let file = unsafe { File::from_raw_handle(handle as RawHandle) };
+            Ok(NamedPipeControlServer {
+                pipe_path: std::mem::take(&mut self.pipe_path),
+                stream: Mutex::new(FramedControlStream::new(file)),
+            })
+        }
+    }
+
+    impl Drop for NamedPipeListener {
+        fn drop(&mut self) {
+            if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+                // SAFETY: Closing our owned Named Pipe handle when dropped prior to `accept`.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
     impl NamedPipeControlServer {
         /// Creates `\\.\pipe\JustDrop.Radio.<radio_id>.v1` with `PIPE_REJECT_REMOTE_CLIENTS`
-        /// and waits for `justdrop-service` to connect.
-        pub fn bind_and_accept(radio_id: &str) -> ProtoResult<Self> {
+        /// without blocking for a client yet; call [`NamedPipeListener::accept`] once ready.
+        pub fn bind(radio_id: &str) -> ProtoResult<NamedPipeListener> {
             let pipe_path = control_pipe_path(radio_id)?;
             let wide: Vec<u16> = OsStr::new(&pipe_path)
                 .encode_wide()
@@ -338,29 +395,13 @@ pub mod windows_pipe {
             if handle == INVALID_HANDLE_VALUE || handle.is_null() {
                 return Err(RadioError::Io(std::io::Error::last_os_error()));
             }
+            Ok(NamedPipeListener { pipe_path, handle })
+        }
 
-            // SAFETY: Waiting for the service client to connect to our newly created Named Pipe.
-            let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
-            if connected == 0 {
-                let last_err = unsafe { GetLastError() };
-                if last_err != ERROR_PIPE_CONNECTED {
-                    let io_err = std::io::Error::from_raw_os_error(last_err as i32);
-                    unsafe {
-                        let _ = CloseHandle(handle);
-                    }
-                    return Err(RadioError::Io(std::io::Error::other(format!(
-                        "ConnectNamedPipe('{pipe_path}') failed: {io_err}"
-                    ))));
-                }
-            }
-
-            // SAFETY: `handle` is an owned, valid Win32 Named Pipe handle; `File` takes ownership
-            // and closes it cleanly on drop.
-            let file = unsafe { File::from_raw_handle(handle as RawHandle) };
-            Ok(Self {
-                pipe_path,
-                stream: Mutex::new(FramedControlStream::new(file)),
-            })
+        /// Creates `\\.\pipe\JustDrop.Radio.<radio_id>.v1` with `PIPE_REJECT_REMOTE_CLIENTS`
+        /// and waits for `justdrop-service` to connect.
+        pub fn bind_and_accept(radio_id: &str) -> ProtoResult<Self> {
+            Self::bind(radio_id)?.accept()
         }
 
         /// Returns the bound Windows Named Pipe path.
@@ -415,6 +456,10 @@ pub mod windows_pipe {
             &self,
             timeout: Duration,
         ) -> ProtoResult<Option<(u64, ControlRequest)>> {
+            if timeout.is_zero() {
+                let mut stream = self.stream.lock().map_err(|_| RadioError::Disconnected)?;
+                return Self::peek_and_recv(&mut stream);
+            }
             let deadline = std::time::Instant::now() + timeout;
             loop {
                 {

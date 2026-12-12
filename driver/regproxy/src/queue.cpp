@@ -16,8 +16,75 @@
 static EVT_WDF_TIMER RegProxyEvtIrqTimerFunc;
 
 /* -------------------------------------------------------------------------
- * Helpers: Complete a WAIT_IRQ Request
+ * Helpers: Typed IOCTL Buffers, MMIO Width Dispatch, & WAIT_IRQ Completion
  * ------------------------------------------------------------------------- */
+template <typename T>
+static NTSTATUS
+RetrieveInput(_In_ WDFREQUEST Request, _Out_ T** outPtr)
+{
+    PVOID raw = nullptr;
+    SIZE_T len = 0;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(Request, sizeof(T), &raw, &len);
+    if (!NT_SUCCESS(status) || raw == nullptr || len < sizeof(T)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    *outPtr = static_cast<T*>(raw);
+    return STATUS_SUCCESS;
+}
+
+template <typename T>
+static NTSTATUS
+RetrieveOutput(_In_ WDFREQUEST Request, _Out_ T** outPtr)
+{
+    PVOID raw = nullptr;
+    SIZE_T len = 0;
+    NTSTATUS status = WdfRequestRetrieveOutputBuffer(Request, sizeof(T), &raw, &len);
+    if (!NT_SUCCESS(status) || raw == nullptr || len < sizeof(T)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    *outPtr = static_cast<T*>(raw);
+    return STATUS_SUCCESS;
+}
+
+static uint32_t
+RegProxyMmioRead(_In_ WDFDEVICE Device, _In_ UINT8* addr, _In_ uint8_t width)
+{
+    switch (width) {
+    case 1u:
+        return static_cast<uint32_t>(
+            WDF_READ_REGISTER_UCHAR(Device, reinterpret_cast<PUCHAR>(addr)));
+    case 2u:
+        return static_cast<uint32_t>(
+            WDF_READ_REGISTER_USHORT(Device, reinterpret_cast<PUSHORT>(addr)));
+    case 4u:
+        return static_cast<uint32_t>(
+            WDF_READ_REGISTER_ULONG(Device, reinterpret_cast<PULONG>(addr)));
+    default:
+        return 0u;
+    }
+}
+
+static void
+RegProxyMmioWrite(_In_ WDFDEVICE Device, _In_ UINT8* addr, _In_ uint8_t width, _In_ uint32_t value)
+{
+    switch (width) {
+    case 1u:
+        WDF_WRITE_REGISTER_UCHAR(
+            Device, reinterpret_cast<PUCHAR>(addr), static_cast<UCHAR>(value & 0xFFu));
+        break;
+    case 2u:
+        WDF_WRITE_REGISTER_USHORT(
+            Device, reinterpret_cast<PUSHORT>(addr), static_cast<USHORT>(value & 0xFFFFu));
+        break;
+    case 4u:
+        WDF_WRITE_REGISTER_ULONG(
+            Device, reinterpret_cast<PULONG>(addr), static_cast<ULONG>(value));
+        break;
+    default:
+        break;
+    }
+}
+
 static VOID
 RegProxyCompleteIrqRequest(
     _In_ WDFREQUEST Request,
@@ -27,14 +94,7 @@ RegProxyCompleteIrqRequest(
 )
 {
     RegProxyWaitIrqResp* outResp = nullptr;
-    SIZE_T outLen = 0;
-    NTSTATUS status = WdfRequestRetrieveOutputBuffer(
-        Request,
-        sizeof(RegProxyWaitIrqResp),
-        reinterpret_cast<PVOID*>(&outResp),
-        &outLen
-    );
-    if (!NT_SUCCESS(status) || outResp == nullptr || outLen < sizeof(RegProxyWaitIrqResp)) {
+    if (!NT_SUCCESS(RetrieveOutput(Request, &outResp))) {
         WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
         return;
     }
@@ -105,50 +165,70 @@ RegProxyEvtIrqTimerFunc(_In_ WDFTIMER Timer)
     PREGPROXY_DEVICE_CONTEXT ctx = RegProxyGetDeviceContext(device);
 
     WDFREQUEST req = WDF_NO_HANDLE;
+    UINT64 nowUs   = 0u;
 
     WdfWaitLockAcquire(ctx->StateLock, nullptr);
-    NTSTATUS status = WdfIoQueueRetrieveNextRequest(ctx->IrqWaitQueue, &req);
-    if (NT_SUCCESS(status)) {
-        ctx->ActiveIrqWaitMask = 0u;
+    if (ctx->IrqWaitDeadlineUs != 0u) {
+        nowUs = RegProxyQueryTimestampUs(ctx);
+        if (nowUs < ctx->IrqWaitDeadlineUs) {
+            /* Stale timer callback from an earlier WAIT_IRQ (or early OS coalescing): re-arm. */
+            const UINT64 remainMs = (ctx->IrqWaitDeadlineUs - nowUs + 999ull) / 1000ull;
+            WdfTimerStart(ctx->IrqWaitTimer, WDF_REL_TIMEOUT_IN_MS(remainMs));
+        } else if (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->IrqWaitQueue, &req))) {
+            ctx->ActiveIrqWaitMask = 0u;
+            ctx->IrqWaitDeadlineUs = 0u;
+        } else {
+            ctx->ActiveIrqWaitMask = 0u;
+            ctx->IrqWaitDeadlineUs = 0u;
+        }
     }
     WdfWaitLockRelease(ctx->StateLock);
 
-    if (NT_SUCCESS(status) && req != WDF_NO_HANDLE) {
-        RegProxyCompleteIrqRequest(
-            req,
-            REGPROXY_IRQ_STATUS_TIMEOUT,
-            0u,
-            RegProxyQueryTimestampUs(ctx)
-        );
+    if (req != WDF_NO_HANDLE) {
+        RegProxyCompleteIrqRequest(req, REGPROXY_IRQ_STATUS_TIMEOUT, 0u, nowUs);
     }
 }
 
 VOID
-RegProxyCancelPendingIrqRequests(
-    _In_ PREGPROXY_DEVICE_CONTEXT ctx,
-    _In_ UINT32                   statusCode
+RegProxyDequeuePendingIrqRequestsLocked(
+    _In_  PREGPROXY_DEVICE_CONTEXT     ctx,
+    _Out_ REGPROXY_CANCELLED_IRQ_LIST* outList
 )
 {
-    /* Caller MUST hold ctx->StateLock. */
+    /* Caller MUST hold ctx->StateLock and complete `outList` AFTER releasing it. */
+    outList->Count = 0u;
     if (ctx->IrqWaitTimer != WDF_NO_HANDLE) {
         WdfTimerStop(ctx->IrqWaitTimer, FALSE);
     }
     ctx->ActiveIrqWaitMask = 0u;
+    ctx->IrqWaitDeadlineUs = 0u;
 
     if (ctx->IrqWaitQueue == WDF_NO_HANDLE) {
         return;
     }
 
     WDFREQUEST req = WDF_NO_HANDLE;
-    while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->IrqWaitQueue, &req)) &&
+    while (outList->Count < REGPROXY_MAX_CANCELLED_IRQ_REQS &&
+           NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->IrqWaitQueue, &req)) &&
            req != WDF_NO_HANDLE) {
-        RegProxyCompleteIrqRequest(
-            req,
-            statusCode,
-            0u,
-            RegProxyQueryTimestampUs(ctx)
-        );
+        outList->Requests[outList->Count++] = req;
         req = WDF_NO_HANDLE;
+    }
+}
+
+VOID
+RegProxyCompleteCancelledIrqRequests(
+    _In_ PREGPROXY_DEVICE_CONTEXT           ctx,
+    _In_ const REGPROXY_CANCELLED_IRQ_LIST* list,
+    _In_ UINT32                             statusCode
+)
+{
+    if (list->Count == 0u) {
+        return;
+    }
+    const UINT64 nowUs = RegProxyQueryTimestampUs(ctx);
+    for (UINT32 i = 0u; i < list->Count; ++i) {
+        RegProxyCompleteIrqRequest(list->Requests[i], statusCode, 0u, nowUs);
     }
 }
 
@@ -160,28 +240,28 @@ RegProxySignalIrqWaiters(
 )
 {
     WDFREQUEST req = WDF_NO_HANDLE;
+    UINT32 matched = 0u;
 
     WdfWaitLockAcquire(ctx->StateLock, nullptr);
-    const UINT32 effectiveMask =
-        (ctx->ActiveIrqWaitMask == 0u) ? 0xFFFFFFFFu : ctx->ActiveIrqWaitMask;
-    if ((isrValue & effectiveMask) != 0u) {
-        if (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->IrqWaitQueue, &req))) {
-            if (ctx->IrqWaitTimer != WDF_NO_HANDLE) {
-                WdfTimerStop(ctx->IrqWaitTimer, FALSE);
-            }
-            ctx->ActiveIrqWaitMask = 0u;
-        } else {
-            /* No active waiter; re-latch bits for the next WAIT_IRQ call. */
-            InterlockedOr(&ctx->PendingIrqMask, static_cast<LONG>(isrValue));
+    UINT32 unmatched = 0u;
+    regproxy::split_irq_mask(isrValue, ctx->ActiveIrqWaitMask, matched, unmatched);
+    if (matched != 0u && NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->IrqWaitQueue, &req))) {
+        if (ctx->IrqWaitTimer != WDF_NO_HANDLE) {
+            WdfTimerStop(ctx->IrqWaitTimer, FALSE);
+        }
+        ctx->ActiveIrqWaitMask = 0u;
+        ctx->IrqWaitDeadlineUs = 0u;
+        if (unmatched != 0u) {
+            InterlockedOr(&ctx->PendingIrqMask, static_cast<LONG>(unmatched));
         }
     } else {
-        /* Interrupt does not match active waiter mask; preserve bits. */
+        /* No matching active waiter; preserve all bits for the next WAIT_IRQ call. */
         InterlockedOr(&ctx->PendingIrqMask, static_cast<LONG>(isrValue));
     }
     WdfWaitLockRelease(ctx->StateLock);
 
     if (req != WDF_NO_HANDLE) {
-        RegProxyCompleteIrqRequest(req, REGPROXY_IRQ_STATUS_FIRED, isrValue, timestampUs);
+        RegProxyCompleteIrqRequest(req, REGPROXY_IRQ_STATUS_FIRED, matched, timestampUs);
     }
 }
 
@@ -198,15 +278,9 @@ HandleGetDeviceInfo(
     *bytesReturned = 0u;
 
     RegProxyDeviceInfo* outInfo = nullptr;
-    SIZE_T outLen = 0;
-    NTSTATUS status = WdfRequestRetrieveOutputBuffer(
-        Request,
-        sizeof(RegProxyDeviceInfo),
-        reinterpret_cast<PVOID*>(&outInfo),
-        &outLen
-    );
-    if (!NT_SUCCESS(status) || outInfo == nullptr || outLen < sizeof(RegProxyDeviceInfo)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveOutput(Request, &outInfo);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     const REGPROXY_BAR_MAPPING& primaryBar = ctx->Bars[ctx->PrimaryBarIndex];
@@ -251,30 +325,18 @@ HandleReadReg(
     *bytesReturned = 0u;
 
     RegProxyRegAccess* inPtr = nullptr;
-    SIZE_T inLen = 0;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(
-        Request,
-        sizeof(RegProxyRegAccess),
-        reinterpret_cast<PVOID*>(&inPtr),
-        &inLen
-    );
-    if (!NT_SUCCESS(status) || inPtr == nullptr || inLen < sizeof(RegProxyRegAccess)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveInput(Request, &inPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     /* Copy request locally BEFORE retrieving/writing METHOD_BUFFERED output buffer. */
     RegProxyRegAccess req = *inPtr;
 
     RegProxyRegAccess* outPtr = nullptr;
-    SIZE_T outLen = 0;
-    status = WdfRequestRetrieveOutputBuffer(
-        Request,
-        sizeof(RegProxyRegAccess),
-        reinterpret_cast<PVOID*>(&outPtr),
-        &outLen
-    );
-    if (!NT_SUCCESS(status) || outPtr == nullptr || outLen < sizeof(RegProxyRegAccess)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    status = RetrieveOutput(Request, &outPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     if (req.bar_index >= REGPROXY_MAX_BAR_COUNT || !ctx->Bars[req.bar_index].IsMapped) {
@@ -283,36 +345,13 @@ HandleReadReg(
     const REGPROXY_BAR_MAPPING& bar = ctx->Bars[req.bar_index];
 
     const auto vs = regproxy::validate_reg_access(
-        req.bar_index,
-        req.bar_index,
-        bar.Length,
-        req.offset,
-        req.width
-    );
+        req.bar_index, req.bar_index, bar.Length, req.offset, req.width);
     if (vs != regproxy::ValidationStatus::Ok) {
         return RegProxyValidationToNtStatus(vs);
     }
 
     UINT8* addr = static_cast<UINT8*>(bar.MappedAddress) + req.offset;
-    switch (req.width) {
-    case 1u:
-        req.value = static_cast<UINT32>(
-            WDF_READ_REGISTER_UCHAR(ctx->Device, reinterpret_cast<PUCHAR>(addr))
-        );
-        break;
-    case 2u:
-        req.value = static_cast<UINT32>(
-            WDF_READ_REGISTER_USHORT(ctx->Device, reinterpret_cast<PUSHORT>(addr))
-        );
-        break;
-    case 4u:
-        req.value = static_cast<UINT32>(
-            WDF_READ_REGISTER_ULONG(ctx->Device, reinterpret_cast<PULONG>(addr))
-        );
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
-    }
+    req.value   = RegProxyMmioRead(ctx->Device, addr, req.width);
 
     *outPtr        = req;
     *bytesReturned = sizeof(RegProxyRegAccess);
@@ -326,31 +365,19 @@ HandleWriteReg(
 )
 {
     RegProxyRegAccess* inPtr = nullptr;
-    SIZE_T inLen = 0;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(
-        Request,
-        sizeof(RegProxyRegAccess),
-        reinterpret_cast<PVOID*>(&inPtr),
-        &inLen
-    );
-    if (!NT_SUCCESS(status) || inPtr == nullptr || inLen < sizeof(RegProxyRegAccess)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveInput(Request, &inPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     const RegProxyRegAccess req = *inPtr;
-
     if (req.bar_index >= REGPROXY_MAX_BAR_COUNT || !ctx->Bars[req.bar_index].IsMapped) {
         return STATUS_INVALID_PARAMETER;
     }
     const REGPROXY_BAR_MAPPING& bar = ctx->Bars[req.bar_index];
 
     const auto vs = regproxy::validate_reg_access(
-        req.bar_index,
-        req.bar_index,
-        bar.Length,
-        req.offset,
-        req.width
-    );
+        req.bar_index, req.bar_index, bar.Length, req.offset, req.width);
     if (vs != regproxy::ValidationStatus::Ok) {
         return RegProxyValidationToNtStatus(vs);
     }
@@ -362,32 +389,7 @@ HandleWriteReg(
     }
 
     UINT8* addr = static_cast<UINT8*>(bar.MappedAddress) + req.offset;
-    switch (req.width) {
-    case 1u:
-        WDF_WRITE_REGISTER_UCHAR(
-            ctx->Device,
-            reinterpret_cast<PUCHAR>(addr),
-            static_cast<UCHAR>(req.value & 0xFFu)
-        );
-        break;
-    case 2u:
-        WDF_WRITE_REGISTER_USHORT(
-            ctx->Device,
-            reinterpret_cast<PUSHORT>(addr),
-            static_cast<USHORT>(req.value & 0xFFFFu)
-        );
-        break;
-    case 4u:
-        WDF_WRITE_REGISTER_ULONG(
-            ctx->Device,
-            reinterpret_cast<PULONG>(addr),
-            static_cast<ULONG>(req.value)
-        );
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    RegProxyMmioWrite(ctx->Device, addr, req.width, req.value);
     return STATUS_SUCCESS;
 }
 
@@ -493,61 +495,17 @@ HandleBatchReg(
     }
 
     UINT8* const barBase = static_cast<UINT8*>(bar.MappedAddress);
-
-    auto mmioRead = [&](uint32_t offset, uint8_t width) -> uint32_t {
-        UINT8* addr = barBase + offset;
-        switch (width) {
-        case 1u:
-            return static_cast<uint32_t>(
-                WDF_READ_REGISTER_UCHAR(ctx->Device, reinterpret_cast<PUCHAR>(addr))
-            );
-        case 2u:
-            return static_cast<uint32_t>(
-                WDF_READ_REGISTER_USHORT(ctx->Device, reinterpret_cast<PUSHORT>(addr))
-            );
-        case 4u:
-            return static_cast<uint32_t>(
-                WDF_READ_REGISTER_ULONG(ctx->Device, reinterpret_cast<PULONG>(addr))
-            );
-        default:
-            return 0u;
-        }
-    };
-
-    auto mmioWrite = [&](uint32_t offset, uint8_t width, uint32_t value) {
-        UINT8* addr = barBase + offset;
-        switch (width) {
-        case 1u:
-            WDF_WRITE_REGISTER_UCHAR(
-                ctx->Device,
-                reinterpret_cast<PUCHAR>(addr),
-                static_cast<UCHAR>(value & 0xFFu)
-            );
-            break;
-        case 2u:
-            WDF_WRITE_REGISTER_USHORT(
-                ctx->Device,
-                reinterpret_cast<PUSHORT>(addr),
-                static_cast<USHORT>(value & 0xFFFFu)
-            );
-            break;
-        case 4u:
-            WDF_WRITE_REGISTER_ULONG(
-                ctx->Device,
-                reinterpret_cast<PULONG>(addr),
-                static_cast<ULONG>(value)
-            );
-            break;
-        default:
-            break;
-        }
-    };
-
-    auto delayUs = [&](uint32_t us) {
-        RegProxyDelayUs(ctx, us);
-    };
-
-    regproxy::execute_batch_ops(outOps, opCount, mmioRead, mmioWrite, delayUs);
+    regproxy::execute_batch_ops(
+        outOps,
+        opCount,
+        [&](uint32_t offset, uint8_t width) -> uint32_t {
+            return RegProxyMmioRead(ctx->Device, barBase + offset, width);
+        },
+        [&](uint32_t offset, uint8_t width, uint32_t value) {
+            RegProxyMmioWrite(ctx->Device, barBase + offset, width, value);
+        },
+        [&](uint32_t us) { RegProxyDelayUs(ctx, us); }
+    );
 
     *bytesReturned = requiredBytes;
     return STATUS_SUCCESS;
@@ -563,29 +521,19 @@ HandleAllocDma(
     *bytesReturned = 0u;
 
     RegProxyDmaAllocReq* inPtr = nullptr;
-    SIZE_T inLen = 0;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(
-        Request,
-        sizeof(RegProxyDmaAllocReq),
-        reinterpret_cast<PVOID*>(&inPtr),
-        &inLen
-    );
-    if (!NT_SUCCESS(status) || inPtr == nullptr || inLen < sizeof(RegProxyDmaAllocReq)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveInput(Request, &inPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    const RegProxyDmaAllocReq req = *inPtr;
+    if (req.reserved != 0u) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    const RegProxyDmaAllocReq req = *inPtr;
-
     RegProxyDmaAllocResp* outPtr = nullptr;
-    SIZE_T outLen = 0;
-    status = WdfRequestRetrieveOutputBuffer(
-        Request,
-        sizeof(RegProxyDmaAllocResp),
-        reinterpret_cast<PVOID*>(&outPtr),
-        &outLen
-    );
-    if (!NT_SUCCESS(status) || outPtr == nullptr || outLen < sizeof(RegProxyDmaAllocResp)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    status = RetrieveOutput(Request, &outPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     RegProxyDmaAllocResp resp{};
@@ -604,17 +552,13 @@ HandleFreeDma(
 )
 {
     RegProxyDmaFreeReq* inPtr = nullptr;
-    SIZE_T inLen = 0;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(
-        Request,
-        sizeof(RegProxyDmaFreeReq),
-        reinterpret_cast<PVOID*>(&inPtr),
-        &inLen
-    );
-    if (!NT_SUCCESS(status) || inPtr == nullptr || inLen < sizeof(RegProxyDmaFreeReq)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveInput(Request, &inPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-
+    if (inPtr->reserved != 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
     return RegProxyDmaFree(ctx, inPtr->handle);
 }
 
@@ -628,20 +572,14 @@ HandleReadDma(
     *bytesReturned = 0u;
 
     RegProxyDmaIoHeader* inPtr = nullptr;
-    SIZE_T inLen = 0;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(
-        Request,
-        sizeof(RegProxyDmaIoHeader),
-        reinterpret_cast<PVOID*>(&inPtr),
-        &inLen
-    );
-    if (!NT_SUCCESS(status) || inPtr == nullptr || inLen < sizeof(RegProxyDmaIoHeader)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveInput(Request, &inPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     /* Copy header locally before writing to the aliased METHOD_BUFFERED output buffer. */
     const RegProxyDmaIoHeader hdr = *inPtr;
-    if (hdr.length == 0u || hdr.length > REGPROXY_MAX_DMA_SIZE) {
+    if (hdr.reserved != 0u || hdr.length == 0u || hdr.length > REGPROXY_MAX_DMA_SIZE) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -675,7 +613,7 @@ HandleWriteDma(
 
     RegProxyDmaIoHeader hdr{};
     RtlCopyMemory(&hdr, inBuf, sizeof(hdr));
-    if (hdr.length == 0u || hdr.length > REGPROXY_MAX_DMA_SIZE) {
+    if (hdr.reserved != 0u || hdr.length == 0u || hdr.length > REGPROXY_MAX_DMA_SIZE) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -700,29 +638,16 @@ HandleWaitIrqLocked(
     *bytesReturned = 0u;
 
     RegProxyWaitIrqReq* inPtr = nullptr;
-    SIZE_T inLen = 0;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(
-        Request,
-        sizeof(RegProxyWaitIrqReq),
-        reinterpret_cast<PVOID*>(&inPtr),
-        &inLen
-    );
-    if (!NT_SUCCESS(status) || inPtr == nullptr || inLen < sizeof(RegProxyWaitIrqReq)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    NTSTATUS status = RetrieveInput(Request, &inPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-
     const RegProxyWaitIrqReq req = *inPtr;
 
     RegProxyWaitIrqResp* outPtr = nullptr;
-    SIZE_T outLen = 0;
-    status = WdfRequestRetrieveOutputBuffer(
-        Request,
-        sizeof(RegProxyWaitIrqResp),
-        reinterpret_cast<PVOID*>(&outPtr),
-        &outLen
-    );
-    if (!NT_SUCCESS(status) || outPtr == nullptr || outLen < sizeof(RegProxyWaitIrqResp)) {
-        return STATUS_BUFFER_TOO_SMALL;
+    status = RetrieveOutput(Request, &outPtr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     if (!ctx->IrqSupported) {
@@ -771,6 +696,8 @@ HandleWaitIrqLocked(
         ? REGPROXY_MAX_WAIT_IRQ_MS
         : req.timeout_ms;
     ctx->ActiveIrqWaitMask = req.mask;
+    ctx->IrqWaitDeadlineUs =
+        RegProxyQueryTimestampUs(ctx) + static_cast<UINT64>(clampedMs) * 1000ull;
     WdfTimerStart(ctx->IrqWaitTimer, WDF_REL_TIMEOUT_IN_MS(clampedMs));
 
     *requestParked = TRUE;
@@ -798,6 +725,7 @@ RegProxyEvtIoDeviceControl(
     NTSTATUS status      = STATUS_INVALID_DEVICE_REQUEST;
     SIZE_T bytesReturned = 0u;
     BOOLEAN parked       = FALSE;
+    REGPROXY_CANCELLED_IRQ_LIST cancelled{};
 
     WdfWaitLockAcquire(ctx->StateLock, nullptr);
 
@@ -836,7 +764,7 @@ RegProxyEvtIoDeviceControl(
             break;
 
         case IOCTL_REGPROXY_RESET_DMA:
-            RegProxyCancelPendingIrqRequests(ctx, REGPROXY_IRQ_STATUS_CANCELLED);
+            RegProxyDequeuePendingIrqRequestsLocked(ctx, &cancelled);
             RegProxyExecuteDmaKillSwitchLocked(ctx);
             InterlockedExchange(&ctx->PendingIrqMask, 0);
             status = STATUS_SUCCESS;
@@ -857,6 +785,7 @@ RegProxyEvtIoDeviceControl(
     }
 
     WdfWaitLockRelease(ctx->StateLock);
+    RegProxyCompleteCancelledIrqRequests(ctx, &cancelled, REGPROXY_IRQ_STATUS_CANCELLED);
 
     if (!parked) {
         WdfRequestCompleteWithInformation(Request, status, bytesReturned);

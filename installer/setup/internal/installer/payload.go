@@ -39,6 +39,8 @@ const (
 	ProgramDataPrefix   = "__programdata__/"
 	payloadMagic        = "JDINST01"
 	footerSize          = 8 + 8 + 8 // payloadLen + metaLen + magic
+	copyBufSize         = 256 * 1024
+	progressInterval    = 25 * time.Millisecond
 )
 
 // ErrNoPayload indicates the executable does not carry an embedded installer
@@ -167,38 +169,29 @@ func PackStagePayload(stageDir, repoRoot string, meta Metadata) ([]byte, Metadat
 
 	// Detect structured JustDrop release staging layout (dist/stage with bin/ or app/).
 	if isStructuredStage(stageDir) {
-		// 1. Self-contained WinUI 3 app directory -> install root
-		if err := addDirTree(filepath.Join(stageDir, "app"), "", false, nil); err != nil {
-			return nil, meta, err
-		}
-		// 2. Core Rust binaries + wintun.dll + JustDrop.ShellExt.dll -> install root
-		if err := addDirTree(filepath.Join(stageDir, "bin"), "", true, func(name string) string {
+		renameShellExt := func(name string) string {
 			if strings.EqualFold(name, "justdrop_shell_ext.dll") {
 				return ShellExtDllName
 			}
 			return name
-		}); err != nil {
-			return nil, meta, err
 		}
-		// 3. Optional signed Sparse MSIX -> install root
-		if err := addDirTree(filepath.Join(stageDir, "msix"), "", true, nil); err != nil {
-			return nil, meta, err
-		}
-		// 4. UMDF 2 regproxy driver package -> {app}/driver/...
-		if err := addDirTree(filepath.Join(stageDir, "driver"), "driver", false, nil); err != nil {
-			return nil, meta, err
-		}
-		// 5. Scripts -> {app}/scripts/...
-		if err := addDirTree(filepath.Join(stageDir, "scripts"), "scripts", false, nil); err != nil {
-			return nil, meta, err
-		}
-		// 6. Licenses & notices -> {app}/licenses/...
-		if err := addDirTree(filepath.Join(stageDir, "licenses"), "licenses", false, nil); err != nil {
-			return nil, meta, err
-		}
-		// 7. Firmware -> C:\ProgramData\JustDrop\firmware\...
-		if err := addDirTree(filepath.Join(stageDir, "firmware"), strings.TrimSuffix(ProgramDataPrefix, "/")+"/firmware", false, nil); err != nil {
-			return nil, meta, err
+		for _, spec := range []struct {
+			sub     string
+			prefix  string
+			flatten bool
+			rename  func(string) string
+		}{
+			{"app", "", false, nil},
+			{"bin", "", true, renameShellExt},
+			{"msix", "", true, nil},
+			{"driver", "driver", false, nil},
+			{"scripts", "scripts", false, nil},
+			{"licenses", "licenses", false, nil},
+			{"firmware", strings.TrimSuffix(ProgramDataPrefix, "/") + "/firmware", false, nil},
+		} {
+			if err := addDirTree(filepath.Join(stageDir, spec.sub), spec.prefix, spec.flatten, spec.rename); err != nil {
+				return nil, meta, err
+			}
 		}
 	} else {
 		// Flat stage layout (used by tests and pre-assembled stage directories).
@@ -308,6 +301,7 @@ func PackStagePayload(stageDir, repoRoot string, meta Metadata) ([]byte, Metadat
 		return nil
 	}
 
+	copyBuf := make([]byte, copyBufSize)
 	for _, k := range keys {
 		ent := entriesByTar[k]
 		if dir := path.Dir(ent.tarPath); dir != "." {
@@ -335,7 +329,7 @@ func PackStagePayload(stageDir, repoRoot string, meta Metadata) ([]byte, Metadat
 			_ = zw.Close()
 			return nil, meta, err
 		}
-		n, copyErr := io.Copy(tw, f)
+		n, copyErr := io.CopyBuffer(tw, f, copyBuf)
 		closeErr := f.Close()
 		if copyErr != nil {
 			_ = tw.Close()
@@ -401,7 +395,7 @@ func AppendBundle(stubPath, outPath string, payloadBytes []byte, meta Metadata) 
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(dst, src)
+	_, err = io.CopyBuffer(dst, src, make([]byte, copyBufSize))
 	_ = src.Close()
 	if err != nil {
 		return err
@@ -465,7 +459,8 @@ func OpenBundle(exePath string) (*Bundle, error) {
 	}
 	payloadLen := int64(binary.LittleEndian.Uint64(footer[0:8]))
 	metaLen := int64(binary.LittleEndian.Uint64(footer[8:16]))
-	if payloadLen <= 0 || metaLen <= 0 || metaLen > 1<<20 || payloadLen+metaLen+footerSize > trailerEnd {
+	if payloadLen <= 0 || metaLen <= 0 || metaLen > 1<<20 ||
+		metaLen > trailerEnd-footerSize || payloadLen > trailerEnd-footerSize-metaLen {
 		return nil, fmt.Errorf("安装包尾部元数据已损坏")
 	}
 
@@ -499,7 +494,7 @@ func findBundleTrailerEnd(f *os.File, fileSize int64) (int64, error) {
 		return fileSize, nil
 	}
 
-	certOff, certSize, _, ok := readPESecurityDirectory(f, fileSize)
+	certOff, certSize, _, _, ok := readPESecurityDirectory(f, fileSize)
 	if !ok || certOff < footerSize || certSize == 0 || certOff > fileSize {
 		return 0, ErrNoPayload
 	}
@@ -516,32 +511,33 @@ func findBundleTrailerEnd(f *os.File, fileSize int64) (int64, error) {
 }
 
 // readPESecurityDirectory parses a PE/PE32+ header and returns the raw file
-// offset & size of IMAGE_DIRECTORY_ENTRY_SECURITY, along with the file offset
-// of the DataDirectory[4] entry itself (so CopyStubTo can clear it).
-func readPESecurityDirectory(f *os.File, fileSize int64) (certOff, certSize, secDirFieldOff int64, ok bool) {
+// offset & size of IMAGE_DIRECTORY_ENTRY_SECURITY, along with the file offsets
+// of the DataDirectory[4] entry and OptionalHeader.CheckSum (so CopyStubTo can
+// clear both in place without reopening the file).
+func readPESecurityDirectory(f *os.File, fileSize int64) (certOff, certSize, secDirFieldOff, checksumOff int64, ok bool) {
 	if fileSize < 0x40 {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	var dos [0x40]byte
 	if _, err := f.ReadAt(dos[:], 0); err != nil || dos[0] != 'M' || dos[1] != 'Z' {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	peOff := int64(binary.LittleEndian.Uint32(dos[0x3C:0x40]))
 	if peOff < 0x40 || peOff+24+120 > fileSize {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	var peHdr [24]byte
 	if _, err := f.ReadAt(peHdr[:], peOff); err != nil || string(peHdr[0:4]) != "PE\x00\x00" {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	optSize := int64(binary.LittleEndian.Uint16(peHdr[20:22]))
 	optOff := peOff + 24
 	if optSize < 120 || optOff+optSize > fileSize {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	var optMagic [2]byte
 	if _, err := f.ReadAt(optMagic[:], optOff); err != nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	var ddOff int64
 	var numDirsOff int64
@@ -553,50 +549,36 @@ func readPESecurityDirectory(f *os.File, fileSize int64) (certOff, certSize, sec
 		numDirsOff = optOff + 108
 		ddOff = optOff + 112
 	default:
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	secFieldOff := ddOff + 4*8
 	if secFieldOff+8 > optOff+optSize {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	var numDirsBuf [4]byte
 	if _, err := f.ReadAt(numDirsBuf[:], numDirsOff); err != nil || binary.LittleEndian.Uint32(numDirsBuf[:]) <= 4 {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	var secDir [8]byte
 	if _, err := f.ReadAt(secDir[:], secFieldOff); err != nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	cOff := int64(binary.LittleEndian.Uint32(secDir[0:4]))
 	cSz := int64(binary.LittleEndian.Uint32(secDir[4:8]))
-	return cOff, cSz, secFieldOff, true
+	return cOff, cSz, secFieldOff, optOff + 64, true
 }
 
 // clearPESecurityDirectory zeroes DataDirectory[4] (Certificate Table) and the
-// PE CheckSum in a stripped Uninstall.exe stub when the source installer was
+// PE CheckSum in an open Uninstall.exe stub when the source installer was
 // Authenticode-signed, preventing dangling offsets past EOF.
-func clearPESecurityDirectory(path string) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return
-	}
-	certOff, certSize, secFieldOff, ok := readPESecurityDirectory(f, st.Size())
+func clearPESecurityDirectory(f *os.File, fileSize int64) {
+	certOff, certSize, secFieldOff, checksumOff, ok := readPESecurityDirectory(f, fileSize)
 	if !ok || (certOff == 0 && certSize == 0) {
 		return
 	}
 	var zeros [8]byte
 	_, _ = f.WriteAt(zeros[:], secFieldOff)
-	// Also clear OptionalHeader.CheckSum (at optOff+64) so it stays valid.
-	var dos [0x40]byte
-	if _, err := f.ReadAt(dos[:], 0); err == nil {
-		peOff := int64(binary.LittleEndian.Uint32(dos[0x3C:0x40]))
-		_, _ = f.WriteAt(zeros[:4], peOff+24+64)
-	}
+	_, _ = f.WriteAt(zeros[:4], checksumOff)
 }
 
 // renameWithRetry retries os.Rename briefly on transient Windows file-lock
@@ -632,7 +614,13 @@ func (b *Bundle) CopyStubTo(destPath string) error {
 		return err
 	}
 	tmpPath := dst.Name()
-	_, err = io.CopyN(dst, src, b.StubSize)
+	n, err := io.CopyBuffer(dst, io.LimitReader(src, b.StubSize), make([]byte, copyBufSize))
+	if err == nil && n != b.StubSize {
+		err = io.ErrUnexpectedEOF
+	}
+	if err == nil {
+		clearPESecurityDirectory(dst, b.StubSize)
+	}
 	if closeErr := dst.Close(); err == nil {
 		err = closeErr
 	}
@@ -640,7 +628,6 @@ func (b *Bundle) CopyStubTo(destPath string) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	clearPESecurityDirectory(tmpPath)
 	_ = os.Chmod(tmpPath, 0o755)
 	if err := renameWithRetry(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
@@ -703,8 +690,10 @@ func (b *Bundle) extractTo(
 
 	tr := tar.NewReader(zr)
 	total := b.Meta.InstalledSize
-	var written int64
-	buf := make([]byte, 64*1024)
+	var written, lastReported int64
+	var lastRel string
+	var lastProgress time.Time
+	buf := make([]byte, copyBufSize)
 
 	for {
 		hdr, err := tr.Next()
@@ -766,7 +755,10 @@ func (b *Bundle) extractTo(
 						return werr
 					}
 					written += int64(n)
-					if onProgress != nil {
+					lastRel = innerRel
+					if onProgress != nil && (lastProgress.IsZero() || written >= total || time.Since(lastProgress) >= progressInterval) {
+						lastProgress = time.Now()
+						lastReported = written
 						onProgress(written, total, innerRel)
 					}
 				}
@@ -787,6 +779,10 @@ func (b *Bundle) extractTo(
 				isProgramData: isPD,
 			})
 		}
+	}
+
+	if onProgress != nil && written > lastReported {
+		onProgress(written, total, lastRel)
 	}
 
 	// Commit staged app files into appRoot with backup & rollback so an
@@ -892,14 +888,16 @@ func (b *Bundle) extractTo(
 				rollback()
 				return fmt.Errorf("写入固件文件 %s 失败：%w", ent.cleanRel, err)
 			}
-			_, copyErr := io.Copy(dstFile, srcFile)
+			_, copyErr := io.CopyBuffer(dstFile, srcFile, buf)
 			closeDst := dstFile.Close()
 			_ = srcFile.Close()
 			if copyErr != nil {
+				_ = programDataRoot.Remove(ent.target)
 				rollback()
 				return fmt.Errorf("写入固件文件 %s 失败：%w", ent.cleanRel, copyErr)
 			}
 			if closeDst != nil {
+				_ = programDataRoot.Remove(ent.target)
 				rollback()
 				return fmt.Errorf("保存固件文件 %s 失败：%w", ent.cleanRel, closeDst)
 			}

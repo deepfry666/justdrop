@@ -354,100 +354,83 @@ pub struct RegProxyBatchOp {
 }
 
 impl RegProxyBatchOp {
-    /// Constructs a 32-bit BAR read op.
-    pub const fn read32(offset: u32) -> Self {
+    const fn new(op: u8, width: u8, offset: u32, mask: u32, value: u32) -> Self {
         Self {
-            op: REGPROXY_BATCH_OP_READ,
-            width: 4,
-            reserved: 0,
-            offset,
-            value: 0,
-            mask: 0,
-        }
-    }
-
-    /// Constructs a 16-bit BAR read op.
-    pub const fn read16(offset: u32) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_READ,
-            width: 2,
-            reserved: 0,
-            offset,
-            value: 0,
-            mask: 0,
-        }
-    }
-
-    /// Constructs an 8-bit BAR read op.
-    pub const fn read8(offset: u32) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_READ,
-            width: 1,
-            reserved: 0,
-            offset,
-            value: 0,
-            mask: 0,
-        }
-    }
-
-    /// Constructs a 32-bit BAR write op.
-    pub const fn write32(offset: u32, value: u32) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_WRITE,
-            width: 4,
+            op,
+            width,
             reserved: 0,
             offset,
             value,
-            mask: 0,
-        }
-    }
-
-    /// Constructs a 16-bit BAR write op.
-    pub const fn write16(offset: u32, value: u16) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_WRITE,
-            width: 2,
-            reserved: 0,
-            offset,
-            value: value as u32,
-            mask: 0,
-        }
-    }
-
-    /// Constructs an 8-bit BAR write op.
-    pub const fn write8(offset: u32, value: u8) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_WRITE,
-            width: 1,
-            reserved: 0,
-            offset,
-            value: value as u32,
-            mask: 0,
-        }
-    }
-
-    /// Constructs a 32-bit masked read-modify-write op (`(orig & !mask) | (shifted_val & mask)`).
-    pub const fn mask_write32(offset: u32, mask: u32, shifted_val: u32) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_MASK_WRITE,
-            width: 4,
-            reserved: 0,
-            offset,
-            value: shifted_val & mask,
             mask,
         }
     }
 
+    /// Constructs a 32-bit BAR read op.
+    pub const fn read32(offset: u32) -> Self {
+        Self::new(REGPROXY_BATCH_OP_READ, 4, offset, 0, 0)
+    }
+
+    /// Constructs a 16-bit BAR read op.
+    pub const fn read16(offset: u32) -> Self {
+        Self::new(REGPROXY_BATCH_OP_READ, 2, offset, 0, 0)
+    }
+
+    /// Constructs an 8-bit BAR read op.
+    pub const fn read8(offset: u32) -> Self {
+        Self::new(REGPROXY_BATCH_OP_READ, 1, offset, 0, 0)
+    }
+
+    /// Constructs a 32-bit BAR write op.
+    pub const fn write32(offset: u32, value: u32) -> Self {
+        Self::new(REGPROXY_BATCH_OP_WRITE, 4, offset, 0, value)
+    }
+
+    /// Constructs a 16-bit BAR write op.
+    pub const fn write16(offset: u32, value: u16) -> Self {
+        Self::new(REGPROXY_BATCH_OP_WRITE, 2, offset, 0, value as u32)
+    }
+
+    /// Constructs an 8-bit BAR write op.
+    pub const fn write8(offset: u32, value: u8) -> Self {
+        Self::new(REGPROXY_BATCH_OP_WRITE, 1, offset, 0, value as u32)
+    }
+
+    /// Constructs a 32-bit masked read-modify-write op (`(orig & !mask) | (shifted_val & mask)`).
+    pub const fn mask_write32(offset: u32, mask: u32, shifted_val: u32) -> Self {
+        Self::new(
+            REGPROXY_BATCH_OP_MASK_WRITE,
+            4,
+            offset,
+            mask,
+            shifted_val & mask,
+        )
+    }
+
+    /// Constructs a 16-bit masked read-modify-write op (`(orig & !mask) | (shifted_val & mask)`).
+    pub const fn mask_write16(offset: u32, mask: u16, shifted_val: u16) -> Self {
+        Self::new(
+            REGPROXY_BATCH_OP_MASK_WRITE,
+            2,
+            offset,
+            mask as u32,
+            (shifted_val & mask) as u32,
+        )
+    }
+
+    /// Constructs an 8-bit masked read-modify-write op (`(orig & !mask) | (shifted_val & mask)`).
+    pub const fn mask_write8(offset: u32, mask: u8, shifted_val: u8) -> Self {
+        Self::new(
+            REGPROXY_BATCH_OP_MASK_WRITE,
+            1,
+            offset,
+            mask as u32,
+            (shifted_val & mask) as u32,
+        )
+    }
+
     /// Constructs a microsecond delay op (`us <= REGPROXY_MAX_BATCH_DELAY_US`).
     pub const fn delay_us(us: u32) -> Self {
-        Self {
-            op: REGPROXY_BATCH_OP_DELAY_US,
-            width: 0,
-            reserved: 0,
-            offset: 0,
-            value: us,
-            mask: 0,
-        }
+        Self::new(REGPROXY_BATCH_OP_DELAY_US, 0, 0, 0, us)
     }
 }
 

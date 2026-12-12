@@ -18,7 +18,7 @@
 
 use crate::abi::{
     REGPROXY_DMA_FLAG_ZERO_INIT, REGPROXY_FLAG_BATCH_IOCTL, REGPROXY_FLAG_IRQ_SUPPORTED,
-    REGPROXY_IRQ_SIGNALED,
+    REGPROXY_IRQ_SIGNALED, RegProxyBatchOp,
 };
 use crate::device::{ChipSupportTier, PcieChipset, REALTEK_PCI_VENDOR_ID, RTL8821AE_PCI_DEVICE_ID};
 use crate::error::{PcieRadioError, Result};
@@ -121,24 +121,29 @@ pub struct Rtl8821aeTxDesc {
 impl Rtl8821aeTxDesc {
     /// Serializes this descriptor into the exact 64-byte little-endian hardware layout.
     pub fn to_le_bytes(&self) -> [u8; R21AE_TX_DESC_SIZE] {
-        let mut out = [0u8; R21AE_TX_DESC_SIZE];
         let dw0 =
             (self.pktlen as u32) | ((self.offset as u32) << 16) | ((self.flags0 as u32) << 24);
         let dw7 = (self.txbufsize as u32) | ((self.txdw7_hi as u32) << 16);
-        out[0..4].copy_from_slice(&dw0.to_le_bytes());
-        out[4..8].copy_from_slice(&self.txdw1.to_le_bytes());
-        out[8..12].copy_from_slice(&self.txdw2.to_le_bytes());
-        out[12..16].copy_from_slice(&self.txdw3.to_le_bytes());
-        out[16..20].copy_from_slice(&self.txdw4.to_le_bytes());
-        out[20..24].copy_from_slice(&self.txdw5.to_le_bytes());
-        out[24..28].copy_from_slice(&self.txdw6.to_le_bytes());
-        out[28..32].copy_from_slice(&dw7.to_le_bytes());
-        out[32..36].copy_from_slice(&self.txdw8.to_le_bytes());
-        out[36..40].copy_from_slice(&self.txdw9.to_le_bytes());
-        out[40..44].copy_from_slice(&self.txbufaddr.to_le_bytes());
-        out[44..48].copy_from_slice(&self.txbufaddr64.to_le_bytes());
-        out[48..52].copy_from_slice(&self.nextdescaddr.to_le_bytes());
-        out[52..56].copy_from_slice(&self.nextdescaddr64.to_le_bytes());
+        let words = [
+            dw0,
+            self.txdw1,
+            self.txdw2,
+            self.txdw3,
+            self.txdw4,
+            self.txdw5,
+            self.txdw6,
+            dw7,
+            self.txdw8,
+            self.txdw9,
+            self.txbufaddr,
+            self.txbufaddr64,
+            self.nextdescaddr,
+            self.nextdescaddr64,
+        ];
+        let mut out = [0u8; R21AE_TX_DESC_SIZE];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
         out
     }
 
@@ -683,33 +688,59 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         }
     }
 
-    fn alloc_tx_ring(&self, ring_len: usize) -> Result<TxRingState> {
-        let desc_bytes = (ring_len * R21AE_TX_DESC_SIZE) as u32;
-        let desc_ring =
-            self.transport
-                .alloc_dma_32bit(desc_bytes, 256, REGPROXY_DMA_FLAG_ZERO_INIT)?;
+    fn free_dma_handles(&self, desc: DmaAllocation, slots: &[DmaAllocation]) {
+        let _ = self.transport.free_dma(desc.handle);
+        for slot in slots {
+            let _ = self.transport.free_dma(slot.handle);
+        }
+    }
+
+    fn alloc_ring_buffers(
+        &self,
+        ring_len: usize,
+        desc_size: usize,
+    ) -> Result<(DmaAllocation, Vec<DmaAllocation>)> {
+        let desc_ring = self.transport.alloc_dma_32bit(
+            (ring_len * desc_size) as u32,
+            256,
+            REGPROXY_DMA_FLAG_ZERO_INIT,
+        )?;
         let mut slots = Vec::with_capacity(ring_len);
         for _ in 0..ring_len {
-            let slot = self.transport.alloc_dma_32bit(
+            match self.transport.alloc_dma_32bit(
                 RTL8821AE_DMA_SLOT_BYTES as u32,
                 256,
                 REGPROXY_DMA_FLAG_ZERO_INIT,
-            )?;
-            slots.push(slot);
+            ) {
+                Ok(slot) => slots.push(slot),
+                Err(err) => {
+                    self.free_dma_handles(desc_ring, &slots);
+                    return Err(err);
+                }
+            }
         }
-        // Link every descriptor's DW12 (`nextdescaddr`) into a closed 32-bit ring.
+        Ok((desc_ring, slots))
+    }
+
+    fn alloc_tx_ring(&self, ring_len: usize) -> Result<TxRingState> {
+        let (desc_ring, slots) = self.alloc_ring_buffers(ring_len, R21AE_TX_DESC_SIZE)?;
+        // Link every descriptor's DW12 (`nextdescaddr`) into a closed 32-bit ring in ONE DMA write.
+        let mut table = Vec::with_capacity(ring_len * R21AE_TX_DESC_SIZE);
         for idx in 0..ring_len {
-            let next_idx = (idx + 1) % ring_len;
-            let next_phys = (desc_ring.device_addr + (next_idx * R21AE_TX_DESC_SIZE) as u64) as u32;
-            let init_desc = Rtl8821aeTxDesc {
-                nextdescaddr: next_phys,
-                ..Default::default()
-            };
-            self.transport.write_dma(
-                desc_ring.handle,
-                (idx * R21AE_TX_DESC_SIZE) as u32,
-                &init_desc.to_le_bytes(),
-            )?;
+            let next_phys = (desc_ring.device_addr
+                + (((idx + 1) % ring_len) * R21AE_TX_DESC_SIZE) as u64)
+                as u32;
+            table.extend_from_slice(
+                &Rtl8821aeTxDesc {
+                    nextdescaddr: next_phys,
+                    ..Default::default()
+                }
+                .to_le_bytes(),
+            );
+        }
+        if let Err(err) = self.transport.write_dma(desc_ring.handle, 0, &table) {
+            self.free_dma_handles(desc_ring, &slots);
+            return Err(err);
         }
         Ok(TxRingState {
             desc_ring,
@@ -720,20 +751,23 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         })
     }
 
+    /// Publishes descriptor tail words (DW1+) BEFORE DW0 (`OWN = 1`), matching FreeBSD
+    /// `rtwn_pci_setup_rx_desc` / `r21ae_tx_postsetup` so DMA never sees `OWN` prematurely.
+    fn write_desc_ordered(&self, desc_handle: u32, desc_off: u32, bytes: &[u8]) -> Result<()> {
+        self.transport
+            .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
+        self.transport
+            .write_dma(desc_handle, desc_off, &bytes[0..4])?;
+        Ok(())
+    }
+
     fn write_rx_desc_ordered(
         &self,
         desc_handle: u32,
         desc_off: u32,
         desc: &Rtl8821aeRxDesc,
     ) -> Result<()> {
-        let bytes = desc.to_le_bytes();
-        // Publish DW1..DW7 (including `rxbufaddr` and `rxbufaddr64 = 0`) BEFORE DW0 (`OWN = 1`),
-        // matching FreeBSD `rtwn_pci_setup_rx_desc` so DMA never observes `OWN` prematurely.
-        self.transport
-            .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
-        self.transport
-            .write_dma(desc_handle, desc_off, &bytes[0..4])?;
-        Ok(())
+        self.write_desc_ordered(desc_handle, desc_off, &desc.to_le_bytes())
     }
 
     fn write_tx_desc_ordered(
@@ -742,36 +776,24 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         desc_off: u32,
         desc: &Rtl8821aeTxDesc,
     ) -> Result<()> {
-        let bytes = desc.to_le_bytes();
-        // Publish DW1..DW15 (`txbufsize`, `txbufaddr`, `nextdescaddr`, rate/QSEL) BEFORE DW0
-        // (`OWN = 1`), matching FreeBSD `r21ae_tx_postsetup` + `rtwn_pci_tx_start_frame`.
-        self.transport
-            .write_dma(desc_handle, desc_off + 4, &bytes[4..])?;
-        self.transport
-            .write_dma(desc_handle, desc_off, &bytes[0..4])?;
-        Ok(())
+        self.write_desc_ordered(desc_handle, desc_off, &desc.to_le_bytes())
     }
 
     fn alloc_rx_ring(&self, ring_len: usize) -> Result<RxRingState> {
-        let desc_bytes = (ring_len * R21AE_RX_DESC_SIZE) as u32;
-        let desc_ring =
-            self.transport
-                .alloc_dma_32bit(desc_bytes, 256, REGPROXY_DMA_FLAG_ZERO_INIT)?;
-        let mut slots = Vec::with_capacity(ring_len);
-        for idx in 0..ring_len {
-            let slot = self.transport.alloc_dma_32bit(
-                RTL8821AE_DMA_SLOT_BYTES as u32,
-                256,
-                REGPROXY_DMA_FLAG_ZERO_INIT,
-            )?;
+        let (desc_ring, slots) = self.alloc_ring_buffers(ring_len, R21AE_RX_DESC_SIZE)?;
+        // Hardware RX DMA is disabled during ring init, so arm the full RX ring in ONE DMA write.
+        let mut table = Vec::with_capacity(ring_len * R21AE_RX_DESC_SIZE);
+        for (idx, slot) in slots.iter().enumerate() {
             let desc = Rtl8821aeRxDesc::armed(
                 slot.device_addr as u32,
                 RTL8821AE_DMA_SLOT_BYTES,
                 idx + 1 == ring_len,
             );
-            let desc_off = (idx * R21AE_RX_DESC_SIZE) as u32;
-            self.write_rx_desc_ordered(desc_ring.handle, desc_off, &desc)?;
-            slots.push(slot);
+            table.extend_from_slice(&desc.to_le_bytes());
+        }
+        if let Err(err) = self.transport.write_dma(desc_ring.handle, 0, &table) {
+            self.free_dma_handles(desc_ring, &slots);
+            return Err(err);
         }
         Ok(RxRingState {
             desc_ring,
@@ -782,19 +804,49 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
 
     fn allocate_all_rings(&self) -> Result<Rtl8821aeRings> {
         let rx = self.alloc_rx_ring(RTL8821AE_RX_RING_LEN)?;
-        let tx_mgmt = self.alloc_tx_ring(RTL8821AE_TX_MGMT_RING_LEN)?;
-        let tx_be = self.alloc_tx_ring(RTL8821AE_TX_BE_RING_LEN)?;
-        let dummy_tx_desc = self.transport.alloc_dma_32bit(
-            R21AE_TX_DESC_SIZE as u32,
-            256,
-            REGPROXY_DMA_FLAG_ZERO_INIT,
-        )?;
-        let dummy = Rtl8821aeTxDesc {
-            nextdescaddr: dummy_tx_desc.device_addr as u32,
-            ..Default::default()
+        let tx_mgmt = match self.alloc_tx_ring(RTL8821AE_TX_MGMT_RING_LEN) {
+            Ok(r) => r,
+            Err(err) => {
+                self.free_dma_handles(rx.desc_ring, &rx.slots);
+                return Err(err);
+            }
         };
-        self.transport
-            .write_dma(dummy_tx_desc.handle, 0, &dummy.to_le_bytes())?;
+        let tx_be = match self.alloc_tx_ring(RTL8821AE_TX_BE_RING_LEN) {
+            Ok(r) => r,
+            Err(err) => {
+                self.free_dma_handles(rx.desc_ring, &rx.slots);
+                self.free_dma_handles(tx_mgmt.desc_ring, &tx_mgmt.slots);
+                return Err(err);
+            }
+        };
+        let dummy_res = (|| -> Result<DmaAllocation> {
+            let dummy_tx_desc = self.transport.alloc_dma_32bit(
+                R21AE_TX_DESC_SIZE as u32,
+                256,
+                REGPROXY_DMA_FLAG_ZERO_INIT,
+            )?;
+            let dummy = Rtl8821aeTxDesc {
+                nextdescaddr: dummy_tx_desc.device_addr as u32,
+                ..Default::default()
+            };
+            if let Err(err) =
+                self.transport
+                    .write_dma(dummy_tx_desc.handle, 0, &dummy.to_le_bytes())
+            {
+                let _ = self.transport.free_dma(dummy_tx_desc.handle);
+                return Err(err);
+            }
+            Ok(dummy_tx_desc)
+        })();
+        let dummy_tx_desc = match dummy_res {
+            Ok(d) => d,
+            Err(err) => {
+                self.free_dma_handles(rx.desc_ring, &rx.slots);
+                self.free_dma_handles(tx_mgmt.desc_ring, &tx_mgmt.slots);
+                self.free_dma_handles(tx_be.desc_ring, &tx_be.slots);
+                return Err(err);
+            }
+        };
         Ok(Rtl8821aeRings {
             rx,
             tx_mgmt,
@@ -815,38 +867,22 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
             (REG_BKQ_DESA, dummy_addr),
             (REG_RX_DESA, rings.rx.desc_ring.device_addr as u32),
         ];
-        for (reg, low_addr) in pairs {
-            // Clear upper 32-bit DESA half (`reg + 4`) first so a warm driver switch from a
-            // 64-bit OEM driver never leaves stale high address bits active.
-            self.transport.write32(reg + 4, 0)?;
-            self.transport.write32(reg, low_addr)?;
+        // Clear upper 32-bit DESA half (`reg + 4`) first so a warm driver switch from a
+        // 64-bit OEM driver never leaves stale high address bits active; execute in 1 batch IOCTL.
+        let mut ops = [RegProxyBatchOp::default(); 16];
+        for (i, &(reg, low_addr)) in pairs.iter().enumerate() {
+            ops[i * 2] = RegProxyBatchOp::write32(reg + 4, 0);
+            ops[i * 2 + 1] = RegProxyBatchOp::write32(reg, low_addr);
         }
-        Ok(())
+        self.transport.batch_reg(&mut ops)
     }
 
     fn program_mac_and_rx_filter(&self, mac: [u8; 6], sniffer_mode: bool) -> Result<()> {
         let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
         let hi = u16::from_le_bytes([mac[4], mac[5]]);
-        self.transport.write32(REG_MACID0, lo)?;
-        self.transport.write16(REG_MACID0 + 4, hi)?;
-
         let bssid_lo =
             u32::from_le_bytes([AWDL_BSSID[0], AWDL_BSSID[1], AWDL_BSSID[2], AWDL_BSSID[3]]);
         let bssid_hi = u16::from_le_bytes([AWDL_BSSID[4], AWDL_BSSID[5]]);
-        self.transport.write32(REG_BSSID0, bssid_lo)?;
-        self.transport.write16(REG_BSSID0 + 4, bssid_hi)?;
-
-        // Accept all multicast (33:33:* IPv6 / AWDL), management Action, and data frames.
-        self.transport.write32(REG_MAR, 0xFFFF_FFFF)?;
-        self.transport.write32(REG_MAR + 4, 0xFFFF_FFFF)?;
-        self.transport.write16(REG_RXFLTMAP0, 0xFFFF)?;
-        self.transport
-            .write16(REG_RXFLTMAP1, if sniffer_mode { 0xFFFF } else { 0x0000 })?;
-        self.transport.write16(REG_RXFLTMAP2, 0xFFFF)?;
-
-        // `RCR_TCP_OFFLD_EN` is intentionally omitted for raw 802.11 / AWDL operation; `RCR_APPFCS`
-        // prevents RTL8812A/8821A 4-byte truncation (`if_rtwn_rx.c`) and `RCR_APP_ICV | RCR_APP_MIC`
-        // preserves raw payload bytes under software crypto (`REG_SECCFG = 0`).
         let mut rcr = RCR_DIS_CHK_14
             | RCR_VHT_ACK
             | RCR_AAP
@@ -863,8 +899,19 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
         if sniffer_mode {
             rcr |= RCR_ACF;
         }
-        self.transport.write32(REG_RCR, rcr)?;
-        Ok(())
+        let mut ops = [
+            RegProxyBatchOp::write32(REG_MACID0, lo),
+            RegProxyBatchOp::write16(REG_MACID0 + 4, hi),
+            RegProxyBatchOp::write32(REG_BSSID0, bssid_lo),
+            RegProxyBatchOp::write16(REG_BSSID0 + 4, bssid_hi),
+            RegProxyBatchOp::write32(REG_MAR, 0xFFFF_FFFF),
+            RegProxyBatchOp::write32(REG_MAR + 4, 0xFFFF_FFFF),
+            RegProxyBatchOp::write16(REG_RXFLTMAP0, 0xFFFF),
+            RegProxyBatchOp::write16(REG_RXFLTMAP1, if sniffer_mode { 0xFFFF } else { 0x0000 }),
+            RegProxyBatchOp::write16(REG_RXFLTMAP2, 0xFFFF),
+            RegProxyBatchOp::write32(REG_RCR, rcr),
+        ];
+        self.transport.batch_reg(&mut ops)
     }
 
     fn reclaim_tx_ring(&self, ring: &mut TxRingState) -> Result<usize> {
@@ -885,18 +932,9 @@ impl<T: RegProxyTransport> Rtl8821aePcieDriver<T> {
     }
 
     fn free_rings_locked(&self, rings: Rtl8821aeRings) {
-        let _ = self.transport.free_dma(rings.rx.desc_ring.handle);
-        for slot in rings.rx.slots {
-            let _ = self.transport.free_dma(slot.handle);
-        }
-        let _ = self.transport.free_dma(rings.tx_mgmt.desc_ring.handle);
-        for slot in rings.tx_mgmt.slots {
-            let _ = self.transport.free_dma(slot.handle);
-        }
-        let _ = self.transport.free_dma(rings.tx_be.desc_ring.handle);
-        for slot in rings.tx_be.slots {
-            let _ = self.transport.free_dma(slot.handle);
-        }
+        self.free_dma_handles(rings.rx.desc_ring, &rings.rx.slots);
+        self.free_dma_handles(rings.tx_mgmt.desc_ring, &rings.tx_mgmt.slots);
+        self.free_dma_handles(rings.tx_be.desc_ring, &rings.tx_be.slots);
         let _ = self.transport.free_dma(rings.dummy_tx_desc.handle);
     }
 
@@ -1166,18 +1204,23 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
         // Keep all PCIe queues paused while programming ring base addresses.
         self.transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF)?;
         let rings = self.allocate_all_rings()?;
-        if let Err(err) = self.program_ring_base_addrs(&rings) {
+        let arm_res = (|| -> Result<()> {
+            self.program_ring_base_addrs(&rings)?;
+            self.program_mac_and_rx_filter(rt.station_mac, rt.sniffer_mode)?;
+            let mut enable_ops = [
+                RegProxyBatchOp::write32(REG_HISR0, 0xFFFF_FFFF),
+                RegProxyBatchOp::write32(REG_HISR1, 0xFFFF_FFFF),
+                RegProxyBatchOp::write32(REG_HIMR0, RTL8821AE_HIMR0_ENABLE),
+                RegProxyBatchOp::write32(REG_HIMR1, RTL8821AE_HIMR1_ENABLE),
+                RegProxyBatchOp::write8(REG_PCIE_CTRL_REG + 1, 0x00),
+            ];
+            self.transport.batch_reg(&mut enable_ops)
+        })();
+        if let Err(err) = arm_res {
+            let _ = self.transport.write8(REG_PCIE_CTRL_REG + 1, 0xFF);
             self.free_rings_locked(rings);
             return Err(err);
         }
-        self.program_mac_and_rx_filter(rt.station_mac, rt.sniffer_mode)?;
-
-        // Clear pending interrupts, enable HIMR0/HIMR1, and unpause PCIe TX/RX DMA queues.
-        self.transport.write32(REG_HISR0, 0xFFFF_FFFF)?;
-        self.transport.write32(REG_HISR1, 0xFFFF_FFFF)?;
-        self.transport.write32(REG_HIMR0, RTL8821AE_HIMR0_ENABLE)?;
-        self.transport.write32(REG_HIMR1, RTL8821AE_HIMR1_ENABLE)?;
-        self.transport.write8(REG_PCIE_CTRL_REG + 1, 0x00)?;
 
         rt.rings = Some(rings);
         rt.running = true;
@@ -1358,9 +1401,18 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
         }
 
         // Read & write-1-to-clear (`W1C`) pending interrupt status (`r88ee_get_intr_status`).
-        let hisr0 = self.transport.read32(REG_HISR0)?;
+        let mut hisr_ops = [
+            RegProxyBatchOp::read32(REG_HISR0),
+            RegProxyBatchOp::read32(REG_HISR1),
+        ];
+        self.transport.batch_reg(&mut hisr_ops)?;
+        let hisr0 = hisr_ops[0].value;
+        let hisr1 = hisr_ops[1].value;
+        let mut ack_ops = [RegProxyBatchOp::default(); 2];
+        let mut ack_len = 0usize;
         if hisr0 != 0 && hisr0 != 0xFFFF_FFFF {
-            self.transport.write32(REG_HISR0, hisr0)?;
+            ack_ops[ack_len] = RegProxyBatchOp::write32(REG_HISR0, hisr0);
+            ack_len += 1;
             if (hisr0 & HIMR0_RDU) != 0 {
                 rt.hisr_rdu_count = rt.hisr_rdu_count.saturating_add(1);
                 tracing::debug!(
@@ -1370,9 +1422,9 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                 );
             }
         }
-        let hisr1 = self.transport.read32(REG_HISR1)?;
         if hisr1 != 0 && hisr1 != 0xFFFF_FFFF {
-            self.transport.write32(REG_HISR1, hisr1)?;
+            ack_ops[ack_len] = RegProxyBatchOp::write32(REG_HISR1, hisr1);
+            ack_len += 1;
             if (hisr1 & HIMR1_RXFOVW) != 0 {
                 rt.hisr_rxfovw_count = rt.hisr_rxfovw_count.saturating_add(1);
                 tracing::debug!(
@@ -1382,11 +1434,14 @@ impl<T: RegProxyTransport> PcieRadioDriver for Rtl8821aePcieDriver<T> {
                 );
             }
         }
+        if ack_len > 0 {
+            self.transport.batch_reg(&mut ack_ops[..ack_len])?;
+        }
 
         let channel = rt.current_channel;
         let mut frames = Vec::new();
         let mut desc_raw = [0u8; R21AE_RX_DESC_SIZE];
-        let mut slot_buf = vec![0u8; RTL8821AE_DMA_SLOT_BYTES];
+        let mut slot_buf = [0u8; RTL8821AE_DMA_SLOT_BYTES];
         let mut hw_tsf_us: Option<u64> = None;
 
         for _ in 0..RTL8821AE_RX_RING_LEN {

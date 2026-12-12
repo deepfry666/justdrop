@@ -14,8 +14,12 @@ namespace JustDrop.App.Views;
 
 public sealed partial class CompatibilityPage : Page, IReleasablePage
 {
+    private static readonly TimeSpan DiagnosticsCacheTtl = TimeSpan.FromSeconds(30);
+
     public CompatibilityViewModel ViewModel { get; private set; } = null!;
     private AppStateStore? _store;
+    private SolidColorBrush? _verdictFgBrush;
+    private SolidColorBrush? _verdictBgBrush;
     private bool _isReleased;
 
     public CompatibilityPage()
@@ -38,10 +42,30 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
             _store.Localization.LanguageChanged += OnLanguageChanged;
             _store.Theme.ThemeOrMotionChanged += OnThemeOrMotionChanged;
             ViewModel.PropertyChanged += OnViewModelPropertyChanged;
-            await ViewModel.RefreshDiagnosticsAsync();
-            if (!_isReleased)
+
+            if (ViewModel.HasReport)
             {
-                UpdateVerdictVisuals(popBadge: true);
+                UpdateVerdictVisuals(popBadge: false);
+            }
+
+            // Reuse fresh cached diagnostics (< 30s, matching locale & Tier3 policy) on tab switches
+            // instead of running a cold hardware probe every time the user visits Compatibility.
+            if (_store.HasFreshDiagnostics(DiagnosticsCacheTtl, _store.Settings.AllowExperimentalTier3))
+            {
+                return;
+            }
+
+            try
+            {
+                await ViewModel.RefreshDiagnosticsAsync();
+                if (!_isReleased)
+                {
+                    UpdateVerdictVisuals(popBadge: true);
+                }
+            }
+            catch
+            {
+                // Keep page alive on transient navigation/RPC faults
             }
         }
     }
@@ -181,9 +205,9 @@ public sealed partial class CompatibilityPage : Page, IReleasablePage
                 : Windows.UI.Color.FromArgb(0xFF, 0xBE, 0x12, 0x3C);
         }
 
-        VerdictIcon.Foreground = new SolidColorBrush(fg);
-        VerdictIconBadge.Background = new SolidColorBrush(
-            Windows.UI.Color.FromArgb(isDark ? (byte)0x26 : (byte)0x1A, fg.R, fg.G, fg.B));
+        var bg = Windows.UI.Color.FromArgb(isDark ? (byte)0x26 : (byte)0x1A, fg.R, fg.G, fg.B);
+        VerdictIcon.Foreground = ThemeService.GetOrUpdateBrush(ref _verdictFgBrush, fg);
+        VerdictIconBadge.Background = ThemeService.GetOrUpdateBrush(ref _verdictBgBrush, bg);
 
         if (popBadge)
         {

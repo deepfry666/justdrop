@@ -8,6 +8,7 @@ use crate::error::{CoreError, Result};
 use justdrop_radio_proto::{FrameFlags, FrameMeta, RadioBackend, RadioError};
 use owly_awdl::driver::{self, Air, Netif, Received, Running};
 use owly_awdl::{Channel, Config, Frame, MacAddr, PeerInfo, Presence, RadioConstraints, TxRate};
+use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -18,6 +19,12 @@ use tokio::sync::{mpsc, watch};
 
 const RX_POLL_TIMEOUT: Duration = Duration::from_millis(15);
 const RX_CHANNEL_CAPACITY: usize = 512;
+const RX_BURST_MAX: usize = 32;
+
+enum RxBatch {
+    One(Received),
+    Many(Vec<Received>),
+}
 
 /// Adapter bridging any [`RadioBackend`] to [`owly_awdl::driver::Air`].
 ///
@@ -26,7 +33,8 @@ const RX_CHANNEL_CAPACITY: usize = 512;
 /// strictly cancel-safe when raced against `owly-awdl`'s high-frequency timers.
 pub struct RadioAir<B: RadioBackend + 'static> {
     backend: Arc<B>,
-    rx: mpsc::Receiver<io::Result<Received>>,
+    rx: mpsc::Receiver<io::Result<RxBatch>>,
+    buffered: VecDeque<Received>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
@@ -50,6 +58,7 @@ impl<B: RadioBackend + 'static> RadioAir<B> {
         Ok(Self {
             backend,
             rx,
+            buffered: VecDeque::new(),
             stop,
             reader: Some(reader),
         })
@@ -69,27 +78,74 @@ impl<B: RadioBackend + 'static> RadioAir<B> {
 impl<B: RadioBackend + 'static> Drop for RadioAir<B> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Close and drain the bounded RX channel BEFORE joining so a reader thread blocked in
+        // `tx.blocking_send(...)` wakes immediately instead of deadlocking on shutdown.
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
     }
 }
 
+fn radio_frame_to_received(frame: justdrop_radio_proto::RadioFrame) -> Received {
+    let mut bytes = frame.payload;
+    // `owly-awdl` expects raw 802.11 MAC frames WITHOUT trailing 4-byte FCS.
+    if frame.meta.flags.contains(FrameFlags::HAS_FCS) && bytes.len() > 4 {
+        bytes.truncate(bytes.len() - 4);
+    }
+    let rssi = (frame.meta.rssi_dbm != 0).then_some(frame.meta.rssi_dbm);
+    Received { bytes, rssi }
+}
+
 fn rx_pump_loop<B: RadioBackend>(
     backend: Arc<B>,
-    tx: mpsc::Sender<io::Result<Received>>,
+    tx: mpsc::Sender<io::Result<RxBatch>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
         match backend.recv_frame_timeout(RX_POLL_TIMEOUT) {
-            Ok(Some(frame)) => {
-                let mut bytes = frame.payload;
-                // `owly-awdl` expects raw 802.11 MAC frames WITHOUT trailing 4-byte FCS.
-                if frame.meta.flags.contains(FrameFlags::HAS_FCS) && bytes.len() > 4 {
-                    bytes.truncate(bytes.len() - 4);
+            Ok(Some(first)) => {
+                let mut first = Some(radio_frame_to_received(first));
+                // Drain already-queued frames (e.g. A-MPDU bursts) into one channel send to
+                // reduce Tokio wakeups up to 32x with zero extra latency for single frames.
+                let mut batch: Option<Vec<Received>> = None;
+                let mut disconnected = false;
+                for _ in 1..RX_BURST_MAX {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match backend.try_recv_frame() {
+                        Ok(Some(next)) => {
+                            let v = batch.get_or_insert_with(|| {
+                                let mut v = Vec::with_capacity(8);
+                                if let Some(f) = first.take() {
+                                    v.push(f);
+                                }
+                                v
+                            });
+                            v.push(radio_frame_to_received(next));
+                        }
+                        Ok(None) => break,
+                        Err(RadioError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                let rssi = (frame.meta.rssi_dbm != 0).then_some(frame.meta.rssi_dbm);
-                if tx.blocking_send(Ok(Received { bytes, rssi })).is_err() {
+                let item = match batch {
+                    Some(v) => RxBatch::Many(v),
+                    None => RxBatch::One(first.expect("first frame present")),
+                };
+                if tx.blocking_send(Ok(item)).is_err() {
+                    break;
+                }
+                if disconnected {
+                    let _ = tx.blocking_send(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "radio backend disconnected",
+                    )));
                     break;
                 }
             }
@@ -152,10 +208,25 @@ pub fn frame_to_ral_meta(
 
 impl<B: RadioBackend + 'static> Air for RadioAir<B> {
     async fn recv(&mut self) -> io::Result<Received> {
-        self.rx
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "radio RX channel closed"))?
+        if let Some(frame) = self.buffered.pop_front() {
+            return Ok(frame);
+        }
+        match self.rx.recv().await {
+            Some(Ok(RxBatch::One(frame))) => Ok(frame),
+            Some(Ok(RxBatch::Many(mut frames))) => {
+                let mut iter = frames.drain(..);
+                let first = iter
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "empty RX batch"))?;
+                self.buffered.extend(iter);
+                Ok(first)
+            }
+            Some(Err(err)) => Err(err),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "radio RX channel closed",
+            )),
+        }
     }
 
     fn send(&mut self, frame: Frame) -> std::result::Result<(), Frame> {
@@ -533,5 +604,82 @@ mod tests {
             b.max_frame = LEGACY_AWDL_MAX_FRAME;
             assert_eq!(b.apply_overrides(None, None, Some(big)).max_frame, dm);
         }
+    }
+
+    #[tokio::test]
+    async fn radio_air_drains_bursts_and_drops_without_deadlock_when_channel_full() {
+        use justdrop_radio_proto::{BlockAckConfig, RadioCapabilities, RadioFrame, RadioStats};
+        use std::sync::atomic::AtomicUsize;
+
+        struct BurstRadio(AtomicUsize);
+        impl RadioBackend for BurstRadio {
+            fn capabilities(&self) -> justdrop_radio_proto::Result<RadioCapabilities> {
+                unimplemented!()
+            }
+            fn start(&self) -> justdrop_radio_proto::Result<()> {
+                Ok(())
+            }
+            fn stop(&self) -> justdrop_radio_proto::Result<()> {
+                Ok(())
+            }
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn set_channel(&self, _: u16, _: ChannelBandwidth) -> justdrop_radio_proto::Result<()> {
+                Ok(())
+            }
+            fn current_channel(&self) -> (u16, ChannelBandwidth) {
+                (149, ChannelBandwidth::Mhz80)
+            }
+            fn set_mac_address(&self, _: [u8; 6]) -> justdrop_radio_proto::Result<()> {
+                Ok(())
+            }
+            fn mac_address(&self) -> [u8; 6] {
+                [0; 6]
+            }
+            fn configure_block_ack(&self, _: BlockAckConfig) -> justdrop_radio_proto::Result<()> {
+                Ok(())
+            }
+            fn send_frame(&self, _: &FrameMeta, _: &[u8]) -> justdrop_radio_proto::Result<()> {
+                Ok(())
+            }
+            fn try_recv_frame(&self) -> justdrop_radio_proto::Result<Option<RadioFrame>> {
+                let n = self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(RadioFrame {
+                    meta: FrameMeta {
+                        flags: FrameFlags::HAS_FCS,
+                        rssi_dbm: -45,
+                        ..Default::default()
+                    },
+                    payload: vec![(n & 0xFF) as u8, 1, 2, 3, 0xAA, 0xBB, 0xCC, 0xDD],
+                }))
+            }
+            fn recv_frame_timeout(
+                &self,
+                _: Duration,
+            ) -> justdrop_radio_proto::Result<Option<RadioFrame>> {
+                self.try_recv_frame()
+            }
+            fn stats(&self) -> justdrop_radio_proto::Result<RadioStats> {
+                unimplemented!()
+            }
+        }
+
+        let mut air = RadioAir::from_backend(BurstRadio(AtomicUsize::new(0))).unwrap();
+        // Verify burst FIFO ordering and FCS stripping.
+        for expected in 0u8..40 {
+            let rx = air.recv().await.unwrap();
+            assert_eq!(rx.bytes, vec![expected, 1, 2, 3]);
+            assert_eq!(rx.rssi, Some(-45));
+        }
+        // Let the producer fill the bounded channel, then verify Drop completes promptly (no deadlock).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || drop(air)),
+        )
+        .await
+        .expect("RadioAir::drop must not deadlock on full RX channel")
+        .unwrap();
     }
 }

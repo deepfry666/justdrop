@@ -77,12 +77,19 @@ public sealed class ActivationPipeServer : IDisposable
                 continue;
 
             var candidatePath = args[i + 1];
-            if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
+            if (string.IsNullOrWhiteSpace(candidatePath))
                 return null;
 
-            manifestPath = candidatePath;
             try
             {
+                var info = new FileInfo(candidatePath);
+                if (!info.Exists)
+                    return null;
+
+                manifestPath = candidatePath;
+                if (info.Length == 0 || info.Length > JustDropProtocol.MaxRpcFrameBytes)
+                    return null;
+
                 var bytes = File.ReadAllBytes(candidatePath);
                 if (bytes.Length == 0 || bytes.Length > JustDropProtocol.MaxRpcFrameBytes)
                     return null;
@@ -99,35 +106,10 @@ public sealed class ActivationPipeServer : IDisposable
     }
 
     /// <summary>
-    /// Alias for <see cref="TryReadColdStartManifest"/> preserving cold-start manifest file
-    /// until the caller explicitly deletes it.
-    /// </summary>
-    public static ShellSendRequest? TryParseColdStartManifest(string[] args, out string? manifestPath) =>
-        TryReadColdStartManifest(args, out manifestPath);
-
-    /// <summary>
-    /// Parses cold-start <c>--send-manifest "&lt;temp.json&gt;"</c> arguments passed by
-    /// <c>JustDrop.ShellExt</c> via <c>CreateProcessW</c> when the tray app was not yet running,
-    /// cleaning up the temporary manifest file once read.
-    /// </summary>
-    public static ShellSendRequest? TryParseColdStartManifest(string[] args)
-    {
-        var request = TryReadColdStartManifest(args, out var manifestPath);
-        DeleteTempManifest(manifestPath);
-        return request;
-    }
-
-    /// <summary>
     /// Deletes a temporary activation manifest if it resides inside the system temp directory
     /// or <c>%LOCALAPPDATA%\JustDrop\Activation</c>.
     /// </summary>
-    public static void DeleteTempManifest(string? path)
-    {
-        if (!string.IsNullOrWhiteSpace(path))
-        {
-            TryDeleteTempManifest(path);
-        }
-    }
+    public static void DeleteTempManifest(string? path) => TryDeleteTempManifest(path);
 
     /// <summary>
     /// Forwards a <see cref="ShellSendRequest"/> (or an empty focus ping) to the already-running
@@ -362,19 +344,17 @@ public sealed class ActivationPipeServer : IDisposable
 
         try
         {
-            var fullTemp = Path.GetFullPath(Path.GetTempPath());
-            var fullActivationDir = Path.GetFullPath(Path.Combine(
+            var fullTemp = EnsureTrailingSeparator(Path.GetFullPath(Path.GetTempPath()));
+            var fullActivationDir = EnsureTrailingSeparator(Path.GetFullPath(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "JustDrop",
-                "Activation"));
+                "Activation")));
             var fullPath = Path.GetFullPath(path);
-            if (fullPath.StartsWith(fullTemp, StringComparison.OrdinalIgnoreCase)
-                || fullPath.StartsWith(fullActivationDir, StringComparison.OrdinalIgnoreCase))
+            if ((fullPath.StartsWith(fullTemp, StringComparison.OrdinalIgnoreCase)
+                    || fullPath.StartsWith(fullActivationDir, StringComparison.OrdinalIgnoreCase))
+                && File.Exists(fullPath))
             {
-                if (File.Exists(fullPath))
-                {
-                    File.Delete(fullPath);
-                }
+                File.Delete(fullPath);
             }
         }
         catch
@@ -382,6 +362,9 @@ public sealed class ActivationPipeServer : IDisposable
             // Non-fatal temp cleanup failure
         }
     }
+
+    private static string EnsureTrailingSeparator(string dir) =>
+        Path.TrimEndingDirectorySeparator(dir) + Path.DirectorySeparatorChar;
 
     public void Dispose()
     {

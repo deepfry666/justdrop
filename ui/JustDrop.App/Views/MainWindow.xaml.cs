@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window
     private readonly WindowLifecycleService _windows;
     private readonly AppWindow _appWindow;
     private WindowMinSizeGuard? _minSizeGuard;
+    private SolidColorBrush? _paneStatusBrush;
     private string _currentPageTag = "Overview";
     private bool _hasLoadedInitialPage;
     private bool _allowActualClose;
@@ -381,18 +382,8 @@ public sealed partial class MainWindow : Window
         var isReady = _store.IsRadioReady;
         var shouldPulse = isReady && !_isHiddenToTray && !_animationsPaused;
         var animEnabled = _store.Theme.AreAnimationsEnabled;
-
-        var dotColor = isReady
-            ? (_store.Theme.IsEffectiveDarkTheme()
-                ? Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58)
-                : Windows.UI.Color.FromArgb(0xFF, 0x15, 0x80, 0x3D))
-            : (_store.Theme.IsEffectiveDarkTheme()
-                ? Windows.UI.Color.FromArgb(0xFF, 0x9C, 0xA3, 0xAF)
-                : Windows.UI.Color.FromArgb(0xFF, 0x64, 0x74, 0x8B));
-
-        var brush = new SolidColorBrush(dotColor);
-        PaneStatusDot.Fill = brush;
-        PaneStatusHalo.Fill = brush;
+        var dotColor = ThemeService.ResolveStatusDotColor(isReady, _store.Theme.IsEffectiveDarkTheme());
+        PaneStatusDot.Fill = PaneStatusHalo.Fill = ThemeService.GetOrUpdateBrush(ref _paneStatusBrush, dotColor);
 
         if (forceRefresh || _lastHaloActive != shouldPulse || _lastHaloAnimEnabled != animEnabled)
         {

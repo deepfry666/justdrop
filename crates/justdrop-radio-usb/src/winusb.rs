@@ -160,13 +160,13 @@ impl AsyncRxPump {
                         Ok(0) => {}
                         Ok(n) => {
                             let len = n.min(buf.len());
-                            if worker_shared.shutdown.load(Ordering::Acquire)
-                                || !worker_shared.streaming.load(Ordering::Acquire)
-                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
-                            {
-                                continue;
-                            }
                             if let Ok(mut q) = worker_shared.queue.lock() {
+                                if worker_shared.shutdown.load(Ordering::Acquire)
+                                    || !worker_shared.streaming.load(Ordering::Acquire)
+                                    || worker_shared.generation.load(Ordering::Acquire) != read_gen
+                                {
+                                    continue;
+                                }
                                 if q.packets.len() >= ASYNC_RX_QUEUE_CAPACITY {
                                     q.packets.pop_front();
                                     q.dropped = q.dropped.saturating_add(1);
@@ -175,20 +175,20 @@ impl AsyncRxPump {
                             }
                         }
                         Err(UsbRadioError::Disconnected(reason)) => {
-                            if worker_shared.shutdown.load(Ordering::Acquire)
-                                || worker_shared.aborting.load(Ordering::Acquire)
-                                || !worker_shared.streaming.load(Ordering::Acquire)
-                                || worker_shared.generation.load(Ordering::Acquire) != read_gen
-                            {
-                                // Intentional abort from `set_streaming(false)` or `Drop`.
-                                continue;
+                            if let Ok(mut q) = worker_shared.queue.lock() {
+                                if worker_shared.shutdown.load(Ordering::Acquire)
+                                    || worker_shared.aborting.load(Ordering::Acquire)
+                                    || !worker_shared.streaming.load(Ordering::Acquire)
+                                    || worker_shared.generation.load(Ordering::Acquire) != read_gen
+                                {
+                                    // Intentional abort from `set_streaming(false)` or `Drop`.
+                                    continue;
+                                }
+                                if q.fatal_disconnect.is_none() {
+                                    q.fatal_disconnect = Some(reason);
+                                }
+                                worker_shared.streaming.store(false, Ordering::Release);
                             }
-                            if let Ok(mut q) = worker_shared.queue.lock()
-                                && q.fatal_disconnect.is_none()
-                            {
-                                q.fatal_disconnect = Some(reason);
-                            }
-                            worker_shared.streaming.store(false, Ordering::Release);
                         }
                         Err(_) => {
                             if worker_shared.shutdown.load(Ordering::Acquire)
@@ -633,8 +633,17 @@ mod platform {
                 .lock()
                 .map_err(|_| UsbRadioError::Transport("control lock poisoned".to_string()))?;
 
-            // `WinUsb_ControlTransfer` takes a mutable buffer slice even for Host-to-Device transfers.
-            let mut scratch = data.to_vec();
+            // `WinUsb_ControlTransfer` takes a mutable buffer slice even for Host-to-Device
+            // transfers; use a stack buffer for the common <=64B register write path.
+            let mut stack_buf = [0u8; 64];
+            let mut heap_buf = Vec::new();
+            let scratch: &mut [u8] = if data.len() <= stack_buf.len() {
+                stack_buf[..data.len()].copy_from_slice(data);
+                &mut stack_buf[..data.len()]
+            } else {
+                heap_buf.extend_from_slice(data);
+                &mut heap_buf
+            };
             let setup = WINUSB_SETUP_PACKET {
                 RequestType: USB_REQ_TYPE_VENDOR_OUT,
                 Request: request,
@@ -648,7 +657,7 @@ mod platform {
                 WinUsb_ControlTransfer(
                     self.winusb.raw(),
                     setup,
-                    Some(&mut scratch),
+                    Some(scratch),
                     Some(&mut transferred),
                     None,
                 )
@@ -1244,6 +1253,43 @@ mod tests {
         }
         assert_eq!(received.as_deref(), Some(&[1, 2, 3, 4][..]));
         assert!(!pump.has_fatal_disconnect());
+    }
+
+    #[test]
+    fn async_rx_pump_stop_drops_inflight_stale_packet_atomically() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first = AtomicBool::new(true);
+        let pump = AsyncRxPump::spawn(
+            512,
+            move |buf| {
+                if first.swap(false, Ordering::AcqRel) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                    buf[..2].copy_from_slice(&[0xDE, 0xAD]);
+                    return Ok(2);
+                }
+                buf[..2].copy_from_slice(&[0xCA, 0xFE]);
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(2)
+            },
+            || {},
+        );
+        pump.set_streaming(true);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        pump.set_streaming(false);
+        pump.set_streaming(true);
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some(pkt) = pump.try_pop(512).unwrap() {
+                assert_eq!(pkt.as_slice(), &[0xCA, 0xFE]);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for fresh post-restart packet");
     }
 
     #[test]

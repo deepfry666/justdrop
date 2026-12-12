@@ -388,6 +388,40 @@ pub fn ensure_private_staging_dir(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(windows)]
+struct LocalSdGuard(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl Drop for LocalSdGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(self.0.0),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_sid_to_string(sid: windows::Win32::Security::PSID) -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::core::PWSTR;
+
+    let mut pwstr = PWSTR::null();
+    if unsafe { ConvertSidToStringSidW(sid, &mut pwstr) }.is_ok() && !pwstr.is_null() {
+        let s = unsafe { pwstr.to_string().ok() };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
+        }
+        s
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn apply_hardened_dacl(
     path: &std::path::Path,
     sddl: &str,
@@ -395,10 +429,9 @@ fn apply_hardened_dacl(
 ) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
@@ -441,26 +474,8 @@ fn apply_hardened_dacl(
                 path.display()
             )));
         }
-        let owner_str = {
-            let mut pwstr = PWSTR::null();
-            let s = if unsafe { ConvertSidToStringSidW(owner_sid, &mut pwstr) }.is_ok()
-                && !pwstr.is_null()
-            {
-                let out = unsafe { pwstr.to_string().ok() };
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
-                }
-                out.unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if !existing_sd.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(existing_sd.0)));
-                }
-            }
-            s
-        };
+        let _existing_sd_guard = LocalSdGuard(existing_sd);
+        let owner_str = windows_sid_to_string(owner_sid).unwrap_or_default();
         if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
             return Err(sddl_violation(format!(
                 "refusing to harden ProgramData directory '{}' owned by untrusted SID '{owner_str}'",
@@ -481,6 +496,7 @@ fn apply_hardened_dacl(
         )
         .map_err(|e| sddl_violation(format!("parse directory SDDL failed: {e}")))?;
     }
+    let _new_sd_guard = LocalSdGuard(new_sd);
 
     let mut dacl_present = BOOL(0);
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
@@ -493,30 +509,21 @@ fn apply_hardened_dacl(
             &mut dacl_defaulted,
         )
     };
-    let set_res = if dacl_res.is_ok() && dacl_present.as_bool() && !new_dacl.is_null() {
-        let mut wide_mut = wide_path;
-        unsafe {
-            SetNamedSecurityInfoW(
-                PWSTR(wide_mut.as_mut_ptr()),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(new_dacl),
-                None,
-            )
-        }
-    } else {
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(new_sd.0)));
-        }
+    if dacl_res.is_err() || !dacl_present.as_bool() || new_dacl.is_null() {
         return Err(sddl_violation("directory SDDL did not yield a valid DACL"));
-    };
-
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(new_sd.0)));
     }
-
+    let mut wide_mut = wide_path;
+    let set_res = unsafe {
+        SetNamedSecurityInfoW(
+            PWSTR(wide_mut.as_mut_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(new_dacl),
+            None,
+        )
+    };
     if set_res.is_err() {
         return Err(sddl_violation(format!(
             "SetNamedSecurityInfoW failed to harden '{}': {set_res:?}",
@@ -530,21 +537,17 @@ fn apply_hardened_dacl(
 fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
-    };
+    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID,
     };
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
 
     // Only enforce strict SYSTEM/Admin ownership for paths under ProgramData (allow temp/test dirs).
     let path_upper = path.to_string_lossy().to_ascii_uppercase();
-    let is_programdata = path_upper.contains(r"\PROGRAMDATA\");
-    if !is_programdata {
+    if !path_upper.contains(r"\PROGRAMDATA\") {
         return Ok(());
     }
 
@@ -556,7 +559,7 @@ fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
 
-    // SAFETY: `wide` is NUL-terminated UTF-16; `sd` is freed via `LocalFree` below.
+    // SAFETY: `wide` is NUL-terminated UTF-16; `sd` is freed via `LocalSdGuard`.
     let err = unsafe {
         GetNamedSecurityInfoW(
             PCWSTR(wide.as_ptr()),
@@ -575,34 +578,10 @@ fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
             path.display()
         )));
     }
-
-    struct SdGuard(PSECURITY_DESCRIPTOR);
-    impl Drop for SdGuard {
-        fn drop(&mut self) {
-            if !self.0.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
-                }
-            }
-        }
-    }
-    let _sd_guard = SdGuard(sd);
-
-    let sid_to_string = |sid: PSID| -> Option<String> {
-        let mut pwstr = PWSTR::null();
-        if unsafe { ConvertSidToStringSidW(sid, &mut pwstr) }.is_ok() && !pwstr.is_null() {
-            let s = unsafe { pwstr.to_string().ok() };
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(pwstr.0.cast())));
-            }
-            s
-        } else {
-            None
-        }
-    };
+    let _sd_guard = LocalSdGuard(sd);
 
     // 1. Owner MUST be LocalSystem (S-1-5-18) or Built-in Administrators (S-1-5-32-544).
-    let owner_str = sid_to_string(owner_sid).unwrap_or_default();
+    let owner_str = windows_sid_to_string(owner_sid).unwrap_or_default();
     if !matches!(owner_str.as_str(), "S-1-5-18" | "S-1-5-32-544") {
         return Err(sddl_violation(format!(
             "ProgramData directory '{}' has untrusted owner SID '{owner_str}' (expected SYSTEM or Administrators)",
@@ -610,7 +589,15 @@ fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
         )));
     }
 
-    // 2. Reject any Allow ACE granting write/delete/DACL rights to non-admin SIDs.
+    // 2. Fail closed on NULL DACL (in Windows, a NULL DACL grants Everyone Full Control!).
+    if dacl.is_null() {
+        return Err(sddl_violation(format!(
+            "ProgramData directory '{}' has a NULL DACL (grants unrestricted access to Everyone)",
+            path.display()
+        )));
+    }
+
+    // 3. Reject any Allow ACE granting write/delete/DACL rights to non-admin SIDs.
     const WRITE_DANGEROUS_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
         | 0x1000_0000 // GENERIC_ALL
         | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
@@ -620,36 +607,38 @@ fn verify_windows_dir_owner_and_dacl(path: &std::path::Path) -> Result<()> {
         | 0x0004_0000 // WRITE_DAC
         | 0x0008_0000; // WRITE_OWNER
 
-    if !dacl.is_null() {
-        let mut info = ACL_SIZE_INFORMATION::default();
-        if unsafe {
-            GetAclInformation(
-                dacl,
-                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-        }
-        .is_ok()
-        {
-            for idx in 0..info.AceCount {
-                let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_ok() && !ace_ptr.is_null() {
-                    let hdr = unsafe { &*(ace_ptr as *const ACE_HEADER) };
-                    // ACCESS_ALLOWED_ACE_TYPE == 0
-                    if hdr.AceType == 0 {
-                        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-                        let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-                        let sid_str = sid_to_string(ace_sid).unwrap_or_default();
-                        let is_privileged = matches!(sid_str.as_str(), "S-1-5-18" | "S-1-5-32-544");
-                        if !is_privileged && (ace.Mask & WRITE_DANGEROUS_MASK) != 0 {
-                            return Err(sddl_violation(format!(
-                                "ProgramData directory '{}' grants write access (0x{:08X}) to non-admin SID '{sid_str}'",
-                                path.display(),
-                                ace.Mask
-                            )));
-                        }
-                    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .is_err()
+    {
+        return Err(sddl_violation(format!(
+            "GetAclInformation failed while verifying DACL of '{}'",
+            path.display()
+        )));
+    }
+    for idx in 0..info.AceCount {
+        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_ok() && !ace_ptr.is_null() {
+            let hdr = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            // ACCESS_ALLOWED_ACE_TYPE == 0
+            if hdr.AceType == 0 {
+                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                let sid_str = windows_sid_to_string(ace_sid).unwrap_or_default();
+                let is_privileged = matches!(sid_str.as_str(), "S-1-5-18" | "S-1-5-32-544");
+                if !is_privileged && (ace.Mask & WRITE_DANGEROUS_MASK) != 0 {
+                    return Err(sddl_violation(format!(
+                        "ProgramData directory '{}' grants write access (0x{:08X}) to non-admin SID '{sid_str}'",
+                        path.display(),
+                        ace.Mask
+                    )));
                 }
             }
         }
