@@ -16,6 +16,8 @@
 //! - Fails closed on any malformed DER, unsigned/dummy `SignerInfo`, digest mismatch,
 //!   tampered payload, expired/not-yet-valid cert, non-CA issuer, or untrusted root.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::SignatureVerificationAlgorithm;
@@ -189,9 +191,6 @@ const APPLE_ROOT_CA_G2_SUBJECT_DER: &[u8] = &[
     0x0C, 0x0A, 0x41, 0x70, 0x70, 0x6C, 0x65, 0x20, 0x49, 0x6E, 0x63, 0x2E, 0x31, 0x0B, 0x30, 0x09,
     0x06, 0x03, 0x55, 0x04, 0x06, 0x13, 0x02, 0x55, 0x53,
 ];
-const APPLE_ROOT_CA_G2_SPKI_ALG_DER: &[u8] = &[
-    0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
-];
 const APPLE_ROOT_CA_G2_SPKI_KEY: &[u8] = &[
     0x30, 0x82, 0x02, 0x0A, 0x02, 0x82, 0x02, 0x01, 0x00, 0xD8, 0x11, 0x12, 0x48, 0x48, 0xDA, 0x29,
     0x8A, 0x49, 0xC5, 0x1C, 0xC7, 0xEC, 0x6E, 0x33, 0x6D, 0xFE, 0x4D, 0xFB, 0xE0, 0x1C, 0xDE, 0xAC,
@@ -263,7 +262,7 @@ pub static APPLE_ROOT_CA_ANCHORS: &[CmsTrustAnchorRef<'static>] = &[
     CmsTrustAnchorRef {
         name: "Apple Root CA - G2",
         subject_der: APPLE_ROOT_CA_G2_SUBJECT_DER,
-        spki_alg_der: APPLE_ROOT_CA_G2_SPKI_ALG_DER,
+        spki_alg_der: APPLE_ROOT_CA_SPKI_ALG_DER,
         spki_key_bytes: APPLE_ROOT_CA_G2_SPKI_KEY,
         not_before_unix: 1_398_881_409,
         not_after_unix: 2_187_799_809,
@@ -348,16 +347,19 @@ pub enum CmsVerifyError {
     UntrustedChain,
 }
 
+fn unix_now_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Verifies a DER-encoded CMS `SignedData` blob against [`APPLE_ROOT_CA_ANCHORS`] at the
 /// current system time.
 pub fn verify_apple_cms_signed_data(
     raw_der: &[u8],
 ) -> std::result::Result<VerifiedCmsSignedData, CmsVerifyError> {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    verify_cms_signed_data(raw_der, APPLE_ROOT_CA_ANCHORS, now_unix)
+    verify_cms_signed_data(raw_der, APPLE_ROOT_CA_ANCHORS, unix_now_i64())
 }
 
 /// Verifies a peer's live mTLS client X.509 certificate chain (`certs_der[0]` = leaf,
@@ -365,11 +367,7 @@ pub fn verify_apple_cms_signed_data(
 pub fn verify_apple_tls_client_cert_chain(
     certs_der: &[&[u8]],
 ) -> std::result::Result<VerifiedTlsPeerCert, CmsVerifyError> {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    verify_tls_client_cert_chain(certs_der, APPLE_ROOT_CA_ANCHORS, now_unix)
+    verify_tls_client_cert_chain(certs_der, APPLE_ROOT_CA_ANCHORS, unix_now_i64())
 }
 
 /// Verifies a peer's live mTLS client X.509 certificate chain (`certs_der[0]` = leaf,
@@ -403,93 +401,11 @@ pub fn verify_tls_client_cert_chain(
         ));
     }
 
-    let mut current = leaf;
-    let mut visited_raw: Vec<&[u8]> = vec![leaf.raw_der];
-
-    for depth in 0..MAX_CHAIN_DEPTH {
-        for anchor in trust_anchors {
-            if anchor.subject_der == current.issuer_der {
-                check_validity(anchor.not_before_unix, anchor.not_after_unix, now_unix)?;
-                if verify_signature_with_ring(
-                    anchor.spki_alg_der,
-                    anchor.spki_key_bytes,
-                    current.sig_alg_der,
-                    current.tbs_der,
-                    current.signature_bytes,
-                )
-                .is_ok()
-                {
-                    return Ok(VerifiedTlsPeerCert {
-                        leaf_cert_sha256: Sha256::digest(leaf.raw_der).into(),
-                        matched_trust_anchor: anchor.name.to_string(),
-                    });
-                }
-            }
-        }
-
-        let mut next_parent: Option<ParsedX509<'_>> = None;
-        let mut saw_invalid_ca = false;
-        let mut saw_expired: Option<CmsVerifyError> = None;
-
-        for &candidate in &parsed {
-            if candidate.subject_der != current.issuer_der
-                || visited_raw.contains(&candidate.raw_der)
-            {
-                continue;
-            }
-            if !candidate.is_ca {
-                saw_invalid_ca = true;
-                continue;
-            }
-            if let Some(max_inter) = candidate.path_len_constraint
-                && depth > max_inter as usize
-            {
-                saw_invalid_ca = true;
-                continue;
-            }
-            if let Some(ku) = candidate.key_usage
-                && (ku & 0x04) == 0
-            {
-                saw_invalid_ca = true;
-                continue;
-            }
-            if let Err(time_err) = check_validity(
-                candidate.not_before_unix,
-                candidate.not_after_unix,
-                now_unix,
-            ) {
-                saw_expired = Some(time_err);
-                continue;
-            }
-            if verify_signature_with_ring(
-                candidate.spki_alg_der,
-                candidate.spki_key_bytes,
-                current.sig_alg_der,
-                current.tbs_der,
-                current.signature_bytes,
-            )
-            .is_ok()
-            {
-                next_parent = Some(candidate);
-                break;
-            }
-        }
-
-        if let Some(parent) = next_parent {
-            visited_raw.push(parent.raw_der);
-            current = parent;
-        } else if let Some(err) = saw_expired {
-            return Err(err);
-        } else if saw_invalid_ca {
-            return Err(CmsVerifyError::InvalidBasicConstraints(
-                "TLS issuer certificate failed CA BasicConstraints/pathLen/KeyUsage checks",
-            ));
-        } else {
-            return Err(CmsVerifyError::UntrustedChain);
-        }
-    }
-
-    Err(CmsVerifyError::UntrustedChain)
+    let matched = verify_x509_chain_impl(leaf, &parsed, trust_anchors, now_unix, false)?;
+    Ok(VerifiedTlsPeerCert {
+        leaf_cert_sha256: Sha256::digest(leaf.raw_der).into(),
+        matched_trust_anchor: matched.to_string(),
+    })
 }
 
 /// Verifies a DER-encoded RFC 5652 CMS `SignedData` blob against explicit `trust_anchors`
@@ -507,61 +423,36 @@ pub fn verify_cms_signed_data(
     }
 
     // ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT ANY }
-    let (outer_tag, ci_body, outer_rest, _) = read_der_tlv(raw_der)?;
-    if outer_tag != 0x30 || !outer_rest.is_empty() {
-        return Err(CmsVerifyError::MalformedDer("outer ContentInfo SEQUENCE"));
-    }
-    let (oid_tag, oid_val, after_oid, _) = read_der_tlv(ci_body)?;
-    if oid_tag != 0x06 {
-        return Err(CmsVerifyError::MalformedDer("ContentInfo contentType OID"));
-    }
+    let ci_body = expect_der_exact(raw_der, 0x30, "outer ContentInfo SEQUENCE")?;
+    let (oid_val, after_oid, _) = expect_der_tlv(ci_body, 0x06, "ContentInfo contentType OID")?;
     if oid_val != OID_SIGNED_DATA {
         return Err(CmsVerifyError::UnsupportedContentType);
     }
-    let (ctx_tag, ctx_val, after_ctx, _) = read_der_tlv(after_oid)?;
-    if ctx_tag != 0xA0 || !after_ctx.is_empty() {
-        return Err(CmsVerifyError::MalformedDer(
-            "ContentInfo [0] EXPLICIT SignedData",
-        ));
-    }
-
-    // SignedData ::= SEQUENCE
-    let (sd_tag, mut cur, after_sd, _) = read_der_tlv(ctx_val)?;
-    if sd_tag != 0x30 || !after_sd.is_empty() {
-        return Err(CmsVerifyError::MalformedDer("SignedData SEQUENCE"));
-    }
+    let ctx_val = expect_der_exact(after_oid, 0xA0, "ContentInfo [0] EXPLICIT SignedData")?;
+    let mut cur = expect_der_exact(ctx_val, 0x30, "SignedData SEQUENCE")?;
 
     // 1. version INTEGER
-    let (ver_tag, ver_val, rest, _) = read_der_tlv(cur)?;
-    if ver_tag != 0x02 || ver_val.len() != 1 || ver_val[0] > 5 {
+    let (ver_val, rest, _) = expect_der_tlv(cur, 0x02, "SignedData version")?;
+    if ver_val.len() != 1 || ver_val[0] > 5 {
         return Err(CmsVerifyError::MalformedDer("SignedData version"));
     }
     cur = rest;
 
     // 2. digestAlgorithms SET OF AlgorithmIdentifier
-    let (alg_tag, _, rest, _) = read_der_tlv(cur)?;
-    if alg_tag != 0x31 {
-        return Err(CmsVerifyError::MalformedDer("digestAlgorithms SET"));
-    }
+    let (_, rest, _) = expect_der_tlv(cur, 0x31, "digestAlgorithms SET")?;
     cur = rest;
 
     // 3. encapContentInfo SEQUENCE { eContentType OID, [0] EXPLICIT OCTET STRING }
-    let (eci_tag, eci_body, rest, _) = read_der_tlv(cur)?;
-    if eci_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("encapContentInfo SEQUENCE"));
-    }
+    let (eci_body, rest, _) = expect_der_tlv(cur, 0x30, "encapContentInfo SEQUENCE")?;
     cur = rest;
-    let (ect_tag, e_content_type_oid, after_ect, _) = read_der_tlv(eci_body)?;
-    if ect_tag != 0x06 || e_content_type_oid.is_empty() {
+    let (e_content_type_oid, after_ect, _) = expect_der_tlv(eci_body, 0x06, "eContentType OID")?;
+    if e_content_type_oid.is_empty() {
         return Err(CmsVerifyError::MalformedDer("eContentType OID"));
     }
     if after_ect.is_empty() {
         return Err(CmsVerifyError::MissingEncapsulatedContent);
     }
-    let (ec_ctx_tag, ec_ctx_body, after_ec_ctx, _) = read_der_tlv(after_ect)?;
-    if ec_ctx_tag != 0xA0 || !after_ec_ctx.is_empty() {
-        return Err(CmsVerifyError::MalformedDer("eContent [0] EXPLICIT"));
-    }
+    let ec_ctx_body = expect_der_exact(after_ect, 0xA0, "eContent [0] EXPLICIT")?;
     let (oct_tag, encap_content, after_oct, _) = read_der_tlv(ec_ctx_body)?;
     if oct_tag != 0x04 || !after_oct.is_empty() || encap_content.is_empty() {
         return Err(CmsVerifyError::MissingEncapsulatedContent);
@@ -578,14 +469,9 @@ pub fn verify_cms_signed_data(
         if certs.len() >= MAX_CMS_CERTS {
             return Err(CmsVerifyError::MalformedDer("too many certificates in CMS"));
         }
-        let (cert_tag, _, next_certs, cert_total) = read_der_tlv(certs_cur)?;
-        if cert_tag != 0x30 {
-            return Err(CmsVerifyError::MalformedDer(
-                "non-X.509 entry in CMS CertificateSet",
-            ));
-        }
-        let cert_der = &certs_cur[..cert_total];
-        certs.push(parse_x509_cert(cert_der)?);
+        let (_, next_certs, cert_total) =
+            expect_der_tlv(certs_cur, 0x30, "non-X.509 entry in CMS CertificateSet")?;
+        certs.push(parse_x509_cert(&certs_cur[..cert_total])?);
         certs_cur = next_certs;
     }
     if certs.is_empty() {
@@ -606,10 +492,7 @@ pub fn verify_cms_signed_data(
 
     let mut last_err = CmsVerifyError::MissingSignerInfo;
     while !si_cur.is_empty() {
-        let (entry_tag, entry_body, next_si, _) = read_der_tlv(si_cur)?;
-        if entry_tag != 0x30 {
-            return Err(CmsVerifyError::MalformedDer("SignerInfo SEQUENCE"));
-        }
+        let (entry_body, next_si, _) = expect_der_tlv(si_cur, 0x30, "SignerInfo SEQUENCE")?;
         si_cur = next_si;
 
         match verify_single_signer_info(
@@ -644,12 +527,20 @@ enum DigestAlg {
     Sha512,
 }
 
+struct DigestBuf {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl DigestBuf {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 impl DigestAlg {
     fn from_alg_id_body(body: &[u8]) -> std::result::Result<Self, CmsVerifyError> {
-        let (oid_tag, oid, rest, _) = read_der_tlv(body)?;
-        if oid_tag != 0x06 {
-            return Err(CmsVerifyError::MalformedDer("digestAlgorithm OID"));
-        }
+        let (oid, rest, _) = expect_der_tlv(body, 0x06, "digestAlgorithm OID")?;
         // RFC 5754: parameters may be omitted or NULL (0x05 0x00).
         if !rest.is_empty() && rest != [0x05, 0x00] {
             return Err(CmsVerifyError::UnsupportedAlgorithm(
@@ -666,12 +557,23 @@ impl DigestAlg {
         }
     }
 
-    fn digest(self, data: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Sha256 => Sha256::digest(data).to_vec(),
-            Self::Sha384 => Sha384::digest(data).to_vec(),
-            Self::Sha512 => Sha512::digest(data).to_vec(),
-        }
+    fn digest(self, data: &[u8]) -> DigestBuf {
+        let mut bytes = [0u8; 64];
+        let len = match self {
+            Self::Sha256 => {
+                bytes[..32].copy_from_slice(&Sha256::digest(data));
+                32
+            }
+            Self::Sha384 => {
+                bytes[..48].copy_from_slice(&Sha384::digest(data));
+                48
+            }
+            Self::Sha512 => {
+                bytes[..64].copy_from_slice(&Sha512::digest(data));
+                64
+            }
+        };
+        DigestBuf { bytes, len }
     }
 }
 
@@ -700,8 +602,8 @@ fn verify_single_signer_info<'a>(
     //   signature SignatureValue,
     //   unsignedAttrs [1] IMPLICIT UnsignedAttributes OPTIONAL
     // }
-    let (ver_tag, ver_val, mut cur, _) = read_der_tlv(si_body)?;
-    if ver_tag != 0x02 || ver_val.len() != 1 || !matches!(ver_val[0], 1 | 3) {
+    let (ver_val, mut cur, _) = expect_der_tlv(si_body, 0x02, "SignerInfo version")?;
+    if ver_val.len() != 1 || !matches!(ver_val[0], 1 | 3) {
         return Err(CmsVerifyError::MalformedDer("SignerInfo version"));
     }
 
@@ -709,19 +611,17 @@ fn verify_single_signer_info<'a>(
     cur = rest;
     let sid = match sid_tag {
         0x30 => {
-            let (iss_tag, _, after_iss, iss_total) = read_der_tlv(sid_val)?;
-            if iss_tag != 0x30 {
-                return Err(CmsVerifyError::MalformedDer("IssuerAndSerialNumber.issuer"));
-            }
-            let issuer_der = &sid_val[..iss_total];
-            let (ser_tag, serial_val, after_ser, _) = read_der_tlv(after_iss)?;
-            if ser_tag != 0x02 || serial_val.is_empty() || !after_ser.is_empty() {
+            let (_, after_iss, iss_total) =
+                expect_der_tlv(sid_val, 0x30, "IssuerAndSerialNumber.issuer")?;
+            let serial_val =
+                expect_der_exact(after_iss, 0x02, "IssuerAndSerialNumber.serialNumber")?;
+            if serial_val.is_empty() {
                 return Err(CmsVerifyError::MalformedDer(
                     "IssuerAndSerialNumber.serialNumber",
                 ));
             }
             SignerId::IssuerAndSerial {
-                issuer_der,
+                issuer_der: &sid_val[..iss_total],
                 serial_val,
             }
         }
@@ -734,15 +634,12 @@ fn verify_single_signer_info<'a>(
         _ => return Err(CmsVerifyError::MalformedDer("SignerIdentifier tag")),
     };
 
-    let (da_tag, da_body, rest, _) = read_der_tlv(cur)?;
-    if da_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("SignerInfo.digestAlgorithm"));
-    }
+    let (da_body, rest, _) = expect_der_tlv(cur, 0x30, "SignerInfo.digestAlgorithm")?;
     cur = rest;
     let digest_alg = DigestAlg::from_alg_id_body(da_body)?;
 
     // Optional signedAttrs [0] IMPLICIT SignedAttributes
-    let signed_message: Vec<u8> = if cur.first() == Some(&0xA0) {
+    let signed_message: Cow<'a, [u8]> = if cur.first() == Some(&0xA0) {
         let (_, attrs_body, rest, total_len) = read_der_tlv(cur)?;
         let raw_signed_attrs = &cur[..total_len];
         cur = rest;
@@ -750,26 +647,17 @@ fn verify_single_signer_info<'a>(
         // RFC 5652 §5.4: replace IMPLICIT [0] tag (0xA0) with EXPLICIT SET OF tag (0x31).
         let mut der_set = raw_signed_attrs.to_vec();
         der_set[0] = 0x31;
-        der_set
+        Cow::Owned(der_set)
     } else {
-        encap_content.to_vec()
+        Cow::Borrowed(encap_content)
     };
 
-    // signatureAlgorithm AlgorithmIdentifier
-    let (sa_tag, sa_body, rest, _) = read_der_tlv(cur)?;
-    if sa_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer(
-            "SignerInfo.signatureAlgorithm",
-        ));
-    }
-    cur = rest;
-
-    // signature OCTET STRING
-    let (sig_tag, sig_bytes, rest, _) = read_der_tlv(cur)?;
-    if sig_tag != 0x04 || sig_bytes.is_empty() {
+    // signatureAlgorithm AlgorithmIdentifier + signature OCTET STRING
+    let (sa_body, rest, _) = expect_der_tlv(cur, 0x30, "SignerInfo.signatureAlgorithm")?;
+    let (sig_bytes, mut cur, _) = expect_der_tlv(rest, 0x04, "SignerInfo.signature")?;
+    if sig_bytes.is_empty() {
         return Err(CmsVerifyError::MalformedDer("SignerInfo.signature"));
     }
-    cur = rest;
 
     // Optional unsignedAttrs [1] IMPLICIT
     if cur.first() == Some(&0xA1) {
@@ -825,13 +713,13 @@ fn verify_single_signer_info<'a>(
     verify_signature_with_ring(
         signer_cert.spki_alg_der,
         signer_cert.spki_key_bytes,
-        &effective_sig_alg,
+        effective_sig_alg,
         &signed_message,
         sig_bytes,
     )?;
 
     // Cryptographically verify X.509 chain from signer leaf up to pinned trust anchor.
-    let matched_anchor = verify_x509_chain(signer_cert, certs, trust_anchors, now_unix)?;
+    let matched_anchor = verify_x509_chain_impl(signer_cert, certs, trust_anchors, now_unix, true)?;
     Ok((signer_cert, matched_anchor))
 }
 
@@ -846,18 +734,13 @@ fn verify_signed_attrs(
     let computed_digest = digest_alg.digest(encap_content);
 
     while !attrs_cur.is_empty() {
-        let (attr_tag, attr_body, next_attrs, _) = read_der_tlv(attrs_cur)?;
-        if attr_tag != 0x30 {
-            return Err(CmsVerifyError::MalformedDer("SignedAttribute SEQUENCE"));
-        }
+        let (attr_body, next_attrs, _) =
+            expect_der_tlv(attrs_cur, 0x30, "SignedAttribute SEQUENCE")?;
         attrs_cur = next_attrs;
-
-        let (oid_tag, attr_oid, after_oid, _) = read_der_tlv(attr_body)?;
-        if oid_tag != 0x06 {
-            return Err(CmsVerifyError::MalformedDer("SignedAttribute attrType OID"));
-        }
-        let (set_tag, set_body, after_set, _) = read_der_tlv(after_oid)?;
-        if set_tag != 0x31 || !after_set.is_empty() || set_body.is_empty() {
+        let (attr_oid, after_oid, _) =
+            expect_der_tlv(attr_body, 0x06, "SignedAttribute attrType OID")?;
+        let set_body = expect_der_exact(after_oid, 0x31, "SignedAttribute attrValues SET")?;
+        if set_body.is_empty() {
             return Err(CmsVerifyError::MalformedDer(
                 "SignedAttribute attrValues SET",
             ));
@@ -869,12 +752,7 @@ fn verify_signed_attrs(
                     "duplicate contentType signed attribute",
                 ));
             }
-            let (val_tag, ct_oid, rest, _) = read_der_tlv(set_body)?;
-            if val_tag != 0x06 || !rest.is_empty() {
-                return Err(CmsVerifyError::MalformedDer(
-                    "contentType attribute value OID",
-                ));
-            }
+            let ct_oid = expect_der_exact(set_body, 0x06, "contentType attribute value OID")?;
             if ct_oid != expected_content_type_oid {
                 return Err(CmsVerifyError::DigestMismatch(
                     "signedAttrs contentType does not match encapContentInfo.eContentType",
@@ -887,13 +765,9 @@ fn verify_signed_attrs(
                     "duplicate messageDigest signed attribute",
                 ));
             }
-            let (val_tag, md_bytes, rest, _) = read_der_tlv(set_body)?;
-            if val_tag != 0x04 || !rest.is_empty() {
-                return Err(CmsVerifyError::MalformedDer(
-                    "messageDigest attribute value OCTET STRING",
-                ));
-            }
-            if !ct_eq(md_bytes, &computed_digest) {
+            let md_bytes =
+                expect_der_exact(set_body, 0x04, "messageDigest attribute value OCTET STRING")?;
+            if !ct_eq(md_bytes, computed_digest.as_slice()) {
                 return Err(CmsVerifyError::DigestMismatch(
                     "messageDigest does not match encapsulated content hash",
                 ));
@@ -918,7 +792,7 @@ fn verify_signed_attrs(
 fn resolve_cms_signature_alg(
     sig_alg_body: &[u8],
     digest_alg: DigestAlg,
-) -> std::result::Result<Vec<u8>, CmsVerifyError> {
+) -> std::result::Result<&[u8], CmsVerifyError> {
     let (oid_tag, oid, rest, _) = read_der_tlv(sig_alg_body)?;
     if oid_tag != 0x06 {
         return Err(CmsVerifyError::MalformedDer("signatureAlgorithm OID"));
@@ -930,53 +804,24 @@ fn resolve_cms_signature_alg(
                     "unexpected rsaEncryption parameters",
                 ));
             }
-            let mapped = match digest_alg {
+            Ok(match digest_alg {
                 DigestAlg::Sha256 => ALG_RSA_PKCS1_SHA256,
                 DigestAlg::Sha384 => ALG_RSA_PKCS1_SHA384,
                 DigestAlg::Sha512 => ALG_RSA_PKCS1_SHA512,
-            };
-            Ok(mapped.to_vec())
+            })
         }
-        OID_SHA256_WITH_RSA => {
-            if digest_alg != DigestAlg::Sha256 {
-                return Err(CmsVerifyError::UnsupportedAlgorithm(
-                    "digestAlgorithm mismatches sha256WithRSAEncryption",
-                ));
-            }
-            Ok(sig_alg_body.to_vec())
-        }
-        OID_SHA384_WITH_RSA => {
-            if digest_alg != DigestAlg::Sha384 {
-                return Err(CmsVerifyError::UnsupportedAlgorithm(
-                    "digestAlgorithm mismatches sha384WithRSAEncryption",
-                ));
-            }
-            Ok(sig_alg_body.to_vec())
-        }
-        OID_SHA512_WITH_RSA => {
-            if digest_alg != DigestAlg::Sha512 {
-                return Err(CmsVerifyError::UnsupportedAlgorithm(
-                    "digestAlgorithm mismatches sha512WithRSAEncryption",
-                ));
-            }
-            Ok(sig_alg_body.to_vec())
-        }
-        OID_ECDSA_WITH_SHA256 => {
-            if digest_alg != DigestAlg::Sha256 {
-                return Err(CmsVerifyError::UnsupportedAlgorithm(
-                    "digestAlgorithm mismatches ecdsa-with-SHA256",
-                ));
-            }
-            Ok(sig_alg_body.to_vec())
-        }
-        OID_ECDSA_WITH_SHA384 => {
-            if digest_alg != DigestAlg::Sha384 {
-                return Err(CmsVerifyError::UnsupportedAlgorithm(
-                    "digestAlgorithm mismatches ecdsa-with-SHA384",
-                ));
-            }
-            Ok(sig_alg_body.to_vec())
-        }
+        OID_SHA256_WITH_RSA if digest_alg == DigestAlg::Sha256 => Ok(sig_alg_body),
+        OID_SHA384_WITH_RSA if digest_alg == DigestAlg::Sha384 => Ok(sig_alg_body),
+        OID_SHA512_WITH_RSA if digest_alg == DigestAlg::Sha512 => Ok(sig_alg_body),
+        OID_ECDSA_WITH_SHA256 if digest_alg == DigestAlg::Sha256 => Ok(sig_alg_body),
+        OID_ECDSA_WITH_SHA384 if digest_alg == DigestAlg::Sha384 => Ok(sig_alg_body),
+        OID_SHA256_WITH_RSA
+        | OID_SHA384_WITH_RSA
+        | OID_SHA512_WITH_RSA
+        | OID_ECDSA_WITH_SHA256
+        | OID_ECDSA_WITH_SHA384 => Err(CmsVerifyError::UnsupportedAlgorithm(
+            "digestAlgorithm mismatches signatureAlgorithm",
+        )),
         OID_RSA_PSS => {
             let expected_hash_oid = match digest_alg {
                 DigestAlg::Sha256 => OID_SHA256,
@@ -991,9 +836,9 @@ fn resolve_cms_signature_alg(
                     "digestAlgorithm mismatches RSASSA-PSS hash parameter",
                 ));
             }
-            Ok(sig_alg_body.to_vec())
+            Ok(sig_alg_body)
         }
-        OID_ED25519 => Ok(sig_alg_body.to_vec()),
+        OID_ED25519 => Ok(sig_alg_body),
         _ => Err(CmsVerifyError::UnsupportedAlgorithm(
             "unsupported CMS signatureAlgorithm OID",
         )),
@@ -1037,29 +882,41 @@ fn verify_signature_with_ring(
 
 #[allow(deprecated)]
 fn supported_ring_verification_algs() -> &'static [&'static dyn SignatureVerificationAlgorithm] {
-    rustls::crypto::ring::default_provider()
-        .signature_verification_algorithms
-        .all
+    static ALGS: LazyLock<&'static [&'static dyn SignatureVerificationAlgorithm]> =
+        LazyLock::new(|| {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .all
+        });
+    *ALGS
 }
 
-fn verify_x509_chain<'a>(
+fn verify_x509_chain_impl<'a>(
     leaf: ParsedX509<'a>,
     certs: &[ParsedX509<'a>],
     trust_anchors: &[CmsTrustAnchorRef<'a>],
     now_unix: i64,
+    require_apple_cms_policy: bool,
 ) -> std::result::Result<&'a str, CmsVerifyError> {
     let mut current = leaf;
-    let mut visited_raw: Vec<&'a [u8]> = vec![leaf.raw_der];
+    let mut visited_raw: [&'a [u8]; MAX_CHAIN_DEPTH + 1] = [&[]; MAX_CHAIN_DEPTH + 1];
+    visited_raw[0] = leaf.raw_der;
+    let mut visited_len = 1usize;
 
     for depth in 0..MAX_CHAIN_DEPTH {
-        // 1. Trust anchor termination is ONLY permitted at `depth >= 1` because Apple's
-        //    `SecPolicyCreateAppleIDValidationRecordSigningPolicy` requires the leaf to be
-        //    issued by an authorized Apple Application Integration intermediate CA
-        //    (`1.2.840.113635.100.6.2.3` or `.6.2.10`), never directly by a Root CA.
-        if depth >= 1 {
+        let mut saw_expired: Option<CmsVerifyError> = None;
+
+        // 1. Trust anchor termination. Apple CMS policy (`SecPolicyCreateAppleIDValidationRecordSigningPolicy`)
+        //    requires an authorized intermediate CA (`depth >= 1`); mTLS allows direct anchor termination.
+        if !require_apple_cms_policy || depth >= 1 {
             for anchor in trust_anchors {
                 if anchor.subject_der == current.issuer_der {
-                    check_validity(anchor.not_before_unix, anchor.not_after_unix, now_unix)?;
+                    if let Err(time_err) =
+                        check_validity(anchor.not_before_unix, anchor.not_after_unix, now_unix)
+                    {
+                        saw_expired = Some(time_err);
+                        continue;
+                    }
                     if verify_signature_with_ring(
                         anchor.spki_alg_der,
                         anchor.spki_key_bytes,
@@ -1079,20 +936,19 @@ fn verify_x509_chain<'a>(
         let mut next_parent: Option<ParsedX509<'a>> = None;
         let mut saw_invalid_ca = false;
         let mut saw_missing_policy = false;
-        let mut saw_expired: Option<CmsVerifyError> = None;
 
         for &candidate in certs {
-            if candidate.subject_der != current.issuer_der {
-                continue;
-            }
-            if visited_raw.contains(&candidate.raw_der) {
+            if candidate.subject_der != current.issuer_der
+                || visited_raw[..visited_len].contains(&candidate.raw_der)
+            {
                 continue;
             }
             if !candidate.is_ca {
                 saw_invalid_ca = true;
                 continue;
             }
-            if depth == 0 && !candidate.has_apple_app_integration_ca_ext {
+            if require_apple_cms_policy && depth == 0 && !candidate.has_apple_app_integration_ca_ext
+            {
                 saw_missing_policy = true;
                 continue;
             }
@@ -1102,12 +958,12 @@ fn verify_x509_chain<'a>(
                 saw_invalid_ca = true;
                 continue;
             }
-            if let Some(ku) = candidate.key_usage {
+            if let Some(ku) = candidate.key_usage
+                && (ku & 0x04) == 0
+            {
                 // keyCertSign is bit 5 (0x04 in big-endian bit order).
-                if (ku & 0x04) == 0 {
-                    saw_invalid_ca = true;
-                    continue;
-                }
+                saw_invalid_ca = true;
+                continue;
             }
             if let Err(time_err) = check_validity(
                 candidate.not_before_unix,
@@ -1132,7 +988,8 @@ fn verify_x509_chain<'a>(
         }
 
         if let Some(parent) = next_parent {
-            visited_raw.push(parent.raw_der);
+            visited_raw[visited_len] = parent.raw_der;
+            visited_len += 1;
             current = parent;
         } else if let Some(err) = saw_expired {
             return Err(err);
@@ -1174,42 +1031,32 @@ struct ParsedX509<'a> {
 }
 
 fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVerifyError> {
-    let (cert_tag, cert_body, cert_rest, _) = read_der_tlv(cert_der)?;
-    if cert_tag != 0x30 || !cert_rest.is_empty() {
-        return Err(CmsVerifyError::MalformedDer("X.509 Certificate SEQUENCE"));
-    }
+    let cert_body = expect_der_exact(cert_der, 0x30, "X.509 Certificate SEQUENCE")?;
 
     // 1. tbsCertificate SEQUENCE
-    let (tbs_tag, mut tbs_cur, after_tbs, tbs_total) = read_der_tlv(cert_body)?;
-    if tbs_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("tbsCertificate SEQUENCE"));
-    }
+    let (mut tbs_cur, after_tbs, tbs_total) =
+        expect_der_tlv(cert_body, 0x30, "tbsCertificate SEQUENCE")?;
     let tbs_der = &cert_body[..tbs_total];
 
     // 2. outer signatureAlgorithm AlgorithmIdentifier
-    let (outer_sa_tag, outer_sa_body, after_sa, _) = read_der_tlv(after_tbs)?;
-    if outer_sa_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer(
-            "outer Certificate.signatureAlgorithm",
-        ));
-    }
+    let (outer_sa_body, after_sa, _) =
+        expect_der_tlv(after_tbs, 0x30, "outer Certificate.signatureAlgorithm")?;
 
     // 3. signatureValue BIT STRING (unused bits MUST be 0)
-    let (sig_tag, sig_bits, after_sig, _) = read_der_tlv(after_sa)?;
-    if sig_tag != 0x03 || sig_bits.len() < 2 || sig_bits[0] != 0x00 || !after_sig.is_empty() {
+    let sig_bits = expect_der_exact(after_sa, 0x03, "Certificate.signatureValue BIT STRING")?;
+    if sig_bits.len() < 2 || sig_bits[0] != 0x00 {
         return Err(CmsVerifyError::MalformedDer(
             "Certificate.signatureValue BIT STRING",
         ));
     }
     let signature_bytes = &sig_bits[1..];
 
-    // Parse inside tbsCertificate:
-    // optional [0] EXPLICIT version INTEGER
+    // Parse inside tbsCertificate: optional [0] EXPLICIT version INTEGER
     let mut version: u8 = 0; // v1 default
     if tbs_cur.first() == Some(&0xA0) {
         let (_, ver_wrap, rest, _) = read_der_tlv(tbs_cur)?;
-        let (v_tag, v_val, v_rest, _) = read_der_tlv(ver_wrap)?;
-        if v_tag != 0x02 || v_val.len() != 1 || v_val[0] > 2 || !v_rest.is_empty() {
+        let v_val = expect_der_exact(ver_wrap, 0x02, "tbsCertificate.version")?;
+        if v_val.len() != 1 || v_val[0] > 2 {
             return Err(CmsVerifyError::MalformedDer("tbsCertificate.version"));
         }
         version = v_val[0];
@@ -1217,17 +1064,14 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
     }
 
     // serialNumber INTEGER
-    let (ser_tag, serial_val, rest, _) = read_der_tlv(tbs_cur)?;
-    if ser_tag != 0x02 || serial_val.is_empty() {
+    let (serial_val, rest, _) = expect_der_tlv(tbs_cur, 0x02, "tbsCertificate.serialNumber")?;
+    if serial_val.is_empty() {
         return Err(CmsVerifyError::MalformedDer("tbsCertificate.serialNumber"));
     }
     tbs_cur = rest;
 
     // inner signature AlgorithmIdentifier (RFC 5280 §4.1.1.2: MUST equal outer)
-    let (inner_sa_tag, inner_sa_body, rest, _) = read_der_tlv(tbs_cur)?;
-    if inner_sa_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("tbsCertificate.signature"));
-    }
+    let (inner_sa_body, rest, _) = expect_der_tlv(tbs_cur, 0x30, "tbsCertificate.signature")?;
     if inner_sa_body != outer_sa_body {
         return Err(CmsVerifyError::MalformedDer(
             "tbsCertificate.signature does not match outer signatureAlgorithm",
@@ -1236,18 +1080,12 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
     tbs_cur = rest;
 
     // issuer Name SEQUENCE
-    let (iss_tag, _, rest, iss_total) = read_der_tlv(tbs_cur)?;
-    if iss_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("tbsCertificate.issuer"));
-    }
+    let (_, rest, iss_total) = expect_der_tlv(tbs_cur, 0x30, "tbsCertificate.issuer")?;
     let issuer_der = &tbs_cur[..iss_total];
     tbs_cur = rest;
 
     // validity SEQUENCE { notBefore Time, notAfter Time }
-    let (val_tag, val_body, rest, _) = read_der_tlv(tbs_cur)?;
-    if val_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("tbsCertificate.validity"));
-    }
+    let (val_body, rest, _) = expect_der_tlv(tbs_cur, 0x30, "tbsCertificate.validity")?;
     let (nb_tag, nb_bytes, after_nb, _) = read_der_tlv(val_body)?;
     let (na_tag, na_bytes, after_na, _) = read_der_tlv(after_nb)?;
     if !after_na.is_empty() {
@@ -1263,26 +1101,20 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
     tbs_cur = rest;
 
     // subject Name SEQUENCE
-    let (subj_tag, _, rest, subj_total) = read_der_tlv(tbs_cur)?;
-    if subj_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("tbsCertificate.subject"));
-    }
+    let (_, rest, subj_total) = expect_der_tlv(tbs_cur, 0x30, "tbsCertificate.subject")?;
     let subject_der = &tbs_cur[..subj_total];
     tbs_cur = rest;
 
     // subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
-    let (spki_tag, spki_body, rest, _) = read_der_tlv(tbs_cur)?;
-    if spki_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer("subjectPublicKeyInfo"));
-    }
-    let (spki_alg_tag, spki_alg_der, after_spki_alg, _) = read_der_tlv(spki_body)?;
-    if spki_alg_tag != 0x30 {
-        return Err(CmsVerifyError::MalformedDer(
-            "subjectPublicKeyInfo.algorithm",
-        ));
-    }
-    let (pk_tag, pk_bits, after_pk, _) = read_der_tlv(after_spki_alg)?;
-    if pk_tag != 0x03 || pk_bits.len() < 2 || pk_bits[0] != 0x00 || !after_pk.is_empty() {
+    let (spki_body, rest, _) = expect_der_tlv(tbs_cur, 0x30, "subjectPublicKeyInfo")?;
+    let (spki_alg_der, after_spki_alg, _) =
+        expect_der_tlv(spki_body, 0x30, "subjectPublicKeyInfo.algorithm")?;
+    let pk_bits = expect_der_exact(
+        after_spki_alg,
+        0x03,
+        "subjectPublicKeyInfo.subjectPublicKey BIT STRING",
+    )?;
+    if pk_bits.len() < 2 || pk_bits[0] != 0x00 {
         return Err(CmsVerifyError::MalformedDer(
             "subjectPublicKeyInfo.subjectPublicKey BIT STRING",
         ));
@@ -1291,13 +1123,11 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
     tbs_cur = rest;
 
     // Optional issuerUniqueID [1], subjectUniqueID [2]
-    if tbs_cur.first() == Some(&0x81) {
-        let (_, _, rest, _) = read_der_tlv(tbs_cur)?;
-        tbs_cur = rest;
-    }
-    if tbs_cur.first() == Some(&0x82) {
-        let (_, _, rest, _) = read_der_tlv(tbs_cur)?;
-        tbs_cur = rest;
+    for opt_tag in [0x81u8, 0x82u8] {
+        if tbs_cur.first() == Some(&opt_tag) {
+            let (_, _, rest, _) = read_der_tlv(tbs_cur)?;
+            tbs_cur = rest;
+        }
     }
 
     // Optional extensions [3] EXPLICIT Extensions (v3 only)
@@ -1317,36 +1147,19 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
         }
         let (_, ext_wrap, rest, _) = read_der_tlv(tbs_cur)?;
         tbs_cur = rest;
-        let (exts_tag, mut exts_cur, exts_rest, _) = read_der_tlv(ext_wrap)?;
-        if exts_tag != 0x30 || !exts_rest.is_empty() {
-            return Err(CmsVerifyError::MalformedDer("Extensions SEQUENCE"));
-        }
+        let mut exts_cur = expect_der_exact(ext_wrap, 0x30, "Extensions SEQUENCE")?;
 
         while !exts_cur.is_empty() {
-            let (e_tag, e_body, next_exts, _) = read_der_tlv(exts_cur)?;
-            if e_tag != 0x30 {
-                return Err(CmsVerifyError::MalformedDer("Extension SEQUENCE"));
-            }
+            let (e_body, next_exts, _) = expect_der_tlv(exts_cur, 0x30, "Extension SEQUENCE")?;
             exts_cur = next_exts;
 
-            let (oid_tag, ext_oid, mut e_cur, _) = read_der_tlv(e_body)?;
-            if oid_tag != 0x06 {
-                return Err(CmsVerifyError::MalformedDer("Extension.extnID OID"));
-            }
+            let (ext_oid, mut e_cur, _) = expect_der_tlv(e_body, 0x06, "Extension.extnID OID")?;
             // Optional critical BOOLEAN
             if e_cur.first() == Some(&0x01) {
-                let (_, bool_val, rest, _) = read_der_tlv(e_cur)?;
-                if bool_val.len() != 1 || !matches!(bool_val[0], 0x00 | 0xFF) {
-                    return Err(CmsVerifyError::MalformedDer("Extension.critical BOOLEAN"));
-                }
+                let (_, rest) = parse_der_bool(e_cur, "Extension.critical BOOLEAN")?;
                 e_cur = rest;
             }
-            let (val_tag, ext_val, after_val, _) = read_der_tlv(e_cur)?;
-            if val_tag != 0x04 || !after_val.is_empty() {
-                return Err(CmsVerifyError::MalformedDer(
-                    "Extension.extnValue OCTET STRING",
-                ));
-            }
+            let ext_val = expect_der_exact(e_cur, 0x04, "Extension.extnValue OCTET STRING")?;
 
             if ext_oid == OID_EXT_BASIC_CONSTRAINTS {
                 if saw_basic_constraints {
@@ -1355,25 +1168,16 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
                     ));
                 }
                 saw_basic_constraints = true;
-                let (bc_tag, mut bc_cur, bc_rest, _) = read_der_tlv(ext_val)?;
-                if bc_tag != 0x30 || !bc_rest.is_empty() {
-                    return Err(CmsVerifyError::MalformedDer("BasicConstraints SEQUENCE"));
-                }
+                let mut bc_cur = expect_der_exact(ext_val, 0x30, "BasicConstraints SEQUENCE")?;
                 if bc_cur.first() == Some(&0x01) {
-                    let (_, bval, rest, _) = read_der_tlv(bc_cur)?;
-                    if bval.len() != 1 || !matches!(bval[0], 0x00 | 0xFF) {
-                        return Err(CmsVerifyError::MalformedDer("BasicConstraints.cA BOOLEAN"));
-                    }
-                    is_ca = bval[0] == 0xFF;
+                    let (b, rest) = parse_der_bool(bc_cur, "BasicConstraints.cA BOOLEAN")?;
+                    is_ca = b;
                     bc_cur = rest;
                 }
                 if bc_cur.first() == Some(&0x02) {
-                    let (_, pval, rest, _) = read_der_tlv(bc_cur)?;
-                    if pval.is_empty()
-                        || pval.len() > 4
-                        || (pval[0] & 0x80) != 0
-                        || !rest.is_empty()
-                    {
+                    let pval =
+                        expect_der_exact(bc_cur, 0x02, "BasicConstraints.pathLenConstraint")?;
+                    if pval.is_empty() || pval.len() > 4 || (pval[0] & 0x80) != 0 {
                         return Err(CmsVerifyError::MalformedDer(
                             "BasicConstraints.pathLenConstraint",
                         ));
@@ -1392,13 +1196,12 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
                 if key_usage.is_some() {
                     return Err(CmsVerifyError::MalformedDer("duplicate KeyUsage extension"));
                 }
-                let (ku_tag, ku_bits, ku_rest, _) = read_der_tlv(ext_val)?;
-                if ku_tag != 0x03 || ku_bits.len() < 2 || ku_bits[0] > 7 || !ku_rest.is_empty() {
+                let ku_bits = expect_der_exact(ext_val, 0x03, "KeyUsage BIT STRING")?;
+                if ku_bits.len() < 2 || ku_bits[0] > 7 {
                     return Err(CmsVerifyError::MalformedDer("KeyUsage BIT STRING"));
                 }
                 let first_byte = if ku_bits.len() == 2 {
-                    let mask = !((1u8 << ku_bits[0]).wrapping_sub(1));
-                    ku_bits[1] & mask
+                    ku_bits[1] & !((1u8 << ku_bits[0]).wrapping_sub(1))
                 } else {
                     ku_bits[1]
                 };
@@ -1409,8 +1212,9 @@ fn parse_x509_cert(cert_der: &[u8]) -> std::result::Result<ParsedX509<'_>, CmsVe
                         "duplicate SubjectKeyIdentifier extension",
                     ));
                 }
-                let (ski_tag, ski_bytes, ski_rest, _) = read_der_tlv(ext_val)?;
-                if ski_tag != 0x04 || ski_bytes.is_empty() || !ski_rest.is_empty() {
+                let ski_bytes =
+                    expect_der_exact(ext_val, 0x04, "SubjectKeyIdentifier OCTET STRING")?;
+                if ski_bytes.is_empty() {
                     return Err(CmsVerifyError::MalformedDer(
                         "SubjectKeyIdentifier OCTET STRING",
                     ));
@@ -1519,23 +1323,25 @@ fn parse_x509_time(tag: u8, bytes: &[u8]) -> std::result::Result<i64, CmsVerifyE
     Ok(days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
 }
 
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
 fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
+        2 if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) => 29,
+        2 => 28,
         _ => 0,
     }
+}
+
+fn parse_der_bool<'a>(
+    input: &'a [u8],
+    err_msg: &'static str,
+) -> std::result::Result<(bool, &'a [u8]), CmsVerifyError> {
+    let (val, rest, _) = expect_der_tlv(input, 0x01, err_msg)?;
+    if val.len() != 1 || !matches!(val[0], 0x00 | 0xFF) {
+        return Err(CmsVerifyError::MalformedDer(err_msg));
+    }
+    Ok((val[0] == 0xFF, rest))
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -1550,6 +1356,30 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 }
 
 type DerTlv<'a> = (u8, &'a [u8], &'a [u8], usize);
+
+fn expect_der_tlv<'a>(
+    input: &'a [u8],
+    expected_tag: u8,
+    err_msg: &'static str,
+) -> std::result::Result<(&'a [u8], &'a [u8], usize), CmsVerifyError> {
+    let (tag, body, rest, total) = read_der_tlv(input)?;
+    if tag != expected_tag {
+        return Err(CmsVerifyError::MalformedDer(err_msg));
+    }
+    Ok((body, rest, total))
+}
+
+fn expect_der_exact<'a>(
+    input: &'a [u8],
+    expected_tag: u8,
+    err_msg: &'static str,
+) -> std::result::Result<&'a [u8], CmsVerifyError> {
+    let (body, rest, _) = expect_der_tlv(input, expected_tag, err_msg)?;
+    if !rest.is_empty() {
+        return Err(CmsVerifyError::MalformedDer(err_msg));
+    }
+    Ok(body)
+}
 
 /// Canonical DER TLV reader rejecting indefinite lengths, non-minimal lengths, and truncation.
 fn read_der_tlv(input: &[u8]) -> std::result::Result<DerTlv<'_>, CmsVerifyError> {
@@ -1588,15 +1418,16 @@ fn read_der_tlv(input: &[u8]) -> std::result::Result<DerTlv<'_>, CmsVerifyError>
     Ok((tag, &input[header_len..total], &input[total..], total))
 }
 
+#[inline(never)]
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Signs `message` with an ECDSA P-256 PKCS#8 private key via `rustls::crypto::ring`
@@ -1703,12 +1534,25 @@ mod tests {
         out
     }
 
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        der_tlv(0x30, &parts.concat())
+    }
+
+    fn der_ext(oid: &[u8], critical: bool, val: &[u8]) -> Vec<u8> {
+        let mut p = vec![der_tlv(0x06, oid)];
+        if critical {
+            p.push(der_tlv(0x01, &[0xFF]));
+        }
+        p.push(der_tlv(0x04, val));
+        der_seq(&p)
+    }
+
     fn der_cn(cn: &str) -> Vec<u8> {
-        let oid = der_tlv(0x06, &[0x55, 0x04, 0x03]);
-        let val = der_tlv(0x0C, cn.as_bytes());
-        let atv = der_tlv(0x30, &[oid, val].concat());
-        let rdn = der_tlv(0x31, &atv);
-        der_tlv(0x30, &rdn)
+        let atv = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            der_tlv(0x0C, cn.as_bytes()),
+        ]);
+        der_tlv(0x30, &der_tlv(0x31, &atv))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1728,17 +1572,6 @@ mod tests {
     ) -> Vec<u8> {
         let (subject_spki, _) = sign_ecdsa_p256_pkcs8_for_tests(subject_pkcs8, b"pub").unwrap();
         let sig_alg = der_tlv(0x30, &der_tlv(0x06, OID_ECDSA_WITH_SHA256));
-        let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
-        let serial_der = der_tlv(0x02, &[serial]);
-        let issuer = der_cn(issuer_cn);
-        let validity = der_tlv(
-            0x30,
-            &[der_tlv(0x17, not_before), der_tlv(0x17, not_after)].concat(),
-        );
-        let subject = der_cn(subject_cn);
-
-        let mut ext_items = Vec::new();
-        // BasicConstraints
         let mut bc_body = Vec::new();
         if is_ca {
             bc_body.extend_from_slice(&der_tlv(0x01, &[0xFF]));
@@ -1746,67 +1579,34 @@ mod tests {
         if let Some(pl) = path_len {
             bc_body.extend_from_slice(&der_tlv(0x02, &[pl]));
         }
-        let bc_ext = der_tlv(
-            0x30,
-            &[
-                der_tlv(0x06, OID_EXT_BASIC_CONSTRAINTS),
-                der_tlv(0x01, &[0xFF]),
-                der_tlv(0x04, &der_tlv(0x30, &bc_body)),
-            ]
-            .concat(),
-        );
-        ext_items.extend_from_slice(&bc_ext);
-
+        let mut ext_items = der_ext(OID_EXT_BASIC_CONSTRAINTS, true, &der_tlv(0x30, &bc_body));
         if let Some(ku) = key_usage {
-            let ku_ext = der_tlv(
-                0x30,
-                &[
-                    der_tlv(0x06, OID_EXT_KEY_USAGE),
-                    der_tlv(0x01, &[0xFF]),
-                    der_tlv(0x04, &der_tlv(0x03, &[0x00, ku])),
-                ]
-                .concat(),
-            );
-            ext_items.extend_from_slice(&ku_ext);
+            ext_items.extend_from_slice(&der_ext(
+                OID_EXT_KEY_USAGE,
+                true,
+                &der_tlv(0x03, &[0x00, ku]),
+            ));
         }
         if let Some(ski_bytes) = ski {
-            let ski_ext = der_tlv(
-                0x30,
-                &[
-                    der_tlv(0x06, OID_EXT_SKI),
-                    der_tlv(0x04, &der_tlv(0x04, ski_bytes)),
-                ]
-                .concat(),
-            );
-            ext_items.extend_from_slice(&ski_ext);
+            ext_items.extend_from_slice(&der_ext(OID_EXT_SKI, false, &der_tlv(0x04, ski_bytes)));
         }
-        for marker_oid in marker_oids {
-            let marker_ext = der_tlv(
-                0x30,
-                &[der_tlv(0x06, marker_oid), der_tlv(0x04, &[0x05, 0x00])].concat(),
-            );
-            ext_items.extend_from_slice(&marker_ext);
+        for oid in marker_oids {
+            ext_items.extend_from_slice(&der_ext(oid, false, &[0x05, 0x00]));
         }
-        let extensions = der_tlv(0xA3, &der_tlv(0x30, &ext_items));
-
-        let tbs = der_tlv(
-            0x30,
-            &[
-                version,
-                serial_der,
-                sig_alg.clone(),
-                issuer,
-                validity,
-                subject,
-                subject_spki,
-                extensions,
-            ]
-            .concat(),
-        );
+        let tbs = der_seq(&[
+            der_tlv(0xA0, &der_tlv(0x02, &[2])),
+            der_tlv(0x02, &[serial]),
+            sig_alg.clone(),
+            der_cn(issuer_cn),
+            der_seq(&[der_tlv(0x17, not_before), der_tlv(0x17, not_after)]),
+            der_cn(subject_cn),
+            subject_spki,
+            der_tlv(0xA3, &der_tlv(0x30, &ext_items)),
+        ]);
         let (_, sig) = sign_ecdsa_p256_pkcs8_for_tests(issuer_pkcs8, &tbs).unwrap();
         let mut sig_bits = vec![0x00];
         sig_bits.extend_from_slice(&sig);
-        der_tlv(0x30, &[tbs, sig_alg, der_tlv(0x03, &sig_bits)].concat())
+        der_seq(&[tbs, sig_alg, der_tlv(0x03, &sig_bits)])
     }
 
     fn build_cms_signed_data(
@@ -1821,86 +1621,52 @@ mod tests {
         let oid_data = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01];
         let digest_alg = der_tlv(0x30, &der_tlv(0x06, OID_SHA256));
         let sig_alg = der_tlv(0x30, &der_tlv(0x06, OID_ECDSA_WITH_SHA256));
-
-        let (si_ver, sid) = if let Some(ski) = use_ski {
-            (der_tlv(0x02, &[3]), der_tlv(0x80, ski))
-        } else {
-            (
+        let (si_ver, sid) = match use_ski {
+            Some(ski) => (der_tlv(0x02, &[3]), der_tlv(0x80, ski)),
+            None => (
                 der_tlv(0x02, &[1]),
-                der_tlv(
-                    0x30,
-                    &[der_cn(issuer_cn), der_tlv(0x02, &[serial])].concat(),
-                ),
-            )
+                der_seq(&[der_cn(issuer_cn), der_tlv(0x02, &[serial])]),
+            ),
         };
-
         let (signed_attrs_opt, sig_bytes) = if use_signed_attrs {
-            let ct_attr = der_tlv(
-                0x30,
-                &[
-                    der_tlv(0x06, OID_CONTENT_TYPE),
-                    der_tlv(0x31, &der_tlv(0x06, oid_data)),
-                ]
-                .concat(),
-            );
-            let digest = Sha256::digest(payload);
-            let md_attr = der_tlv(
-                0x30,
-                &[
-                    der_tlv(0x06, OID_MESSAGE_DIGEST),
-                    der_tlv(0x31, &der_tlv(0x04, &digest)),
-                ]
-                .concat(),
-            );
-            let attrs_inner = [ct_attr, md_attr].concat();
-            let der_set_for_signing = der_tlv(0x31, &attrs_inner);
+            let ct = der_seq(&[
+                der_tlv(0x06, OID_CONTENT_TYPE),
+                der_tlv(0x31, &der_tlv(0x06, oid_data)),
+            ]);
+            let md = der_seq(&[
+                der_tlv(0x06, OID_MESSAGE_DIGEST),
+                der_tlv(0x31, &der_tlv(0x04, &Sha256::digest(payload))),
+            ]);
+            let attrs_inner = [ct, md].concat();
             let (_, sig) =
-                sign_ecdsa_p256_pkcs8_for_tests(signer_pkcs8, &der_set_for_signing).unwrap();
+                sign_ecdsa_p256_pkcs8_for_tests(signer_pkcs8, &der_tlv(0x31, &attrs_inner))
+                    .unwrap();
             (der_tlv(0xA0, &attrs_inner), sig)
         } else {
             let (_, sig) = sign_ecdsa_p256_pkcs8_for_tests(signer_pkcs8, payload).unwrap();
             (Vec::new(), sig)
         };
-
-        let signer_info = der_tlv(
-            0x30,
-            &[
-                si_ver,
-                sid,
-                digest_alg.clone(),
-                signed_attrs_opt,
-                sig_alg,
-                der_tlv(0x04, &sig_bytes),
-            ]
-            .concat(),
-        );
-        let encap = der_tlv(
-            0x30,
-            &[
-                der_tlv(0x06, oid_data),
-                der_tlv(0xA0, &der_tlv(0x04, payload)),
-            ]
-            .concat(),
-        );
-        let mut all_certs = Vec::new();
-        for c in certs {
-            all_certs.extend_from_slice(c);
-        }
-        let sd = der_tlv(
-            0x30,
-            &[
-                der_tlv(0x02, &[1]),
-                der_tlv(0x31, &digest_alg),
-                encap,
-                der_tlv(0xA0, &all_certs),
-                der_tlv(0x31, &signer_info),
-            ]
-            .concat(),
-        );
-        der_tlv(
-            0x30,
-            &[der_tlv(0x06, OID_SIGNED_DATA), der_tlv(0xA0, &sd)].concat(),
-        )
+        let signer_info = der_seq(&[
+            si_ver,
+            sid,
+            digest_alg.clone(),
+            signed_attrs_opt,
+            sig_alg,
+            der_tlv(0x04, &sig_bytes),
+        ]);
+        let encap = der_seq(&[
+            der_tlv(0x06, oid_data),
+            der_tlv(0xA0, &der_tlv(0x04, payload)),
+        ]);
+        let all_certs: Vec<u8> = certs.iter().flat_map(|c| c.iter().copied()).collect();
+        let sd = der_seq(&[
+            der_tlv(0x02, &[1]),
+            der_tlv(0x31, &digest_alg),
+            encap,
+            der_tlv(0xA0, &all_certs),
+            der_tlv(0x31, &signer_info),
+        ]);
+        der_seq(&[der_tlv(0x06, OID_SIGNED_DATA), der_tlv(0xA0, &sd)])
     }
 
     #[test]
@@ -1927,90 +1693,99 @@ mod tests {
     #[test]
     fn verifies_real_signed_cms_chain_and_rejects_forgeries() {
         let now_2026 = 1_780_000_000i64; // 2026-05-29
-        let root_cert = build_x509_cert(
+        let ca = |s, iss, sub, k, ik, pl, m| {
+            build_x509_cert(
+                s,
+                iss,
+                sub,
+                b"240101000000Z",
+                b"350101000000Z",
+                k,
+                ik,
+                true,
+                Some(pl),
+                Some(0x04),
+                None,
+                m,
+            )
+        };
+        let leaf = |s, iss, sub, k, ik, ski, m| {
+            build_x509_cert(
+                s,
+                iss,
+                sub,
+                b"240101000000Z",
+                b"330101000000Z",
+                k,
+                ik,
+                false,
+                None,
+                Some(0x80),
+                ski,
+                m,
+            )
+        };
+        let inter = |s, sub, m| {
+            ca(
+                s,
+                "Test Root CA",
+                sub,
+                TEST_INTER_PKCS8,
+                TEST_ROOT_PKCS8,
+                0,
+                m,
+            )
+        };
+        let root_cert = ca(
             1,
             "Test Root CA",
             "Test Root CA",
-            b"240101000000Z",
-            b"350101000000Z",
             TEST_ROOT_PKCS8,
             TEST_ROOT_PKCS8,
-            true,
-            Some(1),
-            Some(0x04),
-            None,
+            1,
             &[],
         );
-        let inter_cert = build_x509_cert(
+        let inter_cert = inter(
             2,
-            "Test Root CA",
             "Test Apple App Integration CA",
-            b"240101000000Z",
-            b"340101000000Z",
-            TEST_INTER_PKCS8,
-            TEST_ROOT_PKCS8,
-            true,
-            Some(0),
-            Some(0x04),
-            None,
             &[OID_APPLE_APP_INTEGRATION_CA],
         );
-        let inter_g3_cert = build_x509_cert(
+        let inter_g3 = inter(
             22,
-            "Test Root CA",
             "Test Apple App Integration G3 CA",
-            b"240101000000Z",
-            b"340101000000Z",
-            TEST_INTER_PKCS8,
-            TEST_ROOT_PKCS8,
-            true,
-            Some(0),
-            Some(0x04),
-            None,
             &[OID_APPLE_APP_INTEGRATION_CA_G3],
         );
         let leaf_ski = b"leaf-ski-0123456";
-        let leaf_cert = build_x509_cert(
+        let leaf_cert = leaf(
             3,
             "Test Apple App Integration CA",
             "Test AirDrop Leaf",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_LEAF_PKCS8,
             TEST_INTER_PKCS8,
-            false,
-            None,
-            Some(0x80),
             Some(leaf_ski),
             &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
         );
-        let leaf_g3_cert = build_x509_cert(
+        let leaf_g3 = leaf(
             33,
             "Test Apple App Integration G3 CA",
             "Test AirDrop G3 Leaf",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_LEAF_PKCS8,
             TEST_INTER_PKCS8,
-            false,
-            None,
-            Some(0x80),
             None,
             &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
         );
         let anchor = CmsTrustAnchor::from_cert_der("Test Root CA", &root_cert).unwrap();
         let anchors = [anchor.as_ref()];
         let payload = b"bplist00-valid-airdrop-sender-record";
+        let sign_leaf = |certs: &[&[u8]], iss, ser| {
+            build_cms_signed_data(payload, certs, TEST_LEAF_PKCS8, iss, ser, None, true)
+        };
 
         // 1. Valid 3-tier chain (.6.25 leaf + .6.2.3 intermediate) with signedAttrs -> PASS!
-        let valid_cms = build_cms_signed_data(
-            payload,
+        let valid_cms = sign_leaf(
             &[&leaf_cert, &inter_cert],
-            TEST_LEAF_PKCS8,
             "Test Apple App Integration CA",
             3,
-            None,
-            true,
         );
         let verified = verify_cms_signed_data(&valid_cms, &anchors, now_2026).unwrap();
         assert_eq!(verified.encapsulated_content, payload);
@@ -2018,19 +1793,15 @@ mod tests {
         assert_eq!(verified.matched_trust_anchor, "Test Root CA");
 
         // 1b. Valid 3-tier chain with .6.2.10 G3 intermediate -> PASS!
-        let valid_g3_cms = build_cms_signed_data(
-            payload,
-            &[&leaf_g3_cert, &inter_g3_cert],
-            TEST_LEAF_PKCS8,
+        let valid_g3 = sign_leaf(
+            &[&leaf_g3, &inter_g3],
             "Test Apple App Integration G3 CA",
             33,
-            None,
-            true,
         );
-        assert!(verify_cms_signed_data(&valid_g3_cms, &anchors, now_2026).is_ok());
+        assert!(verify_cms_signed_data(&valid_g3, &anchors, now_2026).is_ok());
 
         // 2. Valid 3-tier chain with SubjectKeyIdentifier + direct content signing -> PASS!
-        let valid_ski_cms = build_cms_signed_data(
+        let valid_ski = build_cms_signed_data(
             payload,
             &[&leaf_cert, &inter_cert],
             TEST_LEAF_PKCS8,
@@ -2039,47 +1810,28 @@ mod tests {
             Some(leaf_ski),
             false,
         );
-        let verified_ski = verify_cms_signed_data(&valid_ski_cms, &anchors, now_2026).unwrap();
-        assert_eq!(verified_ski.encapsulated_content, payload);
-
-        // 2b. P0 ANTI-FORGERY: Valid Apple-Root-chained WWDR / Apple Development cert (lacking
-        //     .6.25 on leaf and .6.2.3/.6.2.10 on intermediate) MUST be rejected!
-        let wwdr_ca_cert = build_x509_cert(
-            40,
-            "Test Root CA",
-            "Apple Worldwide Developer Relations CA",
-            b"240101000000Z",
-            b"340101000000Z",
-            TEST_INTER_PKCS8,
-            TEST_ROOT_PKCS8,
-            true,
-            Some(0),
-            Some(0x04),
-            None,
-            &[],
+        assert_eq!(
+            verify_cms_signed_data(&valid_ski, &anchors, now_2026)
+                .unwrap()
+                .encapsulated_content,
+            payload
         );
-        let dev_leaf_no_marker = build_x509_cert(
+
+        // 2b. P0 ANTI-FORGERY: Valid Apple-Root-chained WWDR / Apple Development cert -> rejected!
+        let wwdr_ca = inter(40, "Apple Worldwide Developer Relations CA", &[]);
+        let dev_leaf = leaf(
             41,
             "Apple Worldwide Developer Relations CA",
             "Apple Development: Attacker",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_LEAF_PKCS8,
             TEST_INTER_PKCS8,
-            false,
-            None,
-            Some(0x80),
             None,
             &[],
         );
-        let wwdr_cms = build_cms_signed_data(
-            payload,
-            &[&dev_leaf_no_marker, &wwdr_ca_cert],
-            TEST_LEAF_PKCS8,
+        let wwdr_cms = sign_leaf(
+            &[&dev_leaf, &wwdr_ca],
             "Apple Worldwide Developer Relations CA",
             41,
-            None,
-            true,
         );
         assert!(matches!(
             verify_cms_signed_data(&wwdr_cms, &anchors, now_2026),
@@ -2087,28 +1839,19 @@ mod tests {
         ));
 
         // 2c. Leaf with .6.25 signed by generic/WWDR CA (missing .6.2.3/.6.2.10) -> rejected!
-        let leaf_under_wwdr = build_x509_cert(
+        let wwdr_marked = leaf(
             42,
             "Apple Worldwide Developer Relations CA",
             "Forged Marker Leaf",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_LEAF_PKCS8,
             TEST_INTER_PKCS8,
-            false,
-            None,
-            Some(0x80),
             None,
             &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
         );
-        let bad_inter_cms = build_cms_signed_data(
-            payload,
-            &[&leaf_under_wwdr, &wwdr_ca_cert],
-            TEST_LEAF_PKCS8,
+        let bad_inter_cms = sign_leaf(
+            &[&wwdr_marked, &wwdr_ca],
             "Apple Worldwide Developer Relations CA",
             42,
-            None,
-            true,
         );
         assert!(matches!(
             verify_cms_signed_data(&bad_inter_cms, &anchors, now_2026),
@@ -2116,31 +1859,18 @@ mod tests {
         ));
 
         // 2d. Leaf with .6.25 signed DIRECTLY by Root CA (no authorized intermediate) -> rejected!
-        let direct_root_leaf = build_x509_cert(
+        let direct_leaf = leaf(
             43,
             "Test Root CA",
             "Direct Root Leaf",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_LEAF_PKCS8,
             TEST_ROOT_PKCS8,
-            false,
-            None,
-            Some(0x80),
             None,
             &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
         );
-        let direct_root_cms = build_cms_signed_data(
-            payload,
-            &[&direct_root_leaf],
-            TEST_LEAF_PKCS8,
-            "Test Root CA",
-            43,
-            None,
-            true,
-        );
+        let direct_cms = sign_leaf(&[&direct_leaf], "Test Root CA", 43);
         assert_eq!(
-            verify_cms_signed_data(&direct_root_cms, &anchors, now_2026),
+            verify_cms_signed_data(&direct_cms, &anchors, now_2026),
             Err(CmsVerifyError::UntrustedChain)
         );
 
@@ -2164,25 +1894,19 @@ mod tests {
 
         // 5. Tampered signature (1 bit flipped in last byte of CMS) -> InvalidSignature!
         let mut tampered_sig = valid_cms.clone();
-        let last = tampered_sig.len() - 1;
-        tampered_sig[last] ^= 0x01;
+        *tampered_sig.last_mut().unwrap() ^= 0x01;
         assert!(matches!(
             verify_cms_signed_data(&tampered_sig, &anchors, now_2026),
             Err(CmsVerifyError::InvalidSignature(_))
         ));
 
         // 6. Self-signed / attacker CA chain (even with forged .6.25 marker) -> UntrustedChain!
-        let attacker_leaf = build_x509_cert(
+        let attacker_leaf = leaf(
             9,
             "Attacker CA",
             "Spoofed Leaf",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_ATTACKER_PKCS8,
             TEST_ATTACKER_PKCS8,
-            false,
-            None,
-            Some(0x80),
             None,
             &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
         );
@@ -2201,17 +1925,12 @@ mod tests {
         );
 
         // 7. Non-CA leaf attempting to sign a forged sub-leaf -> InvalidBasicConstraints!
-        let forged_sub = build_x509_cert(
+        let forged_sub = leaf(
             10,
             "Test AirDrop Leaf",
             "Forged SubLeaf",
-            b"240101000000Z",
-            b"330101000000Z",
             TEST_ATTACKER_PKCS8,
             TEST_LEAF_PKCS8,
-            false,
-            None,
-            Some(0x80),
             None,
             &[OID_APPLE_ID_VALIDATION_RECORD_SIGNING],
         );
@@ -2241,36 +1960,26 @@ mod tests {
 
         // 9. Dummy / unsigned SignerInfo (`30 03 02 01 01`) -> rejected!
         let oid_data = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01];
-        let dummy_sd = der_tlv(
-            0x30,
-            &[
-                der_tlv(0x02, &[1]),
-                der_tlv(0x31, &[]),
-                der_tlv(
-                    0x30,
-                    &[
-                        der_tlv(0x06, oid_data),
-                        der_tlv(0xA0, &der_tlv(0x04, payload)),
-                    ]
-                    .concat(),
-                ),
-                der_tlv(0xA0, &leaf_cert),
-                der_tlv(0x31, &[0x30, 0x03, 0x02, 0x01, 0x01]),
-            ]
-            .concat(),
-        );
-        let dummy_cms = der_tlv(
-            0x30,
-            &[der_tlv(0x06, OID_SIGNED_DATA), der_tlv(0xA0, &dummy_sd)].concat(),
-        );
+        let dummy_sd = der_seq(&[
+            der_tlv(0x02, &[1]),
+            der_tlv(0x31, &[]),
+            der_seq(&[
+                der_tlv(0x06, oid_data),
+                der_tlv(0xA0, &der_tlv(0x04, payload)),
+            ]),
+            der_tlv(0xA0, &leaf_cert),
+            der_tlv(0x31, &[0x30, 0x03, 0x02, 0x01, 0x01]),
+        ]);
+        let dummy_cms = der_seq(&[der_tlv(0x06, OID_SIGNED_DATA), der_tlv(0xA0, &dummy_sd)]);
         assert!(verify_cms_signed_data(&dummy_cms, &anchors, now_2026).is_err());
 
-        // 10. Live mTLS client cert chain verification (`verify_tls_client_cert_chain`) accepts
-        //     valid chain terminating at pinned anchor and rejects forged/expired/untrusted chains.
+        // 10. Live mTLS client cert chain verification (`verify_tls_client_cert_chain`).
         let tls_ok = verify_tls_client_cert_chain(&[&leaf_cert, &inter_cert], &anchors, now_2026)
             .expect("valid TLS client cert chain must verify");
-        let expected_tls_fp: [u8; 32] = Sha256::digest(&leaf_cert).into();
-        assert_eq!(tls_ok.leaf_cert_sha256, expected_tls_fp);
+        assert_eq!(
+            tls_ok.leaf_cert_sha256,
+            Into::<[u8; 32]>::into(Sha256::digest(&leaf_cert))
+        );
         assert_eq!(tls_ok.matched_trust_anchor, "Test Root CA");
         assert_eq!(
             verify_tls_client_cert_chain(&[&leaf_cert, &inter_cert], &anchors, 2_200_000_000),
@@ -2284,5 +1993,19 @@ mod tests {
             )
             .is_err()
         );
+
+        // 11. Root CA rollover: an expired anchor sharing the same Subject DN before a valid
+        //     re-keyed anchor must NOT short-circuit verification of the valid root!
+        let mut expired_same_subject = anchor.clone();
+        expired_same_subject.name = "Expired Test Root CA".to_string();
+        expired_same_subject.not_after_unix = now_2026 - 1;
+        let rollover_anchors = [expired_same_subject.as_ref(), anchor.as_ref()];
+        let rollover_cms = verify_cms_signed_data(&valid_cms, &rollover_anchors, now_2026)
+            .expect("valid re-keyed anchor after expired same-subject anchor must verify");
+        assert_eq!(rollover_cms.matched_trust_anchor, "Test Root CA");
+        let rollover_tls =
+            verify_tls_client_cert_chain(&[&leaf_cert, &inter_cert], &rollover_anchors, now_2026)
+                .expect("TLS chain with root rollover must verify");
+        assert_eq!(rollover_tls.matched_trust_anchor, "Test Root CA");
     }
 }

@@ -96,3 +96,26 @@ pub mod upstream {
     pub use owly_airdrop;
     pub use owly_awdl;
 }
+
+/// Generates a domain-separated 32-byte non-repeating random digest using per-process
+/// `RandomState` OS entropy, wall-clock nanoseconds, PID, and a monotonic counter.
+pub(crate) fn random_digest(domain: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static ENTROPY_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(RandomState::new().build_hasher().finish().to_le_bytes());
+    hasher.update(RandomState::new().build_hasher().finish().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hasher.finalize().into()
+}

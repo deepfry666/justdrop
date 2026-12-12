@@ -252,6 +252,52 @@ fn matches_self_identifiers(self_identifiers: &[ContactHash], candidates: &[Cont
 ///     `is_verified_own_device = true` if auto-accept is disabled);
 ///   - `RequireUserPrompt` when a verified contact hash matches session or local [`ContactBook`];
 ///   - `Reject(UnknownSender)` otherwise.
+fn match_verified_session_peer(
+    ctx: ActivePolicyContext<'_>,
+    active_local: Option<&ContactBook>,
+    claim: &PeerIdentityClaim,
+) -> Option<AccessDecision> {
+    if claim.has_tls_proof()
+        && let Some(fp) = claim.tls_cert_fingerprint.as_ref()
+        && let Some(own) = ctx.contact_book.find_verified_own_device(
+            ctx.account_dsid,
+            fp,
+            claim.verified_dsid.as_deref(),
+            claim.verified_record_hash.as_ref(),
+        )
+    {
+        return Some(if ctx.auto_accept_own_devices {
+            AccessDecision::AutoAcceptOwnDevice {
+                apple_dsid: own.apple_dsid.clone(),
+                cert_fingerprint_sha256: own.cert_fingerprint.to_hex(),
+            }
+        } else {
+            AccessDecision::RequireUserPrompt {
+                matched_contact_id: None,
+                is_verified_own_device: true,
+            }
+        });
+    }
+
+    if matches_self_identifiers(ctx.self_identifiers, &claim.verified_contact_hashes) {
+        return Some(AccessDecision::RequireUserPrompt {
+            matched_contact_id: None,
+            is_verified_own_device: true,
+        });
+    }
+
+    ctx.contact_book
+        .find_matching_contact_id(&claim.verified_contact_hashes)
+        .or_else(|| {
+            active_local
+                .and_then(|book| book.find_matching_contact_id(&claim.verified_contact_hashes))
+        })
+        .map(|contact_id| AccessDecision::RequireUserPrompt {
+            matched_contact_id: Some(contact_id),
+            is_verified_own_device: false,
+        })
+}
+
 pub(crate) fn evaluate_incoming_peer(
     mode: VisibilityMode,
     session: Option<ActivePolicyContext<'_>>,
@@ -275,54 +321,18 @@ pub(crate) fn evaluate_incoming_peer(
                     is_verified_own_device: false,
                 };
             };
-
             if ctx.is_expired || !claim.has_cryptographic_proof() {
                 return AccessDecision::RequireUserPrompt {
                     matched_contact_id: None,
                     is_verified_own_device: false,
                 };
             }
-
-            if claim.has_tls_proof()
-                && let Some(fp) = claim.tls_cert_fingerprint.as_ref()
-                && let Some(own) = ctx.contact_book.find_verified_own_device(
-                    ctx.account_dsid,
-                    fp,
-                    claim.verified_dsid.as_deref(),
-                    claim.verified_record_hash.as_ref(),
-                )
-            {
-                if ctx.auto_accept_own_devices {
-                    return AccessDecision::AutoAcceptOwnDevice {
-                        apple_dsid: own.apple_dsid.clone(),
-                        cert_fingerprint_sha256: own.cert_fingerprint.to_hex(),
-                    };
-                }
-                return AccessDecision::RequireUserPrompt {
+            match_verified_session_peer(ctx, active_local, claim).unwrap_or(
+                AccessDecision::RequireUserPrompt {
                     matched_contact_id: None,
-                    is_verified_own_device: true,
-                };
-            }
-
-            if matches_self_identifiers(ctx.self_identifiers, &claim.verified_contact_hashes) {
-                return AccessDecision::RequireUserPrompt {
-                    matched_contact_id: None,
-                    is_verified_own_device: true,
-                };
-            }
-
-            let matched_contact_id = ctx
-                .contact_book
-                .find_matching_contact_id(&claim.verified_contact_hashes)
-                .or_else(|| {
-                    active_local.and_then(|book| {
-                        book.find_matching_contact_id(&claim.verified_contact_hashes)
-                    })
-                });
-            AccessDecision::RequireUserPrompt {
-                matched_contact_id,
-                is_verified_own_device: false,
-            }
+                    is_verified_own_device: false,
+                },
+            )
         }
         VisibilityMode::ContactsOnly => {
             let Some(ctx) = session else {
@@ -332,15 +342,15 @@ pub(crate) fn evaluate_incoming_peer(
                 if !claim.has_cryptographic_proof() {
                     return AccessDecision::Reject(RejectReason::UnverifiedPeerIdentity);
                 }
-                if let Some(contact_id) =
-                    local.find_matching_contact_id(&claim.verified_contact_hashes)
-                {
-                    return AccessDecision::RequireUserPrompt {
-                        matched_contact_id: Some(contact_id),
-                        is_verified_own_device: false,
-                    };
-                }
-                return AccessDecision::Reject(RejectReason::UnknownSender);
+                return local
+                    .find_matching_contact_id(&claim.verified_contact_hashes)
+                    .map_or(
+                        AccessDecision::Reject(RejectReason::UnknownSender),
+                        |contact_id| AccessDecision::RequireUserPrompt {
+                            matched_contact_id: Some(contact_id),
+                            is_verified_own_device: false,
+                        },
+                    );
             };
             if ctx.is_expired {
                 return AccessDecision::Reject(RejectReason::IdentityExpired);
@@ -349,54 +359,8 @@ pub(crate) fn evaluate_incoming_peer(
                 // Explicitly reject spoofed display names or unverified claims.
                 return AccessDecision::Reject(RejectReason::UnverifiedPeerIdentity);
             }
-
-            if claim.has_tls_proof()
-                && let Some(fp) = claim.tls_cert_fingerprint.as_ref()
-                && let Some(own) = ctx.contact_book.find_verified_own_device(
-                    ctx.account_dsid,
-                    fp,
-                    claim.verified_dsid.as_deref(),
-                    claim.verified_record_hash.as_ref(),
-                )
-            {
-                if ctx.auto_accept_own_devices {
-                    return AccessDecision::AutoAcceptOwnDevice {
-                        apple_dsid: own.apple_dsid.clone(),
-                        cert_fingerprint_sha256: own.cert_fingerprint.to_hex(),
-                    };
-                }
-                return AccessDecision::RequireUserPrompt {
-                    matched_contact_id: None,
-                    is_verified_own_device: true,
-                };
-            }
-
-            // Own Apple ID devices presenting verified email/phone hashes matching our
-            // `self_identifiers` are always recognized in `ContactsOnly` (never rejected
-            // as `UnknownSender` even before being explicitly registered as a trusted contact).
-            if matches_self_identifiers(ctx.self_identifiers, &claim.verified_contact_hashes) {
-                return AccessDecision::RequireUserPrompt {
-                    matched_contact_id: None,
-                    is_verified_own_device: true,
-                };
-            }
-
-            if let Some(contact_id) = ctx
-                .contact_book
-                .find_matching_contact_id(&claim.verified_contact_hashes)
-                .or_else(|| {
-                    active_local.and_then(|book| {
-                        book.find_matching_contact_id(&claim.verified_contact_hashes)
-                    })
-                })
-            {
-                return AccessDecision::RequireUserPrompt {
-                    matched_contact_id: Some(contact_id),
-                    is_verified_own_device: false,
-                };
-            }
-
-            AccessDecision::Reject(RejectReason::UnknownSender)
+            match_verified_session_peer(ctx, active_local, claim)
+                .unwrap_or(AccessDecision::Reject(RejectReason::UnknownSender))
         }
     }
 }

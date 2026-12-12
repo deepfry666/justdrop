@@ -5,36 +5,50 @@ use crate::cert::{cert_sha256_fingerprint, parse_pem_or_der_certificate};
 use crate::error::{IdentityError, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
 /// Constant-time byte-slice comparison without data-dependent early exit.
 ///
 /// Returns `false` immediately if lengths differ (lengths of fixed-size hashes are public);
-/// otherwise inspects every byte pair before returning equality.
+/// otherwise inspects every byte pair (8 bytes per step) before returning equality.
 #[inline(never)]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= std::hint::black_box(x ^ y);
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    let mut diff_w: u64 = 0;
+    for (&x, &y) in a_chunks.iter().zip(b_chunks.iter()) {
+        diff_w |= std::hint::black_box(u64::from_ne_bytes(x) ^ u64::from_ne_bytes(y));
     }
-    std::hint::black_box(diff) == 0
+    let mut diff_b: u8 = 0;
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        diff_b |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff_w | u64::from(diff_b)) == 0
 }
 
-/// Constant-time comparison of two 32-byte digests.
+/// Constant-time comparison of two 32-byte digests (4 x 64-bit XOR without early exit).
 #[inline]
 pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    ct_eq(a, b)
+    let a_chunks = a.as_chunks::<8>().0;
+    let b_chunks = b.as_chunks::<8>().0;
+    let mut diff: u64 = 0;
+    for i in 0..4 {
+        diff |=
+            std::hint::black_box(u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]));
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Constant-time comparison of two 2-byte BLE short hashes.
 #[inline]
 pub fn ct_eq_2(a: &[u8; 2], b: &[u8; 2]) -> bool {
-    ct_eq(a, b)
+    let diff = std::hint::black_box((a[0] ^ b[0]) | (a[1] ^ b[1]));
+    std::hint::black_box(diff) == 0
 }
 
 /// Returns `true` for invisible Unicode directional/isolate/zero-width formatting marks
@@ -73,63 +87,76 @@ fn keeps_leading_zero_in_national_number(cc_digits: &str) -> bool {
     matches!(cc_digits, "39" | "378" | "379" | "225" | "241" | "242")
 }
 
+fn invalid_id(kind: &'static str, reason: impl Into<String>) -> IdentityError {
+    IdentityError::InvalidIdentifier {
+        kind,
+        reason: reason.into(),
+    }
+}
+
 /// Canonicalizes an email address for Apple AirDrop contact hashing:
 /// strips invisible iOS/macOS bidi formatting marks, normalizes full-width ASCII characters,
 /// trims outer whitespace, validates `local@domain.tld` structure, and converts to lowercase.
 pub fn normalize_email(raw: &str) -> Result<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !is_invisible_contact_mark(c))
-        .map(normalize_fullwidth_char)
-        .collect();
+    let mut cleaned = String::with_capacity(raw.len());
+    for raw_ch in raw.chars() {
+        if is_invisible_contact_mark(raw_ch) {
+            continue;
+        }
+        let ch = normalize_fullwidth_char(raw_ch);
+        if ch.is_ascii() {
+            cleaned.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                cleaned.push(lc);
+            }
+        }
+    }
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "email",
-            reason: "email address is empty".to_string(),
-        });
+        return Err(invalid_id("email", "email address is empty"));
     }
     if trimmed.chars().count() > 254 {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "email",
-            reason: "email address exceeds 254 characters".to_string(),
-        });
+        return Err(invalid_id("email", "email address exceeds 254 characters"));
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "email",
-            reason: "email contains whitespace or control characters".to_string(),
-        });
+        return Err(invalid_id(
+            "email",
+            "email contains whitespace or control characters",
+        ));
     }
 
     let mut parts = trimmed.split('@');
     let local = parts.next().unwrap_or("");
     let domain = parts.next().unwrap_or("");
     if parts.next().is_some() || local.is_empty() || domain.is_empty() {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "email",
-            reason: "email must contain exactly one '@' with non-empty local and domain parts"
-                .to_string(),
-        });
+        return Err(invalid_id(
+            "email",
+            "email must contain exactly one '@' with non-empty local and domain parts",
+        ));
     }
     if local.chars().count() > 64 {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "email",
-            reason: "email local part exceeds 64 characters".to_string(),
-        });
+        return Err(invalid_id(
+            "email",
+            "email local part exceeds 64 characters",
+        ));
     }
     if !domain.contains('.')
         || domain.starts_with('.')
         || domain.ends_with('.')
         || domain.contains("..")
     {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "email",
-            reason: "email domain must contain a valid dot-separated host".to_string(),
-        });
+        return Err(invalid_id(
+            "email",
+            "email domain must contain a valid dot-separated host",
+        ));
     }
 
-    Ok(trimmed.to_lowercase())
+    if trimmed.len() == cleaned.len() {
+        Ok(cleaned)
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 /// Canonicalizes a phone number into ITU-T E.164 format (`+<digits>`) for Apple AirDrop
@@ -147,10 +174,7 @@ pub fn normalize_email(raw: &str) -> Result<String> {
 pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "phone",
-            reason: "phone number is empty".to_string(),
-        });
+        return Err(invalid_id("phone", "phone number is empty"));
     }
 
     let mut has_plus = false;
@@ -164,11 +188,10 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
         match ch {
             '+' => {
                 if has_plus || !digits.is_empty() {
-                    return Err(IdentityError::InvalidIdentifier {
-                        kind: "phone",
-                        reason: "'+' may only appear at the beginning of a phone number"
-                            .to_string(),
-                    });
+                    return Err(invalid_id(
+                        "phone",
+                        "'+' may only appear at the beginning of a phone number",
+                    ));
                 }
                 has_plus = true;
             }
@@ -176,19 +199,16 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
             // Common human phone formatting separators from address books.
             ' ' | '-' | '(' | ')' | '.' | '/' => {}
             _ => {
-                return Err(IdentityError::InvalidIdentifier {
-                    kind: "phone",
-                    reason: "phone number contains unsupported non-digit characters".to_string(),
-                });
+                return Err(invalid_id(
+                    "phone",
+                    "phone number contains unsupported non-digit characters",
+                ));
             }
         }
     }
 
     if digits.is_empty() {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "phone",
-            reason: "phone number contains no digits".to_string(),
-        });
+        return Err(invalid_id("phone", "phone number contains no digits"));
     }
 
     let cc_digits_opt = match default_country_code {
@@ -200,10 +220,7 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
                 .filter(|c| c.is_ascii_digit())
                 .collect();
             if cc_digits.is_empty() || cc_digits.starts_with('0') || cc_digits.len() > 3 {
-                return Err(IdentityError::InvalidIdentifier {
-                    kind: "phone",
-                    reason: "invalid default country code".to_string(),
-                });
+                return Err(invalid_id("phone", "invalid default country code"));
             }
             Some(cc_digits)
         }
@@ -256,26 +273,26 @@ pub fn normalize_phone(raw: &str, default_country_code: Option<&str>) -> Result<
             format!("{cc_digits}{national}")
         }
     } else {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "phone",
-            reason: "phone number missing '+' or international prefix ('00'/'011'/'010'/'0011') and no default country code supplied".to_string(),
-        });
+        return Err(invalid_id(
+            "phone",
+            "phone number missing '+' or international prefix ('00'/'011'/'010'/'0011') and no default country code supplied",
+        ));
     };
 
     if normalized_digits.len() < 7 || normalized_digits.len() > 15 {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "phone",
-            reason: format!(
+        return Err(invalid_id(
+            "phone",
+            format!(
                 "E.164 phone number must have 7..=15 digits, got {}",
                 normalized_digits.len()
             ),
-        });
+        ));
     }
     if normalized_digits.starts_with('0') {
-        return Err(IdentityError::InvalidIdentifier {
-            kind: "phone",
-            reason: "E.164 country code cannot start with '0'".to_string(),
-        });
+        return Err(invalid_id(
+            "phone",
+            "E.164 country code cannot start with '0'",
+        ));
     }
 
     Ok(format!("+{normalized_digits}"))
@@ -337,19 +354,33 @@ impl BleShortHash {
     }
 }
 
-impl PartialEq for BleShortHash {
-    fn eq(&self, other: &Self) -> bool {
-        ct_eq_2(&self.0, &other.0)
-    }
+macro_rules! impl_fixed_hash_traits {
+    ($ty:ident, $eq_fn:ident) => {
+        impl PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                $eq_fn(&self.0, &other.0)
+            }
+        }
+        impl Eq for $ty {}
+        impl Hash for $ty {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+        impl Serialize for $ty {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                s.serialize_str(&self.to_hex())
+            }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                Self::from_hex(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+            }
+        }
+    };
 }
 
-impl Eq for BleShortHash {}
-
-impl Hash for BleShortHash {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
+impl_fixed_hash_traits!(BleShortHash, ct_eq_2);
 
 impl fmt::Debug for BleShortHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -360,19 +391,6 @@ impl fmt::Debug for BleShortHash {
 impl fmt::Display for BleShortHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:02x}{:02x}", self.0[0], self.0[1])
-    }
-}
-
-impl Serialize for BleShortHash {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for BleShortHash {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::from_hex(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -429,37 +447,12 @@ impl ContactHash {
     }
 }
 
-impl PartialEq for ContactHash {
-    fn eq(&self, other: &Self) -> bool {
-        ct_eq_32(&self.0, &other.0)
-    }
-}
-
-impl Eq for ContactHash {}
-
-impl Hash for ContactHash {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
+impl_fixed_hash_traits!(ContactHash, ct_eq_32);
 
 impl fmt::Debug for ContactHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Redact full hash in Debug logs (`docs/ARCHITECTURE.md` §5 privacy baseline).
         write!(f, "ContactHash({:02x}{:02x}..)", self.0[0], self.0[1])
-    }
-}
-
-impl Serialize for ContactHash {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for ContactHash {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::from_hex(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -503,19 +496,7 @@ impl CertFingerprint {
     }
 }
 
-impl PartialEq for CertFingerprint {
-    fn eq(&self, other: &Self) -> bool {
-        ct_eq_32(&self.0, &other.0)
-    }
-}
-
-impl Eq for CertFingerprint {}
-
-impl Hash for CertFingerprint {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
+impl_fixed_hash_traits!(CertFingerprint, ct_eq_32);
 
 impl fmt::Debug for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -530,19 +511,6 @@ impl fmt::Debug for CertFingerprint {
 impl fmt::Display for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
-    }
-}
-
-impl Serialize for CertFingerprint {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for CertFingerprint {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::from_hex(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -583,13 +551,16 @@ impl TrustedContact {
         self
     }
 
-    /// Adds a canonicalized email hash to this contact.
-    pub fn add_email(&mut self, email: &str) -> Result<ContactHash> {
-        let hash = ContactHash::from_email(email)?;
+    fn push_unique_hash(&mut self, hash: ContactHash) -> ContactHash {
         if !self.identifier_hashes.iter().any(|h| h == &hash) {
             self.identifier_hashes.push(hash);
         }
-        Ok(hash)
+        hash
+    }
+
+    /// Adds a canonicalized email hash to this contact.
+    pub fn add_email(&mut self, email: &str) -> Result<ContactHash> {
+        Ok(self.push_unique_hash(ContactHash::from_email(email)?))
     }
 
     /// Adds a canonicalized phone hash to this contact.
@@ -598,11 +569,7 @@ impl TrustedContact {
         phone: &str,
         default_country_code: Option<&str>,
     ) -> Result<ContactHash> {
-        let hash = ContactHash::from_phone(phone, default_country_code)?;
-        if !self.identifier_hashes.iter().any(|h| h == &hash) {
-            self.identifier_hashes.push(hash);
-        }
-        Ok(hash)
+        Ok(self.push_unique_hash(ContactHash::from_phone(phone, default_country_code)?))
     }
 }
 
@@ -654,12 +621,58 @@ impl VerifiedOwnDevice {
     }
 }
 
-/// Repository of trusted contact hashes and cryptographically verified own devices.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContactBook {
+#[derive(Deserialize)]
+struct ContactBookRaw {
     contacts: Vec<TrustedContact>,
     own_devices: Vec<VerifiedOwnDevice>,
 }
+
+/// Repository of trusted contact hashes and cryptographically verified own devices,
+/// backed by O(1) hash indexes for fast `/Discover` and `/Ask` policy evaluation.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "ContactBookRaw")]
+pub struct ContactBook {
+    contacts: Vec<TrustedContact>,
+    own_devices: Vec<VerifiedOwnDevice>,
+    #[serde(skip)]
+    contact_id_index: HashMap<String, usize>,
+    #[serde(skip)]
+    hash_index: HashMap<ContactHash, usize>,
+    #[serde(skip)]
+    own_device_index: HashMap<CertFingerprint, usize>,
+}
+
+impl From<ContactBookRaw> for ContactBook {
+    fn from(raw: ContactBookRaw) -> Self {
+        let mut book = Self {
+            contacts: raw.contacts,
+            own_devices: raw.own_devices,
+            contact_id_index: HashMap::new(),
+            hash_index: HashMap::new(),
+            own_device_index: HashMap::new(),
+        };
+        book.rebuild_contact_indexes();
+        book.rebuild_own_device_index();
+        book
+    }
+}
+
+impl fmt::Debug for ContactBook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactBook")
+            .field("contacts", &self.contacts)
+            .field("own_devices", &self.own_devices)
+            .finish()
+    }
+}
+
+impl PartialEq for ContactBook {
+    fn eq(&self, other: &Self) -> bool {
+        self.contacts == other.contacts && self.own_devices == other.own_devices
+    }
+}
+
+impl Eq for ContactBook {}
 
 impl ContactBook {
     /// Creates an empty [`ContactBook`].
@@ -667,15 +680,40 @@ impl ContactBook {
         Self::default()
     }
 
+    fn rebuild_contact_indexes(&mut self) {
+        self.contact_id_index.clear();
+        self.hash_index.clear();
+        for (idx, contact) in self.contacts.iter().enumerate() {
+            self.contact_id_index
+                .entry(contact.contact_id.clone())
+                .or_insert(idx);
+            for &hash in &contact.identifier_hashes {
+                self.hash_index.entry(hash).or_insert(idx);
+            }
+        }
+    }
+
+    fn rebuild_own_device_index(&mut self) {
+        self.own_device_index.clear();
+        for (idx, device) in self.own_devices.iter().enumerate() {
+            self.own_device_index
+                .entry(device.cert_fingerprint)
+                .or_insert(idx);
+        }
+    }
+
     /// Inserts or replaces a trusted contact keyed by `contact_id`.
     pub fn upsert_contact(&mut self, contact: TrustedContact) {
-        if let Some(existing) = self
-            .contacts
-            .iter_mut()
-            .find(|c| c.contact_id == contact.contact_id)
-        {
-            *existing = contact;
+        if let Some(&idx) = self.contact_id_index.get(&contact.contact_id) {
+            self.contacts[idx] = contact;
+            self.rebuild_contact_indexes();
         } else {
+            let idx = self.contacts.len();
+            self.contact_id_index
+                .insert(contact.contact_id.clone(), idx);
+            for &hash in &contact.identifier_hashes {
+                self.hash_index.entry(hash).or_insert(idx);
+            }
             self.contacts.push(contact);
         }
     }
@@ -684,12 +722,19 @@ impl ContactBook {
     pub fn remove_contact(&mut self, contact_id: &str) -> bool {
         let before = self.contacts.len();
         self.contacts.retain(|c| c.contact_id != contact_id);
-        self.contacts.len() != before
+        let removed = self.contacts.len() != before;
+        if removed {
+            self.rebuild_contact_indexes();
+        }
+        removed
     }
 
     /// Removes any trusted contact identifier matching `hash`, dropping contact entries
     /// that no longer have any remaining hashes. Returns `true` if anything was removed.
     pub fn remove_contact_by_hash(&mut self, hash: &ContactHash) -> bool {
+        if !self.hash_index.contains_key(hash) {
+            return false;
+        }
         let mut removed = false;
         for contact in &mut self.contacts {
             let before = contact.identifier_hashes.len();
@@ -698,7 +743,10 @@ impl ContactBook {
                 removed = true;
             }
         }
-        self.contacts.retain(|c| !c.identifier_hashes.is_empty());
+        if removed {
+            self.contacts.retain(|c| !c.identifier_hashes.is_empty());
+            self.rebuild_contact_indexes();
+        }
         removed
     }
 
@@ -710,13 +758,11 @@ impl ContactBook {
                 reason: "own device Apple DSID cannot be empty".to_string(),
             });
         }
-        if let Some(existing) = self
-            .own_devices
-            .iter_mut()
-            .find(|d| d.cert_fingerprint == device.cert_fingerprint)
-        {
-            *existing = device;
+        if let Some(&idx) = self.own_device_index.get(&device.cert_fingerprint) {
+            self.own_devices[idx] = device;
         } else {
+            let idx = self.own_devices.len();
+            self.own_device_index.insert(device.cert_fingerprint, idx);
             self.own_devices.push(device);
         }
         Ok(())
@@ -724,10 +770,17 @@ impl ContactBook {
 
     /// Removes a verified own device by its certificate fingerprint.
     pub fn remove_own_device(&mut self, cert_fingerprint: &CertFingerprint) -> bool {
+        if !self.own_device_index.contains_key(cert_fingerprint) {
+            return false;
+        }
         let before = self.own_devices.len();
         self.own_devices
             .retain(|d| &d.cert_fingerprint != cert_fingerprint);
-        self.own_devices.len() != before
+        let removed = self.own_devices.len() != before;
+        if removed {
+            self.rebuild_own_device_index();
+        }
+        removed
     }
 
     /// Returns the number of trusted contacts.
@@ -750,38 +803,54 @@ impl ContactBook {
         &self.own_devices
     }
 
-    /// Checks whether `candidate` matches any trusted contact hash without early-exit
-    /// timing leaks across hash entries.
+    /// Checks whether `candidate` matches any trusted contact hash in O(1) using
+    /// SipHash-indexed lookup backed by constant-time [`ct_eq_32`] key equality.
     pub fn matches_contact_hash(&self, candidate: &ContactHash) -> bool {
-        let mut matched = false;
-        for contact in &self.contacts {
-            for hash in &contact.identifier_hashes {
-                matched |= ct_eq_32(hash.as_bytes(), candidate.as_bytes());
-            }
-        }
-        matched
+        self.hash_index.contains_key(candidate)
     }
 
-    /// Checks whether any candidate hash matches a trusted contact, returning the matching
-    /// `contact_id` while scanning all stored hashes to reduce timing side channels.
+    /// Checks whether any candidate hash matches a trusted contact in O(candidates.len()),
+    /// returning the first matching contact's `contact_id` deterministically.
     pub fn find_matching_contact_id(&self, candidates: &[ContactHash]) -> Option<String> {
-        let mut matched_idx: Option<usize> = None;
-        for (idx, contact) in self.contacts.iter().enumerate() {
-            let mut contact_hit = false;
-            for stored in &contact.identifier_hashes {
-                for candidate in candidates {
-                    contact_hit |= ct_eq_32(stored.as_bytes(), candidate.as_bytes());
-                }
-            }
-            if contact_hit && matched_idx.is_none() {
-                matched_idx = Some(idx);
+        let mut best_idx: Option<usize> = None;
+        for candidate in candidates {
+            if let Some(&idx) = self.hash_index.get(candidate) {
+                best_idx = Some(best_idx.map_or(idx, |b| b.min(idx)));
             }
         }
-        matched_idx.map(|i| self.contacts[i].contact_id.clone())
+        best_idx.map(|i| self.contacts[i].contact_id.clone())
+    }
+
+    fn verify_own_device_match(
+        device: &VerifiedOwnDevice,
+        expected_account_dsid: &str,
+        cert_fingerprint: &CertFingerprint,
+        claimed_dsid: Option<&str>,
+        claimed_record_hash: Option<&ContactHash>,
+    ) -> bool {
+        let fp_ok = ct_eq_32(
+            device.cert_fingerprint.as_bytes(),
+            cert_fingerprint.as_bytes(),
+        );
+        let account_ok = ct_eq(
+            device.apple_dsid.as_bytes(),
+            expected_account_dsid.as_bytes(),
+        );
+        let claimed_dsid_ok = match claimed_dsid {
+            Some(dsid) => ct_eq(device.apple_dsid.as_bytes(), dsid.as_bytes()),
+            None => true,
+        };
+        let record_ok = match (&device.record_hash, claimed_record_hash) {
+            (Some(expected), Some(claimed)) => ct_eq_32(expected.as_bytes(), claimed.as_bytes()),
+            // If device record pins a record_hash, peer must supply a matching one.
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        fp_ok && account_ok && claimed_dsid_ok && record_ok
     }
 
     /// Finds a cryptographically verified own device matching `expected_account_dsid` and
-    /// `cert_fingerprint` (and optional `claimed_dsid` / `claimed_record_hash`).
+    /// `cert_fingerprint` (and optional `claimed_dsid` / `claimed_record_hash`) in O(1).
     ///
     /// **NEVER** considers unauthenticated display names.
     pub fn find_verified_own_device(
@@ -791,33 +860,21 @@ impl ContactBook {
         claimed_dsid: Option<&str>,
         claimed_record_hash: Option<&ContactHash>,
     ) -> Option<&VerifiedOwnDevice> {
-        let mut matched_idx: Option<usize> = None;
-        for (idx, device) in self.own_devices.iter().enumerate() {
-            let fp_ok = ct_eq_32(
-                device.cert_fingerprint.as_bytes(),
-                cert_fingerprint.as_bytes(),
-            );
-            let account_ok = ct_eq(
-                device.apple_dsid.as_bytes(),
-                expected_account_dsid.as_bytes(),
-            );
-            let claimed_dsid_ok = match claimed_dsid {
-                Some(dsid) => ct_eq(device.apple_dsid.as_bytes(), dsid.as_bytes()),
-                None => true,
-            };
-            let record_ok = match (&device.record_hash, claimed_record_hash) {
-                (Some(expected), Some(claimed)) => {
-                    ct_eq_32(expected.as_bytes(), claimed.as_bytes())
-                }
-                // If device record pins a record_hash, peer must supply a matching one.
-                (Some(_), None) => false,
-                (None, _) => true,
-            };
-            if fp_ok && account_ok && claimed_dsid_ok && record_ok && matched_idx.is_none() {
-                matched_idx = Some(idx);
-            }
+        let matches = |device: &VerifiedOwnDevice| {
+            Self::verify_own_device_match(
+                device,
+                expected_account_dsid,
+                cert_fingerprint,
+                claimed_dsid,
+                claimed_record_hash,
+            )
+        };
+        if self.own_device_index.len() == self.own_devices.len() {
+            let &idx = self.own_device_index.get(cert_fingerprint)?;
+            let device = &self.own_devices[idx];
+            return matches(device).then_some(device);
         }
-        matched_idx.map(|i| &self.own_devices[i])
+        self.own_devices.iter().find(|d| matches(d))
     }
 
     /// Returns deduplicated, deterministically ordered Apple Continuity BLE 2-byte short
@@ -963,5 +1020,58 @@ mod tests {
         let dbg = format!("{h:?}");
         assert!(dbg.starts_with("ContactHash(ff8d..)"));
         assert!(!dbg.contains(&h.to_hex()));
+    }
+
+    #[test]
+    fn indexed_contact_book_preserves_tie_breaking_updates_and_serde_roundtrip() {
+        let mut book = ContactBook::new();
+        let shared = ContactHash::from_email("shared@example.com").unwrap();
+        for i in 0..200u32 {
+            let h = ContactHash::from_email(&format!("user{i}@example.com")).unwrap();
+            book.upsert_contact(TrustedContact::new(format!("c-{i}"), vec![h]));
+        }
+        book.upsert_contact(TrustedContact::new("c-first", vec![shared]));
+        book.upsert_contact(TrustedContact::new("c-second", vec![shared]));
+        assert!(book.matches_contact_hash(&shared));
+        // Smallest contact index wins deterministically when multiple contacts share a hash.
+        assert_eq!(
+            book.find_matching_contact_id(&[shared]).as_deref(),
+            Some("c-first")
+        );
+
+        let fp = CertFingerprint::from_bytes([0xAB; 32]);
+        book.upsert_own_device(VerifiedOwnDevice::new("dsid-1", fp, 100))
+            .unwrap();
+        assert!(
+            book.find_verified_own_device("dsid-1", &fp, None, None)
+                .is_some()
+        );
+
+        // JSON roundtrip must rebuild all O(1) indexes cleanly.
+        let reloaded: ContactBook =
+            serde_json::from_slice(&serde_json::to_vec(&book).unwrap()).unwrap();
+        assert_eq!(reloaded, book);
+        assert_eq!(
+            reloaded.find_matching_contact_id(&[shared]).as_deref(),
+            Some("c-first")
+        );
+        assert!(
+            reloaded
+                .find_verified_own_device("dsid-1", &fp, None, None)
+                .is_some()
+        );
+
+        assert!(book.remove_contact("c-first"));
+        assert_eq!(
+            book.find_matching_contact_id(&[shared]).as_deref(),
+            Some("c-second")
+        );
+        assert!(book.remove_contact_by_hash(&shared));
+        assert!(!book.matches_contact_hash(&shared));
+        assert!(book.remove_own_device(&fp));
+        assert!(
+            book.find_verified_own_device("dsid-1", &fp, None, None)
+                .is_none()
+        );
     }
 }

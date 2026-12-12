@@ -14,17 +14,18 @@
 use crate::error::{CoreError, Result};
 use crate::motw::MotwWriter;
 use crate::security::{
-    LivePhotoPair, ReceiveLimits, SafeRelPath, collision_name, collision_name_for_kind,
-    detect_live_photo_pairs, sanitize_relative_path,
+    LivePhotoPair, ReceiveLimits, SafeRelPath, collision_name_for_kind, detect_live_photo_pairs,
+    sanitize_relative_path,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_COLLISION_ATTEMPTS: u32 = 10_000;
+const STAGED_FILE_WRITE_BUF_SIZE: usize = 64 * 1024;
 
 /// Win32 NTFS symbolic link reparse tag (`IO_REPARSE_TAG_SYMLINK`). Always rejected.
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
@@ -374,7 +375,7 @@ pub struct IsolatedStaging {
     top_level_set: HashSet<String>,
     staged_files: Vec<SafeRelPath>,
     seen_paths: HashSet<SafeRelPath>,
-    active_file: Option<(File, SafeRelPath, u64)>,
+    active_file: Option<(BufWriter<File>, SafeRelPath, u64)>,
 }
 
 impl IsolatedStaging {
@@ -484,7 +485,7 @@ impl IsolatedStaging {
         Ok(next_total)
     }
 
-    fn open_staged_file(&mut self, safe: SafeRelPath) -> Result<StagedFileWriter<'_>> {
+    fn create_staged_file(&self, safe: &SafeRelPath) -> Result<File> {
         let full = safe.join_onto(self.staging_dir.path());
         if let Some(parent) = full.parent() {
             fs::create_dir_all(fs_path(parent))
@@ -497,11 +498,18 @@ impl IsolatedStaging {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o644);
         }
-        let file = opts
-            .open(fs_path(&full))
-            .map_err(|e| CoreError::io("create staged file", e))?;
+        opts.open(fs_path(&full))
+            .map_err(|e| CoreError::io("create staged file", e))
+    }
 
+    fn open_buffered_staged_file(&mut self, safe: &SafeRelPath) -> Result<BufWriter<File>> {
+        let file = self.create_staged_file(safe)?;
         self.staged_files.push(safe.clone());
+        Ok(BufWriter::with_capacity(STAGED_FILE_WRITE_BUF_SIZE, file))
+    }
+
+    fn open_staged_file(&mut self, safe: SafeRelPath) -> Result<StagedFileWriter<'_>> {
+        let file = self.open_buffered_staged_file(&safe)?;
         Ok(StagedFileWriter {
             staging: self,
             file,
@@ -519,9 +527,16 @@ impl IsolatedStaging {
 
     /// Writes an entire regular file into staging, enforcing all path and size limits.
     pub fn write_file(&mut self, raw_rel: &str, data: &[u8]) -> Result<SafeRelPath> {
-        let mut writer = self.begin_file(raw_rel)?;
-        writer.write_chunk(data)?;
-        writer.finish()
+        let safe = sanitize_relative_path(raw_rel, &self.limits)?;
+        let len = data.len() as u64;
+        let next_total = self.check_file_quotas(len, len)?;
+        self.record_entry(&safe)?;
+        let mut file = self.create_staged_file(&safe)?;
+        file.write_all(data)
+            .map_err(|e| CoreError::io("write staged file", e))?;
+        self.total_bytes = next_total;
+        self.staged_files.push(safe.clone());
+        Ok(safe)
     }
 
     /// Opens a new regular file in staging as the active streaming target (non-borrowing
@@ -530,22 +545,7 @@ impl IsolatedStaging {
         self.finish_active_file()?;
         let safe = sanitize_relative_path(raw_rel, &self.limits)?;
         self.record_entry(&safe)?;
-        let full = safe.join_onto(self.staging_dir.path());
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(fs_path(parent))
-                .map_err(|e| CoreError::io("create staged parent", e))?;
-        }
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644);
-        }
-        let file = opts
-            .open(fs_path(&full))
-            .map_err(|e| CoreError::io("create staged file", e))?;
-        self.staged_files.push(safe.clone());
+        let file = self.open_buffered_staged_file(&safe)?;
         self.active_file = Some((file, safe.clone(), 0));
         Ok(safe)
     }
@@ -593,13 +593,13 @@ impl IsolatedStaging {
     ) -> Result<()> {
         verify_no_reparse_or_symlink(quarantine_root, quarantine_root)?;
         for item in items {
+            verify_no_reparse_or_symlink(quarantine_root, item)?;
             self.ingest_path_recursive(quarantine_root, item)?;
         }
         Ok(())
     }
 
     fn ingest_path_recursive(&mut self, root: &Path, current: &Path) -> Result<()> {
-        verify_no_reparse_or_symlink(root, current)?;
         let meta = fs::symlink_metadata(fs_path(current))
             .map_err(|e| CoreError::io("stat quarantined entry", e))?;
         if is_disallowed_reparse_or_symlink(current, &meta, false)? {
@@ -617,13 +617,9 @@ impl IsolatedStaging {
 
         if meta.is_dir() {
             self.create_dir(&rel_str)?;
-            let mut children: Vec<PathBuf> = fs::read_dir(fs_path(current))
-                .map_err(|e| CoreError::io("read quarantined dir", e))?
-                .map(|r| r.map(|e| current.join(e.file_name())))
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(|e| CoreError::io("iterate quarantined dir", e))?;
-            children.sort();
-            for child in children {
+            for child in
+                read_dir_sorted(current, "read quarantined dir", "iterate quarantined dir")?
+            {
                 self.ingest_path_recursive(root, &child)?;
             }
             Ok(())
@@ -734,10 +730,10 @@ impl IsolatedStaging {
         preserve_transfer_id: Option<u64>,
     ) -> std::result::Result<CommitOutcome, (CoreError, Option<PathBuf>)> {
         let mut this = self;
-        let _ = this.finish_active_file();
         let mut moved_back_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         let outcome_res: Result<CommitOutcome> = (|| {
+            this.finish_active_file()?;
             verify_no_reparse_or_symlink(&this.dest_root, &this.dest_root)?;
 
             // Pre-stamp staged files (on Windows this writes `:Zone.Identifier` prior to
@@ -752,6 +748,19 @@ impl IsolatedStaging {
             let mut committed_paths = Vec::with_capacity(this.top_level_order.len());
             let mut committed_files = Vec::with_capacity(this.staged_files.len());
 
+            let mut finalize_top = |final_top: PathBuf| -> Result<()> {
+                let mut files_for_top = Vec::new();
+                collect_regular_files(&this.dest_root, &final_top, &mut files_for_top)?;
+                if need_post_commit_stamp {
+                    for file_path in &files_for_top {
+                        this.motw.stamp_file(file_path)?;
+                    }
+                }
+                committed_paths.push(final_top);
+                committed_files.extend(files_for_top);
+                Ok(())
+            };
+
             for unit in units {
                 match unit {
                     TopCommitUnit::Single(top_name) => {
@@ -759,17 +768,7 @@ impl IsolatedStaging {
                         let final_top =
                             move_unique_no_clobber(&staged_src, &this.dest_root, &top_name)?;
                         moved_back_pairs.push((staged_src, final_top.clone()));
-
-                        verify_no_reparse_or_symlink(&this.dest_root, &final_top)?;
-                        let mut files_for_top = Vec::new();
-                        collect_regular_files(&this.dest_root, &final_top, &mut files_for_top)?;
-                        if need_post_commit_stamp {
-                            for file_path in &files_for_top {
-                                this.motw.stamp_file(file_path)?;
-                            }
-                        }
-                        committed_paths.push(final_top);
-                        committed_files.extend(files_for_top);
+                        finalize_top(final_top)?;
                     }
                     TopCommitUnit::LivePhotoPair {
                         image_name,
@@ -786,19 +785,8 @@ impl IsolatedStaging {
                         )?;
                         moved_back_pairs.push((staged_img, final_img.clone()));
                         moved_back_pairs.push((staged_vid, final_vid.clone()));
-
-                        for final_top in [&final_img, &final_vid] {
-                            verify_no_reparse_or_symlink(&this.dest_root, final_top)?;
-                            let mut files_for_top = Vec::new();
-                            collect_regular_files(&this.dest_root, final_top, &mut files_for_top)?;
-                            if need_post_commit_stamp {
-                                for file_path in &files_for_top {
-                                    this.motw.stamp_file(file_path)?;
-                                }
-                            }
-                            committed_paths.push(final_top.clone());
-                            committed_files.extend(files_for_top);
-                        }
+                        finalize_top(final_img)?;
+                        finalize_top(final_vid)?;
                     }
                 }
             }
@@ -902,7 +890,9 @@ pub fn preserve_staging_dir_to_recovery(
     for name in entry_names {
         let src = staging_dir.join(&name);
         let dst = recovery_dir.join(&name);
-        if move_no_clobber(&src, &dst).is_ok() || copy_recursive_fallback(&src, &dst).is_ok() {
+        if move_no_clobber(&src, &dst).is_ok() {
+            moved_any = true;
+        } else if copy_recursive_fallback(&src, &dst).is_ok() {
             moved_any = true;
             remove_path_best_effort(&src);
         }
@@ -954,61 +944,75 @@ enum TopCommitUnit {
 }
 
 fn live_photo_role(staging_dir: &Path, top_name: &str) -> Option<(String, bool)> {
-    let full = staging_dir.join(top_name);
-    let meta = fs::symlink_metadata(fs_path(&full)).ok()?;
+    let path = Path::new(top_name);
+    let ext = path.extension()?.to_str()?;
+    let is_image = ext.eq_ignore_ascii_case("heic")
+        || ext.eq_ignore_ascii_case("heif")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg");
+    if !is_image && !ext.eq_ignore_ascii_case("mov") {
+        return None;
+    }
+    let meta = fs::symlink_metadata(fs_path(&staging_dir.join(top_name))).ok()?;
     if !meta.is_file() {
         return None;
     }
-    let path = Path::new(top_name);
     let stem = path.file_stem()?.to_str()?;
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "heic" | "heif" | "jpg" | "jpeg" => Some((stem.to_ascii_lowercase(), true)),
-        "mov" => Some((stem.to_ascii_lowercase(), false)),
-        _ => None,
-    }
+    Some((stem.to_ascii_lowercase(), is_image))
 }
 
 fn group_top_level_units(staging_dir: &Path, top_level_order: &[String]) -> Vec<TopCommitUnit> {
     let mut images_by_stem: HashMap<String, String> = HashMap::new();
     let mut videos_by_stem: HashMap<String, String> = HashMap::new();
+    let mut stems_by_idx: Vec<Option<String>> = Vec::with_capacity(top_level_order.len());
 
     for name in top_level_order {
         if let Some((stem_lower, is_image)) = live_photo_role(staging_dir, name) {
             if is_image {
                 images_by_stem
-                    .entry(stem_lower)
+                    .entry(stem_lower.clone())
                     .or_insert_with(|| name.clone());
             } else {
                 videos_by_stem
-                    .entry(stem_lower)
+                    .entry(stem_lower.clone())
                     .or_insert_with(|| name.clone());
             }
+            stems_by_idx.push(Some(stem_lower));
+        } else {
+            stems_by_idx.push(None);
         }
     }
 
-    let mut consumed: HashSet<String> = HashSet::new();
+    if images_by_stem.is_empty() || videos_by_stem.is_empty() {
+        return top_level_order
+            .iter()
+            .cloned()
+            .map(TopCommitUnit::Single)
+            .collect();
+    }
+
+    let mut consumed: HashSet<&str> = HashSet::with_capacity(top_level_order.len());
     let mut units = Vec::with_capacity(top_level_order.len());
-    for name in top_level_order {
-        if consumed.contains(name) {
+    for (name, stem_opt) in top_level_order.iter().zip(stems_by_idx.iter()) {
+        if consumed.contains(name.as_str()) {
             continue;
         }
-        if let Some((stem_lower, _)) = live_photo_role(staging_dir, name)
+        if let Some(stem_lower) = stem_opt
             && let (Some(img), Some(vid)) = (
-                images_by_stem.get(&stem_lower),
-                videos_by_stem.get(&stem_lower),
+                images_by_stem.get(stem_lower),
+                videos_by_stem.get(stem_lower),
             )
             && (name == img || name == vid)
         {
-            consumed.insert(img.clone());
-            consumed.insert(vid.clone());
+            consumed.insert(img.as_str());
+            consumed.insert(vid.as_str());
             units.push(TopCommitUnit::LivePhotoPair {
                 image_name: img.clone(),
                 video_name: vid.clone(),
             });
             continue;
         }
-        consumed.insert(name.clone());
+        consumed.insert(name.as_str());
         units.push(TopCommitUnit::Single(name.clone()));
     }
     units
@@ -1018,7 +1022,7 @@ fn group_top_level_units(staging_dir: &Path, top_level_order: &[String]) -> Vec<
 /// aggregate transfer byte quotas.
 pub struct StagedFileWriter<'a> {
     staging: &'a mut IsolatedStaging,
-    file: File,
+    file: BufWriter<File>,
     path: SafeRelPath,
     file_bytes: u64,
 }
@@ -1067,8 +1071,26 @@ fn rel_path_to_unix_string(rel: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+fn read_dir_sorted(
+    dir: &Path,
+    read_ctx: &'static str,
+    iter_ctx: &'static str,
+) -> Result<Vec<PathBuf>> {
+    let mut children: Vec<PathBuf> = fs::read_dir(fs_path(dir))
+        .map_err(|e| CoreError::io(read_ctx, e))?
+        .map(|r| r.map(|e| dir.join(e.file_name())))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|e| CoreError::io(iter_ctx, e))?;
+    children.sort();
+    Ok(children)
+}
+
 fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     verify_no_reparse_or_symlink(dest_root, current)?;
+    collect_regular_files_verified(current, out)
+}
+
+fn collect_regular_files_verified(current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let meta = fs::symlink_metadata(fs_path(current))
         .map_err(|e| CoreError::io("stat committed entry", e))?;
     if is_disallowed_reparse_or_symlink(current, &meta, false)? {
@@ -1077,14 +1099,8 @@ fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf
     if meta.is_file() {
         out.push(current.to_path_buf());
     } else if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(fs_path(current))
-            .map_err(|e| CoreError::io("read committed dir", e))?
-            .map(|r| r.map(|e| current.join(e.file_name())))
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|e| CoreError::io("iterate committed dir", e))?;
-        children.sort();
-        for child in children {
-            collect_regular_files(dest_root, &child, out)?;
+        for child in read_dir_sorted(current, "read committed dir", "iterate committed dir")? {
+            collect_regular_files_verified(&child, out)?;
         }
     } else {
         return Err(CoreError::UnsupportedEntryType {
@@ -1092,6 +1108,14 @@ fn collect_regular_files(dest_root: &Path, current: &Path, out: &mut Vec<PathBuf
         });
     }
     Ok(())
+}
+
+fn collision_candidate(base_name: &str, attempt: u32, is_dir: bool) -> String {
+    if attempt == 0 {
+        base_name.to_string()
+    } else {
+        collision_name_for_kind(base_name, attempt, is_dir)
+    }
 }
 
 /// Moves `staged_src` into `dest_root` under `base_name` (or `name (1).ext`, `name (2).ext`
@@ -1103,12 +1127,7 @@ fn move_unique_no_clobber(staged_src: &Path, dest_root: &Path, base_name: &str) 
         .is_dir();
 
     for attempt in 0..MAX_COLLISION_ATTEMPTS {
-        let candidate = if attempt == 0 {
-            base_name.to_string()
-        } else {
-            collision_name_for_kind(base_name, attempt, is_dir)
-        };
-        let target = dest_root.join(&candidate);
+        let target = dest_root.join(collision_candidate(base_name, attempt, is_dir));
         match move_no_clobber(staged_src, &target) {
             Ok(()) => return Ok(target),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1130,18 +1149,8 @@ fn move_live_photo_pair_no_clobber(
     video_name: &str,
 ) -> Result<(PathBuf, PathBuf)> {
     for attempt in 0..MAX_COLLISION_ATTEMPTS {
-        let cand_img = if attempt == 0 {
-            image_name.to_string()
-        } else {
-            collision_name(image_name, attempt)
-        };
-        let cand_vid = if attempt == 0 {
-            video_name.to_string()
-        } else {
-            collision_name(video_name, attempt)
-        };
-        let dst_img = dest_root.join(&cand_img);
-        let dst_vid = dest_root.join(&cand_vid);
+        let dst_img = dest_root.join(collision_candidate(image_name, attempt, false));
+        let dst_vid = dest_root.join(collision_candidate(video_name, attempt, false));
 
         match move_no_clobber(staged_img, &dst_img) {
             Ok(()) => match move_no_clobber(staged_vid, &dst_vid) {
@@ -1289,4 +1298,28 @@ fn move_dir_contents_no_clobber(from_dir: &Path, to_dir: &Path) -> io::Result<()
         move_no_clobber(&src, &dst)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motw::RecordingMotwWriter;
+
+    #[test]
+    fn buffered_active_file_flushes_on_commit_and_handles_nested_tree() {
+        let dest = tempfile::tempdir().unwrap();
+        let motw = Arc::new(RecordingMotwWriter::new());
+        let mut staging =
+            IsolatedStaging::new(dest.path(), ReceiveLimits::default(), motw.clone()).unwrap();
+        staging.open_active_file("Folder/Sub/stream.bin").unwrap();
+        for chunk in [b"hello ".as_slice(), b"buffered ", b"world!"] {
+            staging.write_active_chunk(chunk).unwrap();
+        }
+        // Intentionally commit without explicit `finish_active_file()` to verify commit flushes!
+        let outcome = staging.commit().unwrap();
+        let final_file = dest.path().join("Folder/Sub/stream.bin");
+        assert_eq!(fs::read(&final_file).unwrap(), b"hello buffered world!");
+        assert_eq!(outcome.total_bytes, 21);
+        assert!(motw.was_stamped_zone3(&final_file));
+    }
 }

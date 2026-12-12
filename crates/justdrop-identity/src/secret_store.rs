@@ -11,8 +11,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
+
+/// Maximum accepted secret blob size on disk (16 MiB) to guard against OOM on corrupted files.
+const MAX_SECRET_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Application-specific DPAPI additional entropy bound to JustDrop identity blobs.
 pub const DPAPI_ENTROPY: &[u8] = b"JustDrop.Identity.v1";
@@ -71,55 +76,38 @@ pub trait SecretStore: Send + Sync {
 
 /// Validates a secret store key so it cannot cause path traversal or illegal Windows filenames.
 pub fn validate_secret_key(key: &str) -> Result<()> {
+    let invalid = |reason: &str| IdentityError::InvalidSecretKey {
+        reason: reason.to_string(),
+    };
     if key.is_empty() || key.len() > 128 {
-        return Err(IdentityError::InvalidSecretKey {
-            reason: "key length must be between 1 and 128 bytes".to_string(),
-        });
+        return Err(invalid("key length must be between 1 and 128 bytes"));
     }
     if key.starts_with('.') || key.ends_with('.') || key.contains("..") {
-        return Err(IdentityError::InvalidSecretKey {
-            reason: "key cannot start/end with '.' or contain '..'".to_string(),
-        });
+        return Err(invalid("key cannot start/end with '.' or contain '..'"));
     }
     if !key
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Err(IdentityError::InvalidSecretKey {
-            reason: "key may contain only ASCII letters, digits, '_', '-', and '.'".to_string(),
-        });
+        return Err(invalid(
+            "key may contain only ASCII letters, digits, '_', '-', and '.'",
+        ));
     }
 
-    let stem = key.split('.').next().unwrap_or(key).to_ascii_uppercase();
-    let is_reserved = matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    );
+    let stem = key.split('.').next().unwrap_or(key);
+    let stem_bytes = stem.as_bytes();
+    let is_reserved = stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+        || (stem_bytes.len() == 4
+            && (stem_bytes[..3].eq_ignore_ascii_case(b"COM")
+                || stem_bytes[..3].eq_ignore_ascii_case(b"LPT"))
+            && stem_bytes[3].is_ascii_digit());
     if is_reserved {
-        return Err(IdentityError::InvalidSecretKey {
-            reason: "key uses a reserved Windows device name".to_string(),
-        });
+        return Err(invalid("key uses a reserved Windows device name"));
     }
     Ok(())
 }
@@ -147,36 +135,33 @@ pub(crate) fn is_service_context_env(
     username: Option<&str>,
     userprofile: Option<&str>,
 ) -> bool {
+    let is_service_path = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("systemprofile")
+            || lower.contains("serviceprofiles\\localservice")
+            || lower.contains("serviceprofiles\\networkservice")
+    };
     let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let local_lower = local.to_ascii_lowercase();
-    if local_lower.contains("systemprofile")
-        || local_lower.contains("serviceprofiles\\localservice")
-        || local_lower.contains("serviceprofiles\\networkservice")
+    if is_service_path(local)
+        || userprofile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(is_service_path)
     {
         return true;
     }
-    if let Some(profile) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
-        let p_lower = profile.to_ascii_lowercase();
-        if p_lower.contains("systemprofile")
-            || p_lower.contains("serviceprofiles\\localservice")
-            || p_lower.contains("serviceprofiles\\networkservice")
-        {
-            return true;
-        }
-    }
-    if let Some(user) = username.map(str::trim).filter(|s| !s.is_empty()) {
-        let u_upper = user.to_ascii_uppercase();
-        if matches!(
-            u_upper.as_str(),
-            "SYSTEM" | "LOCAL SERVICE" | "NETWORK SERVICE"
-        ) || u_upper.ends_with('$')
-        {
-            return true;
-        }
-    }
-    false
+    username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|u| {
+            let u_upper = u.to_ascii_uppercase();
+            matches!(
+                u_upper.as_str(),
+                "SYSTEM" | "LOCAL SERVICE" | "NETWORK SERVICE"
+            ) || u_upper.ends_with('$')
+        })
 }
 
 /// Resolves the default DPAPI identity storage directory and corresponding scope:
@@ -197,20 +182,21 @@ pub fn resolve_default_dpapi_location() -> (PathBuf, DpapiScope) {
     let username = std::env::var("USERNAME").ok();
     let userprofile = std::env::var("USERPROFILE").ok();
 
-    if running_as_service_sid
-        || is_service_context_env(
-            local_appdata_str.as_deref(),
-            username.as_deref(),
-            userprofile.as_deref(),
-        )
-    {
+    let Some(local_appdata) = local_appdata_os.filter(|_| {
+        !running_as_service_sid
+            && !is_service_context_env(
+                local_appdata_str.as_deref(),
+                username.as_deref(),
+                userprofile.as_deref(),
+            )
+    }) else {
         return (
             default_service_dpapi_identity_dir(),
             DpapiScope::LocalMachine,
         );
-    }
+    };
 
-    let mut path = PathBuf::from(local_appdata_os.expect("checked non-empty above"));
+    let mut path = PathBuf::from(local_appdata);
     for component in IDENTITY_SUBDIR_COMPONENTS {
         path.push(component);
     }
@@ -278,19 +264,40 @@ fn atomic_write_file(target_path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Reads a secret blob from disk after verifying its size does not exceed `MAX_SECRET_BLOB_BYTES`.
+fn read_bounded_secret_file(path: &Path, operation: &'static str) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(IdentityError::Io { operation, source }),
+    };
+    if meta.len() > MAX_SECRET_BLOB_BYTES {
+        return Err(IdentityError::SecretStore {
+            reason: format!(
+                "secret blob exceeds maximum allowed size ({MAX_SECRET_BLOB_BYTES} bytes)"
+            ),
+        });
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(IdentityError::Io { operation, source }),
+    }
+}
+
 /// Best-effort overwrites a secret file with zeroes before deleting it.
 fn secure_delete_file(target_path: &Path) -> Result<()> {
+    static ZEROS: [u8; 4096] = [0u8; 4096];
     match fs::metadata(target_path) {
         Ok(meta) => {
             let len = usize::try_from(meta.len()).unwrap_or(0);
             if len > 0
                 && let Ok(mut file) = OpenOptions::new().write(true).open(target_path)
             {
-                let zeros = vec![0u8; len.min(64 * 1024)];
                 let mut remaining = len;
                 while remaining > 0 {
-                    let chunk = remaining.min(zeros.len());
-                    if file.write_all(&zeros[..chunk]).is_err() {
+                    let chunk = remaining.min(ZEROS.len());
+                    if file.write_all(&ZEROS[..chunk]).is_err() {
                         break;
                     }
                     remaining -= chunk;
@@ -356,38 +363,31 @@ impl InMemorySecretStore {
     }
 }
 
+impl InMemorySecretStore {
+    fn lock_poisoned() -> IdentityError {
+        IdentityError::SecretStore {
+            reason: "in-memory secret store lock poisoned".to_string(),
+        }
+    }
+}
+
 impl SecretStore for InMemorySecretStore {
     fn store(&self, key: &str, plaintext: &[u8]) -> Result<()> {
         validate_secret_key(key)?;
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| IdentityError::SecretStore {
-                reason: "in-memory secret store lock poisoned".to_string(),
-            })?;
+        let mut guard = self.entries.write().map_err(|_| Self::lock_poisoned())?;
         guard.insert(key.to_string(), Zeroizing::new(plaintext.to_vec()));
         Ok(())
     }
 
     fn load(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         validate_secret_key(key)?;
-        let guard = self
-            .entries
-            .read()
-            .map_err(|_| IdentityError::SecretStore {
-                reason: "in-memory secret store lock poisoned".to_string(),
-            })?;
+        let guard = self.entries.read().map_err(|_| Self::lock_poisoned())?;
         Ok(guard.get(key).cloned())
     }
 
     fn delete(&self, key: &str) -> Result<()> {
         validate_secret_key(key)?;
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| IdentityError::SecretStore {
-                reason: "in-memory secret store lock poisoned".to_string(),
-            })?;
+        let mut guard = self.entries.write().map_err(|_| Self::lock_poisoned())?;
         // Removing drops the `Zeroizing<Vec<u8>>`, zeroizing its heap buffer.
         let _ = guard.remove(key);
         Ok(())
@@ -438,16 +438,10 @@ impl SecretStore for TestFileSecretStore {
 
     fn load(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let path = self.blob_path(key)?;
-        let raw = match fs::read(&path) {
-            Ok(bytes) => Zeroizing::new(bytes),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(IdentityError::Io {
-                    operation: "read test secret blob",
-                    source,
-                });
-            }
+        let Some(raw) = read_bounded_secret_file(&path, "read test secret blob")? else {
+            return Ok(None);
         };
+        let raw = Zeroizing::new(raw);
 
         if raw.len() < TEST_FILE_MAGIC.len() || &raw[..TEST_FILE_MAGIC.len()] != TEST_FILE_MAGIC {
             return Err(IdentityError::SecretStore {
@@ -484,6 +478,7 @@ pub struct DpapiSecretStore {
     root_dir: PathBuf,
     entropy: Vec<u8>,
     scope: DpapiScope,
+    acl_hardened: AtomicBool,
 }
 
 #[cfg(windows)]
@@ -518,6 +513,7 @@ impl DpapiSecretStore {
             root_dir: root_dir.into(),
             entropy: DPAPI_ENTROPY.to_vec(),
             scope: DpapiScope::CurrentUser,
+            acl_hardened: AtomicBool::new(false),
         }
     }
 
@@ -526,17 +522,22 @@ impl DpapiSecretStore {
     /// ACL to `root_dir` before writing secrets.
     pub fn for_service_dir(root_dir: impl Into<PathBuf>) -> Self {
         let root_dir = root_dir.into();
-        if let Err(err) = ensure_service_identity_dir_acl(&root_dir) {
-            tracing::warn!(
-                dir = %root_dir.display(),
-                error = %err,
-                "could not pre-harden service identity directory ACL during initialization"
-            );
-        }
+        let hardened = match ensure_service_identity_dir_acl(&root_dir) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    dir = %root_dir.display(),
+                    error = %err,
+                    "could not pre-harden service identity directory ACL during initialization"
+                );
+                false
+            }
+        };
         Self {
             root_dir,
             entropy: DPAPI_ENTROPY.to_vec(),
             scope: DpapiScope::LocalMachine,
+            acl_hardened: AtomicBool::new(hardened),
         }
     }
 
@@ -556,6 +557,19 @@ impl DpapiSecretStore {
         Ok(self.root_dir.join(format!("{key}.{DPAPI_FILE_EXTENSION}")))
     }
 
+    fn to_dpapi_blob(
+        bytes: &[u8],
+        label: &str,
+    ) -> Result<windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB> {
+        let cb_data = u32::try_from(bytes.len()).map_err(|_| IdentityError::SecretStore {
+            reason: format!("{label} exceeds DPAPI u32 size limit"),
+        })?;
+        Ok(windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB {
+            cbData: cb_data,
+            pbData: bytes.as_ptr() as *mut u8,
+        })
+    }
+
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         use windows::Win32::Security::Cryptography::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
@@ -563,26 +577,14 @@ impl DpapiSecretStore {
         };
         use windows::core::PCWSTR;
 
-        let data_len = u32::try_from(plaintext.len()).map_err(|_| IdentityError::SecretStore {
-            reason: "secret payload exceeds DPAPI u32 size limit".to_string(),
-        })?;
-        let entropy_len =
-            u32::try_from(self.entropy.len()).map_err(|_| IdentityError::SecretStore {
-                reason: "DPAPI entropy exceeds u32 size limit".to_string(),
-            })?;
-
-        let data_in = CRYPT_INTEGER_BLOB {
-            cbData: data_len,
-            pbData: plaintext.as_ptr() as *mut u8,
-        };
-        let entropy_blob = CRYPT_INTEGER_BLOB {
-            cbData: entropy_len,
-            pbData: self.entropy.as_ptr() as *mut u8,
-        };
-        let desc_wide: Vec<u16> = DPAPI_BLOB_DESCRIPTION
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let data_in = Self::to_dpapi_blob(plaintext, "secret payload")?;
+        let entropy_blob = Self::to_dpapi_blob(&self.entropy, "DPAPI entropy")?;
+        static DESC_WIDE: std::sync::LazyLock<Vec<u16>> = std::sync::LazyLock::new(|| {
+            DPAPI_BLOB_DESCRIPTION
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        });
 
         let mut data_out = CRYPT_INTEGER_BLOB::default();
         let mut flags = CRYPTPROTECT_UI_FORBIDDEN;
@@ -591,12 +593,12 @@ impl DpapiSecretStore {
         }
 
         // SAFETY: `data_in` and `entropy_blob` point to valid immutable byte slices that
-        // DPAPI only reads; `desc_wide` is NUL-terminated UTF-16; `data_out` receives a
+        // DPAPI only reads; `DESC_WIDE` is NUL-terminated UTF-16; `data_out` receives a
         // LocalAlloc buffer managed by `LocalBlobGuard`.
         let call_res = unsafe {
             CryptProtectData(
                 &data_in,
-                PCWSTR::from_raw(desc_wide.as_ptr()),
+                PCWSTR::from_raw(DESC_WIDE.as_ptr()),
                 Some(&entropy_blob),
                 None,
                 None,
@@ -621,23 +623,8 @@ impl DpapiSecretStore {
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
         };
 
-        let data_len = u32::try_from(ciphertext.len()).map_err(|_| IdentityError::SecretStore {
-            reason: "DPAPI ciphertext exceeds u32 size limit".to_string(),
-        })?;
-        let entropy_len =
-            u32::try_from(self.entropy.len()).map_err(|_| IdentityError::SecretStore {
-                reason: "DPAPI entropy exceeds u32 size limit".to_string(),
-            })?;
-
-        let data_in = CRYPT_INTEGER_BLOB {
-            cbData: data_len,
-            pbData: ciphertext.as_ptr() as *mut u8,
-        };
-        let entropy_blob = CRYPT_INTEGER_BLOB {
-            cbData: entropy_len,
-            pbData: self.entropy.as_ptr() as *mut u8,
-        };
-
+        let data_in = Self::to_dpapi_blob(ciphertext, "DPAPI ciphertext")?;
+        let entropy_blob = Self::to_dpapi_blob(&self.entropy, "DPAPI entropy")?;
         let mut data_out = CRYPT_INTEGER_BLOB::default();
 
         // SAFETY: `data_in` and `entropy_blob` reference live slices read-only by DPAPI;
@@ -671,10 +658,13 @@ impl DpapiSecretStore {
 impl SecretStore for DpapiSecretStore {
     fn store(&self, key: &str, plaintext: &[u8]) -> Result<()> {
         let path = self.blob_path(key)?;
-        if self.scope == DpapiScope::LocalMachine {
+        if self.scope == DpapiScope::LocalMachine
+            && (!self.acl_hardened.load(Ordering::Acquire) || !self.root_dir.is_dir())
+        {
             // Fail closed: never persist `CRYPTPROTECT_LOCAL_MACHINE` secrets unless the
             // directory ACL is restricted to SYSTEM + Administrators (`CI-01`).
             ensure_service_identity_dir_acl(&self.root_dir)?;
+            self.acl_hardened.store(true, Ordering::Release);
         }
         let ciphertext = self.protect(plaintext)?;
         atomic_write_file(&path, &ciphertext)
@@ -682,15 +672,9 @@ impl SecretStore for DpapiSecretStore {
 
     fn load(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let path = self.blob_path(key)?;
-        let ciphertext = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(IdentityError::Io {
-                    operation: "read DPAPI ciphertext blob",
-                    source,
-                });
-            }
+        let Some(ciphertext) = read_bounded_secret_file(&path, "read DPAPI ciphertext blob")?
+        else {
+            return Ok(None);
         };
         let plaintext = self.unprotect(&ciphertext)?;
         Ok(Some(plaintext))
@@ -748,62 +732,58 @@ impl Drop for LocalBlobGuard {
 }
 
 /// Checks whether the current Windows process token belongs to `LocalSystem`, `LocalService`,
-/// or `NetworkService`.
+/// or `NetworkService` (cached per process since the primary token user never changes).
 #[cfg(windows)]
 fn is_current_process_service_account() -> bool {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{
+            GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `token` is closed before return.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
-    }
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `token` is closed below.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
 
-    let mut required_len: u32 = 0;
-    // SAFETY: Querying required buffer length for `TokenUser`.
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut required_len) };
-    if required_len == 0 {
+        let mut required_len: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut required_len) };
+        let is_service = if required_len as usize >= std::mem::size_of::<TOKEN_USER>() {
+            let mut buf = vec![0u8; required_len as usize];
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr().cast()),
+                    required_len,
+                    &mut required_len,
+                )
+            }
+            .is_ok();
+            if ok {
+                let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+                let sid = user.User.Sid;
+                unsafe {
+                    IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
+                        || IsWellKnownSid(sid, WinLocalServiceSid).as_bool()
+                        || IsWellKnownSid(sid, WinNetworkServiceSid).as_bool()
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         unsafe {
             let _ = CloseHandle(token);
         }
-        return false;
-    }
-
-    let mut buf = vec![0u8; required_len as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            required_len,
-            &mut required_len,
-        )
-    }
-    .is_ok();
-
-    let is_service = if ok && (buf.len() >= std::mem::size_of::<TOKEN_USER>()) {
-        // SAFETY: `buf` holds a `TOKEN_USER` populated by `GetTokenInformation`.
-        let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-        let sid = user.User.Sid;
-        unsafe {
-            IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
-                || IsWellKnownSid(sid, WinLocalServiceSid).as_bool()
-                || IsWellKnownSid(sid, WinNetworkServiceSid).as_bool()
-        }
-    } else {
-        false
-    };
-
-    // SAFETY: `token` was opened by `OpenProcessToken`.
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    is_service
+        is_service
+    })
 }
 
 /// Creates `dir` if missing and applies a protected DACL restricting access to `SYSTEM` and
@@ -917,7 +897,11 @@ mod tests {
             "has..dots",
             "CON",
             "nul.dpapi",
+            "COM0",
             "COM1",
+            "LPT0",
+            "CONIN$",
+            "CONOUT$",
             "space key",
         ] {
             assert!(

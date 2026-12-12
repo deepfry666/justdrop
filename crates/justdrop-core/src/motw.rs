@@ -46,7 +46,11 @@ pub fn format_windows_extended_path(raw: &str) -> String {
         format!(r"\\?\UNC\{unc_rest}")
     } else {
         let bytes = normalized.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
             format!(r"\\?\{normalized}")
         } else {
             normalized
@@ -101,15 +105,12 @@ pub fn volume_supports_ads(path: &Path) -> std::io::Result<bool> {
         use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
         use windows::core::PCWSTR;
 
-        let probe_path = if Path::new(&to_windows_extended_path(path)).exists() {
-            path.to_path_buf()
-        } else {
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| path.to_path_buf())
-        };
-        let extended = to_windows_extended_path(&probe_path);
+        let mut extended = to_windows_extended_path(path);
+        if !Path::new(&extended).exists()
+            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            extended = to_windows_extended_path(parent);
+        }
         let wide: Vec<u16> = extended.encode_wide().chain(std::iter::once(0)).collect();
 
         // Determine volume mount root (handles drive roots, NTFS junctions, volume mounts).
@@ -194,35 +195,23 @@ impl WindowsMotwWriter {
             });
         }
 
-        // Detect non-ADS volumes (e.g. exFAT / FAT32 USB drives) cleanly instead of failing
-        // closed and destroying every received file after transfer completion.
-        match volume_supports_ads(path) {
-            Ok(false) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    "target volume does not support NTFS Alternate Data Streams (e.g. exFAT/FAT32); skipping Mark-of-the-Web Zone.Identifier stamp"
-                );
-                return Ok(());
-            }
-            Ok(true) => {}
-            Err(err) => {
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %err,
-                    "volume ADS capability probe inconclusive; proceeding with fail-closed MotW stamp"
-                );
-            }
-        }
-
         let ads_path = zone_identifier_path(ext_path);
         if skip_if_already_stamped
             && let Ok(existing) = std::fs::read(&ads_path)
             && existing == MOTW_ZONE_CONTENT.as_bytes()
         {
             // Same-volume NTFS `MoveFileExW` preserves the `:Zone.Identifier` ADS written during
-            // `pre_commit_stamp`; skip redundant re-open + flush.
+            // `pre_commit_stamp`; skip redundant re-open + write.
             return Ok(());
         }
+
+        // Open `:Zone.Identifier` directly on the NTFS fast path and only probe
+        // `GetVolumeInformationW` on error (eliminates 3+ Win32 volume/path queries per file
+        // on NTFS while still cleanly detecting exFAT/FAT32 on any error code).
+        let is_non_ads_err = |e: &std::io::Error| {
+            e.raw_os_error().is_some_and(is_ads_unsupported_win32_error)
+                || matches!(volume_supports_ads(path), Ok(false))
+        };
 
         let mut file = match std::fs::OpenOptions::new()
             .write(true)
@@ -231,7 +220,7 @@ impl WindowsMotwWriter {
             .open(&ads_path)
         {
             Ok(f) => f,
-            Err(e) if e.raw_os_error().is_some_and(is_ads_unsupported_win32_error) => {
+            Err(e) if is_non_ads_err(&e) => {
                 tracing::warn!(
                     path = %path.display(),
                     win32_error = ?e.raw_os_error(),
@@ -246,7 +235,7 @@ impl WindowsMotwWriter {
             }
         };
         if let Err(e) = file.write_all(MOTW_ZONE_CONTENT.as_bytes()) {
-            if e.raw_os_error().is_some_and(is_ads_unsupported_win32_error) {
+            if is_non_ads_err(&e) {
                 tracing::warn!(
                     path = %path.display(),
                     win32_error = ?e.raw_os_error(),
@@ -258,9 +247,6 @@ impl WindowsMotwWriter {
                 reason: format!("unable to write Zone.Identifier payload: {e}"),
             });
         }
-        file.flush().map_err(|e| CoreError::MotwFailed {
-            reason: format!("unable to flush Zone.Identifier stream: {e}"),
-        })?;
         Ok(())
     }
 }
@@ -326,6 +312,13 @@ pub struct MotwStampRecord {
     pub content: String,
 }
 
+#[derive(Debug, Default)]
+struct RecordingMotwState {
+    records: Vec<MotwStampRecord>,
+    fail_all: bool,
+    fail_after: Option<usize>,
+}
+
 /// Portable in-memory [`MotwWriter`] for cross-platform unit and E2E tests.
 ///
 /// Records every stamped file along with its computed `:Zone.Identifier` ADS path
@@ -333,9 +326,7 @@ pub struct MotwStampRecord {
 /// verify fail-closed staging behavior.
 #[derive(Debug, Default)]
 pub struct RecordingMotwWriter {
-    records: Mutex<Vec<MotwStampRecord>>,
-    fail_all: Mutex<bool>,
-    fail_after: Mutex<Option<usize>>,
+    state: Mutex<RecordingMotwState>,
 }
 
 impl RecordingMotwWriter {
@@ -346,22 +337,25 @@ impl RecordingMotwWriter {
 
     /// Configures whether subsequent `stamp_file` calls fail (for fail-closed testing).
     pub fn set_fail_all(&self, fail: bool) {
-        if let Ok(mut guard) = self.fail_all.lock() {
-            *guard = fail;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_all = fail;
         }
     }
 
     /// Configures `stamp_file` to fail once `successes_before_fail` files have been recorded
     /// (for testing mid-commit multi-file rollback).
     pub fn set_fail_after(&self, successes_before_fail: Option<usize>) {
-        if let Ok(mut guard) = self.fail_after.lock() {
-            *guard = successes_before_fail;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_after = successes_before_fail;
         }
     }
 
     /// Returns a snapshot of all recorded stamp operations.
     pub fn records(&self) -> Vec<MotwStampRecord> {
-        self.records.lock().map(|g| g.clone()).unwrap_or_default()
+        self.state
+            .lock()
+            .map(|g| g.records.clone())
+            .unwrap_or_default()
     }
 
     /// Returns all committed paths that have been stamped.
@@ -371,27 +365,16 @@ impl RecordingMotwWriter {
 
     /// Returns `true` if `path` was stamped with `ZoneId=3`.
     pub fn was_stamped_zone3(&self, path: &Path) -> bool {
-        self.records()
-            .iter()
-            .any(|r| r.path == path && r.content == MOTW_ZONE_CONTENT)
+        self.state.lock().is_ok_and(|g| {
+            g.records
+                .iter()
+                .any(|r| r.path == path && r.content == MOTW_ZONE_CONTENT)
+        })
     }
 }
 
 impl MotwWriter for RecordingMotwWriter {
     fn stamp_file(&self, path: &Path) -> Result<()> {
-        if self.fail_all.lock().map(|g| *g).unwrap_or(false) {
-            return Err(CoreError::MotwFailed {
-                reason: "injected MotW write failure".to_string(),
-            });
-        }
-        if let Ok(Some(limit)) = self.fail_after.lock().map(|g| *g) {
-            let current = self.records.lock().map(|g| g.len()).unwrap_or(0);
-            if current >= limit {
-                return Err(CoreError::MotwFailed {
-                    reason: format!("injected MotW write failure after {limit} file(s)"),
-                });
-            }
-        }
         let meta = std::fs::symlink_metadata(path).map_err(|e| CoreError::MotwFailed {
             reason: format!("unable to inspect target file: {e}"),
         })?;
@@ -403,14 +386,26 @@ impl MotwWriter for RecordingMotwWriter {
                 reason: "MotW target is not a regular file".to_string(),
             });
         }
-        let record = MotwStampRecord {
+        let mut state = self.state.lock().map_err(|_| CoreError::MotwFailed {
+            reason: "recording MotW state lock poisoned".to_string(),
+        })?;
+        if state.fail_all {
+            return Err(CoreError::MotwFailed {
+                reason: "injected MotW write failure".to_string(),
+            });
+        }
+        if let Some(limit) = state.fail_after
+            && state.records.len() >= limit
+        {
+            return Err(CoreError::MotwFailed {
+                reason: format!("injected MotW write failure after {limit} file(s)"),
+            });
+        }
+        state.records.push(MotwStampRecord {
             path: path.to_path_buf(),
             ads_path: zone_identifier_path(path),
             content: MOTW_ZONE_CONTENT.to_string(),
-        };
-        if let Ok(mut guard) = self.records.lock() {
-            guard.push(record);
-        }
+        });
         Ok(())
     }
 }

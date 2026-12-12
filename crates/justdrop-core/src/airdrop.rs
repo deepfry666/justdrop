@@ -12,9 +12,7 @@ use crate::motw::{MotwWriter, volume_supports_ads};
 use crate::security::{LivePhotoPair, ReceiveLimits, sanitize_component, sanitize_relative_path};
 use crate::staging::{IsolatedStaging, prune_stale_staging_dirs, verify_no_reparse_or_symlink};
 use owly_airdrop::driver::mdns::{Browse, Mdns, Registration};
-use owly_airdrop::driver::sender::{
-    Event as SenderEvent, Payload, Progress as SenderProgress, prepare,
-};
+use owly_airdrop::driver::sender::{Payload, prepare};
 use owly_airdrop::driver::tls::{self as owly_tls, Identity};
 use owly_airdrop::proto::archive::compress::Compressor;
 use owly_airdrop::proto::http;
@@ -44,12 +42,10 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ops::DerefMut;
@@ -57,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
-use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant as StdInstant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -82,9 +78,10 @@ const MAX_PER_PEER: usize = 4;
 const MIN_UPLOAD_BYTES: u64 = 32 << 10;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const TLS_COALESCE_BYTES: usize = 64 << 10;
+const UPLOAD_READ_BUF_BYTES: usize = 256 << 10;
 
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
-static SENDER_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Safely installs `rustls`'s `ring` crypto provider once per process.
 ///
@@ -100,21 +97,7 @@ pub fn ensure_crypto_provider() {
 /// so multiple JustDrop PCs on the same link never collide on a hardcoded `"000000000001"` name.
 pub fn generate_random_sender_id() -> String {
     loop {
-        let mut hasher = Sha256::new();
-        let s1 = RandomState::new().build_hasher().finish();
-        let s2 = RandomState::new().build_hasher().finish();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = SENDER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        hasher.update(b"JustDrop.SenderId.v1");
-        hasher.update(s1.to_le_bytes());
-        hasher.update(s2.to_le_bytes());
-        hasher.update(nanos.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        hasher.update(seq.to_le_bytes());
-        let digest = hasher.finalize();
+        let digest = crate::random_digest(b"JustDrop.SenderId.v1");
         let id = format!(
             "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
@@ -554,20 +537,26 @@ where
             net_in: vec![0u8; 32 << 10],
             net_in_pos: 0,
             net_in_len: 0,
-            tls_out: Vec::with_capacity(16 << 10),
+            tls_out: Vec::with_capacity(TLS_COALESCE_BYTES),
         }
     }
 
     async fn flush_tls_out(&mut self) -> io::Result<()> {
         while self.conn.wants_write() {
             self.tls_out.clear();
-            let n = self.conn.write_tls(&mut self.tls_out)?;
-            if n == 0 {
+            // Coalesce multiple pending TLS records into one TCP write syscall.
+            while self.conn.wants_write() && self.tls_out.len() < TLS_COALESCE_BYTES {
+                let n = self.conn.write_tls(&mut self.tls_out)?;
+                if n == 0 {
+                    break;
+                }
+            }
+            if self.tls_out.is_empty() {
                 break;
             }
-            self.tcp.write_all(&self.tls_out[..n]).await?;
+            self.tcp.write_all(&self.tls_out).await?;
         }
-        self.tcp.flush().await
+        Ok(())
     }
 
     /// Feeds buffered ciphertext bytes from `net_in[net_in_pos..net_in_len]` into `rustls`
@@ -629,9 +618,8 @@ where
     }
 
     async fn write_plaintext_and_flush(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        const MAX_WRITE_CHUNK: usize = 16 << 10;
         while !bytes.is_empty() {
-            let chunk = &bytes[..bytes.len().min(MAX_WRITE_CHUNK)];
+            let chunk = &bytes[..bytes.len().min(TLS_COALESCE_BYTES)];
             let written = self.conn.writer().write(chunk)?;
             if written == 0 {
                 return Err(io::Error::new(
@@ -642,7 +630,7 @@ where
             bytes = &bytes[written..];
             self.flush_tls_out().await?;
         }
-        self.flush_tls_out().await
+        Ok(())
     }
 
     /// Cancel-safe plaintext read: awaits ONLY `self.tcp.read` once buffered plaintext and
@@ -808,32 +796,19 @@ fn compressor_for_flags(receiver_flags: u32) -> Compressor {
 }
 
 fn generate_transfer_uuid_v4() -> String {
-    let mut hasher = Sha256::new();
-    let s1 = RandomState::new().build_hasher().finish();
-    let s2 = RandomState::new().build_hasher().finish();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = SENDER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    hasher.update(b"JustDrop.TransferUuid.v4");
-    hasher.update(s1.to_le_bytes());
-    hasher.update(s2.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(seq.to_le_bytes());
-    let digest = hasher.finalize();
+    let d = crate::random_digest(b"JustDrop.TransferUuid.v4");
     let mut b = [0u8; 16];
-    b.copy_from_slice(&digest[..16]);
+    b.copy_from_slice(&d[..16]);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
     format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
+        "{:08X}-{:04X}-{:04X}-{:04X}-{:04X}{:08X}",
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_be_bytes([b[4], b[5]]),
+        u16::from_be_bytes([b[6], b[7]]),
+        u16::from_be_bytes([b[8], b[9]]),
+        u16::from_be_bytes([b[10], b[11]]),
+        u32::from_be_bytes([b[12], b[13], b[14], b[15]]),
     )
 }
 
@@ -864,6 +839,17 @@ impl AirDropSender {
             sender_record,
             has_client_cert: outbound_identity.is_some(),
         })
+    }
+
+    fn with_computer_name(&self, computer_name: &str) -> Self {
+        let mut config = self.config.clone();
+        config.computer_name = computer_name.to_string();
+        Self {
+            config,
+            tls_config: Arc::clone(&self.tls_config),
+            sender_record: self.sender_record.clone(),
+            has_client_cert: self.has_client_cert,
+        }
     }
 
     async fn connect(&self, target: SocketAddrV6) -> io::Result<AsyncTlsStream<ClientConnection>> {
@@ -910,7 +896,7 @@ impl AirDropSender {
         target: SocketAddrV6,
         payload: &Payload,
         receiver_flags: u32,
-        events: Option<mpsc::UnboundedSender<SenderEvent>>,
+        progress_tx: Option<&mpsc::UnboundedSender<TransferProgress>>,
     ) -> io::Result<SenderOutcome> {
         let compressor = compressor_for_flags(receiver_flags);
         let (offer, archive) = match payload {
@@ -964,14 +950,12 @@ impl AirDropSender {
                         }
                     }
                     SenderAction::SetTimer(after) => timer = after.map(|d| Instant::now() + d),
-                    SenderAction::Accepted => {
-                        if let Some(events) = &events {
-                            let _ = events.send(SenderEvent::Accepted);
-                        }
-                    }
+                    SenderAction::Accepted => {}
                     SenderAction::SendUpload(head) => {
-                        let file = archive.as_mut().expect("file share has archive");
-                        match upload_archive(&mut tls, &head, file, events.as_ref()).await {
+                        let file = archive.as_mut().ok_or_else(|| {
+                            io::Error::other("SendUpload requested without prepared archive")
+                        })?;
+                        match upload_archive(&mut tls, &head, file, progress_tx).await {
                             Ok(()) => transfer.upload_sent(),
                             Err(e) => {
                                 tracing::debug!("outbound AirDrop upload write failed: {e}");
@@ -1042,12 +1026,13 @@ async fn upload_archive(
     tls: &mut AsyncTlsStream<ClientConnection>,
     head: &[u8],
     file: &mut tokio::fs::File,
-    events: Option<&mpsc::UnboundedSender<SenderEvent>>,
+    progress_tx: Option<&mpsc::UnboundedSender<TransferProgress>>,
 ) -> io::Result<()> {
     let total = file.metadata().await?.len();
     write_with_timeout(tls, head).await?;
-    let mut buf = vec![0u8; 64 << 10];
+    let mut buf = vec![0u8; UPLOAD_READ_BUF_BYTES];
     let mut sent = 0u64;
+    let mut last_emit: Option<StdInstant> = None;
     loop {
         let n = file.read(&mut buf).await?;
         if n == 0 {
@@ -1055,8 +1040,17 @@ async fn upload_archive(
         }
         write_with_timeout(tls, &buf[..n]).await?;
         sent += n as u64;
-        if let Some(events) = events {
-            let _ = events.send(SenderEvent::Progress(SenderProgress { sent, total }));
+        if let Some(tx) = progress_tx {
+            let now = StdInstant::now();
+            if sent >= total
+                || last_emit.is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL)
+            {
+                let _ = tx.send(TransferProgress {
+                    bytes_transferred: sent,
+                    total_bytes: total,
+                });
+                last_emit = Some(now);
+            }
         }
     }
     Ok(())
@@ -1165,7 +1159,7 @@ fn poll_cancel_signal(cancel_rx: &mut Option<oneshot::Receiver<()>>) -> bool {
 
 struct ReceiverShared {
     server_tls: Arc<ServerConfig>,
-    proto_cfg: Arc<ReceiverProtoConfig>,
+    proto_cfg: Arc<RwLock<Arc<ReceiverProtoConfig>>>,
     idle_timeout: Duration,
     dest_dir: Arc<RwLock<PathBuf>>,
     limits: ReceiveLimits,
@@ -1183,6 +1177,39 @@ struct ReceiverShared {
 }
 
 impl ReceiverShared {
+    fn effective_visibility(&self) -> VisibilityMode {
+        self.visibility
+            .read()
+            .map(|g| g.effective_at(SystemTime::now()))
+            .unwrap_or(VisibilityMode::Off)
+    }
+
+    fn should_hide_discover(
+        &self,
+        peer: SocketAddrV6,
+        peer_tls_cert_sha256: Option<[u8; 32]>,
+        peer_tls_cert_chain: &[Vec<u8>],
+        req: Option<&DiscoverRequest>,
+    ) -> bool {
+        match self.effective_visibility() {
+            VisibilityMode::Off => self.hide_discover_when_off,
+            VisibilityMode::Everyone { .. } => false,
+            VisibilityMode::ContactsOnly => {
+                let auth = self.discover_authorizer.read().ok().and_then(|g| g.clone());
+                match (auth, req) {
+                    (Some(auth), Some(r)) => !auth.authorize(&DiscoverPeerInfo {
+                        peer,
+                        sender_computer_name: r.sender_computer_name.as_deref(),
+                        sender_record: r.sender_record.as_deref(),
+                        peer_tls_cert_sha256,
+                        peer_tls_cert_chain,
+                    }),
+                    _ => true,
+                }
+            }
+        }
+    }
+
     fn emit_receive_progress(&self, id: u64, bytes_transferred: u64, total_bytes: u64) {
         if let Ok(guard) = self.receive_progress_tx.read()
             && let Some(tx) = guard.as_ref()
@@ -1271,7 +1298,12 @@ async fn handle_receiver_connection(
         .first()
         .map(|der| Sha256::digest(der).into());
 
-    let mut conn = ReceiverConnection::new(Arc::clone(&shared.proto_cfg));
+    let proto_cfg = shared
+        .proto_cfg
+        .read()
+        .map(|g| Arc::clone(&g))
+        .map_err(|_| io::Error::other("receiver proto_cfg lock poisoned"))?;
+    let mut conn = ReceiverConnection::new(proto_cfg);
     let mut buf = vec![0u8; 64 << 10];
     let mut timer: Option<Instant> = None;
     let idle_timeout = shared.idle_timeout;
@@ -1297,45 +1329,36 @@ async fn handle_receiver_connection(
         }
 
         while let Some(event) = pending.pop_front() {
-            let effective_vis_now = shared
-                .visibility
-                .read()
-                .map(|g| g.effective_at(SystemTime::now()))
-                .unwrap_or(VisibilityMode::Off);
-            let is_discover_tx = matches!(event, ProtoReceiverEvent::Transmit(_))
-                && matches!(pending.front(), Some(ProtoReceiverEvent::Discovered(_)));
-            let hide_discover = if is_discover_tx {
-                match effective_vis_now {
-                    VisibilityMode::Off => shared.hide_discover_when_off,
-                    VisibilityMode::Everyone { .. } => false,
-                    VisibilityMode::ContactsOnly => {
-                        let req = match pending.front() {
-                            Some(ProtoReceiverEvent::Discovered(r)) => Some(r),
-                            _ => None,
-                        };
-                        let authorizer = shared
-                            .discover_authorizer
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone());
-                        match (authorizer, req) {
-                            (Some(auth), Some(r)) => {
-                                let info = DiscoverPeerInfo {
-                                    peer,
-                                    sender_computer_name: r.sender_computer_name.as_deref(),
-                                    sender_record: r.sender_record.as_deref(),
-                                    peer_tls_cert_sha256,
-                                    peer_tls_cert_chain: &peer_tls_cert_chain,
-                                };
-                                !auth.authorize(&info)
-                            }
-                            _ => true,
-                        }
-                    }
-                }
-            } else {
-                false
-            };
+            let hide_discover = matches!(event, ProtoReceiverEvent::Transmit(_))
+                && matches!(pending.front(), Some(ProtoReceiverEvent::Discovered(_)))
+                && shared.should_hide_discover(
+                    peer,
+                    peer_tls_cert_sha256,
+                    &peer_tls_cert_chain,
+                    match pending.front() {
+                        Some(ProtoReceiverEvent::Discovered(r)) => Some(r),
+                        _ => None,
+                    },
+                );
+
+            if matches!(
+                event,
+                ProtoReceiverEvent::UploadStarted
+                    | ProtoReceiverEvent::CreateDir(_)
+                    | ProtoReceiverEvent::CreateFile(_)
+                    | ProtoReceiverEvent::Data(_)
+                    | ProtoReceiverEvent::EndFile
+                    | ProtoReceiverEvent::UploadComplete
+            ) && poll_cancel_signal(&mut cancel_rx)
+            {
+                drop(cancel_guard.take());
+                held.update(|s| s.busy = false);
+                drop(staging.take());
+                let err = CoreError::AirDropProtocol {
+                    reason: "incoming transfer cancelled by user".to_string(),
+                };
+                return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
+            }
 
             match event {
                 ProtoReceiverEvent::Transmit(bytes) => {
@@ -1390,43 +1413,26 @@ async fn handle_receiver_connection(
                     last_progress_emit = None;
                     held.update(|s| s.busy = true);
 
-                    let effective_vis = shared
-                        .visibility
-                        .read()
-                        .map(|g| g.effective_at(SystemTime::now()))
-                        .unwrap_or(VisibilityMode::Off);
-                    let permit_offer = match effective_vis {
+                    let permit_offer = match shared.effective_visibility() {
                         VisibilityMode::Off => false,
                         VisibilityMode::Everyone { .. } => true,
                         VisibilityMode::ContactsOnly => shared.delegate_contacts_only,
                     };
-                    if !permit_offer {
+                    let reject_reason = if !permit_offer {
+                        Some("visibility policy blocked incoming offer".to_string())
+                    } else {
+                        // CI-06: Pre-validate /Ask metadata (names, item count, file/folder/total size)
+                        // BEFORE presenting or accepting /Ask.
+                        validate_ask_offer(&ask.offer, &shared.limits)
+                            .err()
+                            .map(|e| e.to_string())
+                    };
+                    if let Some(reason) = reject_reason {
                         held.update(|s| s.busy = false);
                         conn.answer(Answer::Decline);
                         let _ = shared
                             .event_tx
-                            .send(EngineEvent::TransferRejected {
-                                id,
-                                reason: "visibility policy blocked incoming offer".to_string(),
-                            })
-                            .await;
-                        while let Some(ev) = conn.poll() {
-                            pending.push_back(ev);
-                        }
-                        continue;
-                    }
-
-                    // CI-06: Pre-validate /Ask metadata (names, item count, file/folder/total size)
-                    // BEFORE presenting or accepting /Ask.
-                    if let Err(err) = validate_ask_offer(&ask.offer, &shared.limits) {
-                        held.update(|s| s.busy = false);
-                        conn.answer(Answer::Decline);
-                        let _ = shared
-                            .event_tx
-                            .send(EngineEvent::TransferRejected {
-                                id,
-                                reason: err.to_string(),
-                            })
+                            .send(EngineEvent::TransferRejected { id, reason })
                             .await;
                         while let Some(ev) = conn.poll() {
                             pending.push_back(ev);
@@ -1516,14 +1522,6 @@ async fn handle_receiver_connection(
                         .await;
                 }
                 ProtoReceiverEvent::UploadStarted => {
-                    if poll_cancel_signal(&mut cancel_rx) {
-                        drop(cancel_guard.take());
-                        held.update(|s| s.busy = false);
-                        let err = CoreError::AirDropProtocol {
-                            reason: "incoming transfer cancelled by user".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    }
                     // CI-12: Always read the LIVE current `destination_dir` so `set_receive_dir`
                     // immediately stages uploads onto the target volume (zero cross-volume copy).
                     let dest = shared
@@ -1554,75 +1552,46 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::CreateDir(rel_path) => {
-                    if poll_cancel_signal(&mut cancel_rx) {
-                        drop(cancel_guard.take());
-                        held.update(|s| s.busy = false);
-                        drop(staging.take());
-                        let err = CoreError::AirDropProtocol {
-                            reason: "incoming transfer cancelled by user".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    }
-                    let Some(s) = staging.as_mut() else {
-                        let err = CoreError::AirDropProtocol {
+                    let res = staging
+                        .as_mut()
+                        .ok_or_else(|| CoreError::AirDropProtocol {
                             reason: "CreateDir arrived without active staging".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    };
-                    let rel_str = rel_path.to_string();
-                    if let Err(err) = s.create_dir(&rel_str) {
+                        })
+                        .and_then(|s| s.create_dir(&rel_path.to_string()).map(|_| ()));
+                    if let Err(err) = res {
                         drop(staging);
                         return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
                     }
                 }
                 ProtoReceiverEvent::CreateFile(rel_path) => {
-                    if poll_cancel_signal(&mut cancel_rx) {
-                        drop(cancel_guard.take());
-                        held.update(|s| s.busy = false);
-                        drop(staging.take());
-                        let err = CoreError::AirDropProtocol {
-                            reason: "incoming transfer cancelled by user".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    }
-                    let Some(s) = staging.as_mut() else {
-                        let err = CoreError::AirDropProtocol {
+                    let res = staging
+                        .as_mut()
+                        .ok_or_else(|| CoreError::AirDropProtocol {
                             reason: "CreateFile arrived without active staging".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    };
-                    let rel_str = rel_path.to_string();
-                    if let Err(err) = s.open_active_file(&rel_str) {
+                        })
+                        .and_then(|s| s.open_active_file(&rel_path.to_string()).map(|_| ()));
+                    if let Err(err) = res {
                         drop(staging);
                         return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
                     }
                 }
                 ProtoReceiverEvent::Data(data) => {
-                    if poll_cancel_signal(&mut cancel_rx) {
-                        drop(cancel_guard.take());
-                        held.update(|s| s.busy = false);
-                        drop(staging.take());
-                        let err = CoreError::AirDropProtocol {
-                            reason: "incoming transfer cancelled by user".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    }
                     let chunk_len = data.len() as u64;
-                    let Some(s) = staging.as_mut() else {
-                        let err = CoreError::AirDropProtocol {
+                    let res = staging
+                        .as_mut()
+                        .ok_or_else(|| CoreError::AirDropProtocol {
                             reason: "upload data arrived without active staging".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    };
-                    if let Err(err) = s.write_active_chunk(&data) {
+                        })
+                        .and_then(|s| s.write_active_chunk(&data));
+                    if let Err(err) = res {
                         drop(staging);
                         return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
                     }
                     received_bytes = received_bytes.saturating_add(chunk_len);
                     let now = StdInstant::now();
-                    let should_emit = last_progress_emit
-                        .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL);
-                    if should_emit {
+                    if last_progress_emit
+                        .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL)
+                    {
                         shared.emit_receive_progress(
                             id,
                             received_bytes,
@@ -1632,15 +1601,6 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::EndFile => {
-                    if poll_cancel_signal(&mut cancel_rx) {
-                        drop(cancel_guard.take());
-                        held.update(|s| s.busy = false);
-                        drop(staging.take());
-                        let err = CoreError::AirDropProtocol {
-                            reason: "incoming transfer cancelled by user".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    }
                     if let Some(s) = staging.as_mut()
                         && let Err(err) = s.finish_active_file()
                     {
@@ -1649,15 +1609,6 @@ async fn handle_receiver_connection(
                     }
                 }
                 ProtoReceiverEvent::UploadComplete => {
-                    if poll_cancel_signal(&mut cancel_rx) {
-                        drop(cancel_guard.take());
-                        held.update(|s| s.busy = false);
-                        drop(staging.take());
-                        let err = CoreError::AirDropProtocol {
-                            reason: "incoming transfer cancelled by user".to_string(),
-                        };
-                        return fail_upload_connection(&mut tls, &shared.event_tx, id, err).await;
-                    }
                     accepted_file_transfer = false;
                     cancel_rx = None;
                     cancel_guard = None;
@@ -1667,29 +1618,29 @@ async fn handle_receiver_connection(
                         received_bytes,
                         expected_total_bytes.max(received_bytes),
                     );
-                    let Some(staged) = staging.take() else {
-                        let err = CoreError::AirDropProtocol {
+                    // CI-05 + CI-06 + CI-12: Offload commit off the async executor BEFORE calling
+                    // `conn.finish_upload(...)` so HTTP 500 is returned on failure while staged
+                    // files are preserved in a recovery quarantine directory.
+                    let outcome_res: Result<crate::staging::CommitOutcome> = match staging.take() {
+                        None => Err(CoreError::AirDropProtocol {
                             reason: "UploadComplete arrived without active staging".to_string(),
-                        };
-                        conn.finish_upload(Err(err.to_string()));
-                        let _ = shared
-                            .event_tx
-                            .send(EngineEvent::TransferFailed { id, error: err })
-                            .await;
-                        while let Some(ev) = conn.poll() {
-                            pending.push_back(ev);
+                        }),
+                        Some(staged) => {
+                            match tokio::task::spawn_blocking(move || staged.commit_or_preserve(id))
+                                .await
+                            {
+                                Ok(Ok(outcome)) => Ok(outcome),
+                                Ok(Err((err, recovery_dir))) => {
+                                    Err(attach_recovery_path(err, recovery_dir.as_deref()))
+                                }
+                                Err(join_err) => Err(CoreError::AirDropProtocol {
+                                    reason: format!("safe commit worker panicked: {join_err}"),
+                                }),
+                            }
                         }
-                        continue;
                     };
-
-                    // CI-05 + CI-06 + CI-12: Offload commit off the async executor AND execute
-                    // BEFORE calling `conn.finish_upload(...)` so HTTP 500 is returned on failure,
-                    // while preserving all staged files in a recovery quarantine directory!
-                    let commit_res =
-                        tokio::task::spawn_blocking(move || staged.commit_or_preserve(id)).await;
-
-                    match commit_res {
-                        Ok(Ok(outcome)) => {
+                    match outcome_res {
+                        Ok(outcome) => {
                             conn.finish_upload(Ok(()));
                             let _ = shared
                                 .event_tx
@@ -1702,21 +1653,7 @@ async fn handle_receiver_connection(
                                 }))
                                 .await;
                         }
-                        Ok(Err((err, recovery_dir))) => {
-                            let surfaced_err = attach_recovery_path(err, recovery_dir.as_deref());
-                            conn.finish_upload(Err(surfaced_err.to_string()));
-                            let _ = shared
-                                .event_tx
-                                .send(EngineEvent::TransferFailed {
-                                    id,
-                                    error: surfaced_err,
-                                })
-                                .await;
-                        }
-                        Err(join_err) => {
-                            let err = CoreError::AirDropProtocol {
-                                reason: format!("safe commit worker panicked: {join_err}"),
-                            };
+                        Err(err) => {
                             conn.finish_upload(Err(err.to_string()));
                             let _ = shared
                                 .event_tx
@@ -1731,27 +1668,17 @@ async fn handle_receiver_connection(
                     cancel_rx = None;
                     cancel_guard = None;
                     held.update(|s| s.busy = false);
-                    let _ = shared
-                        .event_tx
-                        .send(EngineEvent::TransferFailed {
-                            id,
-                            error: CoreError::AirDropProtocol { reason },
-                        })
-                        .await;
+                    emit_protocol_fail(&shared.event_tx, id, reason).await;
                 }
                 ProtoReceiverEvent::Close => {
                     if accepted_file_transfer || staging.is_some() {
                         drop(staging.take());
-                        let _ = shared
-                            .event_tx
-                            .send(EngineEvent::TransferFailed {
-                                id,
-                                error: CoreError::AirDropProtocol {
-                                    reason: "peer closed connection before upload completed"
-                                        .to_string(),
-                                },
-                            })
-                            .await;
+                        emit_protocol_fail(
+                            &shared.event_tx,
+                            id,
+                            "peer closed connection before upload completed",
+                        )
+                        .await;
                     }
                     let _ = tls.shutdown().await;
                     return Ok(());
@@ -1774,22 +1701,7 @@ async fn handle_receiver_connection(
                 if cancel_res.is_ok() {
                     held.update(|s| s.busy = false);
                     if answer.take().is_some() {
-                        conn.answer(Answer::Decline);
-                        while let Some(ev) = conn.poll() {
-                            if let ProtoReceiverEvent::Transmit(bytes) = ev {
-                                let _ = tls.write_plaintext_and_flush(&bytes).await;
-                            }
-                        }
-                        let _ = tls.shutdown().await;
-                        let _ = shared
-                            .event_tx
-                            .send(EngineEvent::TransferFailed {
-                                id,
-                                error: CoreError::AirDropProtocol {
-                                    reason: "incoming transfer cancelled by user".to_string(),
-                                },
-                            })
-                            .await;
+                        decline_cancelled_offer(&mut conn, &mut tls, &shared.event_tx, id).await;
                         return Ok(());
                     }
                     drop(staging.take());
@@ -1805,16 +1717,12 @@ async fn handle_receiver_connection(
                         eof = true;
                         conn.receive_eof();
                         if accepted_file_transfer && staging.is_none() {
-                            let _ = shared
-                                .event_tx
-                                .send(EngineEvent::TransferFailed {
-                                    id,
-                                    error: CoreError::AirDropProtocol {
-                                        reason: "sender disconnected before starting /Upload"
-                                            .to_string(),
-                                    },
-                                })
-                                .await;
+                            emit_protocol_fail(
+                                &shared.event_tx,
+                                id,
+                                "sender disconnected before starting /Upload",
+                            )
+                            .await;
                             let _ = tls.shutdown().await;
                             return Ok(());
                         }
@@ -1841,16 +1749,8 @@ async fn handle_receiver_connection(
                         if prompting {
                             let _ = shared.event_tx.try_send(EngineEvent::Withdrawn { id });
                         }
-                        if staging.take().is_some() {
-                            let _ = shared
-                                .event_tx
-                                .send(EngineEvent::TransferFailed {
-                                    id,
-                                    error: CoreError::AirDropProtocol {
-                                        reason: e.to_string(),
-                                    },
-                                })
-                                .await;
+                        if staging.take().is_some() || accepted_file_transfer {
+                            emit_protocol_fail(&shared.event_tx, id, e.to_string()).await;
                         }
                         return Err(e);
                     }
@@ -1880,22 +1780,7 @@ async fn handle_receiver_connection(
                 } else if poll_cancel_signal(&mut cancel_rx) {
                     drop(cancel_guard.take());
                     held.update(|s| s.busy = false);
-                    conn.answer(Answer::Decline);
-                    while let Some(ev) = conn.poll() {
-                        if let ProtoReceiverEvent::Transmit(bytes) = ev {
-                            let _ = tls.write_plaintext_and_flush(&bytes).await;
-                        }
-                    }
-                    let _ = tls.shutdown().await;
-                    let _ = shared
-                        .event_tx
-                        .send(EngineEvent::TransferFailed {
-                            id,
-                            error: CoreError::AirDropProtocol {
-                                reason: "incoming transfer cancelled by user".to_string(),
-                            },
-                        })
-                        .await;
+                    decline_cancelled_offer(&mut conn, &mut tls, &shared.event_tx, id).await;
                     return Ok(());
                 } else if ask_is_files {
                     accepted_file_transfer = true;
@@ -1906,6 +1791,37 @@ async fn handle_receiver_connection(
         }
         let _ = &cancel_guard;
     }
+}
+
+async fn emit_protocol_fail(
+    event_tx: &mpsc::Sender<EngineEvent>,
+    id: u64,
+    reason: impl Into<String>,
+) {
+    let _ = event_tx
+        .send(EngineEvent::TransferFailed {
+            id,
+            error: CoreError::AirDropProtocol {
+                reason: reason.into(),
+            },
+        })
+        .await;
+}
+
+async fn decline_cancelled_offer(
+    conn: &mut ReceiverConnection,
+    tls: &mut AsyncTlsStream<ServerConnection>,
+    event_tx: &mpsc::Sender<EngineEvent>,
+    id: u64,
+) {
+    conn.answer(Answer::Decline);
+    while let Some(ev) = conn.poll() {
+        if let ProtoReceiverEvent::Transmit(bytes) = ev {
+            let _ = tls.write_plaintext_and_flush(&bytes).await;
+        }
+    }
+    let _ = tls.shutdown().await;
+    emit_protocol_fail(event_tx, id, "incoming transfer cancelled by user").await;
 }
 
 async fn fail_upload_connection(
@@ -2010,8 +1926,19 @@ impl MdnsAdvertState {
 // AirDropEngine
 // ============================================================================
 
-struct EngineTasks {
-    receiver_task: Option<JoinHandle<()>>,
+fn prepare_receive_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|e| CoreError::io("create receive_dir", e))?;
+    }
+    verify_no_reparse_or_symlink(dir, dir)?;
+    if matches!(volume_supports_ads(dir), Ok(false)) {
+        tracing::warn!(
+            dir = %dir.display(),
+            "receive directory volume does not support NTFS Alternate Data Streams (e.g. exFAT/FAT32); Mark-of-the-Web Zone.Identifier stamping will be skipped with warning"
+        );
+    }
+    let _ = prune_stale_staging_dirs(dir);
+    Ok(())
 }
 
 /// High-level AirDrop engine combining `owly-airdrop` TLS/HTTPS/mDNS with
@@ -2020,22 +1947,17 @@ struct EngineTasks {
 pub struct AirDropEngine {
     config: AirDropConfig,
     computer_name: Arc<RwLock<String>>,
+    proto_cfg: Arc<RwLock<Arc<ReceiverProtoConfig>>>,
     identity: Identity,
-    server_tls: Arc<ServerConfig>,
     local_addr: SocketAddrV6,
     visibility: Arc<RwLock<VisibilityMode>>,
     destination_dir: Arc<RwLock<PathBuf>>,
-    outbound_identity: Arc<RwLock<Option<OutboundIdentity>>>,
     discover_authorizer: Arc<RwLock<Option<DiscoverAuthorizer>>>,
     sender: Arc<RwLock<Arc<AirDropSender>>>,
-    motw: Arc<dyn MotwWriter>,
-    event_tx: mpsc::Sender<EngineEvent>,
-    transfer_ids: Arc<AtomicU64>,
-    discovered_records: Arc<Mutex<HashMap<Ipv6Addr, Vec<u8>>>>,
     receive_progress_tx: ReceiveProgressSender,
     active_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
-    tasks: Mutex<EngineTasks>,
-    rebind_lock: tokio::sync::Mutex<()>,
+    receiver_slots: Arc<Mutex<ConnectionSlots>>,
+    receiver_task: Mutex<Option<JoinHandle<()>>>,
     mdns_state: Arc<Mutex<MdnsAdvertState>>,
     mdns_registrar: Arc<dyn MdnsRegistrar>,
     rt_handle: tokio::runtime::Handle,
@@ -2057,31 +1979,25 @@ impl AirDropEngine {
     ) -> Result<(Self, mpsc::Receiver<EngineEvent>)> {
         ensure_crypto_provider();
 
-        if !config.destination_dir.exists() {
-            fs::create_dir_all(&config.destination_dir)
-                .map_err(|e| CoreError::io("create destination_dir", e))?;
-        }
-        verify_no_reparse_or_symlink(&config.destination_dir, &config.destination_dir)?;
-
-        // CI-05: Warn clearly when the configured destination volume does not support NTFS ADS.
-        if matches!(volume_supports_ads(&config.destination_dir), Ok(false)) {
-            tracing::warn!(
-                dir = %config.destination_dir.display(),
-                "destination directory volume does not support NTFS Alternate Data Streams (e.g. exFAT/FAT32); Mark-of-the-Web Zone.Identifier stamping will be skipped with warning"
-            );
-        }
-
-        // CI-12: Prune stale orphan `.justdrop-intake-*` / `.justdrop-staging-*` dirs on startup.
-        let _ = prune_stale_staging_dirs(&config.destination_dir);
-
-        let identity = match &config.identity_dir {
-            Some(dir) => Identity::load_or_generate(dir).map_err(|e| CoreError::TlsError {
-                reason: format!("failed to load or generate TLS identity: {e}"),
-            })?,
-            None => Identity::generate().map_err(|e| CoreError::TlsError {
-                reason: format!("failed to generate ephemeral TLS identity: {e}"),
-            })?,
-        };
+        // Offload blocking filesystem checks, orphan staging pruning, and TLS keypair/cert
+        // loading/generation so `start()` never stalls Tokio async worker threads.
+        let dest_for_init = config.destination_dir.clone();
+        let identity_dir = config.identity_dir.clone();
+        let identity = tokio::task::spawn_blocking(move || -> Result<Identity> {
+            prepare_receive_dir(&dest_for_init)?;
+            match identity_dir {
+                Some(dir) => Identity::load_or_generate(&dir).map_err(|e| CoreError::TlsError {
+                    reason: format!("failed to load or generate TLS identity: {e}"),
+                }),
+                None => Identity::generate().map_err(|e| CoreError::TlsError {
+                    reason: format!("failed to generate ephemeral TLS identity: {e}"),
+                }),
+            }
+        })
+        .await
+        .map_err(|e| CoreError::AirDropProtocol {
+            reason: format!("AirDrop startup initialization task failed: {e}"),
+        })??;
 
         let server_tls = owly_tls::server_config(&identity).map_err(|e| CoreError::TlsError {
             reason: format!("failed to build AirDrop TLS server config: {e}"),
@@ -2114,18 +2030,21 @@ impl AirDropEngine {
         let computer_name = Arc::new(RwLock::new(config.computer_name.clone()));
         let visibility = Arc::new(RwLock::new(config.visibility));
         let destination_dir = Arc::new(RwLock::new(config.destination_dir.clone()));
-        let outbound_identity = Arc::new(RwLock::new(config.outbound_identity.clone()));
         let discover_authorizer = Arc::new(RwLock::new(config.discover_authorizer.clone()));
         let (event_tx, event_rx) = mpsc::channel(64);
         let transfer_ids = Arc::new(AtomicU64::new(1));
         let discovered_records = Arc::new(Mutex::new(HashMap::new()));
         let receive_progress_tx: ReceiveProgressSender = Arc::new(RwLock::new(None));
         let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let receiver_slots: Arc<Mutex<ConnectionSlots>> = Arc::default();
 
-        let rx_proto_cfg = Arc::new(build_receiver_proto_config(&config, &config.computer_name));
+        let proto_cfg = Arc::new(RwLock::new(Arc::new(build_receiver_proto_config(
+            &config,
+            &config.computer_name,
+        ))));
         let receiver_shared = Arc::new(ReceiverShared {
-            server_tls: Arc::clone(&server_tls),
-            proto_cfg: rx_proto_cfg,
+            server_tls,
+            proto_cfg: Arc::clone(&proto_cfg),
             idle_timeout: config.idle_timeout,
             dest_dir: Arc::clone(&destination_dir),
             limits: config.receive_limits,
@@ -2133,13 +2052,13 @@ impl AirDropEngine {
             delegate_contacts_only: config.delegate_contacts_only,
             hide_discover_when_off: config.hide_discover_when_off,
             discover_authorizer: Arc::clone(&discover_authorizer),
-            motw: Arc::clone(&motw),
-            event_tx: event_tx.clone(),
-            transfer_ids: Arc::clone(&transfer_ids),
-            discovered_records: Arc::clone(&discovered_records),
+            motw,
+            event_tx,
+            transfer_ids,
+            discovered_records,
             receive_progress_tx: Arc::clone(&receive_progress_tx),
             active_cancels: Arc::clone(&active_cancels),
-            slots: Arc::default(),
+            slots: Arc::clone(&receiver_slots),
         });
         let receiver_task = spawn_receiver_listener(listener, receiver_shared);
 
@@ -2149,24 +2068,17 @@ impl AirDropEngine {
             Self {
                 config,
                 computer_name,
+                proto_cfg,
                 identity,
-                server_tls,
                 local_addr,
                 visibility,
                 destination_dir,
-                outbound_identity,
                 discover_authorizer,
                 sender: Arc::new(RwLock::new(sender)),
-                motw,
-                event_tx,
-                transfer_ids,
-                discovered_records,
                 receive_progress_tx,
                 active_cancels,
-                tasks: Mutex::new(EngineTasks {
-                    receiver_task: Some(receiver_task),
-                }),
-                rebind_lock: tokio::sync::Mutex::new(()),
+                receiver_slots,
+                receiver_task: Mutex::new(Some(receiver_task)),
                 mdns_state: Arc::new(Mutex::new(MdnsAdvertState::default())),
                 mdns_registrar,
                 rt_handle,
@@ -2206,120 +2118,29 @@ impl AirDropEngine {
 
     /// Returns `true` if the AirDrop HTTPS receiver task is currently active.
     pub fn is_receiver_alive(&self) -> bool {
-        self.tasks
+        self.receiver_task
             .lock()
             .ok()
-            .is_some_and(|g| g.receiver_task.as_ref().is_some_and(|h| !h.is_finished()))
+            .is_some_and(|g| g.as_ref().is_some_and(|h| !h.is_finished()))
     }
 
     /// Updates the live AirDrop computer name for both `/Discover` + `/Ask` receiver
-    /// responses and outbound `Sender` requests without dropping the bound listener.
+    /// responses and outbound `Sender` requests atomically in place without dropping the
+    /// bound listener or rebuilding TLS configs.
     pub async fn set_computer_name(&self, new_name: impl Into<String>) -> Result<()> {
         let new_name = new_name.into();
-        let _rebind = self.rebind_lock.lock().await;
-
-        let old_name = self.computer_name();
-        if old_name == new_name && self.is_receiver_alive() {
+        if self.computer_name() == new_name {
             return Ok(());
         }
 
-        let current_outbound_id = self.outbound_identity.read().ok().and_then(|g| g.clone());
-        let new_sender = Arc::new(AirDropSender::new(
-            &self.config,
-            &new_name,
-            current_outbound_id.as_ref(),
-        )?);
+        let next_proto = Arc::new(build_receiver_proto_config(&self.config, &new_name));
+        let next_sender = Arc::new(self.current_sender()?.with_computer_name(&new_name));
 
-        let old_rx = {
-            let mut guard = self.tasks.lock().map_err(|_| CoreError::AirDropProtocol {
-                reason: "AirDrop engine task mutex poisoned".to_string(),
-            })?;
-            guard.receiver_task.take()
-        };
-        if let Some(h) = old_rx {
-            h.abort();
-            let _ = h.await;
-        }
-
-        let mut last_err = None;
-        let mut rebound = None;
-        for attempt in 0..10 {
-            match TcpListener::bind(self.local_addr).await {
-                Ok(listener) => {
-                    rebound = Some(listener);
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 9 {
-                        let backoff_ms = 15 + (attempt as u64) * 5;
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    }
-                }
-            }
-        }
-        let Some(listener) = rebound else {
-            // Rollback: attempt to rebind the receiver with `old_name` so the engine stays healthy.
-            if let Ok(rb_listener) = TcpListener::bind(self.local_addr).await {
-                let rb_shared = Arc::new(ReceiverShared {
-                    server_tls: Arc::clone(&self.server_tls),
-                    proto_cfg: Arc::new(build_receiver_proto_config(&self.config, &old_name)),
-                    idle_timeout: self.config.idle_timeout,
-                    dest_dir: Arc::clone(&self.destination_dir),
-                    limits: self.config.receive_limits,
-                    visibility: Arc::clone(&self.visibility),
-                    delegate_contacts_only: self.config.delegate_contacts_only,
-                    hide_discover_when_off: self.config.hide_discover_when_off,
-                    discover_authorizer: Arc::clone(&self.discover_authorizer),
-                    motw: Arc::clone(&self.motw),
-                    event_tx: self.event_tx.clone(),
-                    transfer_ids: Arc::clone(&self.transfer_ids),
-                    discovered_records: Arc::clone(&self.discovered_records),
-                    receive_progress_tx: Arc::clone(&self.receive_progress_tx),
-                    active_cancels: Arc::clone(&self.active_cancels),
-                    slots: Arc::default(),
-                });
-                let receiver_task = spawn_receiver_listener(rb_listener, rb_shared);
-                if let Ok(mut guard) = self.tasks.lock() {
-                    guard.receiver_task = Some(receiver_task);
-                }
-            }
-            return Err(CoreError::AirDropProtocol {
-                reason: format!(
-                    "failed to rebind AirDrop HTTPS receiver on {} with updated device name: {}",
-                    self.local_addr,
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "unknown bind error".to_string())
-                ),
-            });
-        };
-
-        let shared = Arc::new(ReceiverShared {
-            server_tls: Arc::clone(&self.server_tls),
-            proto_cfg: Arc::new(build_receiver_proto_config(&self.config, &new_name)),
-            idle_timeout: self.config.idle_timeout,
-            dest_dir: Arc::clone(&self.destination_dir),
-            limits: self.config.receive_limits,
-            visibility: Arc::clone(&self.visibility),
-            delegate_contacts_only: self.config.delegate_contacts_only,
-            hide_discover_when_off: self.config.hide_discover_when_off,
-            discover_authorizer: Arc::clone(&self.discover_authorizer),
-            motw: Arc::clone(&self.motw),
-            event_tx: self.event_tx.clone(),
-            transfer_ids: Arc::clone(&self.transfer_ids),
-            discovered_records: Arc::clone(&self.discovered_records),
-            receive_progress_tx: Arc::clone(&self.receive_progress_tx),
-            active_cancels: Arc::clone(&self.active_cancels),
-            slots: Arc::default(),
-        });
-        let receiver_task = spawn_receiver_listener(listener, shared);
-
-        if let Ok(mut guard) = self.tasks.lock() {
-            guard.receiver_task = Some(receiver_task);
+        if let Ok(mut guard) = self.proto_cfg.write() {
+            *guard = next_proto;
         }
         if let Ok(mut guard) = self.sender.write() {
-            *guard = new_sender;
+            *guard = next_sender;
         }
         if let Ok(mut guard) = self.computer_name.write() {
             *guard = new_name;
@@ -2332,9 +2153,6 @@ impl AirDropEngine {
     pub fn set_outbound_identity(&self, identity: Option<OutboundIdentity>) -> Result<()> {
         let name = self.computer_name();
         let new_sender = Arc::new(AirDropSender::new(&self.config, &name, identity.as_ref())?);
-        if let Ok(mut guard) = self.outbound_identity.write() {
-            *guard = identity;
-        }
         if let Ok(mut guard) = self.sender.write() {
             *guard = new_sender;
         }
@@ -2391,17 +2209,7 @@ impl AirDropEngine {
     /// cross-volume copies and old-drive disk exhaustion), warns if the target volume lacks
     /// NTFS ADS support (exFAT/FAT32), and prunes stale orphan staging dirs in `dir`.
     pub fn set_receive_dir(&self, dir: PathBuf) -> Result<()> {
-        if !dir.exists() {
-            fs::create_dir_all(&dir).map_err(|e| CoreError::io("create receive_dir", e))?;
-        }
-        verify_no_reparse_or_symlink(&dir, &dir)?;
-        if matches!(volume_supports_ads(&dir), Ok(false)) {
-            tracing::warn!(
-                dir = %dir.display(),
-                "selected receive directory volume does not support NTFS Alternate Data Streams (e.g. exFAT/FAT32); Mark-of-the-Web Zone.Identifier stamping will be skipped with warning"
-            );
-        }
-        let _ = prune_stale_staging_dirs(&dir);
+        prepare_receive_dir(&dir)?;
         if let Ok(mut guard) = self.destination_dir.write() {
             *guard = dir;
         }
@@ -2464,35 +2272,13 @@ impl AirDropEngine {
         receiver_flags: u32,
         progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
     ) -> Result<SendOutcome> {
-        let (owly_tx, forward_task) = match progress_tx {
-            Some(user_tx) => {
-                let (tx, mut rx) = mpsc::unbounded_channel::<SenderEvent>();
-                let handle = tokio::spawn(async move {
-                    while let Some(ev) = rx.recv().await {
-                        if let SenderEvent::Progress(p) = ev {
-                            let _ = user_tx.send(TransferProgress {
-                                bytes_transferred: p.sent,
-                                total_bytes: p.total,
-                            });
-                        }
-                    }
-                });
-                (Some(tx), Some(handle))
-            }
-            None => (None, None),
-        };
-
         let sender = self.current_sender()?;
         let outcome = sender
-            .send(target, payload, receiver_flags, owly_tx)
+            .send(target, payload, receiver_flags, progress_tx.as_ref())
             .await
             .map_err(|e| CoreError::AirDropProtocol {
                 reason: format!("AirDrop send failed: {e}"),
             })?;
-
-        if let Some(handle) = forward_task {
-            let _ = handle.await;
-        }
 
         Ok(match outcome {
             SenderOutcome::Delivered => SendOutcome::Delivered,
@@ -2548,9 +2334,13 @@ impl AirDropEngine {
             let mut guard = self.mdns_state.lock().map_err(|_| CoreError::MdnsError {
                 reason: "mDNS state mutex poisoned".to_string(),
             })?;
+            let visible = self.visibility() != VisibilityMode::Off;
+            if visible && guard.desired == Some((scope_id, burst)) && guard.active_guard.is_some() {
+                return Ok(());
+            }
             guard.desired = Some((scope_id, burst));
             guard.stop_active();
-            if self.visibility() == VisibilityMode::Off {
+            if !visible {
                 return Ok(());
             }
             guard.generation
@@ -2682,30 +2472,32 @@ impl AirDropEngine {
 
     /// Cancels all active incoming transfers currently registered with this engine.
     pub fn cancel_all_incoming_transfers(&self) -> usize {
-        let drained: Vec<oneshot::Sender<()>> = self
-            .active_cancels
+        self.active_cancels
             .lock()
             .ok()
-            .map(|mut guard| guard.drain().map(|(_, tx)| tx).collect())
-            .unwrap_or_default();
-        let mut cancelled = 0usize;
-        for tx in drained {
-            if tx.send(()).is_ok() {
-                cancelled += 1;
-            }
-        }
-        cancelled
+            .map(|mut guard| guard.drain().map(|(_, tx)| tx).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|tx| tx.send(()).ok())
+            .count()
     }
 
-    /// Stops the receiver listener, cancels active incoming transfers, and stops managed mDNS
-    /// advertising cleanly via shared reference.
+    /// Stops the receiver listener, aborts active connection tasks, cancels active incoming
+    /// transfers, and stops managed mDNS advertising cleanly via shared reference.
     pub fn stop(&self) {
         self.stop_mdns_advertising();
         let _ = self.cancel_all_incoming_transfers();
-        if let Ok(mut guard) = self.tasks.lock()
-            && let Some(h) = guard.receiver_task.take()
+        if let Ok(mut guard) = self.receiver_task.lock()
+            && let Some(h) = guard.take()
         {
             h.abort();
+        }
+        if let Ok(mut slots) = self.receiver_slots.lock() {
+            for (_, slot) in slots.held.drain() {
+                if let Some(abort) = slot.abort {
+                    abort.abort();
+                }
+            }
         }
     }
 
@@ -2725,6 +2517,13 @@ impl Drop for AirDropEngine {
 /// and [`ReceiveLimits`] (including item count, per-file size, directory size, and total
 /// transfer size) BEFORE prompting or accepting `/Ask`.
 pub fn validate_ask_offer(offer: &Offer, limits: &ReceiveLimits) -> Result<()> {
+    let check_limit = |limit: &'static str, actual: u64, max: u64| -> Result<()> {
+        if actual > max {
+            Err(CoreError::LimitExceeded { limit, actual, max })
+        } else {
+            Ok(())
+        }
+    };
     match offer {
         Offer::Urls(urls) => {
             if urls.is_empty() {
@@ -2732,14 +2531,7 @@ pub fn validate_ask_offer(offer: &Offer, limits: &ReceiveLimits) -> Result<()> {
                     reason: "empty URL offer".to_string(),
                 });
             }
-            if urls.len() > limits.max_files {
-                return Err(CoreError::LimitExceeded {
-                    limit: "max_files",
-                    actual: urls.len() as u64,
-                    max: limits.max_files as u64,
-                });
-            }
-            Ok(())
+            check_limit("max_files", urls.len() as u64, limits.max_files as u64)
         }
         Offer::Files(files) => {
             if files.is_empty() {
@@ -2747,13 +2539,7 @@ pub fn validate_ask_offer(offer: &Offer, limits: &ReceiveLimits) -> Result<()> {
                     reason: "empty file offer".to_string(),
                 });
             }
-            if files.len() > limits.max_files {
-                return Err(CoreError::LimitExceeded {
-                    limit: "max_files",
-                    actual: files.len() as u64,
-                    max: limits.max_files as u64,
-                });
-            }
+            check_limit("max_files", files.len() as u64, limits.max_files as u64)?;
             let mut declared_total: u64 = 0;
             for file in files {
                 // Enforce Windows-safe rules on BOTH display name and BOM path.
@@ -2777,19 +2563,10 @@ pub fn validate_ask_offer(offer: &Offer, limits: &ReceiveLimits) -> Result<()> {
                 }
 
                 if let Some(size) = file.size {
-                    if !file.is_directory && size > limits.max_file_bytes {
-                        return Err(CoreError::LimitExceeded {
-                            limit: "max_file_bytes",
-                            actual: size,
-                            max: limits.max_file_bytes,
-                        });
-                    }
-                    if file.is_directory && size > limits.max_total_bytes {
-                        return Err(CoreError::LimitExceeded {
-                            limit: "max_total_bytes",
-                            actual: size,
-                            max: limits.max_total_bytes,
-                        });
+                    if !file.is_directory {
+                        check_limit("max_file_bytes", size, limits.max_file_bytes)?;
+                    } else {
+                        check_limit("max_total_bytes", size, limits.max_total_bytes)?;
                     }
                     declared_total =
                         declared_total
@@ -2799,13 +2576,7 @@ pub fn validate_ask_offer(offer: &Offer, limits: &ReceiveLimits) -> Result<()> {
                                 actual: u64::MAX,
                                 max: limits.max_total_bytes,
                             })?;
-                    if declared_total > limits.max_total_bytes {
-                        return Err(CoreError::LimitExceeded {
-                            limit: "max_total_bytes",
-                            actual: declared_total,
-                            max: limits.max_total_bytes,
-                        });
-                    }
+                    check_limit("max_total_bytes", declared_total, limits.max_total_bytes)?;
                 }
             }
             Ok(())
@@ -2914,6 +2685,11 @@ mod tests {
             state.last_instance.lock().unwrap().as_deref(),
             Some(engine.sender_id())
         );
+
+        // Repeat start_mdns_advertising with identical params is an idempotent no-op.
+        engine.start_mdns_advertising(7, None).await.unwrap();
+        assert_eq!(state.registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(state.active.load(Ordering::SeqCst), 1);
 
         // Switching to Off immediately unregisters mDNS!
         engine.set_visibility(VisibilityMode::Off);
