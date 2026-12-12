@@ -4032,50 +4032,7 @@ impl ServiceRuntime {
     /// BEFORE re-acquiring an auto-released PCIe radio so bad RPC parameters never tear down
     /// host OEM Wi-Fi.
     fn prevalidate_outbound_target(&self, target: &str) -> Result<()> {
-        let target_addr = {
-            let guard = self.lock_inner()?;
-            let can_send = guard.state_machine.state().is_running()
-                || (guard.state_machine.state() == RadioLifecycleState::Idle
-                    && guard.auto_released_pcie);
-            if !can_send {
-                return Err(ServiceError::NotRunning {
-                    state: guard.state_machine.state().to_string(),
-                });
-            }
-            let alias_ip = guard.peer_aliases.get(target).copied();
-            let matched = guard
-                .peers
-                .iter()
-                .find(|p| {
-                    p.peer_id == target
-                        || p.address == target
-                        || alias_ip.is_some_and(|ip| {
-                            p.address
-                                .parse::<SocketAddrV6>()
-                                .ok()
-                                .is_some_and(|a| *a.ip() == ip)
-                        })
-                })
-                .map(|p| p.address.clone())
-                .or_else(|| {
-                    lookup_auto_release_cache(&guard.auto_release_peer_cache, target)
-                        .map(|(addr, _)| addr)
-                });
-            let addr_str = matched.unwrap_or_else(|| target.to_string());
-            addr_str.parse::<SocketAddrV6>().map_err(|_| {
-                invalid_params(format!(
-                    "target '{target}' is neither a known peer_id nor a valid IPv6 SocketAddr"
-                ))
-            })?
-        };
-        let ip = *target_addr.ip();
-        let allowed_link_local = is_in_fe80_slash_64(ip) && target_addr.scope_id() != 0;
-        let allowed_loopback = self.config.allow_loopback_send_target && ip.is_loopback();
-        if !allowed_link_local && !allowed_loopback {
-            return Err(invalid_params(format!(
-                "outbound AirDrop target '{target_addr}' rejected: must be a fe80::/64 link-local address with scope ID"
-            )));
-        }
+        let _ = self.resolve_outbound_target_inner(target, true)?;
         Ok(())
     }
 
@@ -4134,9 +4091,21 @@ impl ServiceRuntime {
     }
 
     fn resolve_outbound_target(&self, target: &str) -> Result<(SocketAddrV6, Option<u32>)> {
+        self.resolve_outbound_target_inner(target, false)
+    }
+
+    fn resolve_outbound_target_inner(
+        &self,
+        target: &str,
+        allow_auto_released_idle: bool,
+    ) -> Result<(SocketAddrV6, Option<u32>)> {
         let (target_addr, cached_receiver_flags) = {
             let guard = self.lock_inner()?;
-            if !guard.state_machine.state().is_running() {
+            let can_send = guard.state_machine.state().is_running()
+                || (allow_auto_released_idle
+                    && guard.state_machine.state() == RadioLifecycleState::Idle
+                    && guard.auto_released_pcie);
+            if !can_send {
                 return Err(ServiceError::NotRunning {
                     state: guard.state_machine.state().to_string(),
                 });
@@ -4179,7 +4148,7 @@ impl ServiceRuntime {
             // On Windows, re-acquiring Wintun `awdl0` after auto-release assigns a new
             // interface index; rewrite stale cached link-local scope IDs to the active adapter.
             #[cfg(windows)]
-            if from_auto_cache {
+            if from_auto_cache && !allow_auto_released_idle {
                 parsed_addr = rewrite_link_local_scope_id(parsed_addr, guard.active_scope_id);
             }
             #[cfg(not(windows))]
@@ -4719,6 +4688,15 @@ impl ServiceRuntime {
                         "async BLE probe updated active radio receive_only capability"
                     );
                     active.receive_only = new_receive_only;
+                    let cur_state = guard.state_machine.state();
+                    runtime.record_event_locked(
+                        &mut guard,
+                        ServiceEvent::StateChanged {
+                            from: cur_state,
+                            to: cur_state,
+                            reason: "BLE capability refreshed".to_string(),
+                        },
+                    );
                 }
                 persist
             };
@@ -5948,43 +5926,32 @@ struct StagedOutboundFiles {
 /// matching `ReceiveLimits` defaults for multi-gigabyte video/archive transfers).
 const MAX_OUTBOUND_STAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Validates a custom AirDrop device name (`1..=63` trimmed non-control, non-bidi characters).
-pub fn validate_device_name(raw: &str) -> Result<String> {
+fn validate_display_label(raw: &str, field: &str, max_chars: usize) -> Result<String> {
     let trimmed = raw.trim();
     let count = trimmed.chars().count();
-    if !(1..=63).contains(&count) {
+    if !(1..=max_chars).contains(&count) {
         return Err(invalid_params(format!(
-            "device_name must be 1..=63 non-empty trimmed characters (got {count})"
+            "{field} must be 1..={max_chars} non-empty trimmed characters (got {count})"
         )));
     }
     if trimmed
         .chars()
         .any(|c| c.is_control() || is_bidi_override(c))
     {
-        return Err(invalid_params(
-            "device_name must not contain control or Unicode bidirectional override characters",
-        ));
+        return Err(invalid_params(format!(
+            "{field} must not contain control or Unicode bidirectional override characters"
+        )));
     }
     Ok(trimmed.to_string())
 }
 
+/// Validates a custom AirDrop device name (`1..=63` trimmed non-control, non-bidi characters).
+pub fn validate_device_name(raw: &str) -> Result<String> {
+    validate_display_label(raw, "device_name", 63)
+}
+
 fn validate_contact_label(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let count = trimmed.chars().count();
-    if !(1..=64).contains(&count) {
-        return Err(invalid_params(format!(
-            "contact label must be 1..=64 non-empty trimmed characters (got {count})"
-        )));
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || is_bidi_override(c))
-    {
-        return Err(invalid_params(
-            "contact label must not contain control or Unicode bidirectional override characters",
-        ));
-    }
-    Ok(trimmed.to_string())
+    validate_display_label(raw, "contact label", 64)
 }
 
 /// Strictly validates an AirDrop URL for `SendUrls`: only `http://` or `https://` with a
@@ -6801,15 +6768,29 @@ fn connect_ral_and_spawn_awdl(
     use ral::RadioBackend;
 
     let ipc_err = |ctx: String| {
-        move |e: ral::RadioError| ServiceError::Ipc {
-            reason: format!("{ctx}: {e}"),
+        let proc_ctrl = Arc::clone(&process_ctrl);
+        let radio = radio_id.to_string();
+        move |e: ral::RadioError| {
+            if !proc_ctrl.is_radio_alive() {
+                std::thread::sleep(Duration::from_millis(50));
+                if let Some(detail) = proc_ctrl.last_exit_diagnostic() {
+                    return ServiceError::Watchdog {
+                        reason: format!(
+                            "radio backend exited during startup ({radio}): {detail} ({ctx}: {e})"
+                        ),
+                    };
+                }
+            }
+            ServiceError::Ipc {
+                reason: format!("{ctx}: {e}"),
+            }
         }
     };
     let ctrl_client = NamedPipeRalClient::connect_with_retry(
         radio_id,
         expected_radio_pid,
         &process_ctrl,
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )?;
     let tx_name = ral::shm_tx_name(radio_id).map_err(ipc_err("invalid TX SHM name".into()))?;
     let rx_name = ral::shm_rx_name(radio_id).map_err(ipc_err("invalid RX SHM name".into()))?;
@@ -7150,13 +7131,8 @@ mod tests {
     };
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn active_incoming_transfer_blocks_pcie_auto_release_after_accept() {
-        let tmp = TempDir::new().unwrap();
-        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
-        cfg.bind_airdrop_engine = false;
-        cfg.preflight_policy.allow_pcie_takeover = true;
-        let snap = RawSystemSnapshot {
+    fn pcie_8852ce_snapshot(ble_on: bool) -> RawSystemSnapshot {
+        RawSystemSnapshot {
             collected_at_utc: "2026-12-07T10:00:00Z".into(),
             os: OsInfo {
                 platform: "windows".into(),
@@ -7189,7 +7165,7 @@ mod tests {
                 is_low_energy_supported: true,
                 is_peripheral_role_supported: true,
                 is_advertisement_offload_supported: true,
-                is_radio_on: true,
+                is_radio_on: ble_on,
                 bluetooth_service_running: Some(true),
                 ..BleCapabilities::default()
             },
@@ -7198,15 +7174,18 @@ mod tests {
                 is_elevated: true,
                 se_lock_memory_privilege: false,
             },
-            host: HostMetadata {
-                hostname: Some("test-host".into()),
-                username: None,
-                known_peers: vec![],
-                recent_files: vec![],
-                recent_ssids: vec![],
-            },
+            host: HostMetadata::default(),
             telemetry: TelemetrySnapshot::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn active_incoming_transfer_blocks_pcie_auto_release_after_accept() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ServiceConfig::with_data_dir(tmp.path());
+        cfg.bind_airdrop_engine = false;
+        cfg.preflight_policy.allow_pcie_takeover = true;
+        let snap = pcie_8852ce_snapshot(true);
         let rt = ServiceRuntime::with_pcie_backends(
             cfg,
             Arc::new(MockProbe::new(snap)),
@@ -7551,51 +7530,7 @@ mod tests {
         let mut cfg = ServiceConfig::with_data_dir(tmp.path());
         cfg.bind_airdrop_engine = false;
         cfg.preflight_policy.allow_pcie_takeover = true;
-        let snap = RawSystemSnapshot {
-            collected_at_utc: "2026-12-07T10:00:00Z".into(),
-            os: OsInfo {
-                platform: "windows".into(),
-                product_name: "Windows 11 Pro".into(),
-                major: 10,
-                minor: 0,
-                build: 22631,
-                display_version: Some("23H2".into()),
-                arch: "x86_64".into(),
-            },
-            adapters: vec![RawAdapter {
-                friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
-                description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
-                manufacturer: Some("Realtek".into()),
-                hardware_ids: vec![r"PCI\VEN_10EC&DEV_C852&SUBSYS_00000000".into()],
-                driver_version: Some("6001.16.126.0".into()),
-                driver_provider: Some("Realtek".into()),
-                bus_hint: BusType::Pci,
-                is_present: true,
-                is_enabled: true,
-                is_wireless: true,
-                mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
-                ipv4_addresses: vec![],
-                ipv6_addresses: vec![],
-                connected_ssid: None,
-            }],
-            ble: BleCapabilities {
-                adapter_present: true,
-                adapter_name: Some("Bluetooth".into()),
-                is_low_energy_supported: true,
-                is_peripheral_role_supported: true,
-                is_advertisement_offload_supported: true,
-                is_radio_on: true,
-                bluetooth_service_running: Some(true),
-                ..BleCapabilities::default()
-            },
-            conflicting_virtual_adapters: Vec::new(),
-            security: SecurityEnvironment {
-                is_elevated: true,
-                se_lock_memory_privilege: false,
-            },
-            host: HostMetadata::default(),
-            telemetry: TelemetrySnapshot::default(),
-        };
+        let snap = pcie_8852ce_snapshot(true);
         let rt = ServiceRuntime::with_pcie_backends(
             cfg,
             Arc::new(MockProbe::new(snap)),
@@ -7819,58 +7754,12 @@ mod tests {
         }
 
         let tmp = TempDir::new().unwrap();
-        let make_snap = |ble_on: bool| RawSystemSnapshot {
-            collected_at_utc: "2026-12-12T10:00:00Z".into(),
-            os: OsInfo {
-                platform: "windows".into(),
-                product_name: "Windows 11 Pro".into(),
-                major: 10,
-                minor: 0,
-                build: 22631,
-                display_version: Some("23H2".into()),
-                arch: "x86_64".into(),
-            },
-            adapters: vec![RawAdapter {
-                friendly_name: "Realtek 8852CE WiFi 6E PCI-E NIC".into(),
-                description: Some("Realtek 8852CE WiFi 6E PCI-E NIC".into()),
-                manufacturer: Some("Realtek".into()),
-                hardware_ids: vec![r"PCI\VEN_10EC&DEV_C852&SUBSYS_00000000".into()],
-                driver_version: Some("6001.16.126.0".into()),
-                driver_provider: Some("Realtek".into()),
-                bus_hint: BusType::Pci,
-                is_present: true,
-                is_enabled: true,
-                is_wireless: true,
-                mac_address: None,
-                ipv4_addresses: vec![],
-                ipv6_addresses: vec![],
-                connected_ssid: None,
-            }],
-            ble: BleCapabilities {
-                adapter_present: true,
-                adapter_name: Some("Bluetooth".into()),
-                is_low_energy_supported: true,
-                is_peripheral_role_supported: true,
-                is_advertisement_offload_supported: true,
-                is_radio_on: ble_on,
-                bluetooth_service_running: Some(true),
-                ..BleCapabilities::default()
-            },
-            conflicting_virtual_adapters: Vec::new(),
-            security: SecurityEnvironment {
-                is_elevated: true,
-                se_lock_memory_privilege: false,
-            },
-            host: HostMetadata::default(),
-            telemetry: TelemetrySnapshot::default(),
-        };
-
         let probe = Arc::new(FastCheckProbe {
-            snapshot: Mutex::new(make_snap(true)),
+            snapshot: Mutex::new(pcie_8852ce_snapshot(true)),
             probe_calls: AtomicUsize::new(0),
             fast_present: AtomicBool::new(true),
             ble_calls: AtomicUsize::new(0),
-            ble_override: Mutex::new(make_snap(false).ble),
+            ble_override: Mutex::new(pcie_8852ce_snapshot(false).ble),
         });
 
         let mut cfg = ServiceConfig::with_data_dir(tmp.path());
@@ -8044,7 +7933,8 @@ mod tests {
             probe_before_restart,
             "cold restart with persisted fingerprint must skip full probe()"
         );
-        // Background async BLE refresh updates receive_only from false -> true.
+        // Background async BLE refresh updates receive_only from false -> true AND emits a
+        // `StateChanged` event so WinUI's adaptive heartbeat immediately triggers status sync.
         for _ in 0..30 {
             if rt2
                 .status()
@@ -8061,5 +7951,20 @@ mod tests {
             "background async BLE probe must update receive_only"
         );
         assert!(probe.ble_calls.load(Ordering::SeqCst) >= 1);
+        let wait_res = rt2
+            .rpc_wait_events(serde_json::json!({ "since_seq": 0, "timeout_ms": 0 }))
+            .await
+            .unwrap();
+        assert!(
+            wait_res.events.iter().any(|e| matches!(
+                &e.event,
+                ServiceEvent::StateChanged {
+                    from: RadioLifecycleState::RunningPcie,
+                    to: RadioLifecycleState::RunningPcie,
+                    reason,
+                } if reason == "BLE capability refreshed"
+            )),
+            "async BLE flip must emit StateChanged so WinUI immediately refreshes ReceiveOnly state"
+        );
     }
 }

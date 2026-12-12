@@ -122,6 +122,28 @@ pub struct CrashMarkerStore {
     path: PathBuf,
 }
 
+#[cfg(windows)]
+fn wide_null(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+struct SetupDiGuard(windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+
+#[cfg(windows)]
+impl Drop for SetupDiGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid HDEVINFO returned by `SetupDiGetClassDevsW`.
+        unsafe {
+            let _ =
+                windows::Win32::Devices::DeviceAndDriverInstallation::SetupDiDestroyDeviceInfoList(
+                    self.0,
+                );
+        }
+    }
+}
+
 /// Atomically writes `payload` to `path` without following symlinks or reparse points.
 ///
 /// Creates parent directories if absent, writes to a unique `create_new` sibling temp file
@@ -172,21 +194,13 @@ pub(crate) fn atomic_write_bytes(path: &Path, payload: &[u8], context: &str) -> 
 
     #[cfg(windows)]
     {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Storage::FileSystem::{
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         };
         use windows::core::PCWSTR;
 
-        let src_w: Vec<u16> = OsStr::new(&tmp_path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let src_w = wide_null(&tmp_path);
+        let dst_w = wide_null(path);
         // SAFETY: Both paths are NUL-terminated UTF-16; replaces atomically with write-through.
         unsafe {
             MoveFileExW(
@@ -974,6 +988,20 @@ impl OsPcieRegproxyBinder {
         ]);
         Ok(args)
     }
+
+    #[cfg(windows)]
+    fn wait_for_regproxy_settle(&self, bind_hwid: &str) -> Result<bool> {
+        let deadline = std::time::Instant::now() + self.pnp_settle_timeout;
+        loop {
+            if self.is_regproxy_bound(bind_hwid)? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(self.pnp_poll_interval);
+        }
+    }
 }
 
 /// Persisted OEM & staged `regproxy` metadata written to `%ProgramData%\JustDrop\regproxy-rollback.json`.
@@ -1144,8 +1172,6 @@ fn windows_inf_dir() -> PathBuf {
 /// Returns `Ok(reboot_required)` on success.
 #[cfg(windows)]
 fn call_update_driver_for_pnp_devices(hardware_id: &str, full_inf_path: &Path) -> Result<bool> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
     use windows::Win32::Foundation::{GetLastError, HWND};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -1177,14 +1203,8 @@ fn call_update_driver_for_pnp_devices(hardware_id: &str, full_inf_path: &Path) -
         .as_ref()
         .map_err(|e| watchdog_err(e.clone()))?;
 
-    let hwid_w: Vec<u16> = OsStr::new(hardware_id)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let inf_w: Vec<u16> = OsStr::new(full_inf_path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let hwid_w = wide_null(hardware_id);
+    let inf_w = wide_null(full_inf_path);
     let mut reboot_required = BOOL(0);
 
     // SAFETY: `func` was resolved from `newdev.dll`; both strings are NUL-terminated UTF-16.
@@ -1220,10 +1240,7 @@ fn ensure_devnode_enabled_and_reenumerated(instance_id: &str) {
     };
     use windows::core::PCWSTR;
 
-    let id_w: Vec<u16> = instance_id
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let id_w = wide_null(instance_id);
     let mut devinst = 0u32;
     // SAFETY: `id_w` is NUL-terminated UTF-16; `devinst` is a valid out pointer.
     unsafe {
@@ -1243,9 +1260,9 @@ fn ensure_devnode_enabled_and_reenumerated(instance_id: &str) {
 fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> {
     use std::mem::{offset_of, size_of};
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
-        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
-        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+        SetupDiGetDeviceInterfaceDetailW,
     };
     use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, WIN32_ERROR};
     use windows::core::{GUID, PCWSTR};
@@ -1257,16 +1274,6 @@ fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> 
         data4: [0x9A, 0x2B, 0x1C, 0x0D, 0x8E, 0x7F, 0x6A, 0x52],
     };
     const MAX_INTERFACE_DETAIL_BYTES: u32 = 64 * 1024;
-
-    struct DevInfoGuard(HDEVINFO);
-    impl Drop for DevInfoGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid HDEVINFO returned by `SetupDiGetClassDevsW`.
-            unsafe {
-                let _ = SetupDiDestroyDeviceInfoList(self.0);
-            }
-        }
-    }
 
     let needle = normalized_hwid
         .strip_prefix("PCI\\")
@@ -1283,7 +1290,7 @@ fn is_windows_regproxy_interface_present(normalized_hwid: &str) -> Result<bool> 
         )
     }
     .map_err(|e| watchdog_err(format!("SetupDiGetClassDevsW(regproxy) failed: {e}")))?;
-    let dev_info = DevInfoGuard(dev_info_raw);
+    let dev_info = SetupDiGuard(dev_info_raw);
 
     let mut index = 0u32;
     loop {
@@ -1400,7 +1407,6 @@ impl PcieRegproxyBinder for OsPcieRegproxyBinder {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            use std::time::Instant;
             use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
             if self.is_regproxy_bound(&bind_hwid)? {
@@ -1462,29 +1468,22 @@ impl PcieRegproxyBinder for OsPcieRegproxyBinder {
                                 "native Win32 regproxy bind for {bind_hwid} requires a Windows reboot (3010) before the adapter can activate; reboot or run restore-oem-wifi.ps1"
                             )));
                         }
-                        let deadline = Instant::now() + self.pnp_settle_timeout;
-                        loop {
-                            if self.is_regproxy_bound(&bind_hwid)? {
-                                return Ok(PcieRegproxyBindResult {
-                                    hardware_id: bind_hwid,
-                                    already_bound: false,
-                                    script_executed: false,
-                                    method: "native_win32_fast_bind".to_string(),
-                                    detail: format!(
-                                        "bound staged package {} directly via native UpdateDriverForPlugAndPlayDevicesW and verified UMDF device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR}",
-                                        stage_inf.display()
-                                    ),
-                                });
-                            }
-                            if Instant::now() >= deadline {
-                                tracing::warn!(
-                                    hwid = %bind_hwid,
-                                    "native Win32 fast-bind settled without UMDF interface; falling back to install-regproxy.ps1"
-                                );
-                                break;
-                            }
-                            std::thread::sleep(self.pnp_poll_interval);
+                        if self.wait_for_regproxy_settle(&bind_hwid)? {
+                            return Ok(PcieRegproxyBindResult {
+                                hardware_id: bind_hwid,
+                                already_bound: false,
+                                script_executed: false,
+                                method: "native_win32_fast_bind".to_string(),
+                                detail: format!(
+                                    "bound staged package {} directly via native UpdateDriverForPlugAndPlayDevicesW and verified UMDF device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR}",
+                                    stage_inf.display()
+                                ),
+                            });
                         }
+                        tracing::warn!(
+                            hwid = %bind_hwid,
+                            "native Win32 fast-bind settled without UMDF interface; falling back to install-regproxy.ps1"
+                        );
                     } else {
                         tracing::warn!(
                             hwid = %bind_hwid,
@@ -1517,29 +1516,22 @@ impl PcieRegproxyBinder for OsPcieRegproxyBinder {
                 )));
             }
 
-            // Bounded PnP settle wait for UMDF device interface {8B6E4A10-3C7D-4E5F-9A2B-1C0D8E7F6A52}.
-            let deadline = Instant::now() + self.pnp_settle_timeout;
-            loop {
-                if self.is_regproxy_bound(&bind_hwid)? {
-                    return Ok(PcieRegproxyBindResult {
-                        hardware_id: bind_hwid,
-                        already_bound: false,
-                        script_executed: true,
-                        method: "install-regproxy.ps1".to_string(),
-                        detail: format!(
-                            "bound via {} and verified UMDF device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR}",
-                            script_path.display()
-                        ),
-                    });
-                }
-                if Instant::now() >= deadline {
-                    return Err(watchdog_err(format!(
-                        "install-regproxy.ps1 succeeded for {bind_hwid}, but UMDF 2 regproxy device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR} did not appear within {}ms",
-                        self.pnp_settle_timeout.as_millis()
-                    )));
-                }
-                std::thread::sleep(self.pnp_poll_interval);
+            if self.wait_for_regproxy_settle(&bind_hwid)? {
+                return Ok(PcieRegproxyBindResult {
+                    hardware_id: bind_hwid,
+                    already_bound: false,
+                    script_executed: true,
+                    method: "install-regproxy.ps1".to_string(),
+                    detail: format!(
+                        "bound via {} and verified UMDF device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR}",
+                        script_path.display()
+                    ),
+                });
             }
+            Err(watchdog_err(format!(
+                "install-regproxy.ps1 succeeded for {bind_hwid}, but UMDF 2 regproxy device interface {REGPROXY_DEVICE_INTERFACE_GUID_STR} did not appear within {}ms",
+                self.pnp_settle_timeout.as_millis()
+            )))
         }
 
         #[cfg(not(windows))]
@@ -2557,9 +2549,8 @@ pub fn evaluate_missing_oem_script_policy(
 fn probe_windows_live_regproxy_bound(filter_base: Option<&str>) -> Option<bool> {
     use std::mem::size_of;
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
-        DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
-        SetupDiGetDevicePropertyW,
+        DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO, SP_DEVINFO_DATA, SetupDiEnumDeviceInfo,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW,
     };
     use windows::Win32::Devices::Properties::{
         DEVPKEY_Device_DriverDesc, DEVPKEY_Device_DriverProvider, DEVPKEY_Device_FriendlyName,
@@ -2567,16 +2558,6 @@ fn probe_windows_live_regproxy_bound(filter_base: Option<&str>) -> Option<bool> 
     };
     use windows::Win32::Foundation::{DEVPROPKEY, ERROR_NO_MORE_ITEMS};
     use windows::core::w;
-
-    struct DevInfoGuard(HDEVINFO);
-    impl Drop for DevInfoGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid HDEVINFO returned by `SetupDiGetClassDevsW`.
-            unsafe {
-                let _ = SetupDiDestroyDeviceInfoList(self.0);
-            }
-        }
-    }
 
     fn read_devprop_utf16(
         dev_info: HDEVINFO,
@@ -2644,7 +2625,7 @@ fn probe_windows_live_regproxy_bound(filter_base: Option<&str>) -> Option<bool> 
     let dev_info_raw =
         unsafe { SetupDiGetClassDevsW(None, w!("PCI"), None, DIGCF_ALLCLASSES | DIGCF_PRESENT) }
             .ok()?;
-    let dev_info = DevInfoGuard(dev_info_raw);
+    let dev_info = SetupDiGuard(dev_info_raw);
 
     let filter_upper = filter_base.map(str::to_ascii_uppercase);
     let mut index = 0u32;
