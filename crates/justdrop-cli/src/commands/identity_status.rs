@@ -94,57 +94,45 @@ fn load_identity_status(
 ) -> (String, IdentityStatus, Option<String>) {
     #[cfg(windows)]
     {
-        use justdrop_service::{RpcMethod, WindowsNamedPipeClient};
+        use crate::commands::rpc_client::call_sync_windows_pipe;
+        use justdrop_service::RpcMethod;
 
-        match WindowsNamedPipeClient::connect(pipe_path) {
-            Ok(mut client) => {
-                match client.call_sync(RpcMethod::GetIdentityStatus, serde_json::Value::Null) {
-                    Ok(resp) if resp.ok => {
-                        if let Some(val) = resp.result
-                            && let Ok(status) = serde_json::from_value::<IdentityStatus>(val)
-                        {
-                            return ("service_rpc".to_string(), status, None);
-                        }
-                        let msg = match locale {
-                            Locale::ZhCn => {
-                                "justdrop-service 返回了无法解析的 GetIdentityStatus 响应。"
-                                    .to_string()
-                            }
-                            Locale::EnUs => {
-                                "justdrop-service returned an unexpected GetIdentityStatus payload."
-                                    .to_string()
-                            }
-                        };
-                        (
-                            "service_rpc".to_string(),
-                            IdentityStatus::SignedOut,
-                            Some(msg),
-                        )
-                    }
-                    Ok(resp) => {
-                        let detail = resp
-                            .error
-                            .map(|e| e.message)
-                            .unwrap_or_else(|| "unknown RPC error".to_string());
-                        let msg = match locale {
-                            Locale::ZhCn => {
-                                format!("查询服务身份状态失败：{detail}")
-                            }
-                            Locale::EnUs => {
-                                format!("GetIdentityStatus RPC failed: {detail}")
-                            }
-                        };
-                        (
-                            "service_rpc".to_string(),
-                            IdentityStatus::SignedOut,
-                            Some(msg),
-                        )
-                    }
-                    Err(err) => {
-                        let offline_note = offline_fallback_note(locale, &err.to_string());
-                        load_windows_dpapi_fallback(offline_note)
-                    }
+        match call_sync_windows_pipe(pipe_path, RpcMethod::GetIdentityStatus) {
+            Ok(resp) if resp.ok => {
+                if let Some(val) = resp.result
+                    && let Ok(status) = serde_json::from_value::<IdentityStatus>(val)
+                {
+                    return ("service_rpc".to_string(), status, None);
                 }
+                let msg = match locale {
+                    Locale::ZhCn => {
+                        "justdrop-service 返回了无法解析的 GetIdentityStatus 响应。".to_string()
+                    }
+                    Locale::EnUs => {
+                        "justdrop-service returned an unexpected GetIdentityStatus payload."
+                            .to_string()
+                    }
+                };
+                (
+                    "service_rpc".to_string(),
+                    IdentityStatus::SignedOut,
+                    Some(msg),
+                )
+            }
+            Ok(resp) => {
+                let detail = resp
+                    .error
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "unknown RPC error".to_string());
+                let msg = match locale {
+                    Locale::ZhCn => format!("查询服务身份状态失败：{detail}"),
+                    Locale::EnUs => format!("GetIdentityStatus RPC failed: {detail}"),
+                };
+                (
+                    "service_rpc".to_string(),
+                    IdentityStatus::SignedOut,
+                    Some(msg),
+                )
             }
             Err(err) => {
                 let offline_note = offline_fallback_note(locale, &err.to_string());

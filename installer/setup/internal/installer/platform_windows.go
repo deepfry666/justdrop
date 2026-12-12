@@ -117,17 +117,16 @@ func (windowsPlatform) FreeDiskSpace(dir string) (uint64, error) {
 	return freeBytes, nil
 }
 
-func systemExePath(name string) string {
-	winDir := os.Getenv("WINDIR")
-	if winDir == "" {
-		winDir = `C:\Windows`
+func windowsDir() string {
+	if d := os.Getenv("WINDIR"); d != "" {
+		return d
 	}
-	for _, p := range []string{
-		filepath.Join(winDir, "System32", name),
-	} {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
+	return `C:\Windows`
+}
+
+func systemExePath(name string) string {
+	if p := filepath.Join(windowsDir(), "System32", name); fileExists(p) {
+		return p
 	}
 	if p, err := exec.LookPath(name); err == nil {
 		return p
@@ -135,23 +134,27 @@ func systemExePath(name string) string {
 	return name
 }
 
+var (
+	psPathOnce   sync.Once
+	cachedPSPath string
+)
+
 func powershellPath() string {
-	winDir := os.Getenv("WINDIR")
-	if winDir == "" {
-		winDir = `C:\Windows`
-	}
-	for _, p := range []string{
-		filepath.Join(winDir, `Sysnative\WindowsPowerShell\v1.0\powershell.exe`),
-		filepath.Join(winDir, `System32\WindowsPowerShell\v1.0\powershell.exe`),
-	} {
-		if _, err := os.Stat(p); err == nil {
-			return p
+	psPathOnce.Do(func() {
+		winDir := windowsDir()
+		for _, rel := range []string{`Sysnative\WindowsPowerShell\v1.0\powershell.exe`, `System32\WindowsPowerShell\v1.0\powershell.exe`} {
+			if p := filepath.Join(winDir, rel); fileExists(p) {
+				cachedPSPath = p
+				return
+			}
 		}
-	}
-	if p, err := exec.LookPath("powershell.exe"); err == nil {
-		return p
-	}
-	return "powershell.exe"
+		if p, err := exec.LookPath("powershell.exe"); err == nil {
+			cachedPSPath = p
+			return
+		}
+		cachedPSPath = "powershell.exe"
+	})
+	return cachedPSPath
 }
 
 func runHiddenCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -372,7 +375,40 @@ func (windowsPlatform) CloseRunningApp(dir string) error {
 	return nil
 }
 
-func (windowsPlatform) StopService(ctx context.Context) error {
+func stopServiceHandle(ctx context.Context, s *mgr.Service) error {
+	st, err := s.Query()
+	if err == nil && st.State == svc.Stopped {
+		return nil
+	}
+	if _, err := s.Control(svc.Stop); err != nil &&
+		!errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) &&
+		!errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+		return fmt.Errorf("请求停止服务 %s 失败：%w", ServiceName, err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	poll := 50 * time.Millisecond
+	for time.Now().Before(deadline) {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		st, err := s.Query()
+		if err != nil {
+			if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+				return nil
+			}
+		} else if st.State == svc.Stopped {
+			return nil
+		}
+		time.Sleep(poll)
+		if poll < 200*time.Millisecond {
+			poll *= 2
+		}
+	}
+	return fmt.Errorf("等待服务 %s 停止超时（15 秒）", ServiceName)
+}
+
+func withExistingService(fn func(*mgr.Service) error) error {
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("无法连接 Windows 服务管理器：%w", err)
@@ -387,55 +423,20 @@ func (windowsPlatform) StopService(ctx context.Context) error {
 		return fmt.Errorf("打开服务 %s 失败：%w", ServiceName, err)
 	}
 	defer s.Close()
+	return fn(s)
+}
 
-	st, err := s.Query()
-	if err == nil && st.State == svc.Stopped {
-		return nil
-	}
-	if _, err := s.Control(svc.Stop); err != nil &&
-		!errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) &&
-		!errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
-		return fmt.Errorf("请求停止服务 %s 失败：%w", ServiceName, err)
-	}
-
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		st, err := s.Query()
-		if err != nil {
-			if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-				return nil
-			}
-		} else if st.State == svc.Stopped {
-			return nil
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	return fmt.Errorf("等待服务 %s 停止超时（15 秒）", ServiceName)
+func (windowsPlatform) StopService(ctx context.Context) error {
+	return withExistingService(func(s *mgr.Service) error { return stopServiceHandle(ctx, s) })
 }
 
 func (windowsPlatform) StartService() error {
-	m, err := mgr.Connect()
-	if err != nil {
-		return err
-	}
-	defer m.Disconnect()
-
-	s, err := m.OpenService(ServiceName)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-			return nil
+	return withExistingService(func(s *mgr.Service) error {
+		if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			return err
 		}
-		return err
-	}
-	defer s.Close()
-
-	if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-		return err
-	}
-	return nil
+		return nil
+	})
 }
 
 func (windowsPlatform) VerifyProgramDataSafe(dataDir string) error {
@@ -544,35 +545,26 @@ func (windowsPlatform) RegisterAndStartService(installDir string) error {
 	}
 	defer m.Disconnect()
 
-	quotedBin := fmt.Sprintf(`"%s"`, svcBin)
+	cfg := mgr.Config{
+		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
+		StartType:        mgr.StartAutomatic,
+		ErrorControl:     mgr.ErrorNormal,
+		BinaryPathName:   fmt.Sprintf(`"%s"`, svcBin),
+		ServiceStartName: "LocalSystem",
+		DisplayName:      ServiceDisplayName,
+		Description:      serviceDescription,
+		DelayedAutoStart: true,
+	}
 	s, err := m.OpenService(ServiceName)
 	if err == nil {
-		existingCfg, _ := s.Config()
-		cfg := mgr.Config{
-			ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
-			StartType:        mgr.StartAutomatic,
-			ErrorControl:     mgr.ErrorNormal,
-			BinaryPathName:   quotedBin,
-			ServiceStartName: "LocalSystem",
-			DisplayName:      ServiceDisplayName,
-			Description:      serviceDescription,
-			SidType:          existingCfg.SidType,
-			DelayedAutoStart: true,
+		if existingCfg, cerr := s.Config(); cerr == nil {
+			cfg.SidType = existingCfg.SidType
 		}
 		if uerr := s.UpdateConfig(cfg); uerr != nil {
 			_ = s.Close()
 			return fmt.Errorf("更新服务配置失败：%w", uerr)
 		}
 	} else if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		cfg := mgr.Config{
-			ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
-			StartType:        mgr.StartAutomatic,
-			ErrorControl:     mgr.ErrorNormal,
-			ServiceStartName: "LocalSystem",
-			DisplayName:      ServiceDisplayName,
-			Description:      serviceDescription,
-			DelayedAutoStart: true,
-		}
 		s, err = m.CreateService(ServiceName, svcBin, cfg)
 		if err != nil {
 			return fmt.Errorf("注册系统服务失败：%w", err)
@@ -594,98 +586,22 @@ func (windowsPlatform) RegisterAndStartService(installDir string) error {
 	return nil
 }
 
-func (p windowsPlatform) DeleteService(ctx context.Context) error {
-	_ = p.StopService(ctx)
-	m, err := mgr.Connect()
-	if err != nil {
-		return err
-	}
-	defer m.Disconnect()
-
-	s, err := m.OpenService(ServiceName)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-			return nil
+func (windowsPlatform) DeleteService(ctx context.Context) error {
+	return withExistingService(func(s *mgr.Service) error {
+		_ = stopServiceHandle(ctx, s)
+		if err := s.Delete(); err != nil &&
+			!errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) &&
+			!errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return err
 		}
-		return err
-	}
-	defer s.Close()
-
-	if err := s.Delete(); err != nil &&
-		!errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) &&
-		!errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		return err
-	}
-	return nil
+		return nil
+	})
 }
 
 func (p windowsPlatform) RestoreWifiAndFirewall(installDir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-
-	restoreExe := filepath.Join(installDir, RestoreWifiExeName)
-	oemScript := filepath.Join(installDir, "driver", "regproxy", "scripts", "restore-oem-wifi.ps1")
-	rollbackJSON := filepath.Join(p.ProgramDataDir(), "regproxy-rollback.json")
-	_, rollbackErr := os.Stat(rollbackJSON)
-	rollbackExists := rollbackErr == nil
-
-	var restoreErr error
-	if _, err := os.Stat(restoreExe); err == nil {
-		args := []string{"--quiet"}
-		if _, serr := os.Stat(oemScript); serr == nil {
-			args = append(args, "--oem-script", oemScript)
-		} else if !rollbackExists {
-			args = append(args, "--skip-oem-rollback")
-		}
-		out, rerr := runHiddenCmd(ctx, restoreExe, args...)
-		if rerr != nil {
-			detail := strings.TrimSpace(string(out))
-			if detail != "" {
-				restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w）：%s", rerr, detail)
-			} else {
-				restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w）", rerr)
-			}
-		} else if _, rStatErr := os.Stat(rollbackJSON); rStatErr == nil {
-			// Belt-and-suspenders fallback: if regproxy-rollback.json still exists, invoke restore-oem-wifi.ps1 directly.
-			if _, serr := os.Stat(oemScript); serr == nil {
-				psOut, psErr := runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oemScript)
-				if psErr != nil {
-					detail := strings.TrimSpace(string(psOut))
-					if detail != "" {
-						restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w）：%s（保留 %s）", psErr, detail, rollbackJSON)
-					} else {
-						restoreErr = fmt.Errorf("恢复 Windows 原厂 Wi-Fi 失败（%w，保留 %s）", psErr, rollbackJSON)
-					}
-				} else if _, stillErr := os.Stat(rollbackJSON); stillErr == nil {
-					restoreErr = fmt.Errorf("未确认清除网络回滚记录 %s", rollbackJSON)
-				}
-			} else {
-				restoreErr = fmt.Errorf("未确认清除网络回滚记录 %s 且缺少恢复脚本 %s", rollbackJSON, oemScript)
-			}
-		}
-	} else if rollbackExists {
-		if _, serr := os.Stat(oemScript); serr == nil {
-			psOut, psErr := runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oemScript)
-			if psErr != nil {
-				detail := strings.TrimSpace(string(psOut))
-				if detail != "" {
-					restoreErr = fmt.Errorf("缺少恢复程序 %s 且执行恢复脚本失败（%w）：%s", restoreExe, psErr, detail)
-				} else {
-					restoreErr = fmt.Errorf("缺少恢复程序 %s 且执行恢复脚本失败（%w）", restoreExe, psErr)
-				}
-			} else if _, stillErr := os.Stat(rollbackJSON); stillErr == nil {
-				restoreErr = fmt.Errorf("未确认清除网络回滚记录 %s", rollbackJSON)
-			}
-		} else {
-			restoreErr = fmt.Errorf("缺少恢复程序 %s 且网络回滚记录 %s 仍存在", restoreExe, rollbackJSON)
-		}
-	}
-
-	// Belt-and-suspenders firewall rule cleanup (ensures zero residual rules
-	// even if the service was already stopped or restore-wifi binary was absent).
-	const fwCleanup = `Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop HTTPS (awdl0)' -ErrorAction SilentlyContinue; Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop mDNS (awdl0)' -ErrorAction SilentlyContinue; Get-NetFirewallRule -Group 'JustDrop AWDL' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue`
-	_, _ = runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", fwCleanup)
-	return restoreErr
+	return restoreWifiAndFirewall(ctx, installDir, p.ProgramDataDir(), powershellPath(), runHiddenCmd)
 }
 
 func appendSetupLog(dataDir, msg string) {
@@ -704,22 +620,49 @@ func appendSetupLog(dataDir, msg string) {
 	_, _ = fmt.Fprintf(f, "[%s] %s\n", time.Now().Format(time.RFC3339), msg)
 }
 
+func isWindows11() bool {
+	major, _, build := windows.RtlGetNtVersionNumbers()
+	return major > 10 || (major == 10 && build >= 22000)
+}
+
+func isDeveloperModeEnabled() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	val, _, err := k.GetIntegerValue("AllowDevelopmentWithoutDevLicense")
+	return err == nil && val == 1
+}
+
+func currentUserSID() string {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return ""
+	}
+	return strings.TrimSpace(tu.User.Sid.String())
+}
+
 func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResult {
 	dllPath := filepath.Join(installDir, ShellExtDllName)
-	if _, err := os.Stat(dllPath); err != nil {
+	if !fileExists(dllPath) {
 		return ContextMenuResult{Mode: "skipped"}
 	}
 
 	scriptPath := filepath.Join(installDir, "scripts", "register-sparse-package.ps1")
 	msixPath := filepath.Join(installDir, "JustDrop.ShellExt.msix")
 	manifestPath := filepath.Join(installDir, "AppxManifest.xml")
+	hasSignedMsix := fileExists(msixPath)
 
-	if _, err := os.Stat(scriptPath); err == nil {
+	// Skip spawning PowerShell (~2-4s) on Windows 10 or Windows 11 builds that lack
+	// both a signed MSIX and Developer Mode, matching justdrop-setup.iss.
+	if fileExists(scriptPath) && isWindows11() && (hasSignedMsix || isDeveloperModeEnabled()) {
 		var psArgs string
-		if _, merr := os.Stat(msixPath); merr == nil {
+		if hasSignedMsix {
 			psArgs = fmt.Sprintf(`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s" -ExternalLocation "%s" -MsixPath "%s"`,
 				scriptPath, installDir, msixPath)
-		} else if _, aerr := os.Stat(manifestPath); aerr == nil {
+		} else if fileExists(manifestPath) {
 			psArgs = fmt.Sprintf(`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s" -ExternalLocation "%s" -ManifestPath "%s"`,
 				scriptPath, installDir, manifestPath)
 		}
@@ -728,9 +671,6 @@ func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResul
 			cmdLine := fmt.Sprintf(`"%s" %s`, psExe, psArgs)
 			code, err := launchWithExplorerToken(psExe, cmdLine, installDir, true, true)
 			if err == nil && code == 0 {
-				// register-sparse-package.ps1 removes the HKCU classic fallback key when
-				// Sparse MSIX succeeds and writes it when falling back on Windows 10 or
-				// unsigned Windows 11 builds without Developer Mode.
 				if hasClassicContextMenuKey() {
 					return ContextMenuResult{
 						Mode: "classic",
@@ -746,7 +686,7 @@ func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResul
 		}
 	}
 
-	// Non-blocking fallback: register the per-user classic IExplorerCommand COM handler.
+	// Non-blocking fallback: register the classic IExplorerCommand COM handler directly.
 	if err := registerClassicContextMenu(dllPath); err != nil {
 		appendSetupLog(p.ProgramDataDir(), fmt.Sprintf("Classic Explorer context menu fallback failed: %v", err))
 		return ContextMenuResult{
@@ -760,25 +700,32 @@ func (p windowsPlatform) RegisterContextMenu(installDir string) ContextMenuResul
 	}
 }
 
-func interactiveUserSID() (string, error) {
+func openExplorerToken(tokenAccess uint32) (windows.Token, error) {
 	shellHwnd, _, _ := procGetShellWindow.Call()
 	if shellHwnd == 0 {
-		return "", errors.New("explorer shell window unavailable")
+		return 0, errors.New("explorer shell window unavailable")
 	}
 	var shellPID uint32
 	_, _, _ = procGetWindowThreadProcessId.Call(shellHwnd, uintptr(unsafe.Pointer(&shellPID)))
 	if shellPID == 0 {
-		return "", errors.New("explorer process id unavailable")
+		return 0, errors.New("explorer process id unavailable")
 	}
-
 	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, shellPID)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer windows.CloseHandle(hProc)
 
 	var hToken windows.Token
-	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &hToken); err != nil {
+	if err := windows.OpenProcessToken(hProc, tokenAccess, &hToken); err != nil {
+		return 0, err
+	}
+	return hToken, nil
+}
+
+func interactiveUserSID() (string, error) {
+	hToken, err := openExplorerToken(windows.TOKEN_QUERY)
+	if err != nil {
 		return "", err
 	}
 	defer hToken.Close()
@@ -842,14 +789,26 @@ func hasClassicContextMenuKey() bool {
 }
 
 func registerClassicContextMenu(dllPath string) error {
-	clsidKey, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Classes\CLSID\`+shellExtCLSID, registry.SET_VALUE)
+	// Target the interactive desktop user's hive under cross-account OTS UAC so
+	// the signed-in user (not only the elevated admin account) receives the menu.
+	baseRoot := registry.CURRENT_USER
+	prefix := `Software\Classes\`
+	if sid, err := interactiveUserSID(); err == nil && sid != "" && !strings.EqualFold(sid, currentUserSID()) {
+		if k, oerr := registry.OpenKey(registry.USERS, sid, registry.CREATE_SUB_KEY); oerr == nil {
+			_ = k.Close()
+			baseRoot = registry.USERS
+			prefix = sid + `\Software\Classes\`
+		}
+	}
+
+	clsidKey, _, err := registry.CreateKey(baseRoot, prefix+`CLSID\`+shellExtCLSID, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	_ = clsidKey.SetStringValue("", "JustDrop File Explorer Context Menu")
 	_ = clsidKey.Close()
 
-	inprocKey, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Classes\CLSID\`+shellExtCLSID+`\InprocServer32`, registry.SET_VALUE)
+	inprocKey, _, err := registry.CreateKey(baseRoot, prefix+`CLSID\`+shellExtCLSID+`\InprocServer32`, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
@@ -861,10 +820,10 @@ func registerClassicContextMenu(dllPath string) error {
 	_ = inprocKey.Close()
 
 	for _, shellPath := range []string{
-		`Software\Classes\*\shell\JustDropSend`,
-		`Software\Classes\Directory\shell\JustDropSend`,
+		`*\shell\JustDropSend`,
+		`Directory\shell\JustDropSend`,
 	} {
-		k, _, err := registry.CreateKey(registry.CURRENT_USER, shellPath, registry.SET_VALUE)
+		k, _, err := registry.CreateKey(baseRoot, prefix+shellPath, registry.SET_VALUE)
 		if err != nil {
 			return err
 		}
@@ -878,27 +837,43 @@ func registerClassicContextMenu(dllPath string) error {
 	return nil
 }
 
+func deleteClassicContextMenuKeys(root registry.Key, prefix string) {
+	for _, sub := range []string{
+		`*\shell\JustDropSend`,
+		`Directory\shell\JustDropSend`,
+		`AllFilesystemObjects\shell\JustDropSend`,
+		`CLSID\` + shellExtCLSID + `\InprocServer32`,
+		`CLSID\` + shellExtCLSID,
+	} {
+		_ = registry.DeleteKey(root, prefix+sub)
+	}
+}
+
 func (windowsPlatform) UnregisterContextMenu(installDir string) error {
 	scriptPath := filepath.Join(installDir, "scripts", "unregister-sparse-package.ps1")
-	if _, err := os.Stat(scriptPath); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = runHiddenCmd(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
-		cancel()
-		// Also attempt under the interactive user token in case the sparse package
-		// was registered only for the desktop user.
+	desktopSID, sidErr := interactiveUserSID()
+	differentDesktopUser := sidErr == nil && desktopSID != "" && !strings.EqualFold(desktopSID, currentUserSID())
+
+	if fileExists(scriptPath) {
 		psExe := powershellPath()
-		cmdLine := fmt.Sprintf(`"%s" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s"`, psExe, scriptPath)
-		_, _ = launchWithExplorerToken(psExe, cmdLine, installDir, true, true)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = runHiddenCmd(ctx, psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+		cancel()
+		// Only spawn a second PowerShell under the interactive user token under
+		// cross-account OTS UAC (the elevated run already covered AllUsers + HKCU
+		// when both tokens belong to the same user).
+		if differentDesktopUser {
+			cmdLine := fmt.Sprintf(`"%s" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s"`, psExe, scriptPath)
+			_, _ = launchWithExplorerToken(psExe, cmdLine, installDir, true, true)
+		}
 	}
 
-	// Clean up classic per-user fallback registry keys cleanly.
-	for _, sub := range []string{
-		`Software\Classes\*\shell\JustDropSend`,
-		`Software\Classes\Directory\shell\JustDropSend`,
-		`Software\Classes\CLSID\` + shellExtCLSID + `\InprocServer32`,
-		`Software\Classes\CLSID\` + shellExtCLSID,
-	} {
-		_ = registry.DeleteKey(registry.CURRENT_USER, sub)
+	// Clean classic fallback keys across HKCU, legacy Inno HKLM, and OTS user hive.
+	deleteClassicContextMenuKeys(registry.CURRENT_USER, `Software\Classes\`)
+	deleteClassicContextMenuKeys(registry.LOCAL_MACHINE, `Software\Classes\`)
+	if differentDesktopUser {
+		deleteClassicContextMenuKeys(registry.USERS, desktopSID+`\Software\Classes\`)
+		deleteClassicContextMenuKeys(registry.USERS, desktopSID+`_Classes\`)
 	}
 	return nil
 }
@@ -986,6 +961,13 @@ func parseIconLocation(iconLocation, targetExe string) (string, int32) {
 	return iconLocation, 0
 }
 
+func optUTF16Ptr(s string) (*uint16, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	return windows.UTF16PtrFromString(s)
+}
+
 func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLocation, desc string) error {
 	if err := os.MkdirAll(filepath.Dir(lnkPath), 0o755); err != nil {
 		return err
@@ -1004,23 +986,17 @@ func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLoc
 	if err != nil {
 		return err
 	}
-	var argsPtr *uint16
-	if strings.TrimSpace(args) != "" {
-		if argsPtr, err = windows.UTF16PtrFromString(args); err != nil {
-			return err
-		}
+	argsPtr, err := optUTF16Ptr(args)
+	if err != nil {
+		return err
 	}
-	var workDirPtr *uint16
-	if strings.TrimSpace(workDir) != "" {
-		if workDirPtr, err = windows.UTF16PtrFromString(workDir); err != nil {
-			return err
-		}
+	workDirPtr, err := optUTF16Ptr(workDir)
+	if err != nil {
+		return err
 	}
-	var descPtr *uint16
-	if strings.TrimSpace(desc) != "" {
-		if descPtr, err = windows.UTF16PtrFromString(desc); err != nil {
-			return err
-		}
+	descPtr, err := optUTF16Ptr(desc)
+	if err != nil {
+		return err
 	}
 
 	const (
@@ -1042,11 +1018,8 @@ func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLoc
 
 	var shellLink *comObject
 	hr, _, _ = procCoCreateInstance.Call(
-		uintptr(unsafe.Pointer(&clsidShellLink)),
-		0,
-		clsctxInprocServer,
-		uintptr(unsafe.Pointer(&iidIShellLinkW)),
-		uintptr(unsafe.Pointer(&shellLink)),
+		uintptr(unsafe.Pointer(&clsidShellLink)), 0, clsctxInprocServer,
+		uintptr(unsafe.Pointer(&iidIShellLinkW)), uintptr(unsafe.Pointer(&shellLink)),
 	)
 	if int32(hr) < 0 || shellLink == nil {
 		return fmt.Errorf("创建快捷方式组件失败（错误码 0x%08x）", uint32(hr))
@@ -1054,26 +1027,24 @@ func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLoc
 	defer shellLink.call(2)
 
 	// IShellLinkW vtable: 7=SetDescription, 9=SetWorkingDirectory, 11=SetArguments, 17=SetIconLocation, 20=SetPath
-	if hr = shellLink.call(20, uintptr(unsafe.Pointer(targetPtr))); int32(hr) < 0 {
-		return fmt.Errorf("设置快捷方式目标路径失败（错误码 0x%08x）", uint32(hr))
-	}
-	if argsPtr != nil {
-		if hr = shellLink.call(11, uintptr(unsafe.Pointer(argsPtr))); int32(hr) < 0 {
-			return fmt.Errorf("设置快捷方式启动参数失败（错误码 0x%08x）", uint32(hr))
-		}
-	}
-	if workDirPtr != nil {
-		if hr = shellLink.call(9, uintptr(unsafe.Pointer(workDirPtr))); int32(hr) < 0 {
-			return fmt.Errorf("设置快捷方式工作目录失败（错误码 0x%08x）", uint32(hr))
+	for _, step := range []struct {
+		idx  int
+		ptr  *uint16
+		name string
+	}{
+		{20, targetPtr, "目标路径"},
+		{11, argsPtr, "启动参数"},
+		{9, workDirPtr, "工作目录"},
+		{7, descPtr, "说明"},
+	} {
+		if step.ptr != nil {
+			if hr = shellLink.call(step.idx, uintptr(unsafe.Pointer(step.ptr))); int32(hr) < 0 {
+				return fmt.Errorf("设置快捷方式%s失败（错误码 0x%08x）", step.name, uint32(hr))
+			}
 		}
 	}
 	if hr = shellLink.call(17, uintptr(unsafe.Pointer(iconPtr)), uintptr(iconIdx)); int32(hr) < 0 {
 		return fmt.Errorf("设置快捷方式图标失败（错误码 0x%08x）", uint32(hr))
-	}
-	if descPtr != nil {
-		if hr = shellLink.call(7, uintptr(unsafe.Pointer(descPtr))); int32(hr) < 0 {
-			return fmt.Errorf("设置快捷方式说明失败（错误码 0x%08x）", uint32(hr))
-		}
 	}
 
 	var persistFile *comObject
@@ -1089,14 +1060,17 @@ func (windowsPlatform) CreateShortcut(lnkPath, targetExe, args, workDir, iconLoc
 }
 
 func (windowsPlatform) RemoveShortcut(lnkPath string) error {
-	for i := 0; i < 40; i++ {
-		err := os.Remove(lnkPath)
+	var err error
+	for i := 0; i < 15; i++ {
+		err = os.Remove(lnkPath)
 		if err == nil || os.IsNotExist(err) {
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !isTransientRenameErr(err) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	err := os.Remove(lnkPath)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -1104,22 +1078,34 @@ func (windowsPlatform) RemoveShortcut(lnkPath string) error {
 }
 
 func (windowsPlatform) IsAutoStartEnabled() (bool, bool) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.QUERY_VALUE)
-	if err != nil {
-		return false, false
-	}
-	defer k.Close()
-	val, _, err := k.GetStringValue(AppName)
-	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return false, true
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		k, err := registry.OpenKey(root, runRegPath, registry.QUERY_VALUE)
+		if err != nil {
+			continue
 		}
-		return false, false
+		val, _, gerr := k.GetStringValue(AppName)
+		_ = k.Close()
+		if gerr == nil {
+			return strings.TrimSpace(val) != "", true
+		}
+		if !errors.Is(gerr, registry.ErrNotExist) {
+			return false, false
+		}
 	}
-	return strings.TrimSpace(val) != "", true
+	return false, true
+}
+
+func deleteRunValue(root registry.Key, path string) {
+	if k, err := registry.OpenKey(root, path, registry.SET_VALUE); err == nil {
+		_ = k.DeleteValue(AppName)
+		_ = k.DeleteValue(AppID)
+		_ = k.Close()
+	}
 }
 
 func (windowsPlatform) SetAutoStart(exePath string, enabled bool) error {
+	// Clear legacy Inno Setup HKLM Run entry so HKCU is the single source of truth.
+	deleteRunValue(registry.LOCAL_MACHINE, runRegPath)
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -1136,11 +1122,9 @@ func (windowsPlatform) SetAutoStart(exePath string, enabled bool) error {
 }
 
 func (windowsPlatform) DeleteAutoStart() error {
-	for _, path := range []string{runRegPath, startupApprovedRegPath} {
-		if k, err := registry.OpenKey(registry.CURRENT_USER, path, registry.SET_VALUE); err == nil {
-			_ = k.DeleteValue(AppName)
-			_ = k.DeleteValue(AppID)
-			_ = k.Close()
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		for _, path := range []string{runRegPath, startupApprovedRegPath} {
+			deleteRunValue(root, path)
 		}
 	}
 	return nil
@@ -1208,16 +1192,13 @@ func (windowsPlatform) DeleteUninstallRegistry() error {
 }
 
 func (p windowsPlatform) CleanupRuntimeData(removeUserData bool) error {
-	// Remove runtime logs, crash markers, firmware cache under %ProgramData%\JustDrop.
-	if pd := p.ProgramDataDir(); pd != "" {
+	// Remove runtime logs, crash markers, firmware cache under %ProgramData%\JustDrop,
+	// refusing to wipe the directory if regproxy-rollback.json somehow remains.
+	if pd := p.ProgramDataDir(); pd != "" && !fileExists(filepath.Join(pd, regproxyRollbackFile)) {
 		_ = os.RemoveAll(pd)
 	}
 	// Remove SYSTEM per-SID DPAPI identity blobs (Issue #19).
-	winDir := os.Getenv("WINDIR")
-	if winDir == "" {
-		winDir = `C:\Windows`
-	}
-	_ = os.RemoveAll(filepath.Join(winDir, `System32\config\systemprofile\AppData\Local`, AppName))
+	_ = os.RemoveAll(filepath.Join(windowsDir(), `System32\config\systemprofile\AppData\Local`, AppName))
 
 	// Clean activation IPC marker dir; wipe entire %LocalAppData%\JustDrop if requested.
 	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
@@ -1236,27 +1217,8 @@ func (p windowsPlatform) CleanupRuntimeData(removeUserData bool) error {
 // desktop shell's (explorer.exe) primary token so GUI apps retain drag-and-drop
 // (not blocked by UIPI) and per-user scripts target the signed-in user.
 func launchWithExplorerToken(exePath, cmdLine, workDir string, hideWindow, wait bool) (int, error) {
-	shellHwnd, _, _ := procGetShellWindow.Call()
-	if shellHwnd == 0 {
-		return -1, errors.New("explorer shell window unavailable")
-	}
-	var shellPID uint32
-	_, _, _ = procGetWindowThreadProcessId.Call(shellHwnd, uintptr(unsafe.Pointer(&shellPID)))
-	if shellPID == 0 {
-		return -1, errors.New("explorer process id unavailable")
-	}
-
-	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, shellPID)
+	hShellToken, err := openExplorerToken(windows.TOKEN_DUPLICATE)
 	if err != nil {
-		hProc, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, shellPID)
-		if err != nil {
-			return -1, err
-		}
-	}
-	defer windows.CloseHandle(hProc)
-
-	var hShellToken windows.Token
-	if err := windows.OpenProcessToken(hProc, windows.TOKEN_DUPLICATE, &hShellToken); err != nil {
 		return -1, err
 	}
 	defer hShellToken.Close()
@@ -1345,11 +1307,7 @@ func (windowsPlatform) LaunchAppUnelevated(exePath string) error {
 		return nil
 	}
 	// Fallback 1: delegate to explorer.exe (runs non-elevated inside existing shell).
-	winDir := os.Getenv("WINDIR")
-	if winDir == "" {
-		winDir = `C:\Windows`
-	}
-	explorerCmd := exec.Command(filepath.Join(winDir, "explorer.exe"), exePath)
+	explorerCmd := exec.Command(filepath.Join(windowsDir(), "explorer.exe"), exePath)
 	explorerCmd.Dir = workDir
 	if err := explorerCmd.Start(); err == nil {
 		return nil

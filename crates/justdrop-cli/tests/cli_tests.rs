@@ -2500,3 +2500,136 @@ fn diag_cli_human_and_bundle_show_top_capabilities_and_ble_root_cause() {
     assert!(cli_out.contains("可手动开启实验性支持"));
     assert!(cli_out.contains("❌ 接收文件：不可用"));
 }
+
+#[tokio::test]
+async fn rpc_timeout_cancels_transfer_and_bench_canonicalizes_temp_dir_and_dedups_logs() {
+    use justdrop_cli::LangArg;
+    use justdrop_cli::commands::bench::{
+        BenchArgs, BenchMode, run_live_with_session, summarize_log_paths,
+    };
+    use justdrop_cli::commands::control::{
+        SendUrlArgs, run_send_url_with_session, validate_airdrop_url,
+    };
+    use justdrop_cli::commands::rpc_client::RpcSession;
+    use justdrop_core::SendOutcome;
+    use justdrop_service::{
+        CONTROL_PIPE_PATH, ControlRpcResponse, SendFilesResult, WaitEventsResult, serve_rpc_stream,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    assert!(validate_airdrop_url("https://example.com:0/path").is_err());
+    assert!(validate_airdrop_url("https://[::zzz]:8080/path").is_err());
+    assert!(validate_airdrop_url(&format!("https://example.com/{}", "a".repeat(4096))).is_err());
+    assert!(validate_airdrop_url("https://[fe80::1]:8771/ok").is_ok());
+
+    let state = Arc::new(Mutex::new((Vec::<u64>::new(), Vec::<String>::new())));
+    let srv_state = Arc::clone(&state);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let _ = serve_rpc_stream(server_io, move |req| {
+            let st = Arc::clone(&srv_state);
+            async move {
+                match req.method.as_str() {
+                    "WaitEvents" => {
+                        let t_ms = req.params["timeout_ms"].as_u64().unwrap_or(0);
+                        if t_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(t_ms.min(50))).await;
+                        }
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &WaitEventsResult {
+                                instance_id: "audit".into(),
+                                latest_seq: 1,
+                                events: vec![],
+                            },
+                        )
+                    }
+                    "SendUrls" => ControlRpcResponse::ok(
+                        req.id,
+                        &SendFilesResult {
+                            target: "peer-1".into(),
+                            outcome: SendOutcome::Queued,
+                            transfer_id: Some(77),
+                        },
+                    ),
+                    "CancelTransfer" => {
+                        if let Some(tid) = req.params["transfer_id"].as_u64() {
+                            st.lock().unwrap().0.push(tid);
+                        }
+                        ControlRpcResponse::ok(req.id, &serde_json::json!({ "ok": true }))
+                    }
+                    "SendFiles" => {
+                        if let Some(p) = req.params["paths"][0].as_str() {
+                            st.lock().unwrap().1.push(p.to_string());
+                        }
+                        ControlRpcResponse::ok(
+                            req.id,
+                            &SendFilesResult {
+                                target: "peer-1".into(),
+                                outcome: SendOutcome::Delivered,
+                                transfer_id: Some(78),
+                            },
+                        )
+                    }
+                    _ => ControlRpcResponse::ok(req.id, &serde_json::Value::Null),
+                }
+            }
+        })
+        .await;
+    });
+
+    let mut session = RpcSession::new(client_io);
+    let err = run_send_url_with_session(
+        &SendUrlArgs {
+            urls: vec!["https://example.com".into()],
+            to: "peer-1".into(),
+            wait: true,
+            timeout_secs: 1,
+            pipe: CONTROL_PIPE_PATH.into(),
+            lang: LangArg::EnUs,
+            json: false,
+        },
+        &mut session,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    assert_eq!(state.lock().unwrap().0, vec![77]);
+
+    let rel_parent = tempfile::tempdir_in(".").expect("tempdir in cwd");
+    let rel_dir = PathBuf::from(".").join(rel_parent.path().file_name().unwrap());
+    let report = run_live_with_session(
+        &BenchArgs {
+            mode: BenchMode::Live,
+            peer: Some("peer-1".into()),
+            sizes: Some("1K".into()),
+            repeat: 1,
+            log_paths: vec![],
+            timeout_secs: 5,
+            temp_dir: Some(rel_dir),
+            pipe: CONTROL_PIPE_PATH.into(),
+            json: true,
+        },
+        &mut session,
+    )
+    .await
+    .expect("bench live");
+    assert!(report.passed);
+    let sent = state.lock().unwrap().1.clone();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        Path::new(&sent[0]).is_absolute(),
+        "expected absolute path, got {}",
+        sent[0]
+    );
+    drop(session);
+    let _ = server.await;
+
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_file = log_dir.path().join("service.log");
+    std::fs::write(&log_file, "2026-01-01 WARN line1\n2026-01-01 ERROR line2\n").unwrap();
+    let summary = summarize_log_paths(&[log_dir.path().to_path_buf(), log_file], &[]).unwrap();
+    assert_eq!(summary.sources.len(), 1);
+    assert_eq!(summary.lines_scanned, 2);
+}

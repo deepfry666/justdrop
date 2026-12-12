@@ -130,9 +130,12 @@ func run() error {
 		return fmt.Errorf("write installer bundle: %w", err)
 	}
 
-	st, _ := os.Stat(absOut)
+	var outMB float64
+	if st, err := os.Stat(absOut); err == nil {
+		outMB = float64(st.Size()) / (1024 * 1024)
+	}
 	fmt.Printf("已生成 JustDrop 现代中文安装包: %s (%.1f MB, 包含 %d 个文件, 原始 %.1f MB)\n",
-		absOut, float64(st.Size())/(1024*1024), meta.FileCount, float64(meta.InstalledSize)/(1024*1024))
+		absOut, outMB, meta.FileCount, float64(meta.InstalledSize)/(1024*1024))
 	return nil
 }
 

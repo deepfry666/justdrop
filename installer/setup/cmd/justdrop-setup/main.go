@@ -424,11 +424,12 @@ func (s *setupApp) browseDir() {
 		}
 		return
 	}
+	defaultPath := s.installDir
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:            s.win,
 			Title:             "选择 JustDrop 安装目录",
-			DefaultPath:       s.installDir,
+			DefaultPath:       defaultPath,
 			Directory:         true,
 			CreateDirectories: true,
 		})
@@ -453,12 +454,17 @@ func (s *setupApp) openExternalURL(url string) {
 }
 
 func (s *setupApp) startInstall(forceClose bool) {
+	s.mu.Lock()
+	if s.screen == screenInstalling || s.screen == screenUninstalling {
+		s.mu.Unlock()
+		return
+	}
 	if s.bundle == nil {
 		s.errMsg = "当前程序不包含安装数据包，请下载并运行正式 JustDrop 安装包。"
 		s.screen = screenError
+		s.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
 	s.screen = screenInstalling
 	s.errMsg = ""
 	s.contextMenuResult = installer.ContextMenuResult{}
@@ -511,6 +517,10 @@ func (s *setupApp) startInstall(forceClose bool) {
 
 func (s *setupApp) startUninstall(forceClose bool) {
 	s.mu.Lock()
+	if s.screen == screenInstalling || s.screen == screenUninstalling {
+		s.mu.Unlock()
+		return
+	}
 	s.screen = screenUninstalling
 	s.errMsg = ""
 	s.progress = installer.Progress{Fraction: 0.04, Stage: "正在准备卸载…"}

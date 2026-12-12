@@ -77,7 +77,7 @@ pub fn run(args: &RestoreWifiArgs) -> Result<String> {
         WifiRestorer::new(
             CrashMarkerStore::new(&real_marker_path),
             default_firewall(),
-            Arc::new(OsRadioProcessController::new(None)?),
+            Arc::new(OsRadioProcessController::new(None)?.with_residual_process_cleanup(true)),
         )
         .with_oem_restorer(Arc::new(OsOemWifiDriverRestorer::new(
             discover_installed_oem_wifi_script(),
@@ -98,7 +98,11 @@ pub fn run(args: &RestoreWifiArgs) -> Result<String> {
     };
 
     if !args.dry_run && !report.is_oem_recovery_verified() {
-        print!("{rendered}");
+        if rendered.ends_with('\n') {
+            print!("{rendered}");
+        } else {
+            println!("{rendered}");
+        }
         return Err(ServiceError::Watchdog {
             reason: report.summary_en,
         }

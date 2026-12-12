@@ -2,9 +2,7 @@
 //! strict path sanitization, isolated atomic staging, and mandatory MotW `ZoneId=3`.
 
 use crate::VisibilityArg;
-use crate::error::{
-    CliError, Result, format_bytes, hex_encode, sanitize_terminal_text, sha256_file_hex,
-};
+use crate::error::{CliError, Result, format_bytes, sanitize_terminal_text, sha256_file_hex};
 use clap::Args;
 use justdrop_core::{
     AirDropConfig, AirDropEngine, EngineEvent, IncomingOffer, MOTW_ZONE_CONTENT, MotwWriter,
@@ -190,18 +188,14 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
         None
     };
 
-    let mut stdin_rx = if args.auto_accept {
-        None
-    } else {
-        Some(spawn_nonblocking_stdin_reader())
-    };
+    let mut stdin_rx = (!args.auto_accept).then(spawn_nonblocking_stdin_reader);
+    let mut stdin_closed = false;
     let mut pending_offers: VecDeque<IncomingOffer> = VecDeque::new();
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
     loop {
-        let has_pending = !pending_offers.is_empty();
         tokio::select! {
             _ = &mut ctrl_c => {
                 while let Some(offer) = pending_offers.pop_front() {
@@ -229,14 +223,14 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
                 } else {
                     std::future::pending::<Option<io::Result<String>>>().await
                 }
-            }, if has_pending => {
+            }, if stdin_rx.is_some() => {
                 match maybe_line {
                     Some(Ok(line)) => {
                         if let Some(offer) = pending_offers.pop_front() {
                             resolve_offer_decision(offer, &line);
-                        }
-                        if let Some(next_offer) = pending_offers.front() {
-                            print_offer_prompt(next_offer.id)?;
+                            if let Some(next_offer) = pending_offers.front() {
+                                print_offer_prompt(next_offer.id)?;
+                            }
                         }
                     }
                     Some(Err(err)) => {
@@ -251,6 +245,7 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
                             offer.decline();
                         }
                         stdin_rx = None;
+                        stdin_closed = true;
                     }
                 }
             }
@@ -258,7 +253,7 @@ pub async fn run(args: &ReceiveArgs) -> Result<String> {
                 let Some(event) = maybe_event else {
                     break;
                 };
-                handle_event(event, args.auto_accept, &motw, &mut pending_offers)?;
+                handle_event(event, args.auto_accept, stdin_closed, &motw, &mut pending_offers)?;
             }
         }
     }
@@ -319,6 +314,7 @@ fn resolve_offer_decision(offer: IncomingOffer, line: &str) {
 fn handle_event(
     event: EngineEvent,
     auto_accept: bool,
+    stdin_closed: bool,
     motw: &VerifyingMotwWriter,
     pending_offers: &mut VecDeque<IncomingOffer>,
 ) -> Result<()> {
@@ -364,6 +360,9 @@ fn handle_event(
             if auto_accept {
                 println!("[offer #{}] Auto-accepting transfer...", offer.id);
                 offer.accept();
+            } else if stdin_closed {
+                println!("[offer #{}] Declined (stdin closed).", offer.id);
+                offer.decline();
             } else {
                 let should_prompt = pending_offers.is_empty();
                 let offer_id = offer.id;
@@ -430,10 +429,4 @@ fn handle_event(
         }
     }
     Ok(())
-}
-
-/// Computes lowercase hex SHA-256 of arbitrary bytes (helper shared with sibling commands).
-pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest)
 }

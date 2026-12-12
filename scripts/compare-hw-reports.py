@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -48,7 +49,16 @@ def as_float(val: Any) -> Optional[float]:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val)
+        f = float(val)
+        return f if math.isfinite(f) else None
+    return None
+
+
+def first_float(obj: Dict[str, Any], *keys: str) -> Optional[float]:
+    for key in keys:
+        val = as_float(obj.get(key))
+        if val is not None:
+            return val
     return None
 
 
@@ -60,15 +70,6 @@ def as_int(val: Any) -> Optional[int]:
     if isinstance(val, float):
         return int(val)
     return None
-
-
-def get_nested(obj: Any, *keys: str) -> Any:
-    cur = obj
-    for k in keys:
-        if not isinstance(cur, dict):
-            return None
-        cur = cur.get(k)
-    return cur
 
 
 def pct_delta(base: float, cand: float) -> Optional[float]:
@@ -99,17 +100,21 @@ def add_finding(
     message: str,
     delta: Optional[str] = None,
 ) -> None:
-    findings.append(
-        {
-            "severity": severity,  # regression | warning | improvement | info
-            "stage": stage,
-            "metric": metric,
-            "baseline": baseline,
-            "candidate": candidate,
-            "delta": delta,
-            "message": message,
-        }
-    )
+    findings.append({
+        "severity": severity,  # regression | warning | improvement | info
+        "stage": stage, "metric": metric, "baseline": baseline,
+        "candidate": candidate, "delta": delta, "message": message,
+    })
+
+
+def add_metric_row(
+    metric_rows: List[Dict[str, Any]], stage: str, metric: str,
+    baseline: str, candidate: str, delta: str, status: str,
+) -> None:
+    metric_rows.append({
+        "stage": stage, "metric": metric, "baseline": baseline,
+        "candidate": candidate, "delta": delta, "status": status,
+    })
 
 
 def compare_higher_is_better(
@@ -133,38 +138,18 @@ def compare_higher_is_better(
     if dp is not None and dp < -regression_pct and (base_val - cand_val) >= 0.5:
         status = "regression"
         add_finding(
-            findings,
-            "regression",
-            stage,
-            metric,
-            base_val,
-            cand_val,
+            findings, "regression", stage, metric, base_val, cand_val,
             f"{stage}.{metric} dropped by {abs(dp):.1f}% ({base_val:.2f} -> {cand_val:.2f}{unit}, threshold -{regression_pct:.1f}%)",
             delta_str,
         )
     elif dp is not None and dp > regression_pct and (cand_val - base_val) >= 0.5:
         status = "improvement"
         add_finding(
-            findings,
-            "improvement",
-            stage,
-            metric,
-            base_val,
-            cand_val,
+            findings, "improvement", stage, metric, base_val, cand_val,
             f"{stage}.{metric} improved by {dp:.1f}% ({base_val:.2f} -> {cand_val:.2f}{unit})",
             delta_str,
         )
-
-    metric_rows.append(
-        {
-            "stage": stage,
-            "metric": metric,
-            "baseline": fmt_num(base_val, unit),
-            "candidate": fmt_num(cand_val, unit),
-            "delta": delta_str,
-            "status": status,
-        }
-    )
+    add_metric_row(metric_rows, stage, metric, fmt_num(base_val, unit), fmt_num(cand_val, unit), delta_str, status)
 
 
 def index_sizes(sizes_list: Any) -> Dict[str, Dict[str, Any]]:
@@ -193,33 +178,24 @@ def compare_reports(
     cand_schema = cand_data.get("schema_version")
     if base_schema != 1 or cand_schema != 1:
         add_finding(
-            findings,
-            "warning",
-            "meta",
-            "schema_version",
-            base_schema,
-            cand_schema,
+            findings, "warning", "meta", "schema_version", base_schema, cand_schema,
             f"Unexpected schema_version (baseline={base_schema}, candidate={cand_schema}); expected 1",
         )
 
     # 1. Environment metadata diff
     base_env = base_data.get("environment") or {}
     cand_env = cand_data.get("environment") or {}
-    env_keys = (
-        "os_build",
-        "os_display_version",
-        "adapter_chipset",
-        "oem_driver_version",
-        "cli_version",
-        "service_version",
-        "app_version",
-        "git_commit",
-    )
-    for k in env_keys:
-        bv = base_env.get(k)
-        cv = cand_env.get(k)
-        if bv != cv and (bv or cv):
-            env_diffs.append({"field": k, "baseline": bv or "-", "candidate": cv or "-"})
+    for k in (
+        "os_build", "os_display_version", "adapter_chipset", "oem_driver_version",
+        "cli_version", "service_version", "app_version", "git_commit",
+    ):
+        bv, cv = base_env.get(k), cand_env.get(k)
+        if bv != cv and (bv not in (None, "") or cv not in (None, "")):
+            env_diffs.append({
+                "field": k,
+                "baseline": "-" if bv in (None, "") else bv,
+                "candidate": "-" if cv in (None, "") else cv,
+            })
 
     # 2. Stage verdict diff
     base_stages = base_data.get("stages") or {}
@@ -230,144 +206,67 @@ def compare_reports(
             all_stage_names.append(extra)
 
     for st in all_stage_names:
-        bs = base_stages.get(st) or {}
-        cs = cand_stages.get(st) or {}
-        bv = str(bs.get("verdict", "MISSING")).upper()
-        cv = str(cs.get("verdict", "MISSING")).upper()
+        bs, cs = base_stages.get(st) or {}, cand_stages.get(st) or {}
+        bv, cv = str(bs.get("verdict", "MISSING")).upper(), str(cs.get("verdict", "MISSING")).upper()
         status = "same"
         if bv != cv:
             if cv == "FAIL" and bv in ("PASS", "SKIP", "MISSING"):
                 status = "regression"
-                add_finding(
-                    findings,
-                    "regression",
-                    st,
-                    "verdict",
-                    bv,
-                    cv,
-                    f"Stage '{st}' regressed: {bv} -> {cv} ({cs.get('reason', '')})",
-                )
+                add_finding(findings, "regression", st, "verdict", bv, cv, f"Stage '{st}' regressed: {bv} -> {cv} ({cs.get('reason', '')})")
             elif bv == "FAIL" and cv == "PASS":
                 status = "improvement"
-                add_finding(
-                    findings,
-                    "improvement",
-                    st,
-                    "verdict",
-                    bv,
-                    cv,
-                    f"Stage '{st}' recovered: FAIL -> PASS",
-                )
+                add_finding(findings, "improvement", st, "verdict", bv, cv, f"Stage '{st}' recovered: FAIL -> PASS")
             elif bv == "PASS" and cv == "SKIP":
                 status = "warning"
-                add_finding(
-                    findings,
-                    "warning",
-                    st,
-                    "verdict",
-                    bv,
-                    cv,
-                    f"Stage '{st}' coverage dropped: PASS -> SKIP ({cs.get('reason', '')})",
-                )
+                add_finding(findings, "warning", st, "verdict", bv, cv, f"Stage '{st}' coverage dropped: PASS -> SKIP ({cs.get('reason', '')})")
             else:
                 status = "changed"
-        stage_diffs.append(
-            {
-                "stage": st,
-                "baseline": bv,
-                "candidate": cv,
-                "status": status,
-                "candidate_reason": cs.get("reason", ""),
-            }
-        )
+        stage_diffs.append({"stage": st, "baseline": bv, "candidate": cv, "status": status, "candidate_reason": cs.get("reason", "")})
 
     def stage_active(name: str) -> Tuple[bool, Dict[str, Any], Dict[str, Any]]:
-        bs = base_stages.get(name) or {}
-        cs = cand_stages.get(name) or {}
-        bv = str(bs.get("verdict", "SKIP")).upper()
-        cv = str(cs.get("verdict", "SKIP")).upper()
-        ok = bv not in ("SKIP", "MISSING") and cv not in ("SKIP", "MISSING")
-        return ok, (bs.get("metrics") or {}), (cs.get("metrics") or {})
+        bs, cs = base_stages.get(name) or {}, cand_stages.get(name) or {}
+        bv, cv = str(bs.get("verdict", "SKIP")).upper(), str(cs.get("verdict", "SKIP")).upper()
+        return (bv not in ("SKIP", "MISSING") and cv not in ("SKIP", "MISSING")), (bs.get("metrics") or {}), (cs.get("metrics") or {})
 
     # 3. Loopback metrics
     lb_ok, lb_b, lb_c = stage_active("loopback")
     if lb_ok:
         compare_higher_is_better(
-            findings,
-            metric_rows,
-            "loopback",
-            "overall_avg_mb_s",
-            as_float(lb_b.get("overall_avg_mb_s")),
-            as_float(lb_c.get("overall_avg_mb_s")),
+            findings, metric_rows, "loopback", "overall_avg_mb_s",
+            as_float(lb_b.get("overall_avg_mb_s")), as_float(lb_c.get("overall_avg_mb_s")),
             args.throughput_regression_pct,
         )
-        b_sizes = index_sizes(lb_b.get("sizes"))
-        c_sizes = index_sizes(lb_c.get("sizes"))
+        b_sizes, c_sizes = index_sizes(lb_b.get("sizes")), index_sizes(lb_c.get("sizes"))
         for lbl, bs in b_sizes.items():
             if lbl in c_sizes:
                 cs = c_sizes[lbl]
-                b_p50 = as_float(bs.get("p50_mb_s")) or as_float(bs.get("avg_mb_s"))
-                c_p50 = as_float(cs.get("p50_mb_s")) or as_float(cs.get("avg_mb_s"))
                 compare_higher_is_better(
-                    findings,
-                    metric_rows,
-                    "loopback",
-                    f"{lbl}.p50_mb_s",
-                    b_p50,
-                    c_p50,
+                    findings, metric_rows, "loopback", f"{lbl}.p50_mb_s",
+                    first_float(bs, "p50_mb_s", "avg_mb_s"), first_float(cs, "p50_mb_s", "avg_mb_s"),
                     args.throughput_regression_pct,
                 )
 
     # 4. Live throughput matrix metrics
     lv_ok, lv_b, lv_c = stage_active("live")
     if lv_ok:
-        b_fail = as_int(lv_b.get("total_failed"))
-        c_fail = as_int(lv_c.get("total_failed"))
+        b_fail, c_fail = as_int(lv_b.get("total_failed")), as_int(lv_c.get("total_failed"))
         if b_fail is not None and c_fail is not None:
-            metric_rows.append(
-                {
-                    "stage": "live",
-                    "metric": "total_failed",
-                    "baseline": str(b_fail),
-                    "candidate": str(c_fail),
-                    "delta": f"{c_fail - b_fail:+d}",
-                    "status": "regression" if c_fail > b_fail else "unchanged",
-                }
-            )
+            add_metric_row(metric_rows, "live", "total_failed", str(b_fail), str(c_fail), f"{c_fail - b_fail:+d}", "regression" if c_fail > b_fail else "unchanged")
             if c_fail > b_fail:
-                add_finding(
-                    findings,
-                    "regression",
-                    "live",
-                    "total_failed",
-                    b_fail,
-                    c_fail,
-                    f"live.total_failed increased: {b_fail} -> {c_fail}",
-                )
+                add_finding(findings, "regression", "live", "total_failed", b_fail, c_fail, f"live.total_failed increased: {b_fail} -> {c_fail}")
 
         compare_higher_is_better(
-            findings,
-            metric_rows,
-            "live",
-            "peak_effective_mb_s",
-            as_float(lv_b.get("peak_effective_mb_s")),
-            as_float(lv_c.get("peak_effective_mb_s")),
+            findings, metric_rows, "live", "peak_effective_mb_s",
+            as_float(lv_b.get("peak_effective_mb_s")), as_float(lv_c.get("peak_effective_mb_s")),
             args.throughput_regression_pct,
         )
-        b_sizes = index_sizes(lv_b.get("sizes"))
-        c_sizes = index_sizes(lv_c.get("sizes"))
+        b_sizes, c_sizes = index_sizes(lv_b.get("sizes")), index_sizes(lv_c.get("sizes"))
         for lbl, bs in b_sizes.items():
             if lbl in c_sizes:
                 cs = c_sizes[lbl]
-                b_eff = as_float(bs.get("effective_mb_s")) or as_float(bs.get("avg_mb_s"))
-                c_eff = as_float(cs.get("effective_mb_s")) or as_float(cs.get("avg_mb_s"))
                 compare_higher_is_better(
-                    findings,
-                    metric_rows,
-                    "live",
-                    f"{lbl}.effective_mb_s",
-                    b_eff,
-                    c_eff,
+                    findings, metric_rows, "live", f"{lbl}.effective_mb_s",
+                    first_float(bs, "effective_mb_s", "avg_mb_s"), first_float(cs, "effective_mb_s", "avg_mb_s"),
                     args.throughput_regression_pct,
                 )
 
@@ -376,188 +275,74 @@ def compare_reports(
     # 5. Soak stability & telemetry metrics
     sk_ok, sk_b, sk_c = stage_active("soak")
     if sk_ok:
-        b_sr = as_float(sk_b.get("success_rate_pct"))
-        c_sr = as_float(sk_c.get("success_rate_pct"))
+        b_sr, c_sr = as_float(sk_b.get("success_rate_pct")), as_float(sk_c.get("success_rate_pct"))
         if b_sr is not None and c_sr is not None:
             st = "unchanged"
             if c_sr < b_sr:
                 st = "regression"
-                add_finding(
-                    findings,
-                    "regression",
-                    "soak",
-                    "success_rate_pct",
-                    b_sr,
-                    c_sr,
-                    f"soak.success_rate_pct dropped: {b_sr:.2f}% -> {c_sr:.2f}% ({sk_c.get('succeeded')}/{sk_c.get('repeat')})",
-                    f"{c_sr - b_sr:+.2f}%",
-                )
+                add_finding(findings, "regression", "soak", "success_rate_pct", b_sr, c_sr, f"soak.success_rate_pct dropped: {b_sr:.2f}% -> {c_sr:.2f}% ({sk_c.get('succeeded')}/{sk_c.get('repeat')})", f"{c_sr - b_sr:+.2f}%")
             elif c_sr > b_sr:
                 st = "improvement"
-                add_finding(
-                    findings,
-                    "improvement",
-                    "soak",
-                    "success_rate_pct",
-                    b_sr,
-                    c_sr,
-                    f"soak.success_rate_pct improved: {b_sr:.2f}% -> {c_sr:.2f}%",
-                    f"{c_sr - b_sr:+.2f}%",
-                )
-            metric_rows.append(
-                {
-                    "stage": "soak",
-                    "metric": "success_rate_pct",
-                    "baseline": f"{b_sr:.2f}%",
-                    "candidate": f"{c_sr:.2f}%",
-                    "delta": f"{c_sr - b_sr:+.2f} pp",
-                    "status": st,
-                }
-            )
+                add_finding(findings, "improvement", "soak", "success_rate_pct", b_sr, c_sr, f"soak.success_rate_pct improved: {b_sr:.2f}% -> {c_sr:.2f}%", f"{c_sr - b_sr:+.2f}%")
+            add_metric_row(metric_rows, "soak", "success_rate_pct", f"{b_sr:.2f}%", f"{c_sr:.2f}%", f"{c_sr - b_sr:+.2f} pp", st)
 
-        b_p50 = as_float(sk_b.get("effective_p50_mb_s")) or as_float(sk_b.get("p50_mb_s"))
-        c_p50 = as_float(sk_c.get("effective_p50_mb_s")) or as_float(sk_c.get("p50_mb_s"))
         compare_higher_is_better(
-            findings,
-            metric_rows,
-            "soak",
-            "effective_p50_mb_s",
-            b_p50,
-            c_p50,
+            findings, metric_rows, "soak", "effective_p50_mb_s",
+            first_float(sk_b, "effective_p50_mb_s", "p50_mb_s"), first_float(sk_c, "effective_p50_mb_s", "p50_mb_s"),
             args.throughput_regression_pct,
         )
-        b_p95 = as_float(sk_b.get("effective_p95_mb_s")) or as_float(sk_b.get("p95_mb_s"))
-        c_p95 = as_float(sk_c.get("effective_p95_mb_s")) or as_float(sk_c.get("p95_mb_s"))
         compare_higher_is_better(
-            findings,
-            metric_rows,
-            "soak",
-            "effective_p95_mb_s",
-            b_p95,
-            c_p95,
+            findings, metric_rows, "soak", "effective_p95_mb_s",
+            first_float(sk_b, "effective_p95_mb_s", "p95_mb_s"), first_float(sk_c, "effective_p95_mb_s", "p95_mb_s"),
             args.throughput_regression_pct,
         )
-
         compare_telemetry(findings, metric_rows, "soak", sk_b.get("telemetry"), sk_c.get("telemetry"), args)
 
     # 6. Idle memory metrics
     mm_ok, mm_b, mm_c = stage_active("memory")
     if mm_ok:
-        budget = as_float(mm_c.get("budget_mb")) or as_float(mm_b.get("budget_mb")) or 35.0
+        cand_budget, base_budget = as_float(mm_c.get("budget_mb")), as_float(mm_b.get("budget_mb"))
+        budget = cand_budget if (cand_budget is not None and cand_budget > 0) else (base_budget if (base_budget is not None and base_budget > 0) else 35.0)
         for mkey in ("combined_private_ws_max_mb", "combined_private_ws_p95_mb", "combined_private_ws_avg_mb"):
-            bv = as_float(mm_b.get(mkey))
-            cv = as_float(mm_c.get(mkey))
+            bv, cv = as_float(mm_b.get(mkey)), as_float(mm_c.get(mkey))
             if bv is None or cv is None:
                 continue
             diff = cv - bv
             dp = pct_delta(bv, cv)
-            delta_str = f"{diff:+.2f} MB"
-            if dp is not None:
-                delta_str = f"{delta_str} ({dp:+.1f}%)"
-
+            delta_str = f"{diff:+.2f} MB" + (f" ({dp:+.1f}%)" if dp is not None else "")
             st = "unchanged"
             crossed_budget = (mkey == "combined_private_ws_max_mb") and (bv <= budget < cv)
-            pct_regressed = (dp is not None and dp > args.memory_regression_pct and diff >= 1.0)
+            pct_regressed = dp is not None and dp > args.memory_regression_pct and diff >= 1.0
             abs_regressed = diff > args.memory_regression_mb
-            if mkey in ("combined_private_ws_max_mb", "combined_private_ws_p95_mb") and (
-                crossed_budget or abs_regressed or pct_regressed
-            ):
+            if mkey in ("combined_private_ws_max_mb", "combined_private_ws_p95_mb") and (crossed_budget or abs_regressed or pct_regressed):
                 st = "regression"
-                why = (
-                    f"exceeded {budget:.1f} MB budget ({bv:.2f} -> {cv:.2f} MB)"
-                    if crossed_budget
-                    else f"increased {delta_str}"
-                )
-                add_finding(
-                    findings,
-                    "regression",
-                    "memory",
-                    mkey,
-                    bv,
-                    cv,
-                    f"memory.{mkey} regressed: {why}",
-                    delta_str,
-                )
+                why = f"exceeded {budget:.1f} MB budget ({bv:.2f} -> {cv:.2f} MB)" if crossed_budget else f"increased {delta_str}"
+                add_finding(findings, "regression", "memory", mkey, bv, cv, f"memory.{mkey} regressed: {why}", delta_str)
             elif diff < -args.memory_regression_mb:
                 st = "improvement"
-                add_finding(
-                    findings,
-                    "improvement",
-                    "memory",
-                    mkey,
-                    bv,
-                    cv,
-                    f"memory.{mkey} improved: {delta_str}",
-                    delta_str,
-                )
-
-            metric_rows.append(
-                {
-                    "stage": "memory",
-                    "metric": mkey,
-                    "baseline": f"{bv:.2f} MB",
-                    "candidate": f"{cv:.2f} MB",
-                    "delta": delta_str,
-                    "status": st,
-                }
-            )
+                add_finding(findings, "improvement", "memory", mkey, bv, cv, f"memory.{mkey} improved: {delta_str}", delta_str)
+            add_metric_row(metric_rows, "memory", mkey, f"{bv:.2f} MB", f"{cv:.2f} MB", delta_str, st)
 
     # 7. Sleep & Cleanup boolean safety gates
     sl_ok, sl_b, sl_c = stage_active("sleep")
     if sl_ok:
         for bkey, bad_when in (
-            ("service_running_after", False),
-            ("wifi_adapter_up_after", False),
-            ("regproxy_bound_after", True),
-            ("crash_marker_present_after", True),
+            ("service_running_after", False), ("wifi_adapter_up_after", False),
+            ("regproxy_bound_after", True), ("crash_marker_present_after", True),
         ):
-            bv = sl_b.get(bkey)
-            cv = sl_c.get(bkey)
+            bv, cv = sl_b.get(bkey), sl_c.get(bkey)
             if isinstance(bv, bool) and isinstance(cv, bool) and bv != cv and cv is bad_when:
-                add_finding(
-                    findings,
-                    "regression",
-                    "sleep",
-                    bkey,
-                    bv,
-                    cv,
-                    f"sleep.{bkey} regressed: {bv} -> {cv}",
-                )
+                add_finding(findings, "regression", "sleep", bkey, bv, cv, f"sleep.{bkey} regressed: {bv} -> {cv}")
 
     cl_ok, cl_b, cl_c = stage_active("cleanup")
     if cl_ok:
         if cl_b.get("oem_wifi_verified") is True and cl_c.get("oem_wifi_verified") is False:
-            add_finding(
-                findings,
-                "regression",
-                "cleanup",
-                "oem_wifi_verified",
-                True,
-                False,
-                "cleanup.oem_wifi_verified regressed: True -> False",
-            )
+            add_finding(findings, "regression", "cleanup", "oem_wifi_verified", True, False, "cleanup.oem_wifi_verified regressed: True -> False")
         if cl_b.get("crash_marker_remaining") is False and cl_c.get("crash_marker_remaining") is True:
-            add_finding(
-                findings,
-                "regression",
-                "cleanup",
-                "crash_marker_remaining",
-                False,
-                True,
-                "cleanup.crash_marker_remaining regressed: False -> True",
-            )
-        b_reg = as_int(cl_b.get("regproxy_bound_remaining"))
-        c_reg = as_int(cl_c.get("regproxy_bound_remaining"))
+            add_finding(findings, "regression", "cleanup", "crash_marker_remaining", False, True, "cleanup.crash_marker_remaining regressed: False -> True")
+        b_reg, c_reg = as_int(cl_b.get("regproxy_bound_remaining")), as_int(cl_c.get("regproxy_bound_remaining"))
         if b_reg == 0 and c_reg is not None and c_reg > 0:
-            add_finding(
-                findings,
-                "regression",
-                "cleanup",
-                "regproxy_bound_remaining",
-                b_reg,
-                c_reg,
-                f"cleanup.regproxy_bound_remaining regressed: 0 -> {c_reg}",
-            )
+            add_finding(findings, "regression", "cleanup", "regproxy_bound_remaining", b_reg, c_reg, f"cleanup.regproxy_bound_remaining regressed: 0 -> {c_reg}")
 
     regressions = [f for f in findings if f["severity"] == "regression"]
     warnings = [f for f in findings if f["severity"] == "warning"]
@@ -605,77 +390,37 @@ def compare_telemetry(
     if b_tel.get("present") is False or c_tel.get("present") is False:
         return
 
-    b_fail_pct = as_float(b_tel.get("rpq_tx_fail_rate_pct"))
-    c_fail_pct = as_float(c_tel.get("rpq_tx_fail_rate_pct"))
+    b_fail_pct, c_fail_pct = as_float(b_tel.get("rpq_tx_fail_rate_pct")), as_float(c_tel.get("rpq_tx_fail_rate_pct"))
     if b_fail_pct is not None and c_fail_pct is not None:
         diff_pp = c_fail_pct - b_fail_pct
         st = "unchanged"
         if diff_pp > args.rpq_fail_regression_pp:
             st = "regression"
             add_finding(
-                findings,
-                "regression",
-                stage,
-                "telemetry.rpq_tx_fail_rate_pct",
-                b_fail_pct,
-                c_fail_pct,
+                findings, "regression", stage, "telemetry.rpq_tx_fail_rate_pct", b_fail_pct, c_fail_pct,
                 f"{stage}.telemetry.rpq_tx_fail_rate_pct increased by {diff_pp:+.2f} pp ({b_fail_pct:.2f}% -> {c_fail_pct:.2f}%, threshold +{args.rpq_fail_regression_pp:.2f} pp)",
                 f"{diff_pp:+.2f} pp",
             )
         elif diff_pp < -args.rpq_fail_regression_pp:
             st = "improvement"
-        metric_rows.append(
-            {
-                "stage": stage,
-                "metric": "rpq_tx_fail_rate_pct",
-                "baseline": f"{b_fail_pct:.2f}%",
-                "candidate": f"{c_fail_pct:.2f}%",
-                "delta": f"{diff_pp:+.2f} pp",
-                "status": st,
-            }
-        )
+        add_metric_row(metric_rows, stage, "rpq_tx_fail_rate_pct", f"{b_fail_pct:.2f}%", f"{c_fail_pct:.2f}%", f"{diff_pp:+.2f} pp", st)
 
-    b_wp = as_int(b_tel.get("delta_tx_wp_stale_reclaimed"))
-    c_wp = as_int(c_tel.get("delta_tx_wp_stale_reclaimed"))
+    b_wp, c_wp = as_int(b_tel.get("delta_tx_wp_stale_reclaimed")), as_int(c_tel.get("delta_tx_wp_stale_reclaimed"))
     if b_wp is not None and c_wp is not None:
         diff_wp = c_wp - b_wp
         st = "unchanged"
         if diff_wp > args.stale_wp_regression:
             st = "regression"
             add_finding(
-                findings,
-                "regression",
-                stage,
-                "telemetry.delta_tx_wp_stale_reclaimed",
-                b_wp,
-                c_wp,
+                findings, "regression", stage, "telemetry.delta_tx_wp_stale_reclaimed", b_wp, c_wp,
                 f"{stage}.telemetry.delta_tx_wp_stale_reclaimed increased by +{diff_wp} ({b_wp} -> {c_wp}, threshold +{args.stale_wp_regression})",
                 f"{diff_wp:+d}",
             )
-        metric_rows.append(
-            {
-                "stage": stage,
-                "metric": "delta_tx_wp_stale_reclaimed",
-                "baseline": str(b_wp),
-                "candidate": str(c_wp),
-                "delta": f"{diff_wp:+d}",
-                "status": st,
-            }
-        )
+        add_metric_row(metric_rows, stage, "delta_tx_wp_stale_reclaimed", str(b_wp), str(c_wp), f"{diff_wp:+d}", st)
 
-    b_err = as_int(b_tel.get("error_lines"))
-    c_err = as_int(c_tel.get("error_lines"))
+    b_err, c_err = as_int(b_tel.get("error_lines")), as_int(c_tel.get("error_lines"))
     if b_err is not None and c_err is not None and c_err > b_err:
-        add_finding(
-            findings,
-            "warning",
-            stage,
-            "telemetry.error_lines",
-            b_err,
-            c_err,
-            f"{stage}.telemetry.error_lines increased: {b_err} -> {c_err}",
-            f"{c_err - b_err:+d}",
-        )
+        add_finding(findings, "warning", stage, "telemetry.error_lines", b_err, c_err, f"{stage}.telemetry.error_lines increased: {b_err} -> {c_err}", f"{c_err - b_err:+d}")
 
 
 def render_text(result: Dict[str, Any]) -> str:
@@ -785,53 +530,17 @@ def render_markdown(result: Dict[str, Any]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="Compare two JustDrop hardware acceptance summary.json reports and flag regressions."
-    )
+    p = argparse.ArgumentParser(description="Compare two JustDrop hardware acceptance summary.json reports and flag regressions.")
     p.add_argument("baseline", help="Baseline summary.json path or report directory")
     p.add_argument("candidate", help="Candidate summary.json path or report directory")
-    p.add_argument(
-        "--format",
-        choices=("text", "markdown", "json"),
-        default="text",
-        help="Output format (default: text)",
-    )
+    p.add_argument("--format", choices=("text", "markdown", "json"), default="text", help="Output format (default: text)")
     p.add_argument("--output", help="Optional path to write rendered output (UTF-8 without BOM)")
-    p.add_argument(
-        "--throughput-regression-pct",
-        type=float,
-        default=10.0,
-        help="Minimum percentage drop in throughput to flag as regression (default: 10.0)",
-    )
-    p.add_argument(
-        "--memory-regression-mb",
-        type=float,
-        default=3.0,
-        help="Minimum absolute MB increase in idle memory to flag as regression (default: 3.0)",
-    )
-    p.add_argument(
-        "--memory-regression-pct",
-        type=float,
-        default=10.0,
-        help="Minimum percentage increase in idle memory (with >=1 MB floor) to flag (default: 10.0)",
-    )
-    p.add_argument(
-        "--rpq-fail-regression-pp",
-        type=float,
-        default=0.5,
-        help="Minimum percentage-point increase in rpq_tx_fail_rate_pct to flag (default: 0.5)",
-    )
-    p.add_argument(
-        "--stale-wp-regression",
-        type=int,
-        default=3,
-        help="Minimum integer increase in delta_tx_wp_stale_reclaimed to flag (default: 3)",
-    )
-    p.add_argument(
-        "--exit-zero",
-        action="store_true",
-        help="Always exit 0 even when regressions are detected",
-    )
+    p.add_argument("--throughput-regression-pct", type=float, default=10.0, help="Minimum percentage drop in throughput to flag as regression (default: 10.0)")
+    p.add_argument("--memory-regression-mb", type=float, default=3.0, help="Minimum absolute MB increase in idle memory to flag as regression (default: 3.0)")
+    p.add_argument("--memory-regression-pct", type=float, default=10.0, help="Minimum percentage increase in idle memory (with >=1 MB floor) to flag (default: 10.0)")
+    p.add_argument("--rpq-fail-regression-pp", type=float, default=0.5, help="Minimum percentage-point increase in rpq_tx_fail_rate_pct to flag (default: 0.5)")
+    p.add_argument("--stale-wp-regression", type=int, default=3, help="Minimum integer increase in delta_tx_wp_stale_reclaimed to flag (default: 3)")
+    p.add_argument("--exit-zero", action="store_true", help="Always exit 0 even when regressions are detected")
     return p
 
 

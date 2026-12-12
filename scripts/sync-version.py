@@ -58,19 +58,6 @@ def numeric_version(version: str) -> str:
     return f"{core}.0"
 
 
-def workspace_member_names() -> list[str]:
-    """Package names of local workspace members (lockfile entries without `source`)."""
-    text = CARGO_LOCK.read_bytes().decode("utf-8")
-    names = []
-    for block in text.split("[[package]]")[1:]:
-        if "\nsource = " in block:
-            continue
-        m = re.search(r'^name = "([^"]+)"', block, re.MULTILINE)
-        if m:
-            names.append(m.group(1))
-    return names
-
-
 def lock_entries() -> list[tuple[str, str]]:
     text = CARGO_LOCK.read_bytes().decode("utf-8")
     out = []
@@ -157,12 +144,10 @@ def set_version(version: str) -> int:
 
     # Keep Cargo.lock in sync so `cargo build --locked` stays valid and release
     # builds do not leave a dirty lockfile behind.
-    members = set(workspace_member_names())
     lock_text = CARGO_LOCK.read_bytes().decode("utf-8")
     blocks = lock_text.split("[[package]]")
     for i, block in enumerate(blocks[1:], start=1):
-        name = re.search(r'^name = "([^"]+)"', block, re.MULTILINE)
-        if name and name.group(1) in members and "\nsource = " not in block:
+        if "\nsource = " not in block and re.search(r'^name = "[^"]+"', block, re.MULTILINE):
             blocks[i] = re.sub(r'^version = "[^"]*"', f'version = "{version}"', block, count=1, flags=re.MULTILINE)
     new_lock = "[[package]]".join(blocks)
     if new_lock != lock_text:

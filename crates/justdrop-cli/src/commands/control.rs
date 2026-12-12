@@ -7,13 +7,21 @@
 //! - `ListContacts`, `AddContact`, `RemoveContact`
 
 use crate::LangArg;
-use crate::commands::rpc_client::{RpcSession, connect_windows_pipe};
+use crate::commands::rpc_client::{
+    RADIO_TOGGLE_RPC_TIMEOUT, RpcSession, TransferWaitResult, connect_windows_pipe,
+    snapshot_event_seq, wait_for_transfer_events,
+};
 use crate::error::{CliError, Result, sanitize_terminal_text};
 use clap::{Args, Subcommand, ValueEnum};
 use justdrop_core::SendOutcome;
 use justdrop_diag::Locale;
+pub use justdrop_service::{
+    AutoReleasePolicyResult, ContactSummary, DEFAULT_AUTO_RELEASE_IDLE_SECS, ListContactsResult,
+    MAX_AUTO_RELEASE_IDLE_SECS, MIN_AUTO_RELEASE_IDLE_SECS, OwnDeviceSummary, SetDeviceNameResult,
+};
 use justdrop_service::{
-    CONTROL_PIPE_PATH, PeerInfo, SendFilesResult, ServiceStatus, WaitEventsParams,
+    CONTROL_PIPE_PATH, ContactIdentifierKind, PeerInfo, SendFilesResult, ServiceError,
+    ServiceStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,12 +29,12 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Minimum allowed On-Demand PCIe auto-release idle timeout (seconds).
-pub const MIN_AUTO_RELEASE_IDLE_SECS: u64 = 60;
-/// Maximum allowed On-Demand PCIe auto-release idle timeout (seconds).
-pub const MAX_AUTO_RELEASE_IDLE_SECS: u64 = 3600;
-/// Default On-Demand PCIe auto-release idle timeout (seconds).
-pub const DEFAULT_AUTO_RELEASE_IDLE_SECS: u64 = 300;
+fn map_validation_err(err: ServiceError) -> CliError {
+    match err {
+        ServiceError::InvalidParams { reason } => CliError::InvalidArgument(reason),
+        other => CliError::InvalidArgument(other.to_string()),
+    }
+}
 
 // ============================================================================
 // 1. `justdrop set-device-name`
@@ -52,43 +60,9 @@ pub struct SetDeviceNameArgs {
     pub json: bool,
 }
 
-/// Response payload returned by `SetDeviceName`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetDeviceNameResult {
-    /// Validated device name persisted and applied to live AirDrop discovery.
-    pub device_name: String,
-}
-
-/// Returns `true` for Unicode BiDi override / isolate / directional mark format characters.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// Validates a custom AirDrop device name (`1..=63` trimmed non-control, non-BiDi Unicode chars).
 pub fn validate_device_name(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let char_count = trimmed.chars().count();
-    if char_count == 0 || char_count > 63 {
-        return Err(CliError::InvalidArgument(format!(
-            "device name must be 1..=63 characters after trimming (got {char_count})"
-        )));
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || is_bidi_format_char(c))
-    {
-        return Err(CliError::InvalidArgument(
-            "device name must not contain control or BiDi override characters".to_string(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    justdrop_service::validate_device_name(raw).map_err(map_validation_err)
 }
 
 /// Executes `justdrop set-device-name` over the configured Named Pipe.
@@ -175,46 +149,10 @@ pub struct SendUrlOutput {
     pub waited: bool,
 }
 
-/// Strictly validates an AirDrop URL (`http://` or `https://`, valid host, no whitespace/control/BiDi/shell chars).
+/// Strictly validates an AirDrop URL (`http://` or `https://`, valid host/port, <= 4096 bytes,
+/// no whitespace/control/BiDi/shell chars).
 pub fn validate_airdrop_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::InvalidArgument("URL must not be empty".into()));
-    }
-    if trimmed.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || is_bidi_format_char(c)
-            || matches!(c, '\\' | '"' | '<' | '>' | '`' | '|')
-    }) {
-        return Err(CliError::InvalidArgument(format!(
-            "URL contains forbidden whitespace, control, BiDi, or shell characters: '{}'",
-            sanitize_terminal_text(trimmed)
-        )));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else {
-        return Err(CliError::InvalidArgument(format!(
-            "only http:// and https:// URLs are permitted (got '{}')",
-            sanitize_terminal_text(trimmed)
-        )));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
-        || authority.starts_with(':')
-        || authority.starts_with('.')
-        || authority.contains('\\')
-    {
-        return Err(CliError::InvalidArgument(format!(
-            "URL is missing a valid host: '{}'",
-            sanitize_terminal_text(trimmed)
-        )));
-    }
-    Ok(trimmed.to_string())
+    justdrop_service::validate_airdrop_url(raw).map_err(map_validation_err)
 }
 
 /// Executes `justdrop send-url` over the configured Named Pipe.
@@ -241,21 +179,8 @@ where
     }
     let urls = validate_urls(&args.urls)?;
 
-    // Snapshot event sequence before dispatching when `--wait` is requested.
     let mut since_seq = if args.wait {
-        let snapshot = session
-            .call_result(
-                "WaitEvents",
-                serde_json::to_value(WaitEventsParams {
-                    since_seq: 0,
-                    timeout_ms: Some(0),
-                })?,
-            )
-            .await?;
-        snapshot
-            .get("latest_seq")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
+        snapshot_event_seq(session).await?
     } else {
         0
     };
@@ -269,69 +194,23 @@ where
         && send_res.outcome == SendOutcome::Queued
         && let Some(tid) = send_res.transfer_id
     {
-        let deadline = Instant::now() + Duration::from_secs(args.timeout_secs);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
+        match wait_for_transfer_events(
+            session,
+            tid,
+            &mut since_seq,
+            Instant::now(),
+            Duration::from_secs(args.timeout_secs),
+            |_| {},
+        )
+        .await?
+        {
+            TransferWaitResult::Completed { .. } => send_res.outcome = SendOutcome::Delivered,
+            TransferWaitResult::Failed { reason } => send_res.outcome = SendOutcome::Failed(reason),
+            TransferWaitResult::TimedOut => {
                 return Err(CliError::TransferFailed(format!(
                     "timed out waiting {}s for URL transfer #{tid} to complete",
                     args.timeout_secs
                 )));
-            }
-            let remaining_ms = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .clamp(50, 2_000) as u64;
-            let poll_val = session
-                .call_result(
-                    "WaitEvents",
-                    serde_json::to_value(WaitEventsParams {
-                        since_seq,
-                        timeout_ms: Some(remaining_ms),
-                    })?,
-                )
-                .await?;
-            if let Some(latest) = poll_val
-                .get("latest_seq")
-                .and_then(serde_json::Value::as_u64)
-            {
-                since_seq = since_seq.max(latest);
-            }
-            let mut finished = None;
-            if let Some(events) = poll_val.get("events").and_then(serde_json::Value::as_array) {
-                for item in events {
-                    if let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) {
-                        since_seq = since_seq.max(seq);
-                    }
-                    let Some(ev) = item.get("event") else {
-                        continue;
-                    };
-                    let ev_kind = ev.get("event").and_then(serde_json::Value::as_str);
-                    let ev_tid = ev.get("transfer_id").and_then(serde_json::Value::as_u64);
-                    if ev_tid != Some(tid) {
-                        continue;
-                    }
-                    match ev_kind {
-                        Some("transfer_completed") => {
-                            finished = Some(SendOutcome::Delivered);
-                            break;
-                        }
-                        Some("transfer_failed") => {
-                            let reason = ev
-                                .get("reason")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("transfer failed")
-                                .to_string();
-                            finished = Some(SendOutcome::Failed(reason));
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(outcome) = finished {
-                send_res.outcome = outcome;
-                break;
             }
         }
     }
@@ -357,35 +236,34 @@ where
         return Ok(serde_json::to_string_pretty(&output)?);
     }
 
+    let (title, target_lbl, count_lbl, tid_lbl, outcome_lbl) = match Locale::from(args.lang) {
+        Locale::ZhCn => (
+            "=== JustDrop 发送链接 ===",
+            "  目标设备: ",
+            "  链接数量: ",
+            "  传输编号: ",
+            "  执行状态: ",
+        ),
+        Locale::EnUs => (
+            "=== JustDrop Send URL ===",
+            "  Target:      ",
+            "  URL Count:   ",
+            "  Transfer ID: ",
+            "  Outcome:     ",
+        ),
+    };
     let mut out = String::new();
-    match Locale::from(args.lang) {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== JustDrop 发送链接 ===");
-            let _ = writeln!(
-                out,
-                "  目标设备: {}",
-                sanitize_terminal_text(&output.target)
-            );
-            let _ = writeln!(out, "  链接数量: {}", output.urls.len());
-            if let Some(tid) = output.transfer_id {
-                let _ = writeln!(out, "  传输编号: #{tid}");
-            }
-            let _ = writeln!(out, "  执行状态: {:?}", output.outcome);
-        }
-        Locale::EnUs => {
-            let _ = writeln!(out, "=== JustDrop Send URL ===");
-            let _ = writeln!(
-                out,
-                "  Target:      {}",
-                sanitize_terminal_text(&output.target)
-            );
-            let _ = writeln!(out, "  URL Count:   {}", output.urls.len());
-            if let Some(tid) = output.transfer_id {
-                let _ = writeln!(out, "  Transfer ID: #{tid}");
-            }
-            let _ = writeln!(out, "  Outcome:     {:?}", output.outcome);
-        }
+    let _ = writeln!(out, "{title}");
+    let _ = writeln!(
+        out,
+        "{target_lbl}{}",
+        sanitize_terminal_text(&output.target)
+    );
+    let _ = writeln!(out, "{count_lbl}{}", output.urls.len());
+    if let Some(tid) = output.transfer_id {
+        let _ = writeln!(out, "{tid_lbl}#{tid}");
     }
+    let _ = writeln!(out, "{outcome_lbl}{:?}", output.outcome);
     Ok(out)
 }
 
@@ -432,15 +310,6 @@ pub struct AutoReleaseArgs {
     /// Emit machine-readable JSON instead of formatted text.
     #[arg(long)]
     pub json: bool,
-}
-
-/// Response payload for `SetAutoReleasePolicy` (or queried from `GetStatus`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoReleasePolicyResult {
-    /// Whether On-Demand PCIe automatic release back to OEM Wi-Fi is active.
-    pub enabled: bool,
-    /// Idle timeout in seconds (`60..=3600`).
-    pub idle_secs: u64,
 }
 
 /// Executes `justdrop auto-release` over the configured Named Pipe.
@@ -519,39 +388,40 @@ where
         return Ok(serde_json::to_string_pretty(&policy)?);
     }
 
-    let mut out = String::new();
-    match Locale::from(args.lang) {
-        Locale::ZhCn => {
-            let state = if policy.enabled {
-                "已启用"
-            } else {
-                "已关闭"
-            };
-            let heading = if is_mutation {
+    let (heading, state, auto_lbl, idle_lbl) = match Locale::from(args.lang) {
+        Locale::ZhCn => (
+            if is_mutation {
                 "已更新按需 PCIe 自动释放策略"
             } else {
                 "当前按需 PCIe 自动释放策略"
-            };
-            let _ = writeln!(out, "=== {heading} ===");
-            let _ = writeln!(out, "  自动释放原厂 Wi-Fi: {state}");
-            let _ = writeln!(out, "  空闲释放阈值:       {}s", policy.idle_secs);
-        }
-        Locale::EnUs => {
-            let state = if policy.enabled {
-                "Enabled"
+            },
+            if policy.enabled {
+                "已启用"
             } else {
-                "Disabled"
-            };
-            let heading = if is_mutation {
+                "已关闭"
+            },
+            "  自动释放原厂 Wi-Fi: ",
+            "  空闲释放阈值:       ",
+        ),
+        Locale::EnUs => (
+            if is_mutation {
                 "Updated On-Demand PCIe Auto-Release Policy"
             } else {
                 "Current On-Demand PCIe Auto-Release Policy"
-            };
-            let _ = writeln!(out, "=== {heading} ===");
-            let _ = writeln!(out, "  Auto-Release to OEM Wi-Fi: {state}");
-            let _ = writeln!(out, "  Idle Timeout:              {}s", policy.idle_secs);
-        }
-    }
+            },
+            if policy.enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            "  Auto-Release to OEM Wi-Fi: ",
+            "  Idle Timeout:              ",
+        ),
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "=== {heading} ===");
+    let _ = writeln!(out, "{auto_lbl}{state}");
+    let _ = writeln!(out, "{idle_lbl}{}s", policy.idle_secs);
     Ok(out)
 }
 
@@ -633,40 +503,6 @@ pub enum ContactsAction {
         #[arg(value_name = "HASH_HEX")]
         hash_hex: String,
     },
-}
-
-/// Single trusted contact summary returned by `ListContacts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContactSummary {
-    /// Human-readable contact label.
-    pub label: String,
-    /// Identifier kind (`"email"` or `"phone"`).
-    pub kind: String,
-    /// Full SHA-256 hash hex used for AirDrop `/Ask` verification.
-    pub hash_hex: String,
-    /// 2-byte BLE short hash hex advertised in Apple Continuity wake beacons.
-    #[serde(default)]
-    pub ble_short_hash_hex: String,
-}
-
-/// Single trusted own Apple device summary returned by `ListContacts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnDeviceSummary {
-    /// Friendly device name.
-    pub device_name: String,
-    /// SHA-256 fingerprint of the device's pinned certificate.
-    pub cert_fingerprint_sha256: String,
-}
-
-/// Response payload for `ListContacts`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListContactsResult {
-    /// Registered Contacts Only hashes.
-    #[serde(default)]
-    pub contacts: Vec<ContactSummary>,
-    /// Registered own Apple devices.
-    #[serde(default)]
-    pub own_devices: Vec<OwnDeviceSummary>,
 }
 
 /// Executes `justdrop contacts` over the configured Named Pipe.
@@ -810,69 +646,52 @@ fn validate_contacts_action(action: &ContactsAction) -> Result<()> {
 }
 
 fn render_contacts_list(list: &ListContactsResult, locale: Locale) -> String {
+    let (title, contacts_hdr, own_hdr, empty) = match locale {
+        Locale::ZhCn => (
+            "=== JustDrop 仅限联系人信任列表 ===",
+            "  信任联系人",
+            "  已信任自有设备",
+            "    （暂无）",
+        ),
+        Locale::EnUs => (
+            "=== JustDrop Contacts Only Trust List ===",
+            "  Trusted Contacts",
+            "  Trusted Own Devices",
+            "    (none)",
+        ),
+    };
     let mut out = String::new();
-    match locale {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== JustDrop 仅限联系人信任列表 ===");
-            let _ = writeln!(out, "  信任联系人 ({}):", list.contacts.len());
-            if list.contacts.is_empty() {
-                let _ = writeln!(out, "    （暂无）");
-            } else {
-                for c in &list.contacts {
-                    let _ = writeln!(
-                        out,
-                        "    - {:<18} [{:<5}] hash={} ble={}",
-                        sanitize_terminal_text(&c.label),
-                        sanitize_terminal_text(&c.kind),
-                        sanitize_terminal_text(&c.hash_hex),
-                        sanitize_terminal_text(&c.ble_short_hash_hex)
-                    );
-                }
-            }
-            let _ = writeln!(out, "  已信任自有设备 ({}):", list.own_devices.len());
-            if list.own_devices.is_empty() {
-                let _ = writeln!(out, "    （暂无）");
-            } else {
-                for d in &list.own_devices {
-                    let _ = writeln!(
-                        out,
-                        "    - {:<24} cert_sha256={}",
-                        sanitize_terminal_text(&d.device_name),
-                        sanitize_terminal_text(&d.cert_fingerprint_sha256)
-                    );
-                }
-            }
+    let _ = writeln!(out, "{title}");
+    let _ = writeln!(out, "{contacts_hdr} ({}):", list.contacts.len());
+    if list.contacts.is_empty() {
+        let _ = writeln!(out, "{empty}");
+    } else {
+        for c in &list.contacts {
+            let kind = match c.kind {
+                ContactIdentifierKind::Email => "email",
+                ContactIdentifierKind::Phone => "phone",
+            };
+            let _ = writeln!(
+                out,
+                "    - {:<18} [{:<5}] hash={} ble={}",
+                sanitize_terminal_text(&c.label),
+                kind,
+                sanitize_terminal_text(&c.hash_hex),
+                sanitize_terminal_text(&c.ble_short_hash_hex)
+            );
         }
-        Locale::EnUs => {
-            let _ = writeln!(out, "=== JustDrop Contacts Only Trust List ===");
-            let _ = writeln!(out, "  Trusted Contacts ({}):", list.contacts.len());
-            if list.contacts.is_empty() {
-                let _ = writeln!(out, "    (none)");
-            } else {
-                for c in &list.contacts {
-                    let _ = writeln!(
-                        out,
-                        "    - {:<18} [{:<5}] hash={} ble={}",
-                        sanitize_terminal_text(&c.label),
-                        sanitize_terminal_text(&c.kind),
-                        sanitize_terminal_text(&c.hash_hex),
-                        sanitize_terminal_text(&c.ble_short_hash_hex)
-                    );
-                }
-            }
-            let _ = writeln!(out, "  Trusted Own Devices ({}):", list.own_devices.len());
-            if list.own_devices.is_empty() {
-                let _ = writeln!(out, "    (none)");
-            } else {
-                for d in &list.own_devices {
-                    let _ = writeln!(
-                        out,
-                        "    - {:<24} cert_sha256={}",
-                        sanitize_terminal_text(&d.device_name),
-                        sanitize_terminal_text(&d.cert_fingerprint_sha256)
-                    );
-                }
-            }
+    }
+    let _ = writeln!(out, "{own_hdr} ({}):", list.own_devices.len());
+    if list.own_devices.is_empty() {
+        let _ = writeln!(out, "{empty}");
+    } else {
+        for d in &list.own_devices {
+            let _ = writeln!(
+                out,
+                "    - {:<24} cert_sha256={}",
+                sanitize_terminal_text(&d.device_name),
+                sanitize_terminal_text(&d.cert_fingerprint_sha256)
+            );
         }
     }
     out
@@ -920,61 +739,39 @@ where
         return Ok(serde_json::to_string_pretty(&peers)?);
     }
 
+    let (heading, empty_msg, cols) = match Locale::from(args.lang) {
+        Locale::ZhCn => (
+            "附近 AirDrop 设备",
+            "  （未发现附近设备；请确认已运行 `justdrop enable` 且附近 Apple 设备屏幕亮起）",
+            ("设备 ID", "名称", "型号", "地址"),
+        ),
+        Locale::EnUs => (
+            "Nearby AirDrop Peers",
+            "  (no peers discovered; ensure `justdrop enable` is active and nearby Apple devices are awake)",
+            ("Peer ID", "Name", "Model", "Address"),
+        ),
+    };
     let mut out = String::new();
-    match Locale::from(args.lang) {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== 附近 AirDrop 设备 ({}) ===", peers.len());
-            if peers.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  （未发现附近设备；请确认已运行 `justdrop enable` 且附近 Apple 设备屏幕亮起）"
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  {:<20} {:<24} {:<16} 地址",
-                    "设备 ID", "名称", "型号"
-                );
-                let _ = writeln!(out, "  {}", "-".repeat(88));
-                for p in &peers {
-                    let model = p.model_name.as_deref().unwrap_or("-");
-                    let _ = writeln!(
-                        out,
-                        "  {:<20} {:<24} {:<16} {}",
-                        sanitize_terminal_text(&p.peer_id),
-                        sanitize_terminal_text(&p.computer_name),
-                        sanitize_terminal_text(model),
-                        sanitize_terminal_text(&p.address)
-                    );
-                }
-            }
-        }
-        Locale::EnUs => {
-            let _ = writeln!(out, "=== Nearby AirDrop Peers ({}) ===", peers.len());
-            if peers.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  (no peers discovered; ensure `justdrop enable` is active and nearby Apple devices are awake)"
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  {:<20} {:<24} {:<16} Address",
-                    "Peer ID", "Name", "Model"
-                );
-                let _ = writeln!(out, "  {}", "-".repeat(88));
-                for p in &peers {
-                    let model = p.model_name.as_deref().unwrap_or("-");
-                    let _ = writeln!(
-                        out,
-                        "  {:<20} {:<24} {:<16} {}",
-                        sanitize_terminal_text(&p.peer_id),
-                        sanitize_terminal_text(&p.computer_name),
-                        sanitize_terminal_text(model),
-                        sanitize_terminal_text(&p.address)
-                    );
-                }
-            }
+    let _ = writeln!(out, "=== {heading} ({}) ===", peers.len());
+    if peers.is_empty() {
+        let _ = writeln!(out, "{empty_msg}");
+    } else {
+        let _ = writeln!(
+            out,
+            "  {:<20} {:<24} {:<16} {}",
+            cols.0, cols.1, cols.2, cols.3
+        );
+        let _ = writeln!(out, "  {}", "-".repeat(88));
+        for p in &peers {
+            let model = p.model_name.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  {:<20} {:<24} {:<16} {}",
+                sanitize_terminal_text(&p.peer_id),
+                sanitize_terminal_text(&p.computer_name),
+                sanitize_terminal_text(model),
+                sanitize_terminal_text(&p.address)
+            );
         }
     }
     Ok(out)
@@ -1019,12 +816,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let val = session
-        .call_result(
+        .call_result_with_timeout(
             "EnableAirDrop",
             json!({
                 "allow_pcie_takeover": args.allow_pcie || args.allow_experimental_tier3,
                 "allow_experimental_tier3": args.allow_experimental_tier3,
             }),
+            RADIO_TOGGLE_RPC_TIMEOUT,
         )
         .await?;
     let status: ServiceStatus = serde_json::from_value(val)?;
@@ -1032,38 +830,33 @@ where
         return Ok(serde_json::to_string_pretty(&status)?);
     }
 
+    let (title, state_lbl, adapter_lbl, listener_lbl) = match Locale::from(args.lang) {
+        Locale::ZhCn => (
+            "=== 已开启 JustDrop AirDrop ===",
+            "  无线电状态: ",
+            "  使用网卡:   ",
+            "  监听地址:   ",
+        ),
+        Locale::EnUs => (
+            "=== JustDrop AirDrop Enabled ===",
+            "  Radio State: ",
+            "  Adapter:     ",
+            "  Listener:    ",
+        ),
+    };
     let mut out = String::new();
-    match Locale::from(args.lang) {
-        Locale::ZhCn => {
-            let _ = writeln!(out, "=== 已开启 JustDrop AirDrop ===");
-            let _ = writeln!(out, "  无线电状态: {}", status.state);
-            if let Some(radio) = &status.active_radio {
-                let _ = writeln!(
-                    out,
-                    "  使用网卡:   {} ({})",
-                    sanitize_terminal_text(&radio.adapter_name),
-                    sanitize_terminal_text(&radio.chipset)
-                );
-            }
-            if let Some(addr) = &status.airdrop_local_addr {
-                let _ = writeln!(out, "  监听地址:   {addr}");
-            }
-        }
-        Locale::EnUs => {
-            let _ = writeln!(out, "=== JustDrop AirDrop Enabled ===");
-            let _ = writeln!(out, "  Radio State: {}", status.state);
-            if let Some(radio) = &status.active_radio {
-                let _ = writeln!(
-                    out,
-                    "  Adapter:     {} ({})",
-                    sanitize_terminal_text(&radio.adapter_name),
-                    sanitize_terminal_text(&radio.chipset)
-                );
-            }
-            if let Some(addr) = &status.airdrop_local_addr {
-                let _ = writeln!(out, "  Listener:    {addr}");
-            }
-        }
+    let _ = writeln!(out, "{title}");
+    let _ = writeln!(out, "{state_lbl}{}", status.state);
+    if let Some(radio) = &status.active_radio {
+        let _ = writeln!(
+            out,
+            "{adapter_lbl}{} ({})",
+            sanitize_terminal_text(&radio.adapter_name),
+            sanitize_terminal_text(&radio.chipset)
+        );
+    }
+    if let Some(addr) = &status.airdrop_local_addr {
+        let _ = writeln!(out, "{listener_lbl}{addr}");
     }
     Ok(out)
 }
@@ -1099,7 +892,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let val = session
-        .call_result("DisableAirDrop", serde_json::Value::Null)
+        .call_result_with_timeout(
+            "DisableAirDrop",
+            serde_json::Value::Null,
+            RADIO_TOGGLE_RPC_TIMEOUT,
+        )
         .await?;
     let status: ServiceStatus = serde_json::from_value(val)?;
     if args.json {

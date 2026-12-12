@@ -246,22 +246,12 @@ Filename: "{app}\{#MyAppExeName}"; \
 ; if restoration fails, uninstall aborts BEFORE `[UninstallRun]`, `[Files]` removal, or
 ; `{commonappdata}\JustDrop` deletion so Wi-Fi recovery tools and rollback metadata stay intact.
 
-; Belt-and-suspenders firewall rule cleanup (ensures zero residual rules even if service was stopped)
+; Consolidated cleanup: awdl0 firewall rules, JustDropService removal, Win11 Sparse MSIX
+; unregister across all users, plus belt-and-suspenders sweep of any residual Driver Store
+; regproxy.inf package and ephemeral JustDrop public certificates.
 Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop HTTPS (awdl0)' -ErrorAction SilentlyContinue; Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop mDNS (awdl0)' -ErrorAction SilentlyContinue; Get-NetFirewallRule -Group 'JustDrop AWDL' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"""; \
-  RunOnceId: "JustDropRemoveFirewallRules"; \
-  Flags: runhidden waituntilterminated
-
-; Stop and delete JustDropService cleanly
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""if (Get-Service -Name '{#MyServiceName}' -ErrorAction SilentlyContinue) {{ sc.exe stop '{#MyServiceName}' | Out-Null; Start-Sleep -Milliseconds 800; sc.exe delete '{#MyServiceName}' | Out-Null }"""; \
-  RunOnceId: "JustDropDeleteService"; \
-  Flags: runhidden waituntilterminated
-
-; Unregister Windows 11 Sparse MSIX File Explorer context menu across all user profiles
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Get-AppxPackage -AllUsers -Name 'JustDrop.ShellExt' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue"""; \
-  RunOnceId: "JustDropUnregisterShellExtAllUsers"; \
+  Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop HTTPS (awdl0)' -ErrorAction SilentlyContinue; Remove-NetFirewallRule -DisplayName 'JustDrop AirDrop mDNS (awdl0)' -ErrorAction SilentlyContinue; Get-NetFirewallRule -Group 'JustDrop AWDL' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; $svc = Get-Service -Name '{#MyServiceName}' -ErrorAction SilentlyContinue; if ($svc) {{ if ($svc.Status -ne 'Stopped') {{ sc.exe stop '{#MyServiceName}' | Out-Null; Start-Sleep -Milliseconds 500 }; sc.exe delete '{#MyServiceName}' | Out-Null }; Get-AppxPackage -AllUsers -Name 'JustDrop.ShellExt' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; $e = (& pnputil.exe /enum-drivers 2>&1) -join [char]10; foreach ($b in ($e -split '\r?\n\r?\n')) {{ if (($b -match 'regproxy\.inf') -and ($b -match 'JustDrop Project') -and ($b -match '\b(oem\d+\.inf)\b')) {{ & pnputil.exe /delete-driver $Matches[1] /uninstall /force 2>&1 | Out-Null } }; foreach ($s in @('Root','TrustedPublisher','My')) {{ Get-ChildItem -Path ('Cert:\LocalMachine\' + $s) -ErrorAction SilentlyContinue | Where-Object {{ $_.Subject -eq 'CN=JustDrop Local UMDF2 RegProxy (Ephemeral)' } | Remove-Item -Force -ErrorAction SilentlyContinue }"""; \
+  RunOnceId: "JustDropUninstallCleanup"; \
   Flags: runhidden waituntilterminated
 
 [UninstallDelete]
@@ -279,11 +269,6 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   RestoreWifiSucceeded: Boolean;
-
-function RegProxyRollbackScriptExists(): Boolean;
-begin
-  Result := FileExists(ExpandConstant('{app}\driver\regproxy\scripts\restore-oem-wifi.ps1'));
-end;
 
 function BoolStr(B: Boolean): String;
 begin
@@ -318,6 +303,13 @@ begin
   end;
 end;
 
+procedure WriteClassicShellVerb(Subkey: String);
+begin
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, Subkey, 'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, Subkey, 'MultiSelectModel', 'Player');
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, Subkey, 'NeverDefault', '');
+end;
+
 procedure RegisterClassicShellMenuFallback();
 var
   DllPath: String;
@@ -339,35 +331,9 @@ begin
     'Software\Classes\CLSID\{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}\InprocServer32',
     'ThreadingModel', 'Apartment');
 
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\*\shell\JustDropSend',
-    'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\*\shell\JustDropSend',
-    'MultiSelectModel', 'Player');
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\*\shell\JustDropSend',
-    'NeverDefault', '');
-
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\Directory\shell\JustDropSend',
-    'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\Directory\shell\JustDropSend',
-    'MultiSelectModel', 'Player');
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\Directory\shell\JustDropSend',
-    'NeverDefault', '');
-
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
-    'ExplorerCommandHandler', '{C4D7E291-6B3F-4A8D-9E12-5F0A8B7C3D41}');
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
-    'MultiSelectModel', 'Player');
-  RegWriteStringValue(HKEY_LOCAL_MACHINE,
-    'Software\Classes\AllFilesystemObjects\shell\JustDropSend',
-    'NeverDefault', '');
+  WriteClassicShellVerb('Software\Classes\*\shell\JustDropSend');
+  WriteClassicShellVerb('Software\Classes\Directory\shell\JustDropSend');
+  WriteClassicShellVerb('Software\Classes\AllFilesystemObjects\shell\JustDropSend');
 
   Log('Registered classic File Explorer context menu fallback pointing to ' + DllPath);
 end;
@@ -605,8 +571,8 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  RestoreExe, OemScript, Params, RollbackJson, DataDir: String;
-  ExecOk, RestoreOk: Boolean;
+  RestoreExe, OemScript, Params, RollbackJson, StageDir, CrashMarker, DataDir: String;
+  ExecOk, RestoreOk, NeedsOemCleanup, OemScriptExists: Boolean;
   ResultCode, PsCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
@@ -617,53 +583,57 @@ begin
     Exec('taskkill.exe', '/F /IM JustDrop.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     StopJustDropServiceAndWait();
 
-    // 2. Run mandatory OEM Wi-Fi restoration BEFORE [Files] removal or ProgramData deletion.
+    // 2. Run mandatory OEM Wi-Fi restoration and -FullCleanup BEFORE [Files] removal or ProgramData deletion.
     RestoreExe := ExpandConstant('{app}\justdrop-restore-wifi.exe');
     OemScript := ExpandConstant('{app}\driver\regproxy\scripts\restore-oem-wifi.ps1');
     RollbackJson := ExpandConstant('{commonappdata}\JustDrop\regproxy-rollback.json');
+    StageDir := ExpandConstant('{commonappdata}\JustDrop\regproxy-stage');
+    CrashMarker := ExpandConstant('{commonappdata}\JustDrop\radio_takeover.marker.json');
+    NeedsOemCleanup := FileExists(RollbackJson) or DirExists(StageDir) or FileExists(CrashMarker);
+    OemScriptExists := FileExists(OemScript);
+    RestoreOk := True;
+    ResultCode := 0;
 
     if FileExists(RestoreExe) then
     begin
-      if RegProxyRollbackScriptExists() then
-        Params := '--quiet --oem-script "' + OemScript + '"'
-      else if not FileExists(RollbackJson) then
+      if OemScriptExists or (not NeedsOemCleanup) then
         Params := '--quiet --skip-oem-rollback'
       else
         Params := '--quiet';
 
       ResultCode := -1;
       ExecOk := Exec(RestoreExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      RestoreOk := ExecOk and (ResultCode = 0) and (not FileExists(RollbackJson));
-
-      // Belt-and-suspenders fallback: if regproxy-rollback.json still exists, invoke restore-oem-wifi.ps1 directly.
-      if (not RestoreOk) and FileExists(OemScript) and FileExists(RollbackJson) then
-      begin
-        Log('WARNING: justdrop-restore-wifi.exe did not clear regproxy-rollback.json (exit=' + IntToStr(ResultCode) + '); retrying restore-oem-wifi.ps1 directly.');
-        PsCode := -1;
-        if Exec('powershell.exe',
-          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + OemScript + '"',
-          '', SW_HIDE, ewWaitUntilTerminated, PsCode) and (PsCode = 0) and (not FileExists(RollbackJson)) then
-        begin
-          RestoreOk := True;
-          ResultCode := 0;
-        end
-        else if PsCode <> 0 then
-        begin
-          ResultCode := PsCode;
-        end;
-      end;
-
-      if not RestoreOk then
-      begin
-        Log('ERROR: Wi-Fi restoration failed during uninstall (exit=' + IntToStr(ResultCode) + '). Aborting uninstall to preserve recovery tools and ' + RollbackJson);
-        SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), [IntToStr(ResultCode), RollbackJson]), mbError, MB_OK, IDOK);
-        Abort;
-      end;
+      RestoreOk := ExecOk and (ResultCode = 0) and (not NeedsOemCleanup) and (not FileExists(RollbackJson)) and (not DirExists(StageDir));
     end
-    else if FileExists(RollbackJson) then
+    else if NeedsOemCleanup then
     begin
-      Log('ERROR: justdrop-restore-wifi.exe missing while ' + RollbackJson + ' still exists. Aborting uninstall.');
-      SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), ['-1', RollbackJson]), mbError, MB_OK, IDOK);
+      RestoreOk := False;
+      ResultCode := -1;
+    end;
+
+    // Always invoke restore-oem-wifi.ps1 -FullCleanup if recovery failed or persistent staged
+    // regproxy artifacts (rollback JSON / regproxy-stage / crash marker) are present.
+    if (not RestoreOk) and OemScriptExists then
+    begin
+      Log('Invoking restore-oem-wifi.ps1 -FullCleanup during uninstall.');
+      PsCode := -1;
+      if Exec('powershell.exe',
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + OemScript + '" -FullCleanup',
+        '', SW_HIDE, ewWaitUntilTerminated, PsCode) and (PsCode = 0) and (not FileExists(RollbackJson)) then
+      begin
+        RestoreOk := True;
+        ResultCode := 0;
+      end
+      else if PsCode <> 0 then
+      begin
+        ResultCode := PsCode;
+      end;
+    end;
+
+    if (not RestoreOk) and (FileExists(RestoreExe) or FileExists(RollbackJson)) then
+    begin
+      Log('ERROR: Wi-Fi restoration failed during uninstall (exit=' + IntToStr(ResultCode) + '). Aborting uninstall to preserve recovery tools and ' + RollbackJson);
+      SuppressibleMsgBox(FmtMessage(CustomMessage('UninstallRestoreWifiFailed'), [IntToStr(ResultCode), RollbackJson]), mbError, MB_OK, IDOK);
       Abort;
     end;
 

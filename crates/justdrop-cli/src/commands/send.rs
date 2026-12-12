@@ -1,6 +1,9 @@
 //! `justdrop send` — Outbound AirDrop `/Discover` -> `/Ask` -> `/Upload` client.
 
-use crate::commands::rpc_client::{RpcSession, connect_windows_pipe};
+use crate::commands::rpc_client::{
+    RpcSession, TransferWaitResult, connect_windows_pipe, snapshot_event_seq,
+    wait_for_transfer_events,
+};
 use crate::error::{CliError, Result, format_bytes, sanitize_terminal_text};
 use clap::Args;
 use justdrop_core::upstream::owly_airdrop::proto::mdns::{RECEIVER_FLAGS, SUPPORTS_DVZIP};
@@ -8,9 +11,10 @@ use justdrop_core::{
     AirDropConfig, AirDropEngine, SendOutcome, TransferProgress, VisibilityMode,
     default_motw_writer, detect_live_photo_pairs,
 };
-use justdrop_service::{CONTROL_PIPE_PATH, SendFilesResult, WaitEventsParams};
+use justdrop_service::{CONTROL_PIPE_PATH, SendFilesResult};
 use serde_json::json;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -51,14 +55,18 @@ pub async fn run(args: &SendArgs) -> Result<String> {
     let mut total_bytes = 0u64;
     let mut item_rows: Vec<(String, String, u64)> = Vec::with_capacity(args.files.len());
     for path in &args.files {
-        if !path.exists() {
-            return Err(CliError::InvalidArgument(format!(
-                "input path does not exist: {}",
-                path.display()
-            )));
-        }
-        let meta = fs::metadata(path)
-            .map_err(|e| CliError::io(format!("stat input {}", path.display()), e))?;
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(CliError::InvalidArgument(format!(
+                    "input path does not exist: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(CliError::io(format!("stat input {}", path.display()), e));
+            }
+        };
         let (kind, size) = if meta.is_dir() {
             ("dir".to_string(), dir_total_bytes(path)?)
         } else {
@@ -180,18 +188,19 @@ pub async fn run(args: &SendArgs) -> Result<String> {
         (last_bytes, last_total)
     });
 
-    let outcome = engine
+    let send_res = engine
         .send_files(
             target_addr,
             args.files.clone(),
             RECEIVER_FLAGS | SUPPORTS_DVZIP,
             Some(progress_tx),
         )
-        .await?;
+        .await;
 
     let elapsed = started_at.elapsed();
     let (reported_sent, reported_total) = progress_task.await.unwrap_or((total_bytes, total_bytes));
     engine.shutdown();
+    let outcome = send_res?;
 
     let effective_bytes = reported_sent.max(reported_total).max(total_bytes);
     let secs = elapsed.as_secs_f64().max(0.0001);
@@ -251,19 +260,7 @@ where
         abs_paths.push(normalized);
     }
 
-    let snapshot = session
-        .call_result(
-            "WaitEvents",
-            serde_json::to_value(WaitEventsParams {
-                since_seq: 0,
-                timeout_ms: Some(0),
-            })?,
-        )
-        .await?;
-    let mut since_seq = snapshot
-        .get("latest_seq")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let mut since_seq = snapshot_event_seq(session).await?;
 
     let started_at = Instant::now();
     println!("[1/2] Submitting SendFiles RPC to justdrop-service...");
@@ -279,94 +276,42 @@ where
         && let Some(tid) = send_res.transfer_id
     {
         println!("[2/2] Transfer #{tid} queued; waiting for peer acceptance and upload...");
-        let deadline = Instant::now() + Duration::from_secs(args.timeout_secs);
         let mut last_pct: u64 = 101;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
+        match wait_for_transfer_events(
+            session,
+            tid,
+            &mut since_seq,
+            Instant::now(),
+            Duration::from_secs(args.timeout_secs),
+            |ev| {
+                let tot = ev.total_bytes.unwrap_or(total_bytes);
+                let pct = ev
+                    .bytes_transferred
+                    .saturating_mul(100)
+                    .checked_div(tot)
+                    .unwrap_or(100);
+                if pct != last_pct
+                    && (pct == 100 || pct.saturating_sub(last_pct) >= 10 || last_pct == 101)
+                {
+                    println!(
+                        "      progress: {:>3}%  ({} / {})",
+                        pct.min(100),
+                        format_bytes(ev.bytes_transferred),
+                        format_bytes(tot)
+                    );
+                    last_pct = pct;
+                }
+            },
+        )
+        .await?
+        {
+            TransferWaitResult::Completed { .. } => send_res.outcome = SendOutcome::Delivered,
+            TransferWaitResult::Failed { reason } => send_res.outcome = SendOutcome::Failed(reason),
+            TransferWaitResult::TimedOut => {
                 return Err(CliError::TransferFailed(format!(
                     "timed out waiting {}s for transfer #{tid} to complete",
                     args.timeout_secs
                 )));
-            }
-            let remaining_ms = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .clamp(50, 2_000) as u64;
-            let poll_val = session
-                .call_result(
-                    "WaitEvents",
-                    serde_json::to_value(WaitEventsParams {
-                        since_seq,
-                        timeout_ms: Some(remaining_ms),
-                    })?,
-                )
-                .await?;
-            if let Some(latest) = poll_val
-                .get("latest_seq")
-                .and_then(serde_json::Value::as_u64)
-            {
-                since_seq = since_seq.max(latest);
-            }
-            let mut finished = None;
-            if let Some(events) = poll_val.get("events").and_then(serde_json::Value::as_array) {
-                for item in events {
-                    if let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) {
-                        since_seq = since_seq.max(seq);
-                    }
-                    let Some(ev) = item.get("event") else {
-                        continue;
-                    };
-                    let ev_kind = ev.get("event").and_then(serde_json::Value::as_str);
-                    let ev_tid = ev.get("transfer_id").and_then(serde_json::Value::as_u64);
-                    if ev_tid != Some(tid) {
-                        continue;
-                    }
-                    match ev_kind {
-                        Some("transfer_progress") => {
-                            let done = ev
-                                .get("bytes_transferred")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0);
-                            let tot = ev
-                                .get("total_bytes")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(total_bytes);
-                            let pct = done.saturating_mul(100).checked_div(tot).unwrap_or(100);
-                            if pct != last_pct
-                                && (pct == 100
-                                    || pct.saturating_sub(last_pct) >= 10
-                                    || last_pct == 101)
-                            {
-                                println!(
-                                    "      progress: {:>3}%  ({} / {})",
-                                    pct.min(100),
-                                    format_bytes(done),
-                                    format_bytes(tot)
-                                );
-                                last_pct = pct;
-                            }
-                        }
-                        Some("transfer_completed") => {
-                            finished = Some(SendOutcome::Delivered);
-                            break;
-                        }
-                        Some("transfer_failed") => {
-                            let reason = ev
-                                .get("reason")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("transfer failed")
-                                .to_string();
-                            finished = Some(SendOutcome::Failed(reason));
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(outcome) = finished {
-                send_res.outcome = outcome;
-                break;
             }
         }
     }
@@ -394,12 +339,18 @@ fn dir_total_bytes(root: &Path) -> Result<u64> {
         .map_err(|e| CliError::io(format!("read directory {}", root.display()), e))?
     {
         let entry = entry.map_err(|e| CliError::io("read directory entry", e))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| CliError::io(format!("stat {}", path.display()), e))?;
-        if meta.is_dir() {
-            sum = sum.saturating_add(dir_total_bytes(&path)?);
-        } else if meta.is_file() {
+        let ftype = entry
+            .file_type()
+            .map_err(|e| CliError::io(format!("stat {}", entry.path().display()), e))?;
+        if ftype.is_symlink() {
+            continue;
+        }
+        if ftype.is_dir() {
+            sum = sum.saturating_add(dir_total_bytes(&entry.path())?);
+        } else if ftype.is_file() {
+            let meta = entry
+                .metadata()
+                .map_err(|e| CliError::io(format!("stat {}", entry.path().display()), e))?;
             sum = sum.saturating_add(meta.len());
         }
     }

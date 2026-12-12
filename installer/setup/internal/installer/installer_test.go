@@ -955,4 +955,112 @@ func TestPlatformWindowsSecurityInvariants(t *testing.T) {
 	if !strings.Contains(string(renSrc), "MOVEFILE_DELAY_UNTIL_REBOOT") {
 		t.Errorf("rename_windows.go missing MOVEFILE_DELAY_UNTIL_REBOOT support")
 	}
+	for _, rel := range []string{"restore_cleanup.go", filepath.Join("..", "..", "..", "justdrop-setup.iss")} {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		for _, tok := range []string{"-FullCleanup", "regproxy-stage", "regproxy.inf", "CN=JustDrop Local UMDF2 RegProxy (Ephemeral)"} {
+			if !strings.Contains(string(data), tok) {
+				t.Errorf("%s missing required uninstall cleanup token %q", rel, tok)
+			}
+		}
+	}
+}
+
+func TestRestoreWifiAndFirewallFullCleanupContract(t *testing.T) {
+	type call struct {
+		name string
+		args []string
+	}
+	mk := func(t *testing.T, exe, script, rb, st bool) (string, string, string, string) {
+		t.Helper()
+		inst, data := t.TempDir(), t.TempDir()
+		if exe {
+			_ = os.WriteFile(filepath.Join(inst, RestoreWifiExeName), []byte("x"), 0o755)
+		}
+		if script {
+			d := filepath.Join(inst, "driver", "regproxy", "scripts")
+			_ = os.MkdirAll(d, 0o755)
+			_ = os.WriteFile(filepath.Join(d, "restore-oem-wifi.ps1"), []byte("#"), 0o644)
+		}
+		rollback, stage := filepath.Join(data, regproxyRollbackFile), filepath.Join(data, regproxyStageDirName)
+		if rb {
+			_ = os.WriteFile(rollback, []byte(`{"oem":"oem1.inf"}`), 0o644)
+		}
+		if st {
+			_ = os.MkdirAll(stage, 0o755)
+			_ = os.WriteFile(filepath.Join(stage, "regproxy.inf"), []byte("i"), 0o644)
+		}
+		return inst, data, rollback, stage
+	}
+
+	// 1. Rollback JSON + regproxy-stage without crash marker -> single -FullCleanup, no second PS.
+	inst, data, rb, st := mk(t, true, true, true, true)
+	var calls []call
+	err := restoreWifiAndFirewall(context.Background(), inst, data, "ps", func(_ context.Context, n string, a ...string) ([]byte, error) {
+		calls = append(calls, call{n, slices.Clone(a)})
+		if n == "ps" && slices.Contains(a, "-FullCleanup") {
+			_ = os.Remove(rb)
+			_ = os.RemoveAll(st)
+		}
+		return nil, nil
+	})
+	if err != nil || len(calls) != 2 || !slices.Contains(calls[0].args, "--skip-oem-rollback") || !slices.Contains(calls[1].args, "-FullCleanup") || fileExists(rb) || fileExists(st) {
+		t.Fatalf("case 1 failed: err=%v calls=%+v rb=%v st=%v", err, calls, fileExists(rb), fileExists(st))
+	}
+
+	// 2. Clean machine -> single consolidated firewall + Driver Store + ephemeral cert sweep.
+	inst, data, _, _ = mk(t, true, true, false, false)
+	calls = nil
+	if err = restoreWifiAndFirewall(context.Background(), inst, data, "ps", func(_ context.Context, n string, a ...string) ([]byte, error) {
+		calls = append(calls, call{n, slices.Clone(a)})
+		return nil, nil
+	}); err != nil || len(calls) != 2 {
+		t.Fatalf("case 2 failed: err=%v calls=%+v", err, calls)
+	}
+	cmd := calls[1].args[len(calls[1].args)-1]
+	for _, want := range []string{"JustDrop AWDL", "pnputil.exe", `regproxy\.inf`, "CN=JustDrop Local UMDF2 RegProxy (Ephemeral)"} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("residual sweep missing %q", want)
+		}
+	}
+
+	// 3. Missing restore-wifi.exe with staged regproxy-stage -> runs -FullCleanup and clears stage dir.
+	inst, data, _, st = mk(t, false, true, false, true)
+	calls = nil
+	if err = restoreWifiAndFirewall(context.Background(), inst, data, "ps", func(_ context.Context, n string, a ...string) ([]byte, error) {
+		calls = append(calls, call{n, slices.Clone(a)})
+		return nil, nil
+	}); err != nil || len(calls) != 1 || !slices.Contains(calls[0].args, "-FullCleanup") || fileExists(st) {
+		t.Fatalf("case 3 failed: err=%v calls=%+v st=%v", err, calls, fileExists(st))
+	}
+
+	// 4. Fail-closed on -FullCleanup error: preserve rollback/stage and skip Driver Store purge.
+	inst, data, rb, st = mk(t, true, true, true, true)
+	calls = nil
+	err = restoreWifiAndFirewall(context.Background(), inst, data, "ps", func(_ context.Context, n string, a ...string) ([]byte, error) {
+		calls = append(calls, call{n, slices.Clone(a)})
+		if n == "ps" && slices.Contains(a, "-FullCleanup") {
+			return []byte("still bound"), errors.New("exit 1")
+		}
+		return nil, nil
+	})
+	lastCmd := calls[len(calls)-1].args[len(calls[len(calls)-1].args)-1]
+	if err == nil || !strings.Contains(err.Error(), "still bound") || !fileExists(rb) || !fileExists(st) || strings.Contains(lastCmd, "pnputil.exe") {
+		t.Fatalf("case 4 failed: err=%v rb=%v st=%v lastCmd=%s", err, fileExists(rb), fileExists(st), lastCmd)
+	}
+}
+
+func TestOpenBundleRejectsSignedInt64OverflowFooter(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "overflow.exe")
+	var raw [64]byte
+	footer := raw[len(raw)-footerSize:]
+	binary.LittleEndian.PutUint64(footer[0:8], uint64(1<<63-1))
+	binary.LittleEndian.PutUint64(footer[8:16], 32)
+	copy(footer[16:24], payloadMagic)
+	_ = os.WriteFile(p, raw[:], 0o644)
+	if _, err := OpenBundle(p); err == nil {
+		t.Fatal("expected OpenBundle to reject overflowing footer lengths")
+	}
 }

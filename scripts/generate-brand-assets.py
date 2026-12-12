@@ -9,7 +9,6 @@ SVGs in assets/brand/, using macOS CoreGraphics (via Swift) + Pillow.
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import sys
