@@ -190,7 +190,7 @@ fn run(cli: &Cli) -> Result<(String, bool), Box<dyn std::error::Error>> {
     };
 
     let oem_verified = cli.dry_run || cli.skip_oem_rollback || report.is_oem_recovery_verified();
-    let succeeded = (cli.dry_run || report.succeeded) && oem_verified;
+    let succeeded = (cli.dry_run || cli.skip_oem_rollback || report.succeeded) && oem_verified;
 
     if cli.json {
         let payload = RestoreJsonPayload {
