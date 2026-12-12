@@ -641,31 +641,26 @@ fn run_live_daemon(cli: &Cli, fw_store: &PcieFirmwareStore) -> ExitCode {
         let (mut driver, fw) = open_live_driver(cli, fw_store)?;
         let chipset = driver.chipset();
 
-        // Create SHM rings and bind the RAL Named Pipe *before* firmware/RFK bring-up so the
-        // service client's connect_with_retry overlaps with hardware initialization instead of
-        // timing out during cold boot.
+        // Complete hardware/firmware bring-up BEFORE publishing SHM and the Named Pipe so
+        // `justdrop-service`'s connect retry timeout and child-exit stderr diagnostics remain intact.
+        driver
+            .init_and_load_firmware(&fw)
+            .map_err(|e| format!("{chipset} PCIe firmware upload failed: {e}"))?;
+
         let tx_name = shm_tx_name(&cli.radio_id).expect("radio_id already validated");
         let rx_name = shm_rx_name(&cli.radio_id).expect("radio_id already validated");
         let tx_shm = ShmRegion::create_named(&tx_name, DEFAULT_RING_CAPACITY)
             .map_err(|e| format!("failed to create TX SHM ring '{tx_name}': {e}"))?;
         let rx_shm = ShmRegion::create_named(&rx_name, DEFAULT_RING_CAPACITY)
             .map_err(|e| format!("failed to create RX SHM ring '{rx_name}': {e}"))?;
-        let pipe_listener = NamedPipeControlServer::bind(&cli.radio_id)
-            .map_err(|e| format!("failed to bind RAL control Named Pipe: {e}"))?;
-
-        driver
-            .init_and_load_firmware(&fw)
-            .map_err(|e| format!("{chipset} PCIe firmware upload failed: {e}"))?;
-
         let (_host_tx, radio_rx_from_host) = tx_shm.split();
         let (radio_tx_to_host, _host_rx) = rx_shm.split();
         let radio_rings = DuplexRingEndpoint {
             tx: radio_tx_to_host,
             rx: radio_rx_from_host,
         };
-        let control_server = pipe_listener
-            .accept()
-            .map_err(|e| format!("failed to accept RAL control Named Pipe client: {e}"))?;
+        let control_server = NamedPipeControlServer::bind_and_accept(&cli.radio_id)
+            .map_err(|e| format!("failed to bind/accept RAL control Named Pipe: {e}"))?;
 
         let mut daemon = PcieRadioDaemon::new(control_server, radio_rings, driver);
         let summary = daemon.run(Duration::from_millis(5), 64);

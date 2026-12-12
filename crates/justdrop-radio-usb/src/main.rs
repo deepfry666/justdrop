@@ -273,8 +273,6 @@ fn run_mock_self_check<D: UsbRadioDriver + 'static>(
 
 #[cfg(windows)]
 fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
-    use justdrop_radio_proto::{DEFAULT_RING_CAPACITY, DuplexRingEndpoint, ShmRegion};
-    use justdrop_radio_usb::daemon::windows_pipe::NamedPipeControlServer;
     use justdrop_radio_usb::{
         WinUsbTransport, query_usb_driver_service, try_eject_modeswitch_cdrom,
     };
@@ -386,8 +384,42 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
         }
     };
 
-    let tx_name = shm_tx_name(&cli.radio_id).expect("radio_id already validated");
-    let rx_name = shm_rx_name(&cli.radio_id).expect("radio_id already validated");
+    match target.chipset {
+        UsbChipset::Rtl8812bu => run_live_driver(
+            "RTL8812BU",
+            Rtl8812buDriver::new(transport),
+            &fw,
+            &cli.radio_id,
+        ),
+        UsbChipset::Rtl8912au => run_live_driver(
+            "RTL8912AU",
+            Rtl8912auDriver::new(transport),
+            &fw,
+            &cli.radio_id,
+        ),
+        UsbChipset::PreModeswitchCdrom => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(windows)]
+fn run_live_driver<D: UsbRadioDriver + 'static>(
+    label: &str,
+    mut driver: D,
+    fw: &justdrop_radio_usb::VerifiedFirmware,
+    radio_id: &str,
+) -> ExitCode {
+    use justdrop_radio_proto::{DEFAULT_RING_CAPACITY, DuplexRingEndpoint, ShmRegion};
+    use justdrop_radio_usb::daemon::windows_pipe::NamedPipeControlServer;
+
+    // Complete USB firmware bring-up BEFORE publishing SHM and the Named Pipe so
+    // `justdrop-service`'s connect retry timeout and child-exit stderr diagnostics remain intact.
+    if let Err(err) = driver.init_and_load_firmware(fw) {
+        tracing::error!("{label} firmware download failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let tx_name = shm_tx_name(radio_id).expect("radio_id already validated");
+    let rx_name = shm_rx_name(radio_id).expect("radio_id already validated");
     let tx_shm = match ShmRegion::create_named(&tx_name, DEFAULT_RING_CAPACITY) {
         Ok(r) => r,
         Err(err) => {
@@ -402,7 +434,6 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
     // Host writes TX -> radio consumes TX; radio writes RX -> host consumes RX.
     let (_host_tx, radio_rx_from_host) = tx_shm.split();
     let (radio_tx_to_host, _host_rx) = rx_shm.split();
@@ -411,51 +442,10 @@ fn run_live_daemon(cli: &Cli, fw_store: &FirmwareStore) -> ExitCode {
         rx: radio_rx_from_host,
     };
 
-    // Bind the Named Pipe before firmware download so the service's connect_with_retry
-    // overlaps with USB bring-up instead of timing out during cold boot.
-    let pipe_listener = match NamedPipeControlServer::bind(&cli.radio_id) {
-        Ok(listener) => listener,
-        Err(err) => {
-            tracing::error!("failed to bind RAL control Named Pipe: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match target.chipset {
-        UsbChipset::Rtl8812bu => run_live_driver(
-            "RTL8812BU",
-            Rtl8812buDriver::new(transport),
-            &fw,
-            pipe_listener,
-            radio_rings,
-        ),
-        UsbChipset::Rtl8912au => run_live_driver(
-            "RTL8912AU",
-            Rtl8912auDriver::new(transport),
-            &fw,
-            pipe_listener,
-            radio_rings,
-        ),
-        UsbChipset::PreModeswitchCdrom => ExitCode::FAILURE,
-    }
-}
-
-#[cfg(windows)]
-fn run_live_driver<D: UsbRadioDriver + 'static>(
-    label: &str,
-    mut driver: D,
-    fw: &justdrop_radio_usb::VerifiedFirmware,
-    pipe_listener: justdrop_radio_usb::daemon::windows_pipe::NamedPipeListener,
-    radio_rings: justdrop_radio_proto::DuplexRingEndpoint,
-) -> ExitCode {
-    if let Err(err) = driver.init_and_load_firmware(fw) {
-        tracing::error!("{label} firmware download failed: {err}");
-        return ExitCode::FAILURE;
-    }
-    let control_server = match pipe_listener.accept() {
+    let control_server = match NamedPipeControlServer::bind_and_accept(radio_id) {
         Ok(srv) => srv,
         Err(err) => {
-            tracing::error!("failed to accept RAL control Named Pipe client: {err}");
+            tracing::error!("failed to bind/accept RAL control Named Pipe: {err}");
             return ExitCode::FAILURE;
         }
     };
