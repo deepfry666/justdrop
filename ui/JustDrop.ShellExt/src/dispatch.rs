@@ -94,6 +94,12 @@ pub const FAST_TITLE_PROBE_LIMIT: usize = 4;
 /// so giant virtual folders cannot stall File Explorer.
 pub const MAX_VIRTUAL_ITEMS_TO_SKIP: usize = 1024;
 
+/// Maximum number of orphaned `justdrop-send-*.json` directory entries scanned per cold-start write.
+const MAX_STALE_MANIFEST_SCAN: usize = 64;
+
+/// Age threshold after which orphaned `justdrop-send-*.json` temp manifests are pruned.
+const STALE_MANIFEST_MAX_AGE: Duration = Duration::from_secs(3600);
+
 static MANIFEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Result of classifying a File Explorer selection for `IExplorerCommand::GetState`,
@@ -436,10 +442,12 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut seen = HashSet::new();
-    let mut validated = Vec::new();
+    let iter = raw_paths.into_iter();
+    let cap = iter.size_hint().0.min(MAX_SELECTED_PATHS);
+    let mut seen = HashSet::with_capacity(cap);
+    let mut validated = Vec::with_capacity(cap);
 
-    for (index, raw) in raw_paths.into_iter().enumerate() {
+    for (index, raw) in iter.enumerate() {
         let s = raw.as_ref();
         if s.contains('\0') {
             return Err(DispatchError::PathContainsNul { index });
@@ -538,15 +546,24 @@ impl ShellSendRequest {
         })
     }
 
-    /// Encodes this request as a 4-byte little-endian length-prefixed Named Pipe frame.
+    /// Encodes this request as a 4-byte little-endian length-prefixed Named Pipe frame in one buffer.
     pub fn encode_pipe_frame(&self) -> Result<Vec<u8>, DispatchError> {
-        let payload = self.to_json_bytes()?;
-        let len_u32 = u32::try_from(payload.len()).map_err(|_| DispatchError::InvalidFrame {
+        let mut frame = Vec::with_capacity(128);
+        frame.extend_from_slice(&[0u8; 4]);
+        serde_json::to_writer(&mut frame, self)
+            .map_err(|e| DispatchError::Serialization(e.to_string()))?;
+        let payload_len = frame.len() - 4;
+        if payload_len > MAX_ACTIVATION_FRAME_BYTES {
+            return Err(DispatchError::InvalidFrame {
+                reason: format!(
+                    "serialized payload {payload_len} bytes exceeds max {MAX_ACTIVATION_FRAME_BYTES}"
+                ),
+            });
+        }
+        let len_u32 = u32::try_from(payload_len).map_err(|_| DispatchError::InvalidFrame {
             reason: "payload length overflowed u32".into(),
         })?;
-        let mut frame = Vec::with_capacity(4 + payload.len());
-        frame.extend_from_slice(&len_u32.to_le_bytes());
-        frame.extend_from_slice(&payload);
+        frame[..4].copy_from_slice(&len_u32.to_le_bytes());
         Ok(frame)
     }
 
@@ -578,6 +595,48 @@ impl ShellSendRequest {
     }
 }
 
+/// Resolves the local activation manifest directory, rejecting empty, NUL-containing, or UNC
+/// paths so a tampered environment variable can never redirect manifest writes to an SMB share.
+pub fn resolve_activation_manifest_dir(
+    local_app_data: Option<&str>,
+    fallback_temp_dir: &Path,
+) -> PathBuf {
+    if let Some(base) = local_app_data.map(str::trim)
+        && !base.is_empty()
+        && !base.contains('\0')
+        && !base.starts_with(r"\\")
+        && !base.starts_with("//")
+    {
+        return PathBuf::from(base).join("JustDrop").join("Activation");
+    }
+    fallback_temp_dir.join("JustDrop-Activation")
+}
+
+/// Opportunistically removes orphaned `justdrop-send-*.json` files older than `max_age`
+/// (bounded to [`MAX_STALE_MANIFEST_SCAN`] entries so File Explorer is never stalled).
+pub fn prune_stale_manifests(base_dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.take(MAX_STALE_MANIFEST_SCAN).flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("justdrop-send-") || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age >= max_age)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Writes a [`ShellSendRequest`] to a newly created unique JSON manifest file inside `base_dir`.
 ///
 /// Uses `create_new(true)` so pre-existing files or symlinks at the target path are never overwritten.
@@ -591,6 +650,7 @@ pub fn write_temp_manifest(
             base_dir.display()
         ))
     })?;
+    prune_stale_manifests(base_dir, STALE_MANIFEST_MAX_AGE);
 
     let payload = request.to_json_bytes()?;
     let pid = std::process::id();
@@ -656,8 +716,10 @@ pub fn format_cold_start_command_line(
 pub mod windows_dispatch {
     use super::{
         ACTIVATION_PIPE_MAX_ATTEMPTS, ACTIVATION_PIPE_PATH, DispatchError, ShellSendRequest,
-        activation_pipe_retry_delay_ms, format_cold_start_command_line, write_temp_manifest,
+        activation_pipe_retry_delay_ms, format_cold_start_command_line,
+        resolve_activation_manifest_dir, write_temp_manifest,
     };
+    use crate::com::{current_local_app_data, encode_wide_nul};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use windows::Win32::Foundation::{
@@ -686,10 +748,6 @@ pub mod windows_dispatch {
                 self.0 = INVALID_HANDLE_VALUE;
             }
         }
-    }
-
-    fn encode_wide_nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     fn write_all_handle(handle: HANDLE, mut bytes: &[u8]) -> Result<(), DispatchError> {
@@ -773,13 +831,7 @@ pub mod windows_dispatch {
     }
 
     fn activation_manifest_dir() -> PathBuf {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let trimmed = local_app_data.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("JustDrop").join("Activation");
-            }
-        }
-        std::env::temp_dir().join("JustDrop-Activation")
+        resolve_activation_manifest_dir(current_local_app_data().as_deref(), &std::env::temp_dir())
     }
 
     /// Spawns `JustDrop.App.exe --send-manifest "<temp-json>"` directly via `CreateProcessW`.

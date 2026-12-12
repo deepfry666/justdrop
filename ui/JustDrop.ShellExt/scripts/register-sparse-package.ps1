@@ -63,6 +63,11 @@ $ClassicVerbSubKeys = @(
     "Software\Classes\*\shell\JustDropSend",
     "Software\Classes\Directory\shell\JustDropSend"
 )
+$ClassicCleanupVerbSubKeys = @(
+    "Software\Classes\*\shell\JustDropSend",
+    "Software\Classes\Directory\shell\JustDropSend",
+    "Software\Classes\AllFilesystemObjects\shell\JustDropSend"
+)
 
 function Get-WindowsBuildNumber {
     try {
@@ -103,7 +108,7 @@ function Set-HkcuRegistryValues {
 
 function Remove-ClassicContextMenuFallback {
     $hkcu = [Microsoft.Win32.Registry]::CurrentUser
-    $targets = @($ClassicVerbSubKeys) + @($ClassicClsidSubKey)
+    $targets = @($ClassicCleanupVerbSubKeys) + @($ClassicClsidSubKey)
     foreach ($subKey in $targets) {
         $existing = $hkcu.OpenSubKey($subKey, $false)
         if ($null -ne $existing) {

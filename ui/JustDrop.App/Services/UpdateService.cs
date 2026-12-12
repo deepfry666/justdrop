@@ -1,6 +1,7 @@
 // Copyright (c) JustDrop Contributors. Licensed under the MIT License.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -479,22 +480,34 @@ public sealed class UpdateService
 
         var totalBytes = resp.Content.Headers.ContentLength ?? expectedSize;
         long received = 0;
+        long lastProgressTickMs = 0;
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        await using (var remote = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-        await using (var local = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+        var buffer = ArrayPool<byte>.Shared.Rent(81920);
+        try
         {
-            var buffer = new byte[81920];
+            await using var remote = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            await using var local = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
             int read;
             while ((read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
             {
                 await local.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                 hasher.AppendData(buffer, 0, read);
                 received += read;
-                progress?.Report(new UpdateDownloadProgress(received, totalBytes));
+                var nowTick = Environment.TickCount64;
+                if (progress is not null && (nowTick - lastProgressTickMs >= 66 || (totalBytes > 0 && received >= totalBytes)))
+                {
+                    lastProgressTickMs = nowTick;
+                    progress.Report(new UpdateDownloadProgress(received, totalBytes));
+                }
             }
             await local.FlushAsync(ct).ConfigureAwait(false);
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+        progress?.Report(new UpdateDownloadProgress(received, totalBytes));
 
         if (expectedSize > 0 && received != expectedSize)
         {
@@ -517,7 +530,7 @@ public sealed class UpdateService
     {
         try
         {
-            var process = Process.Start(new ProcessStartInfo
+            using var process = Process.Start(new ProcessStartInfo
             {
                 FileName = verifiedInstallerPath,
                 Arguments = "/SP- /SILENT /CLOSEAPPLICATIONS",
@@ -594,11 +607,18 @@ public sealed class UpdateService
 
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
-            var buffer = new byte[81920];
-            int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+            var buffer = ArrayPool<byte>.Shared.Rent(81920);
+            try
             {
-                hasher.AppendData(buffer, 0, read);
+                int read;
+                while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+                {
+                    hasher.AppendData(buffer, 0, read);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
             }
             var actualHash = hasher.GetHashAndReset();
             return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);

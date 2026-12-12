@@ -325,6 +325,14 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         SafeUrlHelper.TryOpenWindowsSettings("ms-settings:bluetooth");
     }
 
+    private void SetBleFeedback(bool isSuccess, string titleKey, string messageKey)
+    {
+        HasBleActionSuccessFeedback = isSuccess;
+        HasBleActionWarningFeedback = !isSuccess;
+        BleActionFeedbackTitle = Loc.Get(titleKey);
+        BleActionFeedbackMessage = Loc.Get(messageKey);
+    }
+
     [RelayCommand]
     private async Task StartBluetoothServiceAsync()
     {
@@ -339,37 +347,26 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             {
                 if (val.DisabledByPolicy)
                 {
-                    HasBleActionWarningFeedback = true;
-                    BleActionFeedbackTitle = Loc.Get("CompatBleStartDisabledTitle");
-                    BleActionFeedbackMessage = Loc.Get("CompatBleStartDisabledMessage");
+                    SetBleFeedback(false, "CompatBleStartDisabledTitle", "CompatBleStartDisabledMessage");
                 }
                 else if (val.Started)
                 {
-                    HasBleActionSuccessFeedback = true;
-                    BleActionFeedbackTitle = Loc.Get("CompatBleStartSuccessTitle");
-                    BleActionFeedbackMessage = val.AlreadyRunning
-                        ? Loc.Get("CompatBleStartAlreadyRunningMessage")
-                        : Loc.Get("CompatBleStartSuccessMessage");
+                    SetBleFeedback(true, "CompatBleStartSuccessTitle",
+                        val.AlreadyRunning ? "CompatBleStartAlreadyRunningMessage" : "CompatBleStartSuccessMessage");
                     var refreshed = await _store.RunDiagnosticsAsync(
                         m1UsbOnly: false,
                         allowExperimentalTier3: _store.Settings.AllowExperimentalTier3);
                     if (refreshed is not null)
-                    {
                         ApplyReport(refreshed);
-                    }
                 }
                 else
                 {
-                    HasBleActionWarningFeedback = true;
-                    BleActionFeedbackTitle = Loc.Get("CompatBleStartFailedTitle");
-                    BleActionFeedbackMessage = Loc.Get("CompatBleStartFailedMessage");
+                    SetBleFeedback(false, "CompatBleStartFailedTitle", "CompatBleStartFailedMessage");
                 }
             }
             else
             {
-                HasBleActionWarningFeedback = true;
-                BleActionFeedbackTitle = Loc.Get("CompatBleStartFailedTitle");
-                BleActionFeedbackMessage = Loc.Get("CompatBleStartFailedMessage");
+                SetBleFeedback(false, "CompatBleStartFailedTitle", "CompatBleStartFailedMessage");
                 NotifyErrorProperties();
             }
         }
@@ -478,12 +475,6 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
             ShowBluetoothSettingsAction = false;
             ShowStartBluetoothServiceAction = false;
             BleActionTipText = string.Empty;
-            CanReceive = false;
-            ReceiveStatusText = string.Empty;
-            ReceiveDetailText = string.Empty;
-            CanSend = false;
-            SendStatusText = string.Empty;
-            SendDetailText = string.Empty;
             OnPropertyChanged(nameof(HasAdaptersEmpty));
             OnPropertyChanged(nameof(HasGuidance));
             OnPropertyChanged(nameof(HasRecommendedUsbSpecs));
@@ -507,40 +498,22 @@ public sealed partial class CompatibilityViewModel : ObservableObject, IDisposab
         ShowStartBluetoothServiceAction = rootCause == "service_stopped";
         ShowBluetoothSettingsAction = rootCause == "radio_off";
 
-        BleRadioText = rootCause switch
+        var (radioKey, summaryKey, tipKey) = rootCause switch
         {
-            "ok" => Loc.Get("CompatBleRadioOn"),
-            "radio_off" => Loc.Get("CompatBleRadioOff"),
-            "service_stopped" => Loc.Get("CompatBleStatusServiceStopped"),
-            "service_disabled_by_policy" => Loc.Get("CompatBleStatusPolicyDisabled"),
-            "driver_missing" => Loc.Get("CompatBleStatusDriverMissing"),
-            "device_disabled" => Loc.Get("CompatBleStatusDeviceDisabled"),
-            "no_peripheral_role" => Loc.Get("CompatBleStatusUnsupported"),
-            "no_hardware" => Loc.Get("CompatBleStatusNoHardware"),
-            _ => Loc.Get("CompatBleStatusUnknown"),
+            "ok" => ("CompatBleRadioOn", "CompatBleSummaryOk", (string?)null),
+            "radio_off" => ("CompatBleRadioOff", "CompatBleSummaryRadioOff", null),
+            "service_stopped" => ("CompatBleStatusServiceStopped", "CompatBleSummaryServiceStopped", null),
+            "service_disabled_by_policy" => ("CompatBleStatusPolicyDisabled", "CompatBleSummaryServiceDisabled", "CompatBleTipPolicyDisabled"),
+            "driver_missing" => ("CompatBleStatusDriverMissing", "CompatBleSummaryDriverMissing", "CompatBleTipDriverMissing"),
+            "device_disabled" => ("CompatBleStatusDeviceDisabled", "CompatBleSummaryDeviceDisabled", "CompatBleTipDeviceDisabled"),
+            "no_peripheral_role" => ("CompatBleStatusUnsupported", "CompatBleSummaryNoPeripheral", "CompatBleTipNoPeripheral"),
+            "no_hardware" => ("CompatBleStatusNoHardware", "CompatBleSummaryNoHardware", "CompatBleTipNoHardware"),
+            "unknown" => ("CompatBleStatusUnknown", "CompatBleSummaryUnknown", "CompatBleTipUnknown"),
+            _ => ("CompatBleStatusUnknown", "CompatBleSummaryUnknown", null),
         };
-        BleSummaryText = rootCause switch
-        {
-            "ok" => Loc.Get("CompatBleSummaryOk"),
-            "service_disabled_by_policy" => Loc.Get("CompatBleSummaryServiceDisabled"),
-            "service_stopped" => Loc.Get("CompatBleSummaryServiceStopped"),
-            "driver_missing" => Loc.Get("CompatBleSummaryDriverMissing"),
-            "device_disabled" => Loc.Get("CompatBleSummaryDeviceDisabled"),
-            "radio_off" => Loc.Get("CompatBleSummaryRadioOff"),
-            "no_peripheral_role" => Loc.Get("CompatBleSummaryNoPeripheral"),
-            "no_hardware" => Loc.Get("CompatBleSummaryNoHardware"),
-            _ => Loc.Get("CompatBleSummaryUnknown"),
-        };
-        BleActionTipText = rootCause switch
-        {
-            "service_disabled_by_policy" => Loc.Get("CompatBleTipPolicyDisabled"),
-            "driver_missing" => Loc.Get("CompatBleTipDriverMissing"),
-            "device_disabled" => Loc.Get("CompatBleTipDeviceDisabled"),
-            "no_peripheral_role" => Loc.Get("CompatBleTipNoPeripheral"),
-            "no_hardware" => Loc.Get("CompatBleTipNoHardware"),
-            "unknown" => Loc.Get("CompatBleTipUnknown"),
-            _ => string.Empty,
-        };
+        BleRadioText = Loc.Get(radioKey);
+        BleSummaryText = Loc.Get(summaryKey);
+        BleActionTipText = tipKey is null ? string.Empty : Loc.Get(tipKey);
 
         var peripheralVal = ble.IsPeripheralRoleSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");
         var offloadVal = ble.IsAdvertisementOffloadSupported ? Loc.Get("CompatBleSupported") : Loc.Get("CompatBleUnsupported");

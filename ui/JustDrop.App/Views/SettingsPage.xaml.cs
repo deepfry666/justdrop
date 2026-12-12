@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading.Tasks;
 using JustDrop.App.Models;
 using JustDrop.App.Services;
 using JustDrop.App.ViewModels;
@@ -41,7 +42,14 @@ public sealed partial class SettingsPage : Page, IReleasablePage
             ViewModel = new SettingsViewModel(ctx.Item1);
             ApplyLocalizedText();
             _store.Localization.LanguageChanged += OnLanguageChanged;
-            await ViewModel.RefreshIdentityAsync();
+            try
+            {
+                await ViewModel.RefreshIdentityAsync();
+            }
+            catch
+            {
+                // Keep page alive on transient offline/RPC faults
+            }
         }
     }
 
@@ -245,20 +253,21 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnDeviceNameKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Enter)
+        if (!_isReleased && e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
-            await ViewModel.SaveDeviceNameAsync();
+            try { await ViewModel.SaveDeviceNameAsync(); } catch { /* handled via ViewModel */ }
         }
     }
 
     private async void OnBrowseSaveDirClicked(object sender, RoutedEventArgs e)
     {
+        if (_isReleased || XamlRoot is null) return;
         var hwnd = Win32Interop.GetWindowFromWindowId(XamlRoot.ContentIslandEnvironment.AppWindowId);
         var folderPath = await FilePickerHelper.PickSingleFolderAsync(hwnd);
-        if (!string.IsNullOrWhiteSpace(folderPath))
+        if (!_isReleased && !string.IsNullOrWhiteSpace(folderPath))
         {
-            await ViewModel.ChangeSaveDirectoryAsync(folderPath);
+            try { await ViewModel.ChangeSaveDirectoryAsync(folderPath); } catch { /* handled via ViewModel */ }
         }
     }
 
@@ -304,49 +313,19 @@ public sealed partial class SettingsPage : Page, IReleasablePage
             lifetimeCombo.Items.Add(new ComboBoxItem { Content = loc.Get("SettingsDialogExpiry30d"), Tag = 720 });
             lifetimeCombo.SelectedIndex = 0;
 
-            var certPemBox = new TextBox
-            {
-                Header = loc.Get("SettingsDialogCertPemHeader"),
-                PlaceholderText = "-----BEGIN CERTIFICATE-----",
-                AcceptsReturn = true,
-                TextWrapping = TextWrapping.Wrap,
-                Height = 84,
-            };
-            ScrollViewer.SetVerticalScrollBarVisibility(certPemBox, ScrollBarVisibility.Auto);
+            var (certPemBox, loadCertBtn) = CreatePemEditor(
+                loc.Get("SettingsDialogCertPemHeader"),
+                "-----BEGIN CERTIFICATE-----",
+                height: 84,
+                loc.Get("SettingsDialogLoadPemBtn"),
+                hwnd);
 
-            var loadCertBtn = new Button
-            {
-                Content = loc.Get("SettingsDialogLoadPemBtn"),
-                HorizontalAlignment = HorizontalAlignment.Left,
-            };
-            loadCertBtn.Click += async (_, _) =>
-            {
-                var text = await FilePickerHelper.PickPemFileTextAsync(hwnd);
-                if (!string.IsNullOrWhiteSpace(text))
-                    certPemBox.Text = text.Trim();
-            };
-
-            var keyPemBox = new TextBox
-            {
-                Header = loc.Get("SettingsDialogKeyPemHeader"),
-                PlaceholderText = "-----BEGIN PRIVATE KEY-----",
-                AcceptsReturn = true,
-                TextWrapping = TextWrapping.Wrap,
-                Height = 84,
-            };
-            ScrollViewer.SetVerticalScrollBarVisibility(keyPemBox, ScrollBarVisibility.Auto);
-
-            var loadKeyBtn = new Button
-            {
-                Content = loc.Get("SettingsDialogLoadPemBtn"),
-                HorizontalAlignment = HorizontalAlignment.Left,
-            };
-            loadKeyBtn.Click += async (_, _) =>
-            {
-                var text = await FilePickerHelper.PickPemFileTextAsync(hwnd);
-                if (!string.IsNullOrWhiteSpace(text))
-                    keyPemBox.Text = text.Trim();
-            };
+            var (keyPemBox, loadKeyBtn) = CreatePemEditor(
+                loc.Get("SettingsDialogKeyPemHeader"),
+                "-----BEGIN PRIVATE KEY-----",
+                height: 84,
+                loc.Get("SettingsDialogLoadPemBtn"),
+                hwnd);
 
             var senderRecordBox = new TextBox
             {
@@ -364,12 +343,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 IsChecked = ViewModel.AutoAcceptOwnDevices,
             };
 
-            var busyBar = new ProgressBar
-            {
-                IsIndeterminate = true,
-                Visibility = Visibility.Collapsed,
-            };
-
+            var busyBar = CreateBusyBar();
             var validationText = CreateValidationTextBlock();
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 420 };
@@ -405,25 +379,20 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Content = scroll,
             };
 
-            dialog.PrimaryButtonClick += async (_, args) =>
-            {
-                if (string.IsNullOrWhiteSpace(accountHintBox.Text)
+            AttachDeferredPrimarySubmit(
+                dialog,
+                busyBar,
+                validationText,
+                scroll,
+                loc,
+                validateLocal: () =>
+                    string.IsNullOrWhiteSpace(accountHintBox.Text)
                     || string.IsNullOrWhiteSpace(sessionTokenBox.Password)
                     || string.IsNullOrWhiteSpace(certPemBox.Text)
-                    || string.IsNullOrWhiteSpace(keyPemBox.Text))
-                {
-                    args.Cancel = true;
-                    validationText.Text = loc.Get("SettingsDialogSignInValidationError");
-                    validationText.Visibility = Visibility.Visible;
-                    scroll.ChangeView(null, scroll.ScrollableHeight, null);
-                    return;
-                }
-
-                var deferral = args.GetDeferral();
-                dialog.IsPrimaryButtonEnabled = false;
-                busyBar.Visibility = Visibility.Visible;
-                validationText.Visibility = Visibility.Collapsed;
-                try
+                    || string.IsNullOrWhiteSpace(keyPemBox.Text)
+                        ? loc.Get("SettingsDialogSignInValidationError")
+                        : null,
+                submitAsync: () =>
                 {
                     var expiryHours = lifetimeCombo.SelectedItem is ComboBoxItem { Tag: int hours } ? hours : 24;
                     var expiresAtUnix = (ulong)DateTimeOffset.UtcNow.AddHours(expiryHours).ToUnixTimeSeconds();
@@ -435,7 +404,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                         ? null
                         : senderRecordBox.Text.Trim();
 
-                    var (ok, errorText) = await ViewModel.SignInIdentityForDialogAsync(new SignInIdentityParams
+                    return ViewModel.SignInIdentityForDialogAsync(new SignInIdentityParams
                     {
                         AccountHint = accountHint,
                         SessionToken = sessionTokenBox.Password.Trim(),
@@ -446,32 +415,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                         AutoAcceptOwnDevices = autoAcceptCheck.IsChecked == true,
                         SenderRecordB64 = senderRecord,
                     });
-
-                    if (!ok)
-                    {
-                        args.Cancel = true;
-                        validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
-                        validationText.Visibility = Visibility.Visible;
-                        scroll.ChangeView(null, scroll.ScrollableHeight, null);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    args.Cancel = true;
-                    var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
-                    validationText.Text = string.IsNullOrWhiteSpace(sanitized)
-                        ? loc.Get("SettingsDialogOperationFailed")
-                        : sanitized;
-                    validationText.Visibility = Visibility.Visible;
-                    scroll.ChangeView(null, scroll.ScrollableHeight, null);
-                }
-                finally
-                {
-                    busyBar.Visibility = Visibility.Collapsed;
-                    dialog.IsPrimaryButtonEnabled = true;
-                    deferral.Complete();
-                }
-            };
+                });
 
             await dialog.ShowAsync();
         }
@@ -552,12 +496,7 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Opacity = 0.72,
             };
 
-            var busyBar = new ProgressBar
-            {
-                IsIndeterminate = true,
-                Visibility = Visibility.Collapsed,
-            };
-
+            var busyBar = CreateBusyBar();
             var validationText = CreateValidationTextBlock();
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 360 };
@@ -579,66 +518,41 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Content = panel,
             };
 
-            dialog.PrimaryButtonClick += async (_, args) =>
-            {
-                if (string.IsNullOrWhiteSpace(labelBox.Text) || string.IsNullOrWhiteSpace(identifierBox.Text))
-                {
-                    args.Cancel = true;
-                    validationText.Text = loc.Get("SettingsDialogRequiredFieldsError");
-                    validationText.Visibility = Visibility.Visible;
-                    return;
-                }
+            string parsedKind = "email";
+            string? parsedCountryCode = null;
+            string parsedIdentifier = string.Empty;
 
-                if (!TryParseContactIdentifier(
-                        identifierBox.Text,
-                        loc.IsChinese,
-                        out var parsedKind,
-                        out var parsedCountryCode,
-                        out var parsedIdentifier,
-                        out var missingCountryCode))
+            AttachDeferredPrimarySubmit(
+                dialog,
+                busyBar,
+                validationText,
+                scroll: null,
+                loc,
+                validateLocal: () =>
                 {
-                    args.Cancel = true;
-                    validationText.Text = missingCountryCode
-                        ? loc.Get("SettingsDialogContactPhoneCountryCodeHint")
-                        : loc.Get("SettingsDialogContactInvalidHint");
-                    validationText.Visibility = Visibility.Visible;
-                    return;
-                }
+                    if (string.IsNullOrWhiteSpace(labelBox.Text) || string.IsNullOrWhiteSpace(identifierBox.Text))
+                        return loc.Get("SettingsDialogRequiredFieldsError");
 
-                var deferral = args.GetDeferral();
-                dialog.IsPrimaryButtonEnabled = false;
-                busyBar.Visibility = Visibility.Visible;
-                validationText.Visibility = Visibility.Collapsed;
-                try
-                {
-                    var (ok, errorText) = await ViewModel.AddContactForDialogAsync(
-                        labelBox.Text.Trim(),
-                        parsedIdentifier,
-                        parsedKind,
-                        parsedCountryCode);
-                    if (!ok)
+                    if (!TryParseContactIdentifier(
+                            identifierBox.Text,
+                            loc.IsChinese,
+                            out parsedKind,
+                            out parsedCountryCode,
+                            out parsedIdentifier,
+                            out var missingCountryCode))
                     {
-                        args.Cancel = true;
-                        validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
-                        validationText.Visibility = Visibility.Visible;
+                        return missingCountryCode
+                            ? loc.Get("SettingsDialogContactPhoneCountryCodeHint")
+                            : loc.Get("SettingsDialogContactInvalidHint");
                     }
-                }
-                catch (Exception ex)
-                {
-                    args.Cancel = true;
-                    var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
-                    validationText.Text = string.IsNullOrWhiteSpace(sanitized)
-                        ? loc.Get("SettingsDialogOperationFailed")
-                        : sanitized;
-                    validationText.Visibility = Visibility.Visible;
-                }
-                finally
-                {
-                    busyBar.Visibility = Visibility.Collapsed;
-                    dialog.IsPrimaryButtonEnabled = true;
-                    deferral.Complete();
-                }
-            };
+
+                    return null;
+                },
+                submitAsync: () => ViewModel.AddContactForDialogAsync(
+                    labelBox.Text.Trim(),
+                    parsedIdentifier,
+                    parsedKind,
+                    parsedCountryCode));
 
             await dialog.ShowAsync();
         }
@@ -734,9 +648,9 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnRemoveContactClicked(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: string hashHex } && !string.IsNullOrWhiteSpace(hashHex))
+        if (!_isReleased && sender is Button { Tag: string hashHex } && !string.IsNullOrWhiteSpace(hashHex))
         {
-            await ViewModel.RemoveContactAsync(hashHex);
+            try { await ViewModel.RemoveContactAsync(hashHex); } catch { /* handled via ViewModel */ }
         }
     }
 
@@ -757,34 +671,14 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 PlaceholderText = loc.Get("SettingsDialogOwnDeviceNamePlaceholder"),
             };
 
-            var certPemBox = new TextBox
-            {
-                Header = loc.Get("SettingsDialogCertPemHeader"),
-                PlaceholderText = "-----BEGIN CERTIFICATE-----",
-                AcceptsReturn = true,
-                TextWrapping = TextWrapping.Wrap,
-                Height = 96,
-            };
-            ScrollViewer.SetVerticalScrollBarVisibility(certPemBox, ScrollBarVisibility.Auto);
+            var (certPemBox, loadCertBtn) = CreatePemEditor(
+                loc.Get("SettingsDialogCertPemHeader"),
+                "-----BEGIN CERTIFICATE-----",
+                height: 96,
+                loc.Get("SettingsDialogLoadPemBtn"),
+                hwnd);
 
-            var loadCertBtn = new Button
-            {
-                Content = loc.Get("SettingsDialogLoadPemBtn"),
-                HorizontalAlignment = HorizontalAlignment.Left,
-            };
-            loadCertBtn.Click += async (_, _) =>
-            {
-                var text = await FilePickerHelper.PickPemFileTextAsync(hwnd);
-                if (!string.IsNullOrWhiteSpace(text))
-                    certPemBox.Text = text.Trim();
-            };
-
-            var busyBar = new ProgressBar
-            {
-                IsIndeterminate = true,
-                Visibility = Visibility.Collapsed,
-            };
-
+            var busyBar = CreateBusyBar();
             var validationText = CreateValidationTextBlock();
 
             var panel = new StackPanel { Spacing = 10, MinWidth = 380 };
@@ -805,48 +699,19 @@ public sealed partial class SettingsPage : Page, IReleasablePage
                 Content = panel,
             };
 
-            dialog.PrimaryButtonClick += async (_, args) =>
-            {
-                if (string.IsNullOrWhiteSpace(deviceNameBox.Text) || string.IsNullOrWhiteSpace(certPemBox.Text))
-                {
-                    args.Cancel = true;
-                    validationText.Text = loc.Get("SettingsDialogRequiredFieldsError");
-                    validationText.Visibility = Visibility.Visible;
-                    return;
-                }
-
-                var deferral = args.GetDeferral();
-                dialog.IsPrimaryButtonEnabled = false;
-                busyBar.Visibility = Visibility.Visible;
-                validationText.Visibility = Visibility.Collapsed;
-                try
-                {
-                    var (ok, errorText) = await ViewModel.RegisterOwnDeviceForDialogAsync(
-                        deviceNameBox.Text.Trim(),
-                        certPemBox.Text.Trim());
-                    if (!ok)
-                    {
-                        args.Cancel = true;
-                        validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
-                        validationText.Visibility = Visibility.Visible;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    args.Cancel = true;
-                    var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
-                    validationText.Text = string.IsNullOrWhiteSpace(sanitized)
-                        ? loc.Get("SettingsDialogOperationFailed")
-                        : sanitized;
-                    validationText.Visibility = Visibility.Visible;
-                }
-                finally
-                {
-                    busyBar.Visibility = Visibility.Collapsed;
-                    dialog.IsPrimaryButtonEnabled = true;
-                    deferral.Complete();
-                }
-            };
+            AttachDeferredPrimarySubmit(
+                dialog,
+                busyBar,
+                validationText,
+                scroll: null,
+                loc,
+                validateLocal: () =>
+                    string.IsNullOrWhiteSpace(deviceNameBox.Text) || string.IsNullOrWhiteSpace(certPemBox.Text)
+                        ? loc.Get("SettingsDialogRequiredFieldsError")
+                        : null,
+                submitAsync: () => ViewModel.RegisterOwnDeviceForDialogAsync(
+                    deviceNameBox.Text.Trim(),
+                    certPemBox.Text.Trim()));
 
             await dialog.ShowAsync();
         }
@@ -858,10 +723,103 @@ public sealed partial class SettingsPage : Page, IReleasablePage
 
     private async void OnRemoveOwnDeviceClicked(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: string fingerprint } && !string.IsNullOrWhiteSpace(fingerprint))
+        if (!_isReleased && sender is Button { Tag: string fingerprint } && !string.IsNullOrWhiteSpace(fingerprint))
         {
-            await ViewModel.RemoveOwnDeviceAsync(fingerprint);
+            try { await ViewModel.RemoveOwnDeviceAsync(fingerprint); } catch { /* handled via ViewModel */ }
         }
+    }
+
+    private static (TextBox Editor, Button LoadButton) CreatePemEditor(
+        string header,
+        string placeholder,
+        double height,
+        string loadButtonText,
+        nint hwnd)
+    {
+        var box = new TextBox
+        {
+            Header = header,
+            PlaceholderText = placeholder,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Height = height,
+        };
+        ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
+
+        var loadBtn = new Button
+        {
+            Content = loadButtonText,
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        loadBtn.Click += async (_, _) =>
+        {
+            var text = await FilePickerHelper.PickPemFileTextAsync(hwnd);
+            if (!string.IsNullOrWhiteSpace(text))
+                box.Text = text.Trim();
+        };
+
+        return (box, loadBtn);
+    }
+
+    private static ProgressBar CreateBusyBar() => new()
+    {
+        IsIndeterminate = true,
+        Visibility = Visibility.Collapsed,
+    };
+
+    private static void AttachDeferredPrimarySubmit(
+        ContentDialog dialog,
+        ProgressBar busyBar,
+        TextBlock validationText,
+        ScrollViewer? scroll,
+        LocalizationService loc,
+        Func<string?> validateLocal,
+        Func<Task<(bool Success, string? ErrorMessage)>> submitAsync)
+    {
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            var localError = validateLocal();
+            if (localError is not null)
+            {
+                args.Cancel = true;
+                validationText.Text = localError;
+                validationText.Visibility = Visibility.Visible;
+                scroll?.ChangeView(null, scroll.ScrollableHeight, null);
+                return;
+            }
+
+            var deferral = args.GetDeferral();
+            dialog.IsPrimaryButtonEnabled = false;
+            busyBar.Visibility = Visibility.Visible;
+            validationText.Visibility = Visibility.Collapsed;
+            try
+            {
+                var (ok, errorText) = await submitAsync();
+                if (!ok)
+                {
+                    args.Cancel = true;
+                    validationText.Text = errorText ?? loc.Get("SettingsDialogOperationFailed");
+                    validationText.Visibility = Visibility.Visible;
+                    scroll?.ChangeView(null, scroll.ScrollableHeight, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                args.Cancel = true;
+                var sanitized = LocalizationService.SanitizeErrorText(ex.Message);
+                validationText.Text = string.IsNullOrWhiteSpace(sanitized)
+                    ? loc.Get("SettingsDialogOperationFailed")
+                    : sanitized;
+                validationText.Visibility = Visibility.Visible;
+                scroll?.ChangeView(null, scroll.ScrollableHeight, null);
+            }
+            finally
+            {
+                busyBar.Visibility = Visibility.Collapsed;
+                dialog.IsPrimaryButtonEnabled = true;
+                deferral.Complete();
+            }
+        };
     }
 
     private TextBlock CreateValidationTextBlock()

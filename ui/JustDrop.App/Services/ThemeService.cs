@@ -110,6 +110,27 @@ public sealed class ThemeService
         return luminance < 128.0;
     }
 
+    /// <summary>
+    /// Updates a cached <see cref="SolidColorBrush"/> in-place (creating it once on first use)
+    /// so UI status indicators and drag highlights never allocate a new WinRT brush on every tick.
+    /// </summary>
+    public static SolidColorBrush GetOrUpdateBrush(ref SolidColorBrush? cache, Color color)
+    {
+        if (cache is null)
+        {
+            cache = new SolidColorBrush(color);
+        }
+        else if (cache.Color != color)
+        {
+            cache.Color = color;
+        }
+        return cache;
+    }
+
+    public static Color ResolveStatusDotColor(bool isReady, bool isDark) => isReady
+        ? (isDark ? Color.FromArgb(0xFF, 0x30, 0xD1, 0x58) : Color.FromArgb(0xFF, 0x15, 0x80, 0x3D))
+        : (isDark ? Color.FromArgb(0xFF, 0x9C, 0xA3, 0xAF) : Color.FromArgb(0xFF, 0x64, 0x74, 0x8B));
+
     public Color ResolveActiveAccentColor()
     {
         if (_accentPreference == AccentColorPreference.WindowsSystemAccent)
@@ -186,46 +207,24 @@ public sealed class ThemeService
         if (!dict.ThemeDictionaries.TryGetValue(themeKey, out var obj) || obj is not ResourceDictionary themeDict)
             return;
 
-        if (themeDict.TryGetValue("JustDropBrandAccentBrush", out var brandObj) && brandObj is SolidColorBrush brandBrush)
+        static void SetBrush(ResourceDictionary d, string key, Color c)
         {
-            brandBrush.Color = accent;
+            if (d.TryGetValue(key, out var v) && v is SolidColorBrush b)
+                b.Color = c;
         }
-        if (themeDict.TryGetValue("JustDropBrandAccentHoverBrush", out var hoverObj) && hoverObj is SolidColorBrush hoverBrush)
-        {
-            hoverBrush.Color = accent;
-        }
-        if (themeDict.TryGetValue("JustDropStatusActiveBrush", out var activeObj) && activeObj is SolidColorBrush activeBrush)
-        {
-            activeBrush.Color = accent;
-        }
-        if (themeDict.TryGetValue("JustDropStatusActiveSubtleBrush", out var subtleObj) && subtleObj is SolidColorBrush subtleBrush)
-        {
-            subtleBrush.Color = Color.FromArgb(subtleAlpha, accent.R, accent.G, accent.B);
-        }
-        if (themeDict.TryGetValue("JustDropDropZoneBackgroundBrush", out var dropBgObj) && dropBgObj is SolidColorBrush dropBgBrush)
-        {
-            dropBgBrush.Color = Color.FromArgb(dropBgAlpha, accent.R, accent.G, accent.B);
-        }
-        if (themeDict.TryGetValue("JustDropDropZoneActiveBackgroundBrush", out var dropActiveBgObj) && dropActiveBgObj is SolidColorBrush dropActiveBgBrush)
-        {
-            dropActiveBgBrush.Color = Color.FromArgb(dropActiveBgAlpha, accent.R, accent.G, accent.B);
-        }
-        if (themeDict.TryGetValue("JustDropDropZoneBorderBrush", out var dropBorderObj) && dropBorderObj is SolidColorBrush dropBorderBrush)
-        {
-            dropBorderBrush.Color = Color.FromArgb(dropBorderAlpha, accent.R, accent.G, accent.B);
-        }
-        if (themeDict.TryGetValue("JustDropDropZoneActiveBorderBrush", out var dropActiveBorderObj) && dropActiveBorderObj is SolidColorBrush dropActiveBorderBrush)
-        {
-            dropActiveBorderBrush.Color = accent;
-        }
-        if (themeDict.TryGetValue("JustDropRadarRingBrush", out var radarObj) && radarObj is SolidColorBrush radarBrush)
-        {
-            radarBrush.Color = Color.FromArgb(radarAlpha, accent.R, accent.G, accent.B);
-        }
-        if (themeDict.TryGetValue("JustDropHeroTintBrush", out var heroObj) && heroObj is SolidColorBrush heroBrush)
-        {
-            heroBrush.Color = Color.FromArgb(heroTintAlpha, accent.R, accent.G, accent.B);
-        }
+
+        static Color WithAlpha(byte a, Color c) => Color.FromArgb(a, c.R, c.G, c.B);
+
+        SetBrush(themeDict, "JustDropBrandAccentBrush", accent);
+        SetBrush(themeDict, "JustDropBrandAccentHoverBrush", accent);
+        SetBrush(themeDict, "JustDropStatusActiveBrush", accent);
+        SetBrush(themeDict, "JustDropStatusActiveSubtleBrush", WithAlpha(subtleAlpha, accent));
+        SetBrush(themeDict, "JustDropDropZoneBackgroundBrush", WithAlpha(dropBgAlpha, accent));
+        SetBrush(themeDict, "JustDropDropZoneActiveBackgroundBrush", WithAlpha(dropActiveBgAlpha, accent));
+        SetBrush(themeDict, "JustDropDropZoneBorderBrush", WithAlpha(dropBorderAlpha, accent));
+        SetBrush(themeDict, "JustDropDropZoneActiveBorderBrush", accent);
+        SetBrush(themeDict, "JustDropRadarRingBrush", WithAlpha(radarAlpha, accent));
+        SetBrush(themeDict, "JustDropHeroTintBrush", WithAlpha(heroTintAlpha, accent));
     }
 
     private void ApplyToAllTrackedRoots()
@@ -318,55 +317,38 @@ public sealed class ThemeService
         }
     }
 
+    private static DispatcherQueue? TryFindDispatcherQueueLocked<T>(
+        List<T> items,
+        Func<T, DispatcherQueue?> selector)
+    {
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                var q = selector(items[i]);
+                if (q is not null)
+                    return q;
+            }
+            catch
+            {
+                // Closed window/element — prune below
+            }
+            items.RemoveAt(i);
+        }
+        return null;
+    }
+
     private void OnSystemColorValuesChanged(UISettings sender, object args)
     {
-        DispatcherQueue? uiQueue = null;
+        DispatcherQueue? uiQueue;
         lock (_trackLock)
         {
-            for (var i = _trackedWindows.Count - 1; i >= 0; i--)
-            {
-                if (_trackedWindows[i].WindowRef.TryGetTarget(out var win))
-                {
-                    try
-                    {
-                        uiQueue = win.DispatcherQueue;
-                        if (uiQueue is not null)
-                            break;
-                    }
-                    catch
-                    {
-                        _trackedWindows.RemoveAt(i);
-                    }
-                }
-                else
-                {
-                    _trackedWindows.RemoveAt(i);
-                }
-            }
-
-            if (uiQueue is null)
-            {
-                for (var i = _trackedRoots.Count - 1; i >= 0; i--)
-                {
-                    if (_trackedRoots[i].TryGetTarget(out var root))
-                    {
-                        try
-                        {
-                            uiQueue = root.DispatcherQueue;
-                            if (uiQueue is not null)
-                                break;
-                        }
-                        catch
-                        {
-                            _trackedRoots.RemoveAt(i);
-                        }
-                    }
-                    else
-                    {
-                        _trackedRoots.RemoveAt(i);
-                    }
-                }
-            }
+            uiQueue = TryFindDispatcherQueueLocked(
+                _trackedWindows,
+                static entry => entry.WindowRef.TryGetTarget(out var win) ? win.DispatcherQueue : null)
+                ?? TryFindDispatcherQueueLocked(
+                    _trackedRoots,
+                    static wr => wr.TryGetTarget(out var root) ? root.DispatcherQueue : null);
         }
 
         // Only marshal UI resource updates and events onto the UI thread when at least

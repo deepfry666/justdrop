@@ -22,6 +22,8 @@ namespace JustDrop.App.Views;
 public sealed partial class QuickFlyoutWindow : Window
 {
     private readonly AppStateStore _store;
+    private SolidColorBrush? _dropActiveBgBrush;
+    private SolidColorBrush? _dropActiveBorderBrush;
     public QuickFlyoutViewModel ViewModel { get; }
     public bool IsDismissing => _isDismissing;
     public event EventHandler? Dismissing;
@@ -168,7 +170,7 @@ public sealed partial class QuickFlyoutWindow : Window
 
     private async void OnAirDropToggled(object sender, RoutedEventArgs e)
     {
-        if (_suppressToggleCallback) return;
+        if (_suppressToggleCallback || _isClosed) return;
         if (sender is ToggleSwitch toggle && toggle.IsOn != ViewModel.IsAirDropEnabled)
         {
             _suppressToggleCallback = true;
@@ -176,8 +178,16 @@ public sealed partial class QuickFlyoutWindow : Window
             {
                 await ViewModel.ToggleAirDropCommand.ExecuteAsync(toggle.IsOn);
             }
+            catch
+            {
+                // Handled via Store.LastError
+            }
             finally
             {
+                if (!_isClosed)
+                {
+                    toggle.IsOn = ViewModel.IsAirDropEnabled;
+                }
                 _suppressToggleCallback = false;
             }
         }
@@ -185,7 +195,22 @@ public sealed partial class QuickFlyoutWindow : Window
 
     private async void OnVisibilitySelectionRequested(object? sender, string modeName)
     {
-        await ViewModel.SelectVisibilityCommand.ExecuteAsync(modeName);
+        if (_isClosed) return;
+        try
+        {
+            await ViewModel.SelectVisibilityCommand.ExecuteAsync(modeName);
+        }
+        catch
+        {
+            // Handled via Store.LastError
+        }
+        finally
+        {
+            if (!_isClosed)
+            {
+                VisibilitySegment.SelectedIndex = ViewModel.SelectedVisibilityIndex;
+            }
+        }
     }
 
     private void OnDropZoneDragEnter(object sender, DragEventArgs e)
@@ -208,6 +233,7 @@ public sealed partial class QuickFlyoutWindow : Window
     {
         SetDropHighlight(active: false);
         var payload = await FilePickerHelper.ExtractDroppedPayloadAsync(e);
+        if (_isClosed) return;
         if (payload.HasFiles && payload.FilePaths is not null)
         {
             ViewModel.LaunchSendRadar(payload.FilePaths);
@@ -228,9 +254,9 @@ public sealed partial class QuickFlyoutWindow : Window
         {
             var accent = _store.Theme.ResolveActiveAccentColor();
             var isDark = _store.Theme.IsEffectiveDarkTheme();
-            byte bgAlpha = isDark ? (byte)0x28 : (byte)0x1A;
-            DropSendButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(bgAlpha, accent.R, accent.G, accent.B));
-            DropSendButton.BorderBrush = new SolidColorBrush(accent);
+            var bgColor = Windows.UI.Color.FromArgb(isDark ? (byte)0x28 : (byte)0x1A, accent.R, accent.G, accent.B);
+            DropSendButton.Background = ThemeService.GetOrUpdateBrush(ref _dropActiveBgBrush, bgColor);
+            DropSendButton.BorderBrush = ThemeService.GetOrUpdateBrush(ref _dropActiveBorderBrush, accent);
         }
         else
         {
@@ -242,11 +268,12 @@ public sealed partial class QuickFlyoutWindow : Window
 
     private async void OnPickFilesClicked(object sender, RoutedEventArgs e)
     {
+        if (_isClosed) return;
         _isPickerOpen = true;
         try
         {
             var paths = await FilePickerHelper.PickMultipleFilesAsync(WindowNative.GetWindowHandle(this));
-            if (paths is not null)
+            if (!_isClosed && paths is not null)
                 ViewModel.LaunchSendRadar(paths);
         }
         finally
@@ -257,11 +284,12 @@ public sealed partial class QuickFlyoutWindow : Window
 
     private async void OnPickFolderClicked(object sender, RoutedEventArgs e)
     {
+        if (_isClosed) return;
         _isPickerOpen = true;
         try
         {
             var folderPath = await FilePickerHelper.PickSingleFolderAsync(WindowNative.GetWindowHandle(this));
-            if (!string.IsNullOrWhiteSpace(folderPath))
+            if (!_isClosed && !string.IsNullOrWhiteSpace(folderPath))
                 ViewModel.LaunchSendRadar(new[] { folderPath });
         }
         finally
@@ -272,7 +300,9 @@ public sealed partial class QuickFlyoutWindow : Window
 
     private async void OnSendLinkClicked(object sender, RoutedEventArgs e)
     {
+        if (_isClosed) return;
         var clipboardUrl = await FilePickerHelper.TryReadClipboardUrlAsync();
-        ViewModel.LaunchSendLinkRadar(clipboardUrl);
+        if (!_isClosed)
+            ViewModel.LaunchSendLinkRadar(clipboardUrl);
     }
 }

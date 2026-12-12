@@ -139,57 +139,13 @@ public static class FluentMotion
         }
     }
 
-    /// <summary>
-    /// Animates top-level sections inside a page with a restrained Windows 11 staggered entrance.
-    /// </summary>
-    public static void AnimatePageEntrance(Panel container, bool animationsEnabled)
-    {
-        var count = Math.Min(container.Children.Count, 7);
-        for (var i = 0; i < count; i++)
-        {
-            var child = container.Children[i];
-            if (child.Visibility == Visibility.Collapsed)
-                continue;
-
-            var visual = PrepareAnimatedVisual(child);
-            if (!animationsEnabled)
-            {
-                visual.Opacity = 1.0f;
-                visual.Properties.InsertVector3("Translation", Vector3.Zero);
-                continue;
-            }
-
-            var c = visual.Compositor;
-            var ease = CreateDecelerateEasing(c);
-            var delay = TimeSpan.FromMilliseconds(i * 28);
-            var duration = TimeSpan.FromMilliseconds(240);
-
-            visual.Opacity = 0.0f;
-            visual.Properties.InsertVector3("Translation", new Vector3(0f, 12f, 0f));
-
-            var opacityAnim = c.CreateScalarKeyFrameAnimation();
-            opacityAnim.InsertKeyFrame(0.0f, 0.0f);
-            opacityAnim.InsertKeyFrame(1.0f, 1.0f, ease);
-            opacityAnim.DelayTime = delay;
-            opacityAnim.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
-            opacityAnim.Duration = TimeSpan.FromMilliseconds(190);
-
-            var translateAnim = c.CreateVector3KeyFrameAnimation();
-            translateAnim.InsertKeyFrame(0.0f, new Vector3(0f, 12f, 0f));
-            translateAnim.InsertKeyFrame(1.0f, Vector3.Zero, ease);
-            translateAnim.DelayTime = delay;
-            translateAnim.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
-            translateAnim.Duration = duration;
-
-            visual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
-            visual.StartAnimation("Translation", translateAnim);
-        }
-    }
-
-    /// <summary>
-    /// Smoothly crossfades and micro-slides a stage container (e.g., TransferCard Stage 1 → 2 → 3).
-    /// </summary>
-    public static void AnimateStageCrossfade(UIElement element, bool animationsEnabled, float slideY = 8f)
+    private static void StartFadeSlideIn(
+        UIElement element,
+        bool animationsEnabled,
+        float slideY,
+        int opacityDurationMs,
+        int translateDurationMs,
+        int delayMs = 0)
     {
         var visual = PrepareAnimatedVisual(element);
         if (!animationsEnabled)
@@ -201,20 +157,57 @@ public static class FluentMotion
 
         var c = visual.Compositor;
         var ease = CreateDecelerateEasing(c);
+        var delay = TimeSpan.FromMilliseconds(delayMs);
+
+        if (delayMs > 0)
+        {
+            visual.Opacity = 0.0f;
+            visual.Properties.InsertVector3("Translation", new Vector3(0f, slideY, 0f));
+        }
 
         var opacityAnim = c.CreateScalarKeyFrameAnimation();
         opacityAnim.InsertKeyFrame(0.0f, 0.0f);
         opacityAnim.InsertKeyFrame(1.0f, 1.0f, ease);
-        opacityAnim.Duration = TimeSpan.FromMilliseconds(180);
+        opacityAnim.Duration = TimeSpan.FromMilliseconds(opacityDurationMs);
 
         var translateAnim = c.CreateVector3KeyFrameAnimation();
         translateAnim.InsertKeyFrame(0.0f, new Vector3(0f, slideY, 0f));
         translateAnim.InsertKeyFrame(1.0f, Vector3.Zero, ease);
-        translateAnim.Duration = TimeSpan.FromMilliseconds(210);
+        translateAnim.Duration = TimeSpan.FromMilliseconds(translateDurationMs);
+
+        if (delayMs > 0)
+        {
+            opacityAnim.DelayTime = delay;
+            opacityAnim.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+            translateAnim.DelayTime = delay;
+            translateAnim.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+        }
 
         visual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
         visual.StartAnimation("Translation", translateAnim);
     }
+
+    /// <summary>
+    /// Animates top-level sections inside a page with a restrained Windows 11 staggered entrance.
+    /// </summary>
+    public static void AnimatePageEntrance(Panel container, bool animationsEnabled)
+    {
+        var count = Math.Min(container.Children.Count, 7);
+        for (var i = 0; i < count; i++)
+        {
+            var child = container.Children[i];
+            if (child.Visibility != Visibility.Collapsed)
+            {
+                StartFadeSlideIn(child, animationsEnabled, slideY: 12f, opacityDurationMs: 190, translateDurationMs: 240, delayMs: i * 28);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Smoothly crossfades and micro-slides a stage container (e.g., TransferCard Stage 1 → 2 → 3).
+    /// </summary>
+    public static void AnimateStageCrossfade(UIElement element, bool animationsEnabled, float slideY = 8f) =>
+        StartFadeSlideIn(element, animationsEnabled, slideY, opacityDurationMs: 180, translateDurationMs: 210);
 
     /// <summary>
     /// Tactile natural spring pop for completion checkmarks and confirmation badges.
@@ -312,40 +305,8 @@ public static class FluentMotion
     /// <summary>
     /// Smooth fade+glide entrance for newly discovered nearby Apple devices in <c>SendRadarWindow</c>.
     /// </summary>
-    public static void AnimateListItemEntrance(UIElement item, int index, bool animationsEnabled)
-    {
-        var visual = PrepareAnimatedVisual(item);
-        if (!animationsEnabled)
-        {
-            visual.Opacity = 1.0f;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
-            return;
-        }
-
-        var c = visual.Compositor;
-        var ease = CreateDecelerateEasing(c);
-        var delay = TimeSpan.FromMilliseconds(Math.Min(index, 5) * 35);
-
-        visual.Opacity = 0.0f;
-        visual.Properties.InsertVector3("Translation", new Vector3(0f, 10f, 0f));
-
-        var opacityAnim = c.CreateScalarKeyFrameAnimation();
-        opacityAnim.InsertKeyFrame(0.0f, 0.0f);
-        opacityAnim.InsertKeyFrame(1.0f, 1.0f, ease);
-        opacityAnim.DelayTime = delay;
-        opacityAnim.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
-        opacityAnim.Duration = TimeSpan.FromMilliseconds(200);
-
-        var translateAnim = c.CreateVector3KeyFrameAnimation();
-        translateAnim.InsertKeyFrame(0.0f, new Vector3(0f, 10f, 0f));
-        translateAnim.InsertKeyFrame(1.0f, Vector3.Zero, ease);
-        translateAnim.DelayTime = delay;
-        translateAnim.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
-        translateAnim.Duration = TimeSpan.FromMilliseconds(230);
-
-        visual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
-        visual.StartAnimation("Translation", translateAnim);
-    }
+    public static void AnimateListItemEntrance(UIElement item, int index, bool animationsEnabled) =>
+        StartFadeSlideIn(item, animationsEnabled, slideY: 10f, opacityDurationMs: 200, translateDurationMs: 230, delayMs: Math.Min(index, 5) * 35);
 
     /// <summary>
     /// Starts a smooth, infinite concentric AirDrop radar pulse on a ring element.

@@ -30,6 +30,7 @@ public sealed partial class SendRadarWindow : Window
     private readonly AppStateStore _store;
     private readonly HashSet<string> _animatedPeerKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _hasAnimatedIn;
+    private bool _lastNoDevicesBannerVisible;
     private bool _isDismissing;
     private bool _isClosed;
 
@@ -91,14 +92,20 @@ public sealed partial class SendRadarWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_isClosed) return;
+
         if (e.PropertyName == nameof(SendRadarViewModel.IsScanning))
         {
             SyncRadarPulse();
         }
-        else if (e.PropertyName is nameof(SendRadarViewModel.ShowNoDevicesBanner) or nameof(SendRadarViewModel.ShowFiveSecondHint)
-            && ViewModel.ShowNoDevicesBanner)
+        else if (e.PropertyName is nameof(SendRadarViewModel.ShowNoDevicesBanner) or nameof(SendRadarViewModel.ShowFiveSecondHint))
         {
-            FluentMotion.AnimateStageCrossfade(FiveSecondHintBanner, _store.Theme.AreAnimationsEnabled, slideY: 6f);
+            var visible = ViewModel.ShowNoDevicesBanner;
+            if (visible && !_lastNoDevicesBannerVisible)
+            {
+                FluentMotion.AnimateStageCrossfade(FiveSecondHintBanner, _store.Theme.AreAnimationsEnabled, slideY: 6f);
+            }
+            _lastNoDevicesBannerVisible = visible;
         }
     }
 
@@ -190,23 +197,21 @@ public sealed partial class SendRadarWindow : Window
 
     private async void OnPeerItemClicked(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is PeerInfo peer)
+        if (_isClosed || e.ClickedItem is not PeerInfo peer) return;
+        var sent = await ViewModel.TrySendToPeerAsync(peer);
+        if (sent && !_isClosed)
         {
-            var sent = await ViewModel.TrySendToPeerAsync(peer);
-            if (sent)
-            {
-                await DismissGracefullyAsync();
-            }
+            await DismissGracefullyAsync();
         }
     }
 
     private async void OnUrlInputKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Enter)
+        if (!_isClosed && e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
             var sent = await ViewModel.TrySubmitUrlOnEnterAsync();
-            if (sent)
+            if (sent && !_isClosed)
             {
                 await DismissGracefullyAsync();
             }
@@ -219,6 +224,7 @@ public sealed partial class SendRadarWindow : Window
     private async void OnRadarDrop(object sender, DragEventArgs e)
     {
         var payload = await FilePickerHelper.ExtractDroppedPayloadAsync(e);
+        if (_isClosed) return;
         if (payload.HasFiles && payload.FilePaths is not null)
         {
             if (ViewModel.IsFileMode)
@@ -232,28 +238,26 @@ public sealed partial class SendRadarWindow : Window
         }
     }
 
-    private async void OnAddFilesClicked(object sender, RoutedEventArgs e)
+    private async void PickFilesAndApply(bool append)
     {
+        if (_isClosed) return;
         var paths = await FilePickerHelper.PickMultipleFilesAsync(WindowNative.GetWindowHandle(this));
-        if (paths is not null && paths.Count > 0)
+        if (!_isClosed && paths is not null && paths.Count > 0)
         {
-            ViewModel.AddFiles(paths);
+            if (append) ViewModel.AddFiles(paths);
+            else ViewModel.SetFiles(paths);
         }
     }
 
-    private async void OnPickFilesClicked(object sender, RoutedEventArgs e)
-    {
-        var paths = await FilePickerHelper.PickMultipleFilesAsync(WindowNative.GetWindowHandle(this));
-        if (paths is not null && paths.Count > 0)
-        {
-            ViewModel.SetFiles(paths);
-        }
-    }
+    private void OnAddFilesClicked(object sender, RoutedEventArgs e) => PickFilesAndApply(append: true);
+
+    private void OnPickFilesClicked(object sender, RoutedEventArgs e) => PickFilesAndApply(append: false);
 
     private async void OnPickFolderClicked(object sender, RoutedEventArgs e)
     {
+        if (_isClosed) return;
         var folderPath = await FilePickerHelper.PickSingleFolderAsync(WindowNative.GetWindowHandle(this));
-        if (!string.IsNullOrWhiteSpace(folderPath))
+        if (!_isClosed && !string.IsNullOrWhiteSpace(folderPath))
         {
             ViewModel.SetFiles(new[] { folderPath });
         }
@@ -261,13 +265,19 @@ public sealed partial class SendRadarWindow : Window
 
     private async void OnSwitchToLinkModeClicked(object sender, RoutedEventArgs e)
     {
+        if (_isClosed) return;
         var clipboardUrl = await FilePickerHelper.TryReadClipboardUrlAsync();
-        SwitchToLinkMode(string.IsNullOrWhiteSpace(clipboardUrl) ? null : new[] { clipboardUrl });
+        if (!_isClosed)
+        {
+            SwitchToLinkMode(string.IsNullOrWhiteSpace(clipboardUrl) ? null : new[] { clipboardUrl });
+        }
     }
 
     private async void OnPasteLinkClicked(object sender, RoutedEventArgs e)
     {
+        if (_isClosed) return;
         var clipboardUrl = await FilePickerHelper.TryReadClipboardUrlAsync();
+        if (_isClosed) return;
         if (!string.IsNullOrWhiteSpace(clipboardUrl))
         {
             ViewModel.UrlInputText = clipboardUrl;

@@ -36,6 +36,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     private bool _wasRadioReady;
     private bool _wasServiceConnected;
     private bool _isWakingRadio;
+    private bool _lastShowNoDevicesBanner;
     private bool _disposed;
 
     [ObservableProperty]
@@ -285,7 +286,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         UpdateScanningState();
         try
         {
-            await EnsureRadioReadyAsync(ct);
+            await EnsureRadioReadyAsync(ct, forceRefresh: true);
             var peers = await _store.RefreshPeersAsync(ct);
             if (_store.IsServiceConnected)
             {
@@ -548,18 +549,32 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
         IsScanning = _store.IsServiceConnected && _store.IsAirDropEnabled && !IsSending;
     }
 
-    private async Task EnsureRadioReadyAsync(CancellationToken ct)
+    private void NotifyShowNoDevicesBannerIfChanged()
+    {
+        var current = ShowNoDevicesBanner;
+        if (_lastShowNoDevicesBanner != current)
+        {
+            _lastShowNoDevicesBanner = current;
+            OnPropertyChanged(nameof(ShowNoDevicesBanner));
+        }
+    }
+
+    private async Task EnsureRadioReadyAsync(CancellationToken ct, bool forceRefresh = false)
     {
         if (_disposed || !_store.IsServiceConnected)
+            return;
+
+        // Fast path: skip waking banner flicker & GetStatus round-trip when radio is already ready.
+        if (!forceRefresh && _store.IsRadioReady)
             return;
 
         _isWakingRadio = true;
         OnPropertyChanged(nameof(SubtitleText));
         OnPropertyChanged(nameof(ShowEnableAirDropBanner));
-        OnPropertyChanged(nameof(ShowNoDevicesBanner));
+        NotifyShowNoDevicesBannerIfChanged();
         try
         {
-            await _store.EnsureRadioReadyForSendAsync(ct);
+            await _store.EnsureRadioReadyForSendAsync(ct, forceRefresh: forceRefresh);
         }
         finally
         {
@@ -571,7 +586,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(ShowEnableAirDropBanner));
                 OnPropertyChanged(nameof(ShowReceiveOnlyWarning));
                 OnPropertyChanged(nameof(NoDevicesHintText));
-                OnPropertyChanged(nameof(ShowNoDevicesBanner));
+                NotifyShowNoDevicesBannerIfChanged();
             }
         }
     }
@@ -580,39 +595,56 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     {
         try
         {
-            await EnsureRadioReadyAsync(ct);
+            await EnsureRadioReadyAsync(ct, forceRefresh: false);
 
+            var lastPeerPollUtc = DateTimeOffset.MinValue;
             while (!ct.IsCancellationRequested)
             {
+                var now = DateTimeOffset.UtcNow;
+                int delayMs;
+
                 if (_store.IsServiceConnected && _store.IsAirDropEnabled)
                 {
-                    var peers = await _store.RefreshPeersAsync(ct);
-                    if (_store.IsServiceConnected)
+                    // Rely on real-time PeersUpdated push events when the event stream is healthy:
+                    // do one immediate initial snapshot, then only safety-poll every 5s (or 2s fallback).
+                    var pollInterval = _store.IsEventStreamHealthy
+                        ? TimeSpan.FromSeconds(5)
+                        : TimeSpan.FromSeconds(2);
+                    if (_store.IsRadioReady && (lastPeerPollUtc == DateTimeOffset.MinValue || (now - lastPeerPollUtc) >= pollInterval))
                     {
-                        SyncDiscoveredPeersInPlace(peers);
-                    }
-                    else
-                    {
-                        SyncDiscoveredPeersInPlace(Array.Empty<PeerInfo>());
+                        lastPeerPollUtc = now;
+                        var peers = await _store.RefreshPeersAsync(ct);
+                        SyncDiscoveredPeersInPlace(_store.IsServiceConnected ? peers : Array.Empty<PeerInfo>());
                     }
 
                     if (DiscoveredPeers.Count > 0)
                     {
                         ShowFiveSecondHint = false;
+                        delayMs = _store.IsEventStreamHealthy ? 5000 : 2000;
                     }
                     else if (_store.IsRadioReady && (DateTimeOffset.UtcNow - _scanStartedAt).TotalSeconds >= 5.0)
                     {
                         ShowFiveSecondHint = true;
+                        delayMs = _store.IsEventStreamHealthy ? 5000 : 2000;
+                    }
+                    else
+                    {
+                        delayMs = 1000;
                     }
                 }
                 else
                 {
-                    SyncDiscoveredPeersInPlace(Array.Empty<PeerInfo>());
+                    lastPeerPollUtc = DateTimeOffset.MinValue;
+                    if (DiscoveredPeers.Count > 0)
+                    {
+                        SyncDiscoveredPeersInPlace(Array.Empty<PeerInfo>());
+                    }
                     ShowFiveSecondHint = false;
+                    delayMs = 1500;
                 }
 
-                OnPropertyChanged(nameof(ShowNoDevicesBanner));
-                await Task.Delay(1250, ct);
+                NotifyShowNoDevicesBannerIfChanged();
+                await Task.Delay(delayMs, ct);
             }
         }
         catch (OperationCanceledException)
@@ -652,62 +684,13 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
 
-        var incomingByKey = new Dictionary<string, PeerInfo>(StringComparer.OrdinalIgnoreCase);
-        var orderedIncoming = new List<PeerInfo>(latest.Count);
-        foreach (var peer in latest)
-        {
-            var key = GetPeerKey(peer);
-            if (string.IsNullOrEmpty(key) || incomingByKey.ContainsKey(key))
-                continue;
-            incomingByKey[key] = peer;
-            orderedIncoming.Add(peer);
-        }
-
-        // Remove disappeared peers only
-        for (var i = DiscoveredPeers.Count - 1; i >= 0; i--)
-        {
-            var existingKey = GetPeerKey(DiscoveredPeers[i]);
-            if (!incomingByKey.ContainsKey(existingKey))
-            {
-                DiscoveredPeers.RemoveAt(i);
-            }
-        }
-
-        // Update changed peers in place and append genuinely new peers
-        foreach (var incoming in orderedIncoming)
-        {
-            var incomingKey = GetPeerKey(incoming);
-            var existingIdx = -1;
-            for (var i = 0; i < DiscoveredPeers.Count; i++)
-            {
-                if (string.Equals(GetPeerKey(DiscoveredPeers[i]), incomingKey, StringComparison.OrdinalIgnoreCase))
-                {
-                    existingIdx = i;
-                    break;
-                }
-            }
-
-            if (existingIdx < 0)
-            {
-                DiscoveredPeers.Add(incoming);
-            }
-            else
-            {
-                var current = DiscoveredPeers[existingIdx];
-                if (!string.Equals(current.ComputerName, incoming.ComputerName, StringComparison.Ordinal)
-                    || !string.Equals(current.ModelName, incoming.ModelName, StringComparison.Ordinal)
-                    || !string.Equals(current.Address, incoming.Address, StringComparison.Ordinal))
-                {
-                    DiscoveredPeers[existingIdx] = incoming;
-                }
-            }
-        }
+        AppStateStore.SyncPeerCollectionInPlace(DiscoveredPeers, latest);
 
         if (DiscoveredPeers.Count > 0 && ShowFiveSecondHint)
         {
             ShowFiveSecondHint = false;
         }
-        OnPropertyChanged(nameof(ShowNoDevicesBanner));
+        NotifyShowNoDevicesBannerIfChanged();
     }
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -747,7 +730,7 @@ public sealed partial class SendRadarViewModel : ObservableObject, IDisposable
             UpdateScanningState();
             OnPropertyChanged(nameof(ShowEnableAirDropBanner));
             OnPropertyChanged(nameof(ShowReceiveOnlyWarning));
-            OnPropertyChanged(nameof(ShowNoDevicesBanner));
+            NotifyShowNoDevicesBannerIfChanged();
             OnPropertyChanged(nameof(SubtitleText));
             OnPropertyChanged(nameof(NoDevicesHintText));
         }

@@ -6,6 +6,7 @@ using JustDrop.App.Models;
 using JustDrop.App.Services;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.System;
@@ -22,6 +23,7 @@ public sealed partial class TrayContextMenuWindow : Window
     private readonly AppStateStore _store;
     private readonly WindowLifecycleService _windows;
     private readonly Action _exitAction;
+    private SolidColorBrush? _statusDotBrush;
     private bool _hasAnimatedIn;
     private bool _actionDispatched;
     private bool _isDismissing;
@@ -92,17 +94,16 @@ public sealed partial class TrayContextMenuWindow : Window
         var loc = _store.Localization;
 
         StatusLabelText.Text = _store.BuildRadioModeLabel();
-        var isReady = _store.IsRadioReady;
-        var isDark = _store.Theme.IsEffectiveDarkTheme();
-        var dotColor = isReady
-            ? (isDark ? Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58) : Windows.UI.Color.FromArgb(0xFF, 0x15, 0x80, 0x3D))
-            : (isDark ? Windows.UI.Color.FromArgb(0xFF, 0x9C, 0xA3, 0xAF) : Windows.UI.Color.FromArgb(0xFF, 0x64, 0x74, 0x8B));
-        StatusDot.Fill = new SolidColorBrush(dotColor);
+        var dotColor = ThemeService.ResolveStatusDotColor(_store.IsRadioReady, _store.Theme.IsEffectiveDarkTheme());
+        StatusDot.Fill = ThemeService.GetOrUpdateBrush(ref _statusDotBrush, dotColor);
 
         VisibilitySectionLabel.Text = loc.Get("TrayMenuVisibility");
-        VisOffText.Text = loc.Get("TrayMenuVisibilityOff");
-        VisContactsText.Text = loc.Get("TrayMenuVisibilityContacts");
-        VisEveryoneText.Text = loc.Get("TrayMenuVisibilityEveryone");
+        var visOff = loc.Get("TrayMenuVisibilityOff");
+        var visContacts = loc.Get("TrayMenuVisibilityContacts");
+        var visEveryone = loc.Get("TrayMenuVisibilityEveryone");
+        VisOffText.Text = visOff;
+        VisContactsText.Text = visContacts;
+        VisEveryoneText.Text = visEveryone;
 
         var mode = _store.VisibilityMode;
         VisOffDot.Visibility = mode == ServiceVisibilityMode.Off ? Visibility.Visible : Visibility.Collapsed;
@@ -113,12 +114,29 @@ public sealed partial class TrayContextMenuWindow : Window
         VisContactsText.FontWeight = mode == ServiceVisibilityMode.ContactsOnly ? FontWeights.SemiBold : FontWeights.Normal;
         VisEveryoneText.FontWeight = mode == ServiceVisibilityMode.Everyone ? FontWeights.SemiBold : FontWeights.Normal;
 
-        OpenMainText.Text = loc.Get("TrayMenuOpenMainWindow");
-        OpenDownloadsText.Text = loc.Get("TrayMenuOpenDownloads");
-        CompatibilityText.Text = loc.Get("TrayMenuCompatibility");
-        RestoreWifiText.Text = loc.Get("TrayMenuRestoreWifi");
-        SettingsText.Text = loc.Get("TrayMenuSettings");
-        ExitText.Text = loc.Get("TrayMenuExit");
+        var openMain = loc.Get("TrayMenuOpenMainWindow");
+        var openDownloads = loc.Get("TrayMenuOpenDownloads");
+        var compat = loc.Get("TrayMenuCompatibility");
+        var restoreWifi = loc.Get("TrayMenuRestoreWifi");
+        var settings = loc.Get("TrayMenuSettings");
+        var exit = loc.Get("TrayMenuExit");
+
+        OpenMainText.Text = openMain;
+        OpenDownloadsText.Text = openDownloads;
+        CompatibilityText.Text = compat;
+        RestoreWifiText.Text = restoreWifi;
+        SettingsText.Text = settings;
+        ExitText.Text = exit;
+
+        AutomationProperties.SetName(MenuVisOffBtn, visOff);
+        AutomationProperties.SetName(MenuVisContactsBtn, visContacts);
+        AutomationProperties.SetName(MenuVisEveryoneBtn, visEveryone);
+        AutomationProperties.SetName(MenuOpenMainBtn, openMain);
+        AutomationProperties.SetName(MenuOpenDownloadsBtn, openDownloads);
+        AutomationProperties.SetName(MenuCompatibilityBtn, compat);
+        AutomationProperties.SetName(MenuRestoreWifiBtn, restoreWifi);
+        AutomationProperties.SetName(MenuSettingsBtn, settings);
+        AutomationProperties.SetName(MenuExitBtn, exit);
     }
 
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
@@ -154,66 +172,51 @@ public sealed partial class TrayContextMenuWindow : Window
         return true;
     }
 
-    private async void OnVisOffClicked(object sender, RoutedEventArgs e)
+    private async void DispatchMenuAsync(Func<Task> action)
     {
         if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        await _store.SetVisibilityAsync(ServiceVisibilityMode.Off);
+        try
+        {
+            await DismissGracefullyAsync();
+            await action();
+        }
+        catch
+        {
+            // Non-fatal tray menu action fault
+        }
     }
 
-    private async void OnVisContactsClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        await _store.SetVisibilityAsync(ServiceVisibilityMode.ContactsOnly);
-    }
+    private void DispatchMenu(Action action) =>
+        DispatchMenuAsync(() =>
+        {
+            action();
+            return Task.CompletedTask;
+        });
 
-    private async void OnVisEveryoneClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        await _store.SetVisibilityAsync(ServiceVisibilityMode.Everyone);
-    }
+    private void OnVisOffClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenuAsync(() => _store.SetVisibilityAsync(ServiceVisibilityMode.Off));
 
-    private async void OnOpenMainClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        _windows.ShowMainWindow("Overview");
-    }
+    private void OnVisContactsClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenuAsync(() => _store.SetVisibilityAsync(ServiceVisibilityMode.ContactsOnly));
 
-    private async void OnOpenDownloadsClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        _store.OpenDownloadsFolder();
-    }
+    private void OnVisEveryoneClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenuAsync(() => _store.SetVisibilityAsync(ServiceVisibilityMode.Everyone));
 
-    private async void OnCompatibilityClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        _windows.ShowMainWindow("Compatibility");
-    }
+    private void OnOpenMainClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenu(() => _windows.ShowMainWindow("Overview"));
 
-    private async void OnRestoreWifiClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        await _store.RestoreWifiAsync(emitTrayNotification: true);
-    }
+    private void OnOpenDownloadsClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenu(() => { _store.OpenDownloadsFolder(); });
 
-    private async void OnSettingsClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        _windows.ShowMainWindow("Settings");
-    }
+    private void OnCompatibilityClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenu(() => _windows.ShowMainWindow("Compatibility"));
 
-    private async void OnExitClicked(object sender, RoutedEventArgs e)
-    {
-        if (!TryBeginMenuAction()) return;
-        await DismissGracefullyAsync();
-        _exitAction();
-    }
+    private void OnRestoreWifiClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenuAsync(() => _store.RestoreWifiAsync(emitTrayNotification: true));
+
+    private void OnSettingsClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenu(() => _windows.ShowMainWindow("Settings"));
+
+    private void OnExitClicked(object sender, RoutedEventArgs e) =>
+        DispatchMenu(_exitAction);
 }

@@ -113,13 +113,19 @@ public static class FilePickerHelper
             // Ignore malformed StorageItems drag payload
         }
 
+        var url = await TryExtractUrlFromDataViewAsync(e.DataView);
+        return !string.IsNullOrWhiteSpace(url) ? new DroppedPayload(null, url) : default;
+    }
+
+    private static async Task<string?> TryExtractUrlFromDataViewAsync(DataPackageView dataView)
+    {
         try
         {
-            if (e.DataView.Contains(StandardDataFormats.WebLink))
+            if (dataView.Contains(StandardDataFormats.WebLink))
             {
-                var webUri = await e.DataView.GetWebLinkAsync();
+                var webUri = await dataView.GetWebLinkAsync();
                 if (SafeUrlHelper.TryValidateHttpUrl(webUri?.AbsoluteUri, out var validated) && validated is not null)
-                    return new DroppedPayload(null, validated.AbsoluteUri);
+                    return validated.AbsoluteUri;
             }
         }
         catch
@@ -129,11 +135,11 @@ public static class FilePickerHelper
 
         try
         {
-            if (e.DataView.Contains(StandardDataFormats.Text))
+            if (dataView.Contains(StandardDataFormats.Text))
             {
-                var text = await e.DataView.GetTextAsync();
+                var text = await dataView.GetTextAsync();
                 if (SafeUrlHelper.TryExtractHttpUrl(text, out var extracted) && extracted is not null)
-                    return new DroppedPayload(null, extracted.AbsoluteUri);
+                    return extracted.AbsoluteUri;
             }
         }
         catch
@@ -141,7 +147,7 @@ public static class FilePickerHelper
             // Ignore malformed text payload
         }
 
-        return default;
+        return null;
     }
 
     public static async Task<List<string>?> PickMultipleFilesAsync(nint ownerHwnd)
@@ -231,27 +237,13 @@ public static class FilePickerHelper
     {
         try
         {
-            var content = Clipboard.GetContent();
-            if (content.Contains(StandardDataFormats.WebLink))
-            {
-                var webUri = await content.GetWebLinkAsync();
-                if (SafeUrlHelper.TryValidateHttpUrl(webUri?.AbsoluteUri, out var validated) && validated is not null)
-                    return validated.AbsoluteUri;
-            }
-
-            if (content.Contains(StandardDataFormats.Text))
-            {
-                var text = await content.GetTextAsync();
-                if (SafeUrlHelper.TryExtractHttpUrl(text, out var extracted) && extracted is not null)
-                    return extracted.AbsoluteUri;
-            }
+            return await TryExtractUrlFromDataViewAsync(Clipboard.GetContent());
         }
         catch
         {
             // Clipboard unavailable or locked by another application
+            return null;
         }
-
-        return null;
     }
 
     /// <summary>

@@ -144,7 +144,7 @@ public static class SafeUrlHelper
 
         try
         {
-            Process.Start(new ProcessStartInfo
+            using var _ = Process.Start(new ProcessStartInfo
             {
                 FileName = uri.AbsoluteUri,
                 UseShellExecute = true,
@@ -170,7 +170,7 @@ public static class SafeUrlHelper
 
         try
         {
-            Process.Start(new ProcessStartInfo
+            using var _ = Process.Start(new ProcessStartInfo
             {
                 FileName = settingsUri,
                 UseShellExecute = true,
