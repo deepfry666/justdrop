@@ -351,7 +351,7 @@ HandleReadReg(
     }
 
     UINT8* addr = static_cast<UINT8*>(bar.MappedAddress) + req.offset;
-    req.value   = RegProxyMmioRead(ctx->Device, addr, req.width);
+    req.value   = RegProxyMmioRead(ctx->Device, addr, static_cast<uint8_t>(req.width));
 
     *outPtr        = req;
     *bytesReturned = sizeof(RegProxyRegAccess);
@@ -389,7 +389,7 @@ HandleWriteReg(
     }
 
     UINT8* addr = static_cast<UINT8*>(bar.MappedAddress) + req.offset;
-    RegProxyMmioWrite(ctx->Device, addr, req.width, req.value);
+    RegProxyMmioWrite(ctx->Device, addr, static_cast<uint8_t>(req.width), req.value);
     return STATUS_SUCCESS;
 }
 
