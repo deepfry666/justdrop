@@ -71,8 +71,8 @@ pub const RTLWIFI_8821AE_FW_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm
 /// Expected Realtek redistributable firmware license filename from `linux-firmware`.
 pub const REALTEK_FIRMWARE_LICENSE_FILE: &str = "LICENCE.rtlwifi_firmware.txt";
 
-/// Official upstream `linux-firmware` URL for `LICENCE.rtlwifi_firmware.txt`.
-pub const REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.rtlwifi_firmware.txt";
+/// Official upstream `linux-firmware` URL for the Realtek redistributable firmware license.
+pub const REALTEK_FIRMWARE_LICENSE_UPSTREAM_URL: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.rtlwifi-firmware.txt";
 
 /// Minimum accepted firmware image size (1 KiB).
 pub const MIN_FIRMWARE_BYTES: usize = 1024;

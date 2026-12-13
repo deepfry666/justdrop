@@ -9,7 +9,7 @@
 
 .DESCRIPTION
     1. Downloads all supported Realtek USB & PCIe firmware blobs and
-       `LICENSES/LICENCE.rtlwifi_firmware.txt` from `git.kernel.org` with
+       `LICENSES/LICENCE.rtlwifi-firmware.txt` from `git.kernel.org` with
        automatic fallback to the official
        `gitlab.com/kernel-firmware/linux-firmware` mirror.
     2. Verifies exact pinned SHA-256 digests BEFORE staging:
@@ -127,6 +127,8 @@ $Artifacts = @(
         RelDest        = 'LICENCE.rtlwifi_firmware.txt'
         ExpectedSha256 = 'a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e'
         Urls           = @(
+            'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.rtlwifi-firmware.txt',
+            'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/LICENSES/LICENCE.rtlwifi-firmware.txt',
             'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.rtlwifi_firmware.txt',
             'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/LICENSES/LICENCE.rtlwifi_firmware.txt'
         )

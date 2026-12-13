@@ -608,6 +608,7 @@ struct RuntimeInner {
     cms_trust_anchors_override: Option<Vec<CmsTrustAnchor>>,
     event_history: VecDeque<SequencedServiceEvent>,
     next_event_seq: u64,
+    settings_persist_seq: u64,
 }
 
 impl RuntimeInner {
@@ -787,19 +788,23 @@ impl RuntimeInner {
         let _ = self.refresh_ble_advert_at(unix_now());
     }
 
-    fn persisted_settings(&self) -> PersistedServiceSettings {
-        PersistedServiceSettings {
-            device_name: Some(self.device_name.clone()),
-            auto_release_enabled: Some(self.auto_release_enabled),
-            auto_release_idle_secs: Some(self.auto_release_idle_secs),
-            receive_dir: self.persisted_receive_dir.clone(),
-            node_salt: Some(self.node_salt.clone()),
-            last_identity_sid: self.last_identity_sid.clone(),
-            auto_accept_own_devices: Some(self.auto_accept_own_devices),
-            sender_id: Some(self.sender_id.clone()),
-            awdl_mac: Some(self.awdl_mac),
-            cached_adapter: self.persisted_cached_adapter.clone(),
-        }
+    fn persisted_settings(&mut self) -> (u64, PersistedServiceSettings) {
+        self.settings_persist_seq = self.settings_persist_seq.saturating_add(1);
+        (
+            self.settings_persist_seq,
+            PersistedServiceSettings {
+                device_name: Some(self.device_name.clone()),
+                auto_release_enabled: Some(self.auto_release_enabled),
+                auto_release_idle_secs: Some(self.auto_release_idle_secs),
+                receive_dir: self.persisted_receive_dir.clone(),
+                node_salt: Some(self.node_salt.clone()),
+                last_identity_sid: self.last_identity_sid.clone(),
+                auto_accept_own_devices: Some(self.auto_accept_own_devices),
+                sender_id: Some(self.sender_id.clone()),
+                awdl_mac: Some(self.awdl_mac),
+                cached_adapter: self.persisted_cached_adapter.clone(),
+            },
+        )
     }
 }
 
@@ -815,6 +820,7 @@ pub struct ServiceRuntime {
     motw: Arc<dyn MotwWriter>,
     bt_service_starter: Arc<dyn BluetoothServiceStarter>,
     inner: Mutex<RuntimeInner>,
+    settings_write_state: Arc<Mutex<u64>>,
     event_tx: broadcast::Sender<ServiceEvent>,
     event_notify: Arc<Notify>,
     visibility_wake: Arc<Notify>,
@@ -1136,6 +1142,7 @@ impl ServiceRuntime {
             cms_trust_anchors_override: None,
             event_history: VecDeque::with_capacity(MAX_EVENT_HISTORY),
             next_event_seq: 1,
+            settings_persist_seq: 0,
         };
         if need_persist_machine_ids {
             let mut to_save = persisted;
@@ -1158,6 +1165,7 @@ impl ServiceRuntime {
             motw,
             bt_service_starter,
             inner: Mutex::new(initial_inner),
+            settings_write_state: Arc::new(Mutex::new(0)),
             event_tx,
             event_notify: Arc::new(Notify::new()),
             visibility_wake: Arc::new(Notify::new()),
@@ -2169,7 +2177,7 @@ impl ServiceRuntime {
             guard.refresh_ble_advert();
             (status, guard.persisted_settings())
         };
-        let _ = save_persisted_settings(&self.config.settings_path, &persisted_settings.1);
+        let _ = self.persist_settings_sync(&persisted_settings.1);
         Ok(persisted_settings.0)
     }
 
@@ -2409,7 +2417,7 @@ impl ServiceRuntime {
             }
         };
         if let Some(settings) = persist_after {
-            let _ = save_persisted_settings(&self.config.settings_path, &settings);
+            let _ = self.persist_settings_sync(&settings);
         }
         result
     }
@@ -2491,7 +2499,7 @@ impl ServiceRuntime {
             }
         };
         if let Some(settings) = persist_after {
-            let _ = save_persisted_settings(&self.config.settings_path, &settings);
+            let _ = self.persist_settings_sync(&settings);
         }
         Ok(out)
     }
@@ -2512,7 +2520,7 @@ impl ServiceRuntime {
             }
             guard.persisted_settings()
         };
-        save_persisted_settings(&self.config.settings_path, &persisted_settings)?;
+        self.persist_settings_sync(&persisted_settings)?;
         Ok(SetAutoAcceptOwnDevicesResult {
             auto_accept_own_devices: parsed.enabled,
         })
@@ -2637,7 +2645,7 @@ impl ServiceRuntime {
             guard.refresh_ble_advert();
             (status, guard.persisted_settings())
         };
-        let _ = save_persisted_settings(&self.config.settings_path, &persisted_settings);
+        let _ = self.persist_settings_sync(&persisted_settings);
         Ok(status)
     }
 
@@ -2845,7 +2853,7 @@ impl ServiceRuntime {
             guard.persisted_settings()
         };
 
-        save_persisted_settings(&self.config.settings_path, &persisted_settings)?;
+        self.persist_settings_sync(&persisted_settings)?;
 
         if let Some(engine) = live_engine {
             #[cfg(windows)]
@@ -2893,7 +2901,7 @@ impl ServiceRuntime {
             guard.last_activity_at = Instant::now();
             guard.persisted_settings()
         };
-        save_persisted_settings(&self.config.settings_path, &persisted_settings)?;
+        self.persist_settings_sync(&persisted_settings)?;
         self.visibility_wake.notify_one();
 
         Ok(AutoReleasePolicyResult {
@@ -2983,7 +2991,7 @@ impl ServiceRuntime {
             guard.persisted_receive_dir = Some(parsed.path.clone());
             guard.persisted_settings()
         };
-        save_persisted_settings(&self.config.settings_path, &persisted_settings)?;
+        self.persist_settings_sync(&persisted_settings)?;
 
         Ok(SetReceiveDirectoryResult {
             receive_dir: parsed.path,
@@ -3288,13 +3296,23 @@ impl ServiceRuntime {
             let report = match self.evaluate_diagnostics_async(eval_opts).await {
                 Ok(r) => r,
                 Err(err) => {
-                    let mut guard = self.lock_inner()?;
-                    guard.preflight_cache = None;
-                    self.transition_locked(
-                        &mut guard,
-                        RadioLifecycleState::Idle,
-                        format!("diagnostics probe failed: {err}"),
-                    )?;
+                    let clear_persist = {
+                        let mut guard = self.lock_inner()?;
+                        guard.preflight_cache = None;
+                        let clear = guard
+                            .persisted_cached_adapter
+                            .take()
+                            .map(|_| guard.persisted_settings());
+                        self.transition_locked(
+                            &mut guard,
+                            RadioLifecycleState::Idle,
+                            format!("diagnostics probe failed: {err}"),
+                        )?;
+                        clear
+                    };
+                    if let Some(settings) = clear_persist {
+                        self.persist_settings_async(settings);
+                    }
                     return Err(err);
                 }
             };
@@ -3346,7 +3364,13 @@ impl ServiceRuntime {
                                     None
                                 }
                             }
-                            PreflightDecision::Reject { .. } => None,
+                            PreflightDecision::Reject { .. } => {
+                                guard.preflight_cache = None;
+                                guard
+                                    .persisted_cached_adapter
+                                    .take()
+                                    .map(|_| guard.persisted_settings())
+                            }
                         };
                         (d, maybe_persist)
                     }
@@ -4642,11 +4666,28 @@ impl ServiceRuntime {
         err.into()
     }
 
-    fn persist_settings_async(&self, settings: PersistedServiceSettings) {
+    fn persist_settings_sync(&self, snapshot: &(u64, PersistedServiceSettings)) -> Result<()> {
+        write_persisted_settings_ordered(
+            &self.config.settings_path,
+            &self.settings_write_state,
+            snapshot.0,
+            &snapshot.1,
+        )
+    }
+
+    fn persist_settings_async(&self, snapshot: (u64, PersistedServiceSettings)) {
         let path = self.config.settings_path.clone();
+        let write_state = Arc::clone(&self.settings_write_state);
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = save_persisted_settings(&path, &settings) {
-                tracing::debug!(path = %path.display(), error = %err, "failed to persist service settings asynchronously");
+            if let Err(err) =
+                write_persisted_settings_ordered(&path, &write_state, snapshot.0, &snapshot.1)
+            {
+                tracing::debug!(
+                    path = %path.display(),
+                    seq = snapshot.0,
+                    error = %err,
+                    "failed to persist service settings asynchronously"
+                );
             }
         });
     }
@@ -6052,6 +6093,21 @@ fn load_persisted_settings(path: &Path) -> PersistedServiceSettings {
             PersistedServiceSettings::default()
         }
     }
+}
+
+fn write_persisted_settings_ordered(
+    path: &Path,
+    write_state: &Mutex<u64>,
+    seq: u64,
+    settings: &PersistedServiceSettings,
+) -> Result<()> {
+    let mut last_written = write_state.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *last_written {
+        return Ok(());
+    }
+    save_persisted_settings(path, settings)?;
+    *last_written = seq;
+    Ok(())
 }
 
 fn save_persisted_settings(path: &Path, settings: &PersistedServiceSettings) -> Result<()> {
@@ -7897,9 +7953,40 @@ mod tests {
         );
         assert_eq!(probe.probe_calls.load(Ordering::SeqCst), 4);
 
-        // Wait briefly for async persisted settings flush, then simulate cold restart:
-        // new ServiceRuntime loads persisted fingerprint, skips full probe(), and refreshes BLE async!
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Wait deterministically for all async persisted settings snapshots to flush to disk
+        // (and verify a stale lower sequence number can never overwrite a newer committed snapshot),
+        // then simulate cold restart: new ServiceRuntime loads persisted fingerprint, skips full
+        // probe(), and refreshes BLE async!
+        let target_seq = rt.lock_inner().unwrap().settings_persist_seq;
+        for _ in 0..400 {
+            if *rt.settings_write_state.lock().unwrap() >= target_seq {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            *rt.settings_write_state.lock().unwrap() >= target_seq,
+            "async settings flush did not reach seq {target_seq} in time"
+        );
+        // Stale lower-seq write with cached_adapter=None must be ignored so out-of-order
+        // blocking tasks cannot clobber the newer persisted fingerprint on disk.
+        let stale_empty = PersistedServiceSettings {
+            cached_adapter: None,
+            ..PersistedServiceSettings::default()
+        };
+        write_persisted_settings_ordered(
+            &cfg.settings_path,
+            &rt.settings_write_state,
+            target_seq.saturating_sub(1),
+            &stale_empty,
+        )
+        .unwrap();
+        assert!(
+            load_persisted_settings(&cfg.settings_path)
+                .cached_adapter
+                .is_some(),
+            "stale out-of-order settings write must never clobber newer cached_adapter"
+        );
         assert!(
             rt.handle_rpc(ControlRpcRequest::new(
                 10,
