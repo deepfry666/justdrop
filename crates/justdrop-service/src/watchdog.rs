@@ -5,8 +5,9 @@
 use crate::error::{Result, ServiceError};
 use crate::firewall::{FirewallManager, REQUIRED_FIREWALL_INTERFACE};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1662,6 +1663,421 @@ pub fn verify_pcie_firmware_present(
     )))
 }
 
+/// Maximum number of leading child `stderr` bytes retained in `last_stderr` for crash diagnostics.
+const MAX_STDERR_BYTES: usize = 4096;
+
+/// Maximum single-line byte length buffered when scanning `justdrop-radio-pcie` stderr for
+/// periodic `"PCIe radio telemetry"` lines. Lines exceeding this limit discard overflow bytes in
+/// `O(1)` memory until the next `\n` and are rejected.
+const MAX_TELEMETRY_LINE_BYTES: usize = 2048;
+
+/// Exact event message emitted by `justdrop-radio-pcie` every 10 seconds (`daemon.rs`).
+const PCIE_TELEMETRY_MARKER: &str = "PCIe radio telemetry";
+
+/// Validated pure-numeric `u64` counter snapshot extracted from a `justdrop-radio-pcie`
+/// `"PCIe radio telemetry"` stderr line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PcieTelemetrySample {
+    tx_be_ok: u64,
+    tx_mgmt_ok: u64,
+    tx_ring_full: u64,
+    tx_wp_stale_reclaimed: u64,
+    rpq_tx_done: u64,
+    rpq_tx_fail: u64,
+    rx_ok: u64,
+}
+
+/// Bounded `\n`-delimited line assembler for child `stderr` streams.
+///
+/// Guarantees memory stays strictly bounded (`<= MAX_TELEMETRY_LINE_BYTES`): if a noisy or
+/// adversarial stream emits more than [`MAX_TELEMETRY_LINE_BYTES`] without `\n`, the buffer is
+/// cleared and all subsequent bytes are discarded until the next `\n`, after which normal line
+/// assembly resumes cleanly.
+struct BoundedStderrLineBuffer {
+    buf: Vec<u8>,
+    discarding_overlong: bool,
+}
+
+impl BoundedStderrLineBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(MAX_TELEMETRY_LINE_BYTES),
+            discarding_overlong: false,
+        }
+    }
+
+    fn push_bytes<F>(&mut self, mut data: &[u8], mut on_line: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        while !data.is_empty() {
+            let Some(nl_pos) = data.iter().position(|&b| b == b'\n') else {
+                if !self.discarding_overlong {
+                    if self.buf.len().saturating_add(data.len()) <= MAX_TELEMETRY_LINE_BYTES {
+                        self.buf.extend_from_slice(data);
+                    } else {
+                        self.buf.clear();
+                        self.discarding_overlong = true;
+                    }
+                }
+                break;
+            };
+
+            let segment = &data[..nl_pos];
+            data = &data[nl_pos + 1..];
+
+            if self.discarding_overlong {
+                self.discarding_overlong = false;
+                self.buf.clear();
+                continue;
+            }
+
+            if self.buf.len().saturating_add(segment.len()) > MAX_TELEMETRY_LINE_BYTES {
+                self.buf.clear();
+                continue;
+            }
+
+            let line_bytes = if self.buf.is_empty() {
+                segment
+            } else {
+                self.buf.extend_from_slice(segment);
+                self.buf.as_slice()
+            };
+            let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+            if !trimmed.is_empty() {
+                on_line(trimmed);
+            }
+            self.buf.clear();
+        }
+    }
+
+    fn finish<F>(&mut self, mut on_line: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        if !self.discarding_overlong && !self.buf.is_empty() {
+            let trimmed = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
+            if !trimmed.is_empty() {
+                on_line(trimmed);
+            }
+        }
+        self.buf.clear();
+        self.discarding_overlong = false;
+    }
+}
+
+/// Strips well-formed ECMA-48 CSI escape sequences (`ESC [` + `0x20..=0x3F`* + `0x40..=0x7E`).
+///
+/// Malformed or non-CSI escape bytes (e.g. OSC sequences or truncated `ESC [` without a final byte)
+/// are intentionally left intact so downstream printable-ASCII validation rejects the line.
+fn strip_ansi_csi(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1B) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && (0x20..=0x3F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Cow::Owned(String::from_utf8(out).unwrap_or_default())
+}
+
+fn parse_pure_u64(val: &str) -> Option<u64> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val.parse::<u64>().ok()
+}
+
+fn is_mac_like(s: &str) -> bool {
+    for sep in [':', '-'] {
+        let mut count = 0usize;
+        let mut all_hex_pairs = true;
+        for part in s.split(sep) {
+            count += 1;
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                all_hex_pairs = false;
+                break;
+            }
+        }
+        if all_hex_pairs && count == 6 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ipv4_like(s: &str) -> bool {
+    let mut count = 0usize;
+    for part in s.split('.') {
+        count += 1;
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    count == 4
+}
+
+fn is_valid_telemetry_header_token(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(['[', ']']);
+    if trimmed.is_empty() || is_mac_like(trimmed) || is_ipv4_like(trimmed) {
+        return false;
+    }
+
+    let level_candidate = trimmed.trim_end_matches(':');
+    if level_candidate.eq_ignore_ascii_case("info") {
+        return true;
+    }
+    if matches!(
+        level_candidate.to_ascii_lowercase().as_str(),
+        "warn" | "warning" | "error" | "err" | "debug" | "trace" | "panic" | "fatal"
+    ) {
+        return false;
+    }
+
+    // ISO-8601 timestamp / date / time or relative uptime token (e.g. `2026-12-13T11:43:47.123Z`, `0.125s`).
+    if trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'-' | b':' | b'.' | b'T' | b'Z' | b'+' | b's' | b'm' | b'u' | b'n'
+                )
+        })
+        && !trimmed.contains("::")
+    {
+        return true;
+    }
+
+    // Optional `ThreadId(01)` token when thread IDs are enabled in a tracing formatter.
+    if let Some(inner) = trimmed
+        .strip_prefix("ThreadId(")
+        .and_then(|s| s.strip_suffix(')'))
+        && !inner.is_empty()
+        && inner.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+
+    // Optional Rust module target token (e.g. `justdrop_radio_pcie::daemon:`).
+    if let Some(target) = trimmed.strip_suffix(':')
+        && target.len() >= 2
+        && target.split("::").all(|seg| {
+            !seg.is_empty()
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    {
+        return true;
+    }
+
+    false
+}
+
+#[derive(Default)]
+struct TelemetryAccumulator {
+    tx_be_ok: Option<u64>,
+    tx_mgmt_ok: Option<u64>,
+    tx_ring_full: Option<u64>,
+    tx_wp_stale_reclaimed: Option<u64>,
+    rpq_tx_done: Option<u64>,
+    rpq_tx_fail: Option<u64>,
+    rx_ok: Option<u64>,
+    rx_packets: Option<u64>,
+}
+
+impl TelemetryAccumulator {
+    fn insert_kv(&mut self, token: &str) -> bool {
+        let Some((key, val_str)) = token.split_once('=') else {
+            return false;
+        };
+        let Some(val) = parse_pure_u64(val_str) else {
+            return false;
+        };
+        let slot = match key {
+            "tx_be_ok" => &mut self.tx_be_ok,
+            "tx_mgmt_ok" => &mut self.tx_mgmt_ok,
+            "tx_ring_full" => &mut self.tx_ring_full,
+            "tx_wp_stale_reclaimed" => &mut self.tx_wp_stale_reclaimed,
+            "rpq_tx_done" => &mut self.rpq_tx_done,
+            "rpq_tx_fail" => &mut self.rpq_tx_fail,
+            "rx_ok" => &mut self.rx_ok,
+            "rx_packets" => &mut self.rx_packets,
+            _ => return false,
+        };
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(val);
+        true
+    }
+
+    fn finish(self) -> Option<PcieTelemetrySample> {
+        if let (Some(ok), Some(pkts)) = (self.rx_ok, self.rx_packets)
+            && ok != pkts
+        {
+            return None;
+        }
+        Some(PcieTelemetrySample {
+            tx_be_ok: self.tx_be_ok?,
+            tx_mgmt_ok: self.tx_mgmt_ok?,
+            tx_ring_full: self.tx_ring_full?,
+            tx_wp_stale_reclaimed: self.tx_wp_stale_reclaimed?,
+            rpq_tx_done: self.rpq_tx_done?,
+            rpq_tx_fail: self.rpq_tx_fail?,
+            rx_ok: self.rx_ok.or(self.rx_packets)?,
+        })
+    }
+}
+
+/// Strictly validates a single `justdrop-radio-pcie` stderr line and extracts only whitelisted
+/// pure-decimal `u64` telemetry counters.
+///
+/// Rejects any line missing `"PCIe radio telemetry"` or any required core counter, as well as any
+/// line containing non-digit counter values, duplicate counter keys, unknown `key=value` fields,
+/// quotes, paths, MAC/IP tokens, `WARN`/`ERROR` prefixes, or trailing injected text.
+fn parse_pcie_telemetry_line(raw_line: &str) -> Option<PcieTelemetrySample> {
+    let trimmed_crlf = raw_line.trim_end_matches(['\r', '\n']);
+    if trimmed_crlf.is_empty() || trimmed_crlf.len() > MAX_TELEMETRY_LINE_BYTES {
+        return None;
+    }
+
+    let stripped = strip_ansi_csi(trimmed_crlf);
+    if stripped.is_empty()
+        || !stripped.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        || stripped
+            .bytes()
+            .any(|b| matches!(b, b'"' | b'\'' | b'\\' | b';'))
+    {
+        return None;
+    }
+
+    let msg_pos = stripped.find(PCIE_TELEMETRY_MARKER)?;
+    let msg_end = msg_pos + PCIE_TELEMETRY_MARKER.len();
+    if stripped[msg_end..].contains(PCIE_TELEMETRY_MARKER) {
+        return None;
+    }
+    if msg_pos > 0 && !matches!(stripped.as_bytes()[msg_pos - 1], b' ' | b':') {
+        return None;
+    }
+    if msg_end < stripped.len() && !matches!(stripped.as_bytes()[msg_end], b' ' | b':' | b',') {
+        return None;
+    }
+
+    let mut acc = TelemetryAccumulator::default();
+
+    let prefix = &stripped[..msg_pos];
+    for tok in prefix
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+    {
+        if tok.contains('=') {
+            if !acc.insert_kv(tok) {
+                return None;
+            }
+        } else if !is_valid_telemetry_header_token(tok) {
+            return None;
+        }
+    }
+
+    let suffix = stripped[msg_end..].trim_start_matches([':', ',']);
+    for tok in suffix
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+    {
+        if !acc.insert_kv(tok) {
+            return None;
+        }
+    }
+
+    acc.finish()
+}
+
+fn emit_pcie_telemetry_sample(sample: PcieTelemetrySample) {
+    tracing::info!(
+        tx_be_ok = sample.tx_be_ok,
+        tx_mgmt_ok = sample.tx_mgmt_ok,
+        tx_ring_full = sample.tx_ring_full,
+        tx_wp_stale_reclaimed = sample.tx_wp_stale_reclaimed,
+        rpq_tx_done = sample.rpq_tx_done,
+        rpq_tx_fail = sample.rpq_tx_fail,
+        rx_ok = sample.rx_ok,
+        "PCIe radio telemetry"
+    );
+}
+
+fn drain_radio_stderr<R, F>(
+    stderr: &mut R,
+    kind: RadioTakeoverKind,
+    last_stderr: &Mutex<String>,
+    mut on_telemetry: F,
+) where
+    R: Read,
+    F: FnMut(PcieTelemetrySample),
+{
+    let mut line_buf = (kind == RadioTakeoverKind::Pcie).then(BoundedStderrLineBuffer::new);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let bytes = &chunk[..n];
+
+        if let Ok(mut buf) = last_stderr.lock()
+            && buf.len() < MAX_STDERR_BYTES
+        {
+            let text = String::from_utf8_lossy(bytes);
+            let remaining = MAX_STDERR_BYTES - buf.len();
+            if text.len() <= remaining {
+                buf.push_str(&text);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                buf.push_str(&text[..end]);
+            }
+        }
+
+        if let Some(assembler) = line_buf.as_mut() {
+            assembler.push_bytes(bytes, |line_bytes| {
+                if let Ok(line_str) = std::str::from_utf8(line_bytes)
+                    && let Some(sample) = parse_pcie_telemetry_line(line_str)
+                {
+                    on_telemetry(sample);
+                }
+            });
+        }
+    }
+
+    if let Some(assembler) = line_buf.as_mut() {
+        assembler.finish(|line_bytes| {
+            if let Ok(line_str) = std::str::from_utf8(line_bytes)
+                && let Some(sample) = parse_pcie_telemetry_line(line_str)
+            {
+                on_telemetry(sample);
+            }
+        });
+    }
+}
+
 impl RadioProcessController for OsRadioProcessController {
     fn spawn_radio(&self, kind: RadioTakeoverKind, _hardware_id: &str) -> Result<Option<u32>> {
         let binary_opt = match kind {
@@ -1705,28 +2121,7 @@ impl RadioProcessController for OsRadioProcessController {
             let _ = std::thread::Builder::new()
                 .name("justdrop-radio-stderr".to_string())
                 .spawn(move || {
-                    const MAX_STDERR_BYTES: usize = 4096;
-                    let mut chunk = [0u8; 512];
-                    while let Ok(n) = stderr.read(&mut chunk) {
-                        if n == 0 {
-                            break;
-                        }
-                        let text = String::from_utf8_lossy(&chunk[..n]);
-                        if let Ok(mut buf) = sink.lock()
-                            && buf.len() < MAX_STDERR_BYTES
-                        {
-                            let remaining = MAX_STDERR_BYTES - buf.len();
-                            if text.len() <= remaining {
-                                buf.push_str(&text);
-                            } else {
-                                let mut end = remaining;
-                                while end > 0 && !text.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                buf.push_str(&text[..end]);
-                            }
-                        }
-                    }
+                    drain_radio_stderr(&mut stderr, kind, &sink, emit_pcie_telemetry_sample);
                 });
         }
 
@@ -3200,5 +3595,542 @@ mod missing_oem_script_tests {
             true,
         );
         assert!(purge_args.iter().any(|a| a == "-FullCleanup"));
+    }
+}
+
+#[cfg(test)]
+mod pcie_telemetry_stderr_bridge_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Mock `Read` adapter yielding caller-specified slice lengths (including split 512-byte reads,
+    /// single-byte ANSI / `\r\n` splits, and a transient `ErrorKind::Interrupted`) to exercise
+    /// streaming reassembly across arbitrary OS pipe chunk boundaries.
+    struct ScriptedChunkReader {
+        data: Vec<u8>,
+        offset: usize,
+        plan: Vec<usize>,
+        step: usize,
+        inject_eintr_at_step: Option<usize>,
+    }
+
+    impl ScriptedChunkReader {
+        fn new(data: Vec<u8>, plan: Vec<usize>, inject_eintr_at_step: Option<usize>) -> Self {
+            Self {
+                data,
+                offset: 0,
+                plan,
+                step: 0,
+                inject_eintr_at_step,
+            }
+        }
+    }
+
+    impl Read for ScriptedChunkReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.inject_eintr_at_step == Some(self.step) {
+                self.inject_eintr_at_step = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated EINTR",
+                ));
+            }
+            if self.offset >= self.data.len() {
+                return Ok(0);
+            }
+            let planned = self.plan.get(self.step).copied().unwrap_or(512);
+            self.step += 1;
+            let n = planned.min(out.len()).min(self.data.len() - self.offset);
+            out[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    struct SharedLogGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = SharedLogGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedLogGuard(Arc::clone(&self.0))
+        }
+    }
+
+    impl Write for SharedLogGuard {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Mirrors `justdrop-cli`'s `parse_telemetry_lines` counter & delta extraction rules so unit
+    /// tests verify 100% end-to-end compatibility with `justdrop bench --log-path`.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct CliCompatibleSummary {
+        samples: usize,
+        tx_be_ok: u64,
+        delta_tx_be_ok: u64,
+        tx_mgmt_ok: u64,
+        delta_tx_mgmt_ok: u64,
+        tx_ring_full: u64,
+        delta_tx_ring_full: u64,
+        tx_wp_stale_reclaimed: u64,
+        delta_tx_wp_stale_reclaimed: u64,
+        rpq_tx_done: u64,
+        delta_rpq_tx_done: u64,
+        rpq_tx_fail: u64,
+        delta_rpq_tx_fail: u64,
+        rx_ok: u64,
+        delta_rx_ok: u64,
+    }
+
+    fn cli_find_kv_u64(line: &str, key: &str) -> Option<u64> {
+        let bytes = line.as_bytes();
+        let kbytes = key.as_bytes();
+        let mut pos = 0usize;
+        while pos + kbytes.len() < bytes.len() {
+            let rel = line[pos..].find(key)?;
+            let start = pos + rel;
+            let boundary_ok = start == 0 || {
+                let prev = bytes[start - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_')
+            };
+            let eq_pos = start + kbytes.len();
+            if boundary_ok && eq_pos < bytes.len() && bytes[eq_pos] == b'=' {
+                let rest = &line[eq_pos + 1..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+                    .unwrap_or(rest.len());
+                return rest[..end].parse::<u64>().ok();
+            }
+            pos = start + 1;
+        }
+        None
+    }
+
+    fn summarize_like_justdrop_cli(log_text: &str) -> CliCompatibleSummary {
+        let mut first: Option<PcieTelemetrySample> = None;
+        let mut last: Option<PcieTelemetrySample> = None;
+        let mut samples = 0usize;
+
+        for raw_line in log_text.lines() {
+            let line = strip_ansi_csi(raw_line);
+            if line.contains("rpq_tx_fail=")
+                || line.contains("tx_wp_stale_reclaimed=")
+                || line.contains("PCIe radio telemetry")
+            {
+                let sample = PcieTelemetrySample {
+                    tx_be_ok: cli_find_kv_u64(&line, "tx_be_ok").unwrap_or(0),
+                    tx_mgmt_ok: cli_find_kv_u64(&line, "tx_mgmt_ok").unwrap_or(0),
+                    tx_ring_full: cli_find_kv_u64(&line, "tx_ring_full").unwrap_or(0),
+                    tx_wp_stale_reclaimed: cli_find_kv_u64(&line, "tx_wp_stale_reclaimed")
+                        .unwrap_or(0),
+                    rpq_tx_done: cli_find_kv_u64(&line, "rpq_tx_done").unwrap_or(0),
+                    rpq_tx_fail: cli_find_kv_u64(&line, "rpq_tx_fail").unwrap_or(0),
+                    rx_ok: cli_find_kv_u64(&line, "rx_ok")
+                        .or_else(|| cli_find_kv_u64(&line, "rx_packets"))
+                        .unwrap_or(0),
+                };
+                if first.is_none() {
+                    first = Some(sample);
+                }
+                last = Some(sample);
+                samples += 1;
+            }
+        }
+
+        let Some(last) = last else {
+            return CliCompatibleSummary::default();
+        };
+        let base = if samples >= 2 {
+            first.unwrap()
+        } else {
+            PcieTelemetrySample {
+                tx_be_ok: 0,
+                tx_mgmt_ok: 0,
+                tx_ring_full: 0,
+                tx_wp_stale_reclaimed: 0,
+                rpq_tx_done: 0,
+                rpq_tx_fail: 0,
+                rx_ok: 0,
+            }
+        };
+
+        CliCompatibleSummary {
+            samples,
+            tx_be_ok: last.tx_be_ok,
+            delta_tx_be_ok: last.tx_be_ok.saturating_sub(base.tx_be_ok),
+            tx_mgmt_ok: last.tx_mgmt_ok,
+            delta_tx_mgmt_ok: last.tx_mgmt_ok.saturating_sub(base.tx_mgmt_ok),
+            tx_ring_full: last.tx_ring_full,
+            delta_tx_ring_full: last.tx_ring_full.saturating_sub(base.tx_ring_full),
+            tx_wp_stale_reclaimed: last.tx_wp_stale_reclaimed,
+            delta_tx_wp_stale_reclaimed: last
+                .tx_wp_stale_reclaimed
+                .saturating_sub(base.tx_wp_stale_reclaimed),
+            rpq_tx_done: last.rpq_tx_done,
+            delta_rpq_tx_done: last.rpq_tx_done.saturating_sub(base.rpq_tx_done),
+            rpq_tx_fail: last.rpq_tx_fail,
+            delta_rpq_tx_fail: last.rpq_tx_fail.saturating_sub(base.rpq_tx_fail),
+            rx_ok: last.rx_ok,
+            delta_rx_ok: last.rx_ok.saturating_sub(base.rx_ok),
+        }
+    }
+
+    #[test]
+    fn reassembles_split_512b_chunks_ansi_sequences_crlf_and_eof_tail() {
+        // Pad a startup banner so the first ANSI-colored CRLF telemetry line straddles the exact
+        // 512-byte `read()` boundary right in the middle of an ANSI CSI escape sequence, and a
+        // second telemetry line is split right between `\r` and `\n`, followed by an EOF tail line
+        // with `rx_packets` fallback and no trailing newline.
+        let banner_pad = "x".repeat(430);
+        let startup = format!("2026-12-13T11:00:00Z INFO startup_banner={banner_pad}\r\n");
+        let line1 = concat!(
+            "\x1b[2m2026-12-13T11:00:10.123456Z\x1b[0m \x1b[32m INFO\x1b[0m ",
+            "PCIe radio telemetry ",
+            "\x1b[3mtx_be_ok\x1b[0m\x1b[2m=\x1b[0m120 ",
+            "\x1b[3mtx_mgmt_ok\x1b[0m\x1b[2m=\x1b[0m15 ",
+            "\x1b[3mtx_ring_full\x1b[0m\x1b[2m=\x1b[0m1 ",
+            "\x1b[3mtx_wp_stale_reclaimed\x1b[0m\x1b[2m=\x1b[0m0 ",
+            "\x1b[3mrpq_tx_done\x1b[0m\x1b[2m=\x1b[0m134 ",
+            "\x1b[3mrpq_tx_fail\x1b[0m\x1b[2m=\x1b[0m1 ",
+            "\x1b[3mrx_ok\x1b[0m\x1b[2m=\x1b[0m88\r\n",
+        );
+        let line2_body = concat!(
+            "2026-12-13T11:00:20.123456Z INFO justdrop_radio_pcie::daemon: ",
+            "PCIe radio telemetry ",
+            "tx_be_ok=420 tx_mgmt_ok=25 tx_ring_full=2 tx_wp_stale_reclaimed=1 ",
+            "rpq_tx_done=442 rpq_tx_fail=3 rx_ok=310\r",
+        );
+        let line2_lf = "\n";
+        let line3_eof_no_nl = concat!(
+            "\x1b[32mINFO\x1b[0m PCIe radio telemetry ",
+            "tx_be_ok=900 tx_mgmt_ok=40 tx_ring_full=2 tx_wp_stale_reclaimed=1 ",
+            "rpq_tx_done=935 rpq_tx_fail=5 rx_packets=640",
+        );
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(startup.as_bytes());
+        let split_inside_line1_ansi = startup.len() + 7; // Lands mid-`\x1b[2m2026...` and also < 512
+        payload.extend_from_slice(line1.as_bytes());
+        let cr_boundary = payload.len() + line2_body.len(); // Exact index right after `\r` before `\n`
+        payload.extend_from_slice(line2_body.as_bytes());
+        payload.extend_from_slice(line2_lf.as_bytes());
+        payload.extend_from_slice(line3_eof_no_nl.as_bytes());
+
+        // Plan forces: (1) exact 512-byte read cutting mid-line1, (2) tiny read cutting mid-ANSI,
+        // (3) read ending exactly on `\r` with `\n` in the next read, plus a transient EINTR.
+        assert!(startup.len() < 512 && startup.len() + line1.len() > 512);
+        let plan = vec![
+            split_inside_line1_ansi,
+            512 - split_inside_line1_ansi,
+            cr_boundary - 512,
+            1, // Reads the `\n` of CRLF separately
+            512,
+            512,
+        ];
+        let mut reader = ScriptedChunkReader::new(payload.clone(), plan, Some(2));
+        let last_stderr = Mutex::new(String::new());
+        let mut samples = Vec::new();
+
+        drain_radio_stderr(&mut reader, RadioTakeoverKind::Pcie, &last_stderr, |s| {
+            samples.push(s);
+        });
+
+        assert_eq!(
+            samples,
+            vec![
+                PcieTelemetrySample {
+                    tx_be_ok: 120,
+                    tx_mgmt_ok: 15,
+                    tx_ring_full: 1,
+                    tx_wp_stale_reclaimed: 0,
+                    rpq_tx_done: 134,
+                    rpq_tx_fail: 1,
+                    rx_ok: 88,
+                },
+                PcieTelemetrySample {
+                    tx_be_ok: 420,
+                    tx_mgmt_ok: 25,
+                    tx_ring_full: 2,
+                    tx_wp_stale_reclaimed: 1,
+                    rpq_tx_done: 442,
+                    rpq_tx_fail: 3,
+                    rx_ok: 310,
+                },
+                PcieTelemetrySample {
+                    tx_be_ok: 900,
+                    tx_mgmt_ok: 40,
+                    tx_ring_full: 2,
+                    tx_wp_stale_reclaimed: 1,
+                    rpq_tx_done: 935,
+                    rpq_tx_fail: 5,
+                    rx_ok: 640,
+                },
+            ]
+        );
+        assert_eq!(
+            last_stderr.lock().unwrap().as_bytes(),
+            &payload[..payload.len().min(MAX_STDERR_BYTES)]
+        );
+    }
+
+    #[test]
+    fn rejects_noise_injection_overlong_garbage_missing_or_non_numeric_and_preserves_4096_stderr() {
+        let fatal_head = "ERROR firmware upload failed at C:\\Users\\Alice\\secret\\fw.bin mac=AA:BB:CC:DD:EE:FF\n";
+        let rejected_lines = [
+            // Normal non-telemetry driver / reclaim log lines (even if mentioning counter names).
+            "2026-12-13T11:00:01Z INFO opened Rtw89PcieDriver chip=RTL8852CE batch_ioctl=true\n",
+            "2026-12-13T11:00:02Z WARN force-reclaimed stale unreleased PCIe TX WP slot tx_wp_stale_reclaimed=1 rpq_tx_fail=0\n",
+            // Forged / PII / path / MAC / unknown-key / quoted / semicolon injection attempts.
+            "2026-12-13T11:00:03Z INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9 path=C:\\Users\\Alice\n",
+            "2026-12-13T11:00:04Z INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9 mac=aa:bb:cc:dd:ee:ff\n",
+            "2026-12-13T11:00:05Z INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9;evil=1\n",
+            "2026-12-13T11:00:06Z INFO msg=\"PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\"\n",
+            "2026-12-13T11:00:07Z ERROR PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:08Z WARN PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "forged prefix text PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "aa:bb:cc:dd:ee:ff PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "192.168.1.20 PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            // OSC / malformed escape injection.
+            "\x1b]0;pwned\x07INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            // Missing required core fields (`rx_ok` missing, `tx_wp_stale_reclaimed` missing).
+            "2026-12-13T11:00:09Z INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0\n",
+            "2026-12-13T11:00:10Z INFO PCIe radio telemetry tx_be_ok=10 tx_mgmt_ok=1 tx_ring_full=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            // Non-pure-digit values (hex, `+`, `-`, float, unit suffix, u64 overflow, duplicate key).
+            "2026-12-13T11:00:11Z INFO PCIe radio telemetry tx_be_ok=0x10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:12Z INFO PCIe radio telemetry tx_be_ok=+10 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:13Z INFO PCIe radio telemetry tx_be_ok=-1 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:14Z INFO PCIe radio telemetry tx_be_ok=10.5 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:15Z INFO PCIe radio telemetry tx_be_ok=10pkts tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:16Z INFO PCIe radio telemetry tx_be_ok=99999999999999999999999999 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+            "2026-12-13T11:00:17Z INFO PCIe radio telemetry tx_be_ok=10 tx_be_ok=20 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=11 rpq_tx_fail=0 rx_ok=9\n",
+        ];
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(fatal_head.as_bytes());
+        for line in rejected_lines {
+            assert!(
+                parse_pcie_telemetry_line(line).is_none(),
+                "line should have been rejected: {line:?}"
+            );
+            stream.extend_from_slice(line.as_bytes());
+        }
+
+        // Append a 16 KiB newline-free garbage flood (even starting with a valid telemetry prefix!)
+        // to prove overlong lines never allocate unboundedly and never emit truncated counters.
+        stream.extend_from_slice(
+            b"2026-12-13T11:00:18Z INFO PCIe radio telemetry tx_be_ok=1 tx_mgmt_ok=1 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=2 rpq_tx_fail=0 rx_ok=1 ",
+        );
+        stream.extend(std::iter::repeat_n(b'G', 16 * 1024));
+        stream.push(b'\n');
+
+        // One legitimate telemetry line arriving WELL past the 4096-byte `last_stderr` cap and
+        // immediately after the 16 KiB overlong line must still be recovered and forwarded.
+        let valid_after_flood = "2026-12-13T11:00:30Z INFO PCIe radio telemetry tx_be_ok=77 tx_mgmt_ok=8 tx_ring_full=0 tx_wp_stale_reclaimed=0 rpq_tx_done=85 rpq_tx_fail=0 rx_ok=64\n";
+        stream.extend_from_slice(valid_after_flood.as_bytes());
+
+        // Trailing overlong newline-free garbage at EOF must also be discarded cleanly.
+        stream.extend(std::iter::repeat_n(b'Z', 8 * 1024));
+
+        let last_stderr = Mutex::new(String::new());
+        let mut pcie_samples = Vec::new();
+        let mut cursor = io::Cursor::new(&stream);
+        drain_radio_stderr(
+            &mut cursor,
+            RadioTakeoverKind::Pcie,
+            &last_stderr,
+            |sample| pcie_samples.push(sample),
+        );
+
+        assert_eq!(
+            pcie_samples,
+            vec![PcieTelemetrySample {
+                tx_be_ok: 77,
+                tx_mgmt_ok: 8,
+                tx_ring_full: 0,
+                tx_wp_stale_reclaimed: 0,
+                rpq_tx_done: 85,
+                rpq_tx_fail: 0,
+                rx_ok: 64,
+            }]
+        );
+
+        let captured_stderr = last_stderr.lock().unwrap().clone();
+        assert_eq!(captured_stderr.len(), MAX_STDERR_BYTES);
+        assert!(captured_stderr.starts_with(fatal_head));
+
+        // Verify USB mode never parses or forwards PCIe telemetry lines while preserving `last_stderr`.
+        let usb_stderr = Mutex::new(String::new());
+        let mut usb_samples = Vec::new();
+        let mut usb_cursor = io::Cursor::new(valid_after_flood.as_bytes());
+        drain_radio_stderr(
+            &mut usb_cursor,
+            RadioTakeoverKind::Usb,
+            &usb_stderr,
+            |sample| usb_samples.push(sample),
+        );
+        assert!(usb_samples.is_empty());
+        assert_eq!(usb_stderr.lock().unwrap().as_str(), valid_after_flood);
+    }
+
+    #[test]
+    fn bridged_tracing_events_match_justdrop_cli_telemetry_parser_and_deltas() {
+        // Simulate > 4 KiB of mixed radio stderr containing startup noise, PII/MAC strings, and
+        // 3 periodic ANSI-colored `"PCIe radio telemetry"` lines spanning a benchmark window.
+        let mut child_stderr = String::new();
+        child_stderr.push_str(
+            "2026-12-13T12:00:00Z INFO adapter opened path=C:\\Users\\SecretUser\\dev mac=12:34:56:78:9a:bc\n",
+        );
+        for i in 0..80 {
+            child_stderr.push_str(&format!(
+                "2026-12-13T12:00:01Z DEBUG startup_step={i} detail=padding_beyond_4096_bytes_cap\n"
+            ));
+        }
+        assert!(child_stderr.len() > MAX_STDERR_BYTES);
+
+        child_stderr.push_str(
+            "\x1b[2m2026-12-13T12:00:10Z\x1b[0m \x1b[32m INFO\x1b[0m PCIe radio telemetry \x1b[3mtx_be_ok\x1b[0m\x1b[2m=\x1b[0m100 \x1b[3mtx_mgmt_ok\x1b[0m\x1b[2m=\x1b[0m10 \x1b[3mtx_ring_full\x1b[0m\x1b[2m=\x1b[0m1 \x1b[3mtx_wp_stale_reclaimed\x1b[0m\x1b[2m=\x1b[0m0 \x1b[3mrpq_tx_done\x1b[0m\x1b[2m=\x1b[0m108 \x1b[3mrpq_tx_fail\x1b[0m\x1b[2m=\x1b[0m2 \x1b[3mrx_ok\x1b[0m\x1b[2m=\x1b[0m90\r\n",
+        );
+        child_stderr.push_str(
+            "\x1b[2m2026-12-13T12:00:20Z\x1b[0m \x1b[32m INFO\x1b[0m PCIe radio telemetry \x1b[3mtx_be_ok\x1b[0m\x1b[2m=\x1b[0m1350 \x1b[3mtx_mgmt_ok\x1b[0m\x1b[2m=\x1b[0m24 \x1b[3mtx_ring_full\x1b[0m\x1b[2m=\x1b[0m3 \x1b[3mtx_wp_stale_reclaimed\x1b[0m\x1b[2m=\x1b[0m1 \x1b[3mrpq_tx_done\x1b[0m\x1b[2m=\x1b[0m1370 \x1b[3mrpq_tx_fail\x1b[0m\x1b[2m=\x1b[0m4 \x1b[3mrx_ok\x1b[0m\x1b[2m=\x1b[0m1120\r\n",
+        );
+        child_stderr.push_str(
+            "\x1b[2m2026-12-13T12:00:30Z\x1b[0m \x1b[32m INFO\x1b[0m PCIe radio telemetry \x1b[3mtx_be_ok\x1b[0m\x1b[2m=\x1b[0m2600 \x1b[3mtx_mgmt_ok\x1b[0m\x1b[2m=\x1b[0m40 \x1b[3mtx_ring_full\x1b[0m\x1b[2m=\x1b[0m5 \x1b[3mtx_wp_stale_reclaimed\x1b[0m\x1b[2m=\x1b[0m2 \x1b[3mrpq_tx_done\x1b[0m\x1b[2m=\x1b[0m2633 \x1b[3mrpq_tx_fail\x1b[0m\x1b[2m=\x1b[0m7 \x1b[3mrx_ok\x1b[0m\x1b[2m=\x1b[0m2190\r\n",
+        );
+
+        let service_log_sink = SharedLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(service_log_sink.clone())
+            .finish();
+
+        let last_stderr = Mutex::new(String::new());
+        tracing::subscriber::with_default(subscriber, || {
+            let mut reader = io::Cursor::new(child_stderr.as_bytes());
+            drain_radio_stderr(
+                &mut reader,
+                RadioTakeoverKind::Pcie,
+                &last_stderr,
+                emit_pcie_telemetry_sample,
+            );
+        });
+
+        let service_log =
+            String::from_utf8(service_log_sink.0.lock().unwrap().clone()).expect("utf8 log");
+        assert_eq!(service_log.lines().count(), 3);
+        assert!(!service_log.contains("SecretUser"));
+        assert!(!service_log.contains("12:34:56:78:9a:bc"));
+        assert!(!service_log.contains("startup_step"));
+
+        let summary = summarize_like_justdrop_cli(&service_log);
+        assert_eq!(
+            summary,
+            CliCompatibleSummary {
+                samples: 3,
+                tx_be_ok: 2600,
+                delta_tx_be_ok: 2500,
+                tx_mgmt_ok: 40,
+                delta_tx_mgmt_ok: 30,
+                tx_ring_full: 5,
+                delta_tx_ring_full: 4,
+                tx_wp_stale_reclaimed: 2,
+                delta_tx_wp_stale_reclaimed: 2,
+                rpq_tx_done: 2633,
+                delta_rpq_tx_done: 2525,
+                rpq_tx_fail: 7,
+                delta_rpq_tx_fail: 5,
+                rx_ok: 2190,
+                delta_rx_ok: 2100,
+            }
+        );
+    }
+
+    #[test]
+    fn real_radio_pcie_tracing_formatter_roundtrips_through_watchdog_bridge() {
+        // Use the exact `tracing_subscriber::fmt().with_target(false)` configuration from
+        // `crates/justdrop-radio-pcie/src/main.rs` (with ANSI enabled) and the exact event fields
+        // from `crates/justdrop-radio-pcie/src/daemon.rs` to verify real formatter compatibility.
+        let radio_stderr_sink = SharedLogBuffer::default();
+        let radio_subscriber = tracing_subscriber::fmt()
+            .with_ansi(true)
+            .with_target(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(radio_stderr_sink.clone())
+            .finish();
+
+        tracing::subscriber::with_default(radio_subscriber, || {
+            tracing::info!(
+                chip = "RTL8852CE",
+                rate_mode = "Auto",
+                ampdu_enabled = true,
+                "opened Rtw89PcieDriver"
+            );
+            tracing::info!(
+                tx_be_ok = 500_u64,
+                tx_mgmt_ok = 12_u64,
+                tx_ring_full = 0_u64,
+                tx_wp_stale_reclaimed = 0_u64,
+                rpq_tx_done = 511_u64,
+                rpq_tx_fail = 1_u64,
+                rx_ok = 410_u64,
+                "PCIe radio telemetry"
+            );
+            tracing::info!(
+                tx_be_ok = 1500_u64,
+                tx_mgmt_ok = 30_u64,
+                tx_ring_full = 2_u64,
+                tx_wp_stale_reclaimed = 1_u64,
+                rpq_tx_done = 1526_u64,
+                rpq_tx_fail = 4_u64,
+                rx_ok = 1290_u64,
+                "PCIe radio telemetry"
+            );
+        });
+
+        let raw_radio_stderr = radio_stderr_sink.0.lock().unwrap().clone();
+        let service_log_sink = SharedLogBuffer::default();
+        let service_subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(service_log_sink.clone())
+            .finish();
+
+        let last_stderr = Mutex::new(String::new());
+        tracing::subscriber::with_default(service_subscriber, || {
+            // Slice in awkward 37-byte reads to exercise chunk boundaries on real tracing output.
+            let plan = vec![37; 64];
+            let mut reader = ScriptedChunkReader::new(raw_radio_stderr, plan, None);
+            drain_radio_stderr(
+                &mut reader,
+                RadioTakeoverKind::Pcie,
+                &last_stderr,
+                emit_pcie_telemetry_sample,
+            );
+        });
+
+        let service_log =
+            String::from_utf8(service_log_sink.0.lock().unwrap().clone()).expect("utf8 log");
+        assert_eq!(service_log.lines().count(), 2);
+        assert!(!service_log.contains("opened Rtw89PcieDriver"));
+
+        let summary = summarize_like_justdrop_cli(&service_log);
+        assert_eq!(summary.samples, 2);
+        assert_eq!(summary.delta_tx_be_ok, 1000);
+        assert_eq!(summary.delta_tx_mgmt_ok, 18);
+        assert_eq!(summary.delta_tx_ring_full, 2);
+        assert_eq!(summary.delta_tx_wp_stale_reclaimed, 1);
+        assert_eq!(summary.delta_rpq_tx_done, 1015);
+        assert_eq!(summary.delta_rpq_tx_fail, 3);
+        assert_eq!(summary.delta_rx_ok, 880);
     }
 }

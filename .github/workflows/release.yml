@@ -584,9 +584,39 @@ jobs:
           Copy-Item -LiteralPath "crates\justdrop-radio-pcie\NOTICE.md" -Destination "dist\stage\licenses\justdrop-radio-pcie-NOTICE.md" -Force
           Copy-Item -LiteralPath "crates\justdrop-identity\NOTICE.md" -Destination "dist\stage\licenses\justdrop-identity-NOTICE.md" -Force
 
-          # Create portable x64 ZIP archive
+          # Assemble isolated portable bundle (dist\portable-stage) with root binaries & acceptance suite
+          $portableStageDir = "dist\portable-stage"
+          .\scripts\stage-windows-portable.ps1 `
+            -StageDir "dist\stage" `
+            -RepoRoot "." `
+            -DestinationDir $portableStageDir
+
+          # Strictly verify dist\stage has zero acceptance files before packing end-user installer
+          $forbiddenStageFiles = @(
+            "hw-acceptance.ps1",
+            "compare-hw-reports.py",
+            "HW_ACCEPTANCE.md",
+            "README-HW-ACCEPTANCE.txt",
+            "README-PORTABLE.txt"
+          )
+          $leakedStageFiles = @(
+            Get-ChildItem -LiteralPath "dist\stage" -Recurse -File -Force -ErrorAction SilentlyContinue |
+              Where-Object { $forbiddenStageFiles -contains $_.Name }
+          )
+          if ($leakedStageFiles.Count -gt 0) {
+            $leakedNames = ($leakedStageFiles | ForEach-Object { $_.FullName }) -join ", "
+            throw "Installer isolation check failed: acceptance tools leaked into dist\stage: $leakedNames"
+          }
+
+          # Create portable x64 ZIP archive from isolated dist\portable-stage
           $portableZip = Join-Path $outDir "JustDrop-$version-win-x64-portable.zip"
-          Compress-Archive -Path "dist\stage\*" -DestinationPath $portableZip -Force
+          if (Test-Path -LiteralPath $portableZip) {
+            Remove-Item -LiteralPath $portableZip -Force
+          }
+          Compress-Archive -Path "$portableStageDir\*" -DestinationPath $portableZip -Force
+          if (-not (Test-Path -LiteralPath $portableZip -PathType Leaf) -or (Get-Item -LiteralPath $portableZip).Length -le 0) {
+            throw "Expected portable archive not found or empty: $portableZip"
+          }
           Write-Host "Built portable archive: $portableZip"
 
           # Pack single-file modern Chinese Windows x64 installer (with embedded UAC manifest & icon)

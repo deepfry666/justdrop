@@ -458,12 +458,36 @@ jobs:
       - name: Stage self-contained Windows x64 test bundle (dist/test-bundle)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           .\scripts\stage-windows-test-bundle.ps1 `
             -BinStageDir "dist\stage\bin" `
             -WinUiPublishDir "dist\ci-app-publish" `
             -DriverStageDir "dist\stage\driver\regproxy" `
             -InstallerDir "installer" `
+            -RepoRoot "." `
             -DestinationDir "dist\test-bundle"
+
+          $requiredBundleFiles = @(
+            "dist\test-bundle\justdrop-service.exe",
+            "dist\test-bundle\scripts\hw-acceptance.ps1",
+            "dist\test-bundle\scripts\compare-hw-reports.py",
+            "dist\test-bundle\docs\HW_ACCEPTANCE.md",
+            "dist\test-bundle\installer\verify-firmware.ps1",
+            "dist\test-bundle\installer\verify-wintun.ps1",
+            "dist\test-bundle\README-HW-ACCEPTANCE.txt",
+            "dist\test-bundle\README-RTL8821AE-TEST.txt"
+          )
+          foreach ($f in $requiredBundleFiles) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf) -or (Get-Item -LiteralPath $f).Length -le 0) {
+              throw "CI test-bundle verification failed: missing or empty $f"
+            }
+          }
+          $forbiddenInStage = @("hw-acceptance.ps1", "compare-hw-reports.py", "HW_ACCEPTANCE.md", "README-HW-ACCEPTANCE.txt", "README-PORTABLE.txt")
+          $polluted = @(Get-ChildItem -LiteralPath "dist\stage" -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $forbiddenInStage -contains $_.Name })
+          if ($polluted.Count -gt 0) {
+            $pollutedNames = ($polluted | ForEach-Object { $_.FullName }) -join ", "
+            throw "Installer stage isolation violated in CI: $pollutedNames"
+          }
 
       - name: Upload downloadable Windows x64 test bundle artifact
         uses: actions/upload-artifact@v4

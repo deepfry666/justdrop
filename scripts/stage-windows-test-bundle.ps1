@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS
     Stages a self-contained downloadable Windows x64 test bundle (default: dist\test-bundle)
-    for direct hardware testing on Windows 10/11 without installing Rust or the WDK.
+    for direct hardware testing and standardized acceptance runs on Windows 10/11 without
+    installing Rust or the WDK.
 
 .DESCRIPTION
     Assembles:
@@ -11,9 +12,12 @@
       - Complete self-contained WinUI 3 JustDrop.App Release win-x64 publish directory into app\
       - Built UMDF 2 regproxy driver package (DLL, CAT, INF, README, install/restore scripts)
         into driver\regproxy\
-      - Firmware verification helper installer\verify-firmware.ps1 (and optional verify-wintun.ps1)
-        into installer\
-      - Concise RTL8821AE hardware test & recovery guide README-RTL8821AE-TEST.txt
+      - Required SHA-256 verification helpers installer\verify-firmware.ps1 and
+        installer\verify-wintun.ps1 into installer\
+      - Hardware acceptance suite scripts\hw-acceptance.ps1, scripts\compare-hw-reports.py,
+        and docs\HW_ACCEPTANCE.md from -RepoRoot
+      - Hardware acceptance quick-start guide README-HW-ACCEPTANCE.txt and RTL8821AE guide
+        README-RTL8821AE-TEST.txt
 
 .LICENSE
     MIT License - Copyright (c) 2026 deepfry666 (JustDrop Contributors)
@@ -34,11 +38,110 @@ param(
     [string]$InstallerDir = "installer",
 
     [Parameter(Mandatory = $false)]
+    [Alias("RepoDir")]
+    [string]$RepoRoot = "",
+
+    [Parameter(Mandatory = $false)]
     [string]$DestinationDir = "dist\test-bundle"
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+function ConvertTo-HostPath {
+    param(
+        [AllowEmptyString()]
+        [string]$PathValue
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        return ""
+    }
+    $sep = [string][System.IO.Path]::DirectorySeparatorChar
+    return ($PathValue -replace '[\\/]', $sep)
+}
+
+function Join-RelPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BasePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RelativePath
+    )
+
+    $result = ConvertTo-HostPath $BasePath
+    $segments = $RelativePath -split '[\\/]'
+    foreach ($seg in $segments) {
+        if (-not [string]::IsNullOrEmpty($seg) -and $seg -ne ".") {
+            $result = Join-Path $result $seg
+        }
+    }
+    return $result
+}
+
+function Get-NormalizedFullPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PathValue
+    )
+
+    $norm = ConvertTo-HostPath $PathValue
+    if ([System.IO.Path]::IsPathRooted($norm)) {
+        return [System.IO.Path]::GetFullPath($norm).TrimEnd('\', '/')
+    }
+    $combined = Join-Path (Get-Location).Path $norm
+    return [System.IO.Path]::GetFullPath($combined).TrimEnd('\', '/')
+}
+
+function Assert-RequiredFile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Label
+    )
+
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        throw "Missing required ${Label}: $FilePath"
+    }
+    if ((Get-Item -LiteralPath $FilePath).Length -le 0) {
+        throw "Empty required ${Label} (0 bytes): $FilePath"
+    }
+}
+
+$scriptDir = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($scriptDir)) {
+    $scriptDir = (Get-Location).Path
+}
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $RepoRoot = Split-Path -Parent $scriptDir
+} else {
+    $RepoRoot = ConvertTo-HostPath $RepoRoot
+}
+
+if ($PSBoundParameters.ContainsKey("RepoRoot") -and -not $PSBoundParameters.ContainsKey("InstallerDir")) {
+    $InstallerDir = Join-RelPath $RepoRoot "installer"
+} else {
+    $InstallerDir = ConvertTo-HostPath $InstallerDir
+}
+
+$BinStageDir     = ConvertTo-HostPath $BinStageDir
+$WinUiPublishDir = ConvertTo-HostPath $WinUiPublishDir
+$DriverStageDir  = ConvertTo-HostPath $DriverStageDir
+$DestinationDir  = ConvertTo-HostPath $DestinationDir
+
+if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
+    throw "Missing repository root directory: $RepoRoot"
+}
+
+$repoFull = Get-NormalizedFullPath $RepoRoot
+$destFull = Get-NormalizedFullPath $DestinationDir
+$sep = [string][System.IO.Path]::DirectorySeparatorChar
+if ($destFull -eq $repoFull -or $repoFull.StartsWith("$destFull$sep", [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "DestinationDir '$DestinationDir' must not equal or contain RepoRoot '$RepoRoot'."
+}
 
 $RequiredRustBinaries = @(
     "justdrop.exe",
@@ -68,38 +171,43 @@ $RequiredDriverRelPaths = @(
     "scripts\restore-oem-wifi.ps1"
 )
 
+$RequiredRepoAcceptanceRelPaths = @(
+    "scripts\hw-acceptance.ps1",
+    "scripts\compare-hw-reports.py",
+    "docs\HW_ACCEPTANCE.md"
+)
+
 # ---------------------------------------------------------------------------
-# 1. Pre-flight verification of all required build outputs before staging
+# 1. Pre-flight verification of all required build & repo outputs before staging
 # ---------------------------------------------------------------------------
 foreach ($bin in $RequiredRustBinaries) {
-    $src = Join-Path $BinStageDir $bin
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
-        throw "Missing required staged Rust binary: $src"
-    }
+    $src = Join-RelPath $BinStageDir $bin
+    Assert-RequiredFile -FilePath $src -Label "staged Rust binary"
 }
 
 if (-not (Test-Path -LiteralPath $WinUiPublishDir -PathType Container)) {
     throw "Missing self-contained WinUI 3 Release win-x64 publish directory: $WinUiPublishDir"
 }
 foreach ($rel in $RequiredWinUiRelPaths) {
-    $src = Join-Path $WinUiPublishDir $rel
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
-        throw "Missing required WinUI 3 published file: $src"
-    }
+    $src = Join-RelPath $WinUiPublishDir $rel
+    Assert-RequiredFile -FilePath $src -Label "WinUI 3 published file"
 }
 
 foreach ($rel in $RequiredDriverRelPaths) {
-    $src = Join-Path $DriverStageDir $rel
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
-        throw "Missing required UMDF 2 regproxy package file: $src"
-    }
+    $src = Join-RelPath $DriverStageDir $rel
+    Assert-RequiredFile -FilePath $src -Label "UMDF 2 regproxy package file"
 }
 
-$verifyFirmwareSrc = Join-Path $InstallerDir "verify-firmware.ps1"
-if (-not (Test-Path -LiteralPath $verifyFirmwareSrc -PathType Leaf)) {
-    throw "Missing required firmware verification script: $verifyFirmwareSrc"
+$verifyFirmwareSrc = Join-RelPath $InstallerDir "verify-firmware.ps1"
+Assert-RequiredFile -FilePath $verifyFirmwareSrc -Label "firmware verification script"
+
+$verifyWintunSrc = Join-RelPath $InstallerDir "verify-wintun.ps1"
+Assert-RequiredFile -FilePath $verifyWintunSrc -Label "Wintun verification script"
+
+foreach ($rel in $RequiredRepoAcceptanceRelPaths) {
+    $src = Join-RelPath $RepoRoot $rel
+    Assert-RequiredFile -FilePath $src -Label "hardware acceptance file"
 }
-$verifyWintunSrc = Join-Path $InstallerDir "verify-wintun.ps1"
 
 # ---------------------------------------------------------------------------
 # 2. Clean and recreate destination test bundle directory
@@ -108,19 +216,21 @@ if (Test-Path -LiteralPath $DestinationDir) {
     Remove-Item -LiteralPath $DestinationDir -Recurse -Force
 }
 
-$appDest       = Join-Path $DestinationDir "app"
-$driverDest    = Join-Path $DestinationDir "driver\regproxy"
-$driverScrDest = Join-Path $driverDest "scripts"
-$installerDest = Join-Path $DestinationDir "installer"
+$appDest       = Join-RelPath $DestinationDir "app"
+$driverDest    = Join-RelPath $DestinationDir "driver\regproxy"
+$driverScrDest = Join-RelPath $driverDest "scripts"
+$installerDest = Join-RelPath $DestinationDir "installer"
+$scriptsDest   = Join-RelPath $DestinationDir "scripts"
+$docsDest      = Join-RelPath $DestinationDir "docs"
 
-New-Item -ItemType Directory -Force -Path $DestinationDir, $appDest, $driverDest, $driverScrDest, $installerDest | Out-Null
+New-Item -ItemType Directory -Force -Path $DestinationDir, $appDest, $driverDest, $driverScrDest, $installerDest, $scriptsDest, $docsDest | Out-Null
 
 # ---------------------------------------------------------------------------
 # 3. Copy staged Rust binaries, WinUI 3 build output, driver package & scripts
 # ---------------------------------------------------------------------------
 foreach ($bin in $RequiredRustBinaries) {
-    $src = Join-Path $BinStageDir $bin
-    $dst = Join-Path $DestinationDir $bin
+    $src = Join-RelPath $BinStageDir $bin
+    $dst = Join-RelPath $DestinationDir $bin
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
@@ -129,8 +239,8 @@ Get-ChildItem -LiteralPath $WinUiPublishDir -Force | ForEach-Object {
 }
 
 foreach ($rel in $RequiredDriverRelPaths) {
-    $src = Join-Path $DriverStageDir $rel
-    $dst = Join-Path $driverDest $rel
+    $src = Join-RelPath $DriverStageDir $rel
+    $dst = Join-RelPath $driverDest $rel
     $dstParent = Split-Path -Parent $dst
     if (-not (Test-Path -LiteralPath $dstParent)) {
         New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
@@ -138,34 +248,157 @@ foreach ($rel in $RequiredDriverRelPaths) {
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
-Copy-Item -LiteralPath $verifyFirmwareSrc -Destination (Join-Path $installerDest "verify-firmware.ps1") -Force
-if (Test-Path -LiteralPath $verifyWintunSrc -PathType Leaf) {
-    Copy-Item -LiteralPath $verifyWintunSrc -Destination (Join-Path $installerDest "verify-wintun.ps1") -Force
+Copy-Item -LiteralPath $verifyFirmwareSrc -Destination (Join-RelPath $installerDest "verify-firmware.ps1") -Force
+Copy-Item -LiteralPath $verifyWintunSrc -Destination (Join-RelPath $installerDest "verify-wintun.ps1") -Force
+
+foreach ($rel in $RequiredRepoAcceptanceRelPaths) {
+    $src = Join-RelPath $RepoRoot $rel
+    $dst = Join-RelPath $DestinationDir $rel
+    $dstParent = Split-Path -Parent $dst
+    if (-not (Test-Path -LiteralPath $dstParent)) {
+        New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+    }
+    Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
 # ---------------------------------------------------------------------------
-# 4. Generate README-RTL8821AE-TEST.txt (UTF-8 without BOM, Windows CRLF)
+# 4. Generate README-HW-ACCEPTANCE.txt & README-RTL8821AE-TEST.txt
+#    (UTF-8 without BOM, Windows CRLF)
 # ---------------------------------------------------------------------------
+function Write-Utf8CrlfFile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Content
+    )
+
+    $crlf = ($Content -replace "`r?`n", "`r`n")
+    if (-not $crlf.EndsWith("`r`n")) {
+        $crlf += "`r`n"
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($OutputPath, $crlf, $utf8NoBom)
+}
+
+$hwAcceptanceReadmeText = @'
+JustDrop Windows x64 Test Bundle — 实机硬件验收快速指南 (Hardware Acceptance Quick Guide)
+========================================================================================
+
+本测试包（dist\test-bundle）包含全部 Windows x64 预编译核心程序、WinUI 3 桌面端、UMDF 2
+regproxy 驱动以及标准化实机硬件验收脚本，无需在测试机安装 Rust、Visual Studio 或 WDK。
+（完整门禁说明、手工核验项与参数列表请查阅 .\docs\HW_ACCEPTANCE.md）
+
+目录结构 (Bundle Layout)
+------------------------
+  .\justdrop.exe                   命令行工具 (diag, radio-probe, service-status, bench, ...)
+  .\justdrop-service.exe           后台服务与无线电看门狗（位于根目录，同级直连 driver\ 与 firmware\）
+  .\justdrop-restore-wifi.exe      独立 UAC 提权一键恢复 Windows 原厂 Wi-Fi 工具
+  .\justdrop-radio-usb.exe         Tier 1 USB 无线电守护进程 (RTL8812BU / RTL8912AU)
+  .\justdrop-radio-pcie.exe        Tier 2/3 PCIe 无线电守护进程 (RTL8852CE / RTL8821AE)
+  .\JustDrop.ShellExt.dll          Windows 资源管理器右键菜单扩展
+  .\app\JustDrop.App.exe           WinUI 3 桌面客户端 (win-x64 self-contained)
+  .\driver\regproxy\               UMDF 2 regproxy 驱动包及 install-regproxy.ps1 / restore-oem-wifi.ps1
+  .\installer\verify-firmware.ps1  Realtek 官方固件下载与固定 SHA-256 校验脚本
+  .\installer\verify-wintun.ps1    WireGuard 签名 wintun.dll (0.14.1) 下载与 SHA-256 校验脚本
+  .\scripts\hw-acceptance.ps1      一站式实机硬件验收脚本（兼容 PowerShell 5.1 与 7+）
+  .\scripts\compare-hw-reports.py  跨版本验收报告回归对比器（Python 3.9+ 标准库）
+  .\docs\HW_ACCEPTANCE.md          完整实机验收与 v0.2 Beta 准出门禁指南
+
+步骤 1：趁有网络连接时下载并校验固件与 Wintun (Fetch Firmware & Wintun While Online)
+-----------------------------------------------------------------------------------
+CI 构建产物不将第三方二进制固件或 wintun.dll 存入仓库。解压本测试包后，请趁 Wi-Fi / 网络仍处于
+连接状态，在测试包根目录打开 PowerShell 执行：
+
+  Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+  .\installer\verify-firmware.ps1 -OutputDir .\firmware
+  .\installer\verify-wintun.ps1 -OutputDir .
+
+执行后，.\firmware\* 与根目录 .\wintun.dll 均与 .\justdrop-service.exe 直接同级，服务可自动发现并
+校验 SHA-256。
+
+步骤 2：以 LocalSystem 注册并启动 JustDropService（满足 PCIe DMA SeLockMemoryPrivilege）
+---------------------------------------------------------------------------------------
+UMDF 2 regproxy 使用 Windows AWE (AllocateUserPhysicalPages) 分配连续物理 DMA 页，必须具备
+SeLockMemoryPrivilege 权限（普通管理员终端默认不含该特权，仅 LocalSystem 默认持有）。
+请以【管理员身份】打开 PowerShell，进入解压后的本测试包根目录，注册并启动本目录下的服务：
+
+  $bundleDir = (Get-Location).Path
+  New-Service -Name JustDropService -BinaryPathName "`"$bundleDir\justdrop-service.exe`"" -StartupType Manual
+  Start-Service JustDropService
+
+（注意：若系统此前安装过其他目录的 JustDropService，请先运行 `sc.exe stop JustDropService` 和
+`sc.exe delete JustDropService` 再指向当前测试包注册，避免跨目录/跨版本服务混用被 env 门禁阻断。）
+
+步骤 3：以当前普通桌面用户启动系统托盘客户端 (Launch Tray App for Idle Memory & Receive)
+----------------------------------------------------------------------------------------
+在普通用户会话启动桌面客户端，并关闭主窗口使其驻留系统托盘（用于 <= 35 MB 空载内存采样及接收弹窗验证）：
+
+  .\app\JustDrop.App.exe
+
+步骤 4：运行实机硬件验收脚本 (Run Hardware Acceptance Suite)
+-----------------------------------------------------------
+保持对端 iPhone / Mac 解锁亮屏并开启隔空投送「所有人（10 分钟）」，在【管理员 PowerShell】中运行：
+
+  # A) 短流程快速冒烟（约 5~8 分钟：跳过 50 次 soak 与睡眠，仅跑单档 10M 发送；
+  #    因跳过阶段且未补录人工项，overall_verdict 预期为 PARTIAL）：
+  .\scripts\hw-acceptance.ps1 -Skip soak,sleep -LiveSizes 10M
+
+  # B) 完整 7 阶段自动验收流程（约 20~30 分钟：env + loopback + live + 50x soak + memory + sleep + cleanup）：
+  .\scripts\hw-acceptance.ps1
+
+  # C) 记录 Apple -> Windows 接收完整性与阻塞型人工核验项（live/soak 仅验证 Windows -> Apple 单向发送；
+  #    完成反向接收、多显示器 DPI、多账户隔离、手动恢复演练后，离线补录结果以刷新最终 Beta 门禁结论）：
+  .\scripts\hw-acceptance.ps1 -UpdateReportDir .\hw-acceptance-reports\hw-acceptance-<YYYYMMDD-HHMMSS> `
+    -AppleToWindowsReceiveStatus PASS -AppleToWindowsReceiveNote "iPhone -> Win11 大文件/多图 SHA-256 一致" `
+    -DpiCheckStatus PASS -DpiCheckNote "100%/150% 双屏托盘与主窗口正常" `
+    -MultiUserCheckStatus PASS -MultiUserCheckNote "标准副账户会话隔离验证通过" `
+    -RecoveryDrillStatus PASS -RecoveryDrillNote "手动恢复 Windows 原厂 Wi-Fi 演练通过"
+
+步骤 5：跨版本验收报告回归对比 (Compare Reports Across Versions)
+---------------------------------------------------------------
+使用 Python 3.9+ 运行无第三方依赖的回归对比工具（检测吞吐/内存/RPQ 退化、阶段退化及遥测/证据缺失）：
+
+  python scripts\compare-hw-reports.py <baseline_summary.json> <candidate_summary.json> --format markdown
+
+步骤 6：测试结束清理或应急恢复原厂 Wi-Fi (Cleanup & Emergency OEM Wi-Fi Recovery)
+--------------------------------------------------------------------------------
+hw-acceptance.ps1 的 finally 阶段会自动归还原厂 Wi-Fi。测试全部结束后如需移除临时注册的系统服务：
+
+  sc.exe stop JustDropService
+  sc.exe delete JustDropService
+
+如需在任何时刻手动强制还原 Windows 原厂 Wi-Fi 驱动与清理防火墙规则，可在管理员 PowerShell 运行：
+  .\justdrop-restore-wifi.exe
+'@
+
 $readmeText = @'
 JustDrop Windows x64 Test Bundle — Realtek RTL8821AE (Tier 3 Experimental) Guide
 ================================================================================
 
 This self-contained test bundle can be run directly on Windows 10/11 (x64)
 without installing Rust, Visual Studio, or the Windows Driver Kit (WDK).
+For full automated + manual hardware acceptance instructions, see
+.\README-HW-ACCEPTANCE.txt and .\docs\HW_ACCEPTANCE.md.
 
 Bundle Layout
 -------------
-  .\justdrop.exe                 Headless CLI (diag, radio-probe, loopback-test, ...)
-  .\justdrop-service.exe         Background AirDrop service (Named Pipe + watchdog)
-  .\justdrop-restore-wifi.exe    Standalone UAC-elevated emergency Wi-Fi restorer
-  .\justdrop-radio-usb.exe       Tier 1 USB radio daemon (RTL8812BU / RTL8912AU)
-  .\justdrop-radio-pcie.exe      Tier 2/3 PCIe radio daemon (RTL8852CE / RTL8821AE)
-  .\JustDrop.ShellExt.dll        Windows 11 File Explorer context menu extension
-  .\app\JustDrop.App.exe         WinUI 3 desktop client (self-contained win-x64 publish)
-  .\driver\regproxy\             WDK-built UMDF 2 regproxy driver (DLL, CAT, INF)
-                                 and install-regproxy.ps1 / restore-oem-wifi.ps1
+  .\justdrop.exe                   Headless CLI (diag, radio-probe, loopback-test, ...)
+  .\justdrop-service.exe           Background AirDrop service (Named Pipe + watchdog)
+  .\justdrop-restore-wifi.exe      Standalone UAC-elevated emergency Wi-Fi restorer
+  .\justdrop-radio-usb.exe         Tier 1 USB radio daemon (RTL8812BU / RTL8912AU)
+  .\justdrop-radio-pcie.exe        Tier 2/3 PCIe radio daemon (RTL8852CE / RTL8821AE)
+  .\JustDrop.ShellExt.dll          Windows 11 File Explorer context menu extension
+  .\app\JustDrop.App.exe           WinUI 3 desktop client (self-contained win-x64 publish)
+  .\driver\regproxy\               WDK-built UMDF 2 regproxy driver (DLL, CAT, INF)
+                                   and install-regproxy.ps1 / restore-oem-wifi.ps1
   .\installer\verify-firmware.ps1  SHA-256 verified Realtek firmware downloader
   .\installer\verify-wintun.ps1    SHA-256 verified WireGuard wintun.dll downloader
+  .\scripts\hw-acceptance.ps1      End-to-end hardware acceptance runner (PS 5.1 & 7+)
+  .\scripts\compare-hw-reports.py  Cross-version acceptance report comparator (Python 3.9+)
+  .\docs\HW_ACCEPTANCE.md          Full hardware acceptance & v0.2 Beta gate specification
+  .\README-HW-ACCEPTANCE.txt       Quick-start guide for standardized hardware acceptance
 
 1. Fetch & Verify Realtek Firmware (WHILE INTERNET / WI-FI IS STILL CONNECTED)
 ------------------------------------------------------------------------------
@@ -186,7 +419,7 @@ This downloads and SHA-256 verifies:
 Both justdrop-radio-pcie.exe and justdrop-service.exe automatically search
 .\firmware (sibling to the executables) and %ProgramData%\JustDrop\firmware.
 
-Optional (only needed if testing full AirDrop networking in Step 5):
+Fetch SHA-256 verified wintun.dll (required for live AirDrop networking & hw-acceptance.ps1):
   .\installer\verify-wintun.ps1 -OutputDir .
 
 1B. Prerequisite: SeLockMemoryPrivilege (REQUIRED BEFORE STEP 3 IF RUNNING --sniff OR --console)
@@ -280,13 +513,8 @@ Alternatively, double-click or run .\justdrop-restore-wifi.exe.
 '@
 
 $destAbs = (Resolve-Path -LiteralPath $DestinationDir).Path
-$readmePath = Join-Path $destAbs "README-RTL8821AE-TEST.txt"
-$readmeCrlf = ($readmeText -replace "`r?`n", "`r`n")
-if (-not $readmeCrlf.EndsWith("`r`n")) {
-    $readmeCrlf += "`r`n"
-}
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($readmePath, $readmeCrlf, $utf8NoBom)
+Write-Utf8CrlfFile -OutputPath (Join-RelPath $destAbs "README-HW-ACCEPTANCE.txt") -Content $hwAcceptanceReadmeText
+Write-Utf8CrlfFile -OutputPath (Join-RelPath $destAbs "README-RTL8821AE-TEST.txt") -Content $readmeText
 
 # ---------------------------------------------------------------------------
 # 5. Post-staging integrity verification
@@ -312,11 +540,16 @@ $ExpectedOutputs = @(
     "driver\regproxy\scripts\install-regproxy.ps1",
     "driver\regproxy\scripts\restore-oem-wifi.ps1",
     "installer\verify-firmware.ps1",
+    "installer\verify-wintun.ps1",
+    "scripts\hw-acceptance.ps1",
+    "scripts\compare-hw-reports.py",
+    "docs\HW_ACCEPTANCE.md",
+    "README-HW-ACCEPTANCE.txt",
     "README-RTL8821AE-TEST.txt"
 )
 
 foreach ($rel in $ExpectedOutputs) {
-    $outPath = Join-Path $destAbs $rel
+    $outPath = Join-RelPath $destAbs $rel
     if (-not (Test-Path -LiteralPath $outPath -PathType Leaf)) {
         throw "Post-staging check failed: missing $outPath"
     }
@@ -326,6 +559,7 @@ foreach ($rel in $ExpectedOutputs) {
 }
 
 $allFiles = @(Get-ChildItem -LiteralPath $destAbs -Recurse -File)
-$totalBytes = ($allFiles | Measure-Object -Property Length -Sum).Sum
+$measure = $allFiles | Measure-Object -Property Length -Sum
+$totalBytes = if ($null -ne $measure -and $null -ne $measure.Sum) { [double]$measure.Sum } else { 0.0 }
 $totalMb = [math]::Round($totalBytes / 1MB, 2)
 Write-Host "Staged Windows x64 test bundle into '$destAbs' ($($allFiles.Count) files, $totalMb MB)."
